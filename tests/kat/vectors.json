@@ -1,0 +1,99 @@
+{
+  "note": "Cross-client KAT vectors (protocol v4). Generated from WEB/src/engine/cryptoPrimitives.ts (the reference client) by tests/kat/generate.mts. Byte fields are lowercase hex. Every engine binding must reproduce these byte-for-byte. Do not hand-edit; regenerate with the command in generate.mts.",
+  "base32Crockford": [
+    {
+      "bytesHex": "",
+      "out": ""
+    },
+    {
+      "bytesHex": "00",
+      "out": "00"
+    },
+    {
+      "bytesHex": "ff",
+      "out": "ZW"
+    },
+    {
+      "bytesHex": "00010203040506070809",
+      "out": "000G40R40M30E209"
+    },
+    {
+      "bytesHex": "736861646f77",
+      "out": "EDM62S3FEW"
+    },
+    {
+      "bytesHex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "out": "000G40R40M30E209185GR38E1W8124GK2GAHC5RR34D1P70X3RFG"
+    }
+  ],
+  "channelRef": [
+    {
+      "channelId": "chan",
+      "ref": "TqJJK-IKCJHJ-yEzNF9PUw"
+    },
+    {
+      "channelId": "space-1/room-2",
+      "ref": "n7hTUiwkcjgpR-ThRrv4fQ"
+    },
+    {
+      "channelId": "",
+      "ref": "vJK5nPg5F22hGQl3DzMUvg"
+    },
+    {
+      "channelId": "ge.shadowcaster.wsync.channel/3labc",
+      "ref": "wiURMdjk0azmRkuI4zqi3Q"
+    },
+    {
+      "channelId": "🔒-secret",
+      "ref": "eN7k19CGC-Hxb-LJZHvzFA"
+    }
+  ],
+  "inviteeRef": [
+    {
+      "channelId": "chan",
+      "inviteeDid": "did:plc:alice",
+      "ref": "_p51wjHs1zRO8qf6cy6ztQ"
+    },
+    {
+      "channelId": "space-1",
+      "inviteeDid": "did:plc:bob2345",
+      "ref": "UYiEtqLbzzBce0uDmXvhWw"
+    },
+    {
+      "channelId": "🔒-secret",
+      "inviteeDid": "did:web:example.com",
+      "ref": "in032ZQSw9RCnSlIKrfdWA"
+    }
+  ],
+  "channelTag": [
+    {
+      "epochKeyHex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+      "channelId": "chan",
+      "tag": "l8ihB_DVrogmYBqkFPasuQ"
+    },
+    {
+      "epochKeyHex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "channelId": "space-1/room-2",
+      "tag": "Yu0SX-GlnqQXA9KiO6KFRw"
+    },
+    {
+      "epochKeyHex": "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+      "channelId": "ge.shadowcaster.wsync.channel/3labc",
+      "tag": "epEufinjj_oNFiPu0tyOAg"
+    }
+  ],
+  "mlkemSeedFromRoot": [
+    {
+      "rootSeedHex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "seedHex": "8bf708f32ac666b48fdfc39f3b4b824baed75dba5301a08950c3238fa9864043d7d970e99c1453ead262ff524a51f6e43e01a97959197666c6362b72c6c36fbe"
+    },
+    {
+      "rootSeedHex": "696e646570656e64656e742d726f6f742d73656564",
+      "seedHex": "3d0da97f95f0799eb7e25c21c833ff68ed8a2f26715c82bfc33e38ae0336ea7fca6d8e1563a8f60def66b11ab317ae11a92729770e71ffd3fc31770ade57da66"
+    },
+    {
+      "rootSeedHex": "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c535a61686f767d848b9299a0a7aeb5bc",
+      "seedHex": "2e082bb4b457f9f05de17a5a63a98c37f021a982498f5ee56f9766d2e9ca291e7f9003d28750b827a3129632792fa802c262bc60bae4127e7c09ad09c82b5c38"
+    }
+  ]
+}
