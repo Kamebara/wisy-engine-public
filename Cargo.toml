@@ -23,6 +23,9 @@ zeroize = { version = "1", features = ["zeroize_derive"] }
 subtle = "2"
 rand_core = "0.10"
 
+# OS randomness for key generation (kept off the algorithm crates' RNG-version coupling).
+getrandom = "0.3"
+
 # Primitives (RustCrypto): ECDH P-256, AES-256-GCM, HKDF-SHA256, SHA-256,
 # Ed25519 signatures, and ML-KEM (FIPS 203) for the post-quantum hybrid.
 p256 = { version = "0.14", default-features = false, features = ["ecdh", "std"] }

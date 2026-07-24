@@ -27,10 +27,10 @@ pub mod hash;
 pub use error::{CryptoError, Result};
 
 /// Elliptic-curve Diffie-Hellman over NIST P-256.
-pub mod ecdh {}
+pub mod ecdh;
 
 /// Ed25519 signing and verification.
-pub mod sign {}
+pub mod sign;
 
 /// ML-KEM (FIPS 203) key encapsulation for the post-quantum hybrid.
 pub mod mlkem {}
