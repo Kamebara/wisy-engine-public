@@ -1,0 +1,611 @@
+//! The signed + encrypted wire contract: what a client produces, signs, and stores.
+//!
+//! This module owns the **byte-exact** parts of the protocol that must be reproduced identically by
+//! every client (web, mobile, CLI, backend): the canonical bytes an Ed25519 signature covers, the
+//! wrapped-keys digest that anchors those signatures, and the encrypted channel-reference blob.
+//!
+//! **Canonical encoding (v4).** Unlike the v3 reference client — which signs over `JSON.stringify`
+//! output — v4 signs over a deterministic, length-prefixed byte transcript defined HERE. A serializer
+//! can reorder keys, format numbers, or escape strings differently across languages; a length-prefixed
+//! transcript cannot. Every logical input maps to exactly one byte string, so cross-client parity holds
+//! *by construction* and is provable with self-contained round-trip tests — no captured reference
+//! vectors, and none of the JSON-ordering ambiguity that has to be guessed. This is a v4 protocol
+//! choice: v4 is clean-slate (no deployed v3 records to interoperate with), and when the reference
+//! client adopts this engine it produces v4 through this same code, so the two never diverge.
+//!
+//! The **storage/record shape** (the JSON or DAG-CBOR document that lands on a PDS, its field names,
+//! and the JWK vs. raw-bytes representation of a public key) is intentionally NOT defined here — that
+//! is the binding/app boundary, where it maps onto a lexicon record and is tied to the namespace
+//! decision. This module defines only the security-critical bytes: the signed transcripts, the digest,
+//! and the encrypted ref.
+//!
+//! **Provisional brand token.** The domain strings below begin with `shadowcaster` to match the rest
+//! of the protocol. Renaming that token to the `wisy` namespace is a deliberate break made together
+//! with the namespace decision — do not change it piecemeal. See `crate::info` and
+//! `Plans/opensource-split-and-rust-engine.md`.
+
+use crate::epoch::WrappedEpochKey;
+use crate::identity::Fingerprints;
+use crate::info::epoch_ref_info;
+use wisy_crypto::aead::{self, NONCE_LEN};
+use wisy_crypto::error::{CryptoError, Result};
+use wisy_crypto::hash::sha256_b64;
+use wisy_crypto::kdf::hkdf_sha256;
+use wisy_crypto::sign::{verify, Ed25519KeyPair};
+use zeroize::Zeroizing;
+
+const BUNDLE_DOMAIN: &str = "shadowcaster|v4|epoch-bundle";
+const WRAPPED_KEYS_DOMAIN: &str = "shadowcaster|v4|wrapped-keys";
+const IDENTITY_DOMAIN: &str = "shadowcaster|v4|identity";
+const EPOCH_REF_DOMAIN: &str = "shadowcaster|v4|epoch-ref";
+
+// --- canonical transcript encoder / decoder ---------------------------------
+
+/// A deterministic, length-prefixed byte transcript. The same logical inputs always encode to the
+/// same bytes across languages — no serializer, no key-order or number-formatting ambiguity. Framing:
+///   - a byte field  → u32 little-endian length ‖ raw bytes
+///   - text          → its UTF-8 bytes as a byte field
+///   - a u64         → 8 bytes little-endian (fixed width, never decimal-formatted)
+///   - an optional   → one tag byte (0 = absent, 1 = present) then the value if present
+#[derive(Default)]
+struct Writer {
+    buf: Vec<u8>,
+}
+
+impl Writer {
+    fn field(mut self, bytes: &[u8]) -> Self {
+        self.buf
+            .extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        self.buf.extend_from_slice(bytes);
+        self
+    }
+    fn text(self, s: &str) -> Self {
+        self.field(s.as_bytes())
+    }
+    fn u64(mut self, n: u64) -> Self {
+        self.buf.extend_from_slice(&n.to_le_bytes());
+        self
+    }
+    fn flag(mut self, present: bool) -> Self {
+        self.buf.push(present as u8);
+        self
+    }
+    fn opt_text(self, s: Option<&str>) -> Self {
+        match s {
+            Some(v) => self.flag(true).text(v),
+            None => self.flag(false),
+        }
+    }
+    fn opt_field(self, b: Option<&[u8]>) -> Self {
+        match b {
+            Some(v) => self.flag(true).field(v),
+            None => self.flag(false),
+        }
+    }
+    fn into_bytes(self) -> Vec<u8> {
+        self.buf
+    }
+}
+
+/// Start a transcript bound to a domain string (prevents a signature from one context being replayed
+/// in another).
+fn transcript(domain: &str) -> Writer {
+    Writer::default().text(domain)
+}
+
+/// Reads back a [`Writer`] transcript. Every malformed/truncated input is a [`CryptoError::InvalidEncoding`].
+struct Reader<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+        let end = self
+            .pos
+            .checked_add(n)
+            .ok_or(CryptoError::InvalidEncoding)?;
+        if end > self.buf.len() {
+            return Err(CryptoError::InvalidEncoding);
+        }
+        let out = &self.buf[self.pos..end];
+        self.pos = end;
+        Ok(out)
+    }
+    fn field(&mut self) -> Result<&'a [u8]> {
+        let len = u32::from_le_bytes(self.take(4)?.try_into().expect("4 bytes")) as usize;
+        self.take(len)
+    }
+    fn text(&mut self) -> Result<String> {
+        String::from_utf8(self.field()?.to_vec()).map_err(|_| CryptoError::InvalidEncoding)
+    }
+    fn u64(&mut self) -> Result<u64> {
+        Ok(u64::from_le_bytes(
+            self.take(8)?.try_into().expect("8 bytes"),
+        ))
+    }
+    fn opt_text(&mut self) -> Result<Option<String>> {
+        match self.take(1)?[0] {
+            0 => Ok(None),
+            1 => Ok(Some(self.text()?)),
+            _ => Err(CryptoError::InvalidEncoding),
+        }
+    }
+    fn end(&self) -> Result<()> {
+        if self.pos == self.buf.len() {
+            Ok(())
+        } else {
+            Err(CryptoError::InvalidEncoding)
+        }
+    }
+}
+
+// --- wrapped-keys digest ----------------------------------------------------
+
+/// One wrapped key paired with the DID it is addressed to, for the digest.
+pub struct WrappedKeyDigestEntry<'a> {
+    /// DID of the member this wrapped key is addressed to.
+    pub member_did: &'a str,
+    /// The wrapped epoch key produced for that member.
+    pub wrapped: &'a WrappedEpochKey,
+}
+
+/// Base64 SHA-256 over the canonical, DID-sorted wrapped-key list. This digest is signed as part of
+/// the bundle, binding the exact set of per-member wraps to the signature. Sorting by DID makes it
+/// independent of the order the wraps were produced in.
+pub fn wrapped_keys_digest(entries: &[WrappedKeyDigestEntry]) -> String {
+    let mut sorted: Vec<&WrappedKeyDigestEntry> = entries.iter().collect();
+    sorted.sort_by(|a, b| a.member_did.cmp(b.member_did));
+
+    let mut w = transcript(WRAPPED_KEYS_DOMAIN).u64(sorted.len() as u64);
+    for e in sorted {
+        w = w
+            .text(e.member_did)
+            .field(&e.wrapped.ephemeral_public)
+            .field(&e.wrapped.iv)
+            .field(&e.wrapped.encrypted_key)
+            .opt_field(e.wrapped.kem_ciphertext.as_deref());
+    }
+    sha256_b64(&w.into_bytes())
+}
+
+// --- signed epoch bundle ----------------------------------------------------
+
+/// The signed header of an epoch bundle — the fields every client reproduces to verify the signature.
+/// The public keys and wraps themselves are bound in via [`wrapped_keys_digest`] and the member-set
+/// hash, so they need not be repeated here.
+pub struct BundleHeader<'a> {
+    /// Protocol version (see [`crate::PROTOCOL_VERSION`]).
+    pub protocol_version: u16,
+    /// Channel identifier.
+    pub channel_id: &'a str,
+    /// Epoch identifier.
+    pub epoch_id: &'a str,
+    /// Monotonic epoch number.
+    pub epoch_number: u64,
+    /// Previous epoch's identifier, or `None` for the genesis epoch.
+    pub previous_epoch_id: Option<&'a str>,
+    /// DID of the provisioner who produced and signed the bundle.
+    pub created_by: &'a str,
+    /// Creation timestamp (milliseconds since the Unix epoch).
+    pub created_at: u64,
+    /// Base64 SHA-256 of the member-set snapshot (see [`crate::member_set`]).
+    pub member_set_hash: &'a str,
+    /// Base64 SHA-256 of the wrapped-key list (see [`wrapped_keys_digest`]).
+    pub wrapped_keys_digest: &'a str,
+}
+
+/// The canonical bytes an epoch-bundle signature covers.
+pub fn bundle_signing_transcript(h: &BundleHeader) -> Vec<u8> {
+    transcript(BUNDLE_DOMAIN)
+        .u64(h.protocol_version as u64)
+        .text(h.channel_id)
+        .text(h.epoch_id)
+        .u64(h.epoch_number)
+        .opt_text(h.previous_epoch_id)
+        .text(h.created_by)
+        .u64(h.created_at)
+        .text(h.member_set_hash)
+        .text(h.wrapped_keys_digest)
+        .into_bytes()
+}
+
+/// Sign an epoch-bundle header with the provisioner's Ed25519 key.
+pub fn sign_bundle(signing: &Ed25519KeyPair, header: &BundleHeader) -> [u8; 64] {
+    signing.sign(&bundle_signing_transcript(header))
+}
+
+/// Verify an epoch-bundle signature against the claimed signing public key. A trust layer still has
+/// to decide whether that key is authorized — this only proves the bytes are intact and self-consistent.
+pub fn verify_bundle(
+    signing_public: &[u8; 32],
+    header: &BundleHeader,
+    signature: &[u8; 64],
+) -> Result<()> {
+    verify(
+        signing_public,
+        &bundle_signing_transcript(header),
+        signature,
+    )
+}
+
+// --- signed identity record -------------------------------------------------
+
+/// The continuity block on a rotated identity, linking it to the previous one.
+pub struct RotationHeader<'a> {
+    /// Identity fingerprint of the previous identity.
+    pub prev_identity_fp: &'a str,
+    /// Base64 Ed25519 public key of the previous identity.
+    pub prev_signing_public_key: &'a str,
+    /// Base64 Ed25519 signature by the PREVIOUS key over [`rotation_proof_payload`].
+    pub proof: &'a str,
+}
+
+/// The signed fields of a public crypto-identity record. Public keys are the RAW bytes the engine
+/// holds (not a JWK); a binding maps them to whatever the record shape uses.
+pub struct IdentityHeader<'a> {
+    /// The subject DID.
+    pub did: &'a str,
+    /// Optional handle (display-only; never a trust input).
+    pub handle: Option<&'a str>,
+    /// Record schema version.
+    pub version: u16,
+    /// Hybrid suite tag.
+    pub suite: &'a str,
+    /// Raw uncompressed SEC1 ECDH public point (65 bytes).
+    pub ecdh_public: &'a [u8; 65],
+    /// Raw ML-KEM-768 public key bytes.
+    pub mlkem_public: &'a [u8],
+    /// Raw Ed25519 signing public key (32 bytes).
+    pub signing_public: &'a [u8; 32],
+    /// The four fingerprints (recomputed by a verifier from the keys above).
+    pub fingerprints: &'a Fingerprints,
+    /// Creation timestamp (an ISO-8601 string, opaque here).
+    pub created_at: &'a str,
+    /// Rotation timestamp, present only on a rotated record.
+    pub rotated_at: Option<&'a str>,
+    /// Continuity block, present only on a rotated record.
+    pub rotation: Option<RotationHeader<'a>>,
+}
+
+/// The canonical bytes an identity-record signature covers.
+pub fn identity_signing_transcript(h: &IdentityHeader) -> Vec<u8> {
+    let mut w = transcript(IDENTITY_DOMAIN)
+        .text(h.did)
+        .opt_text(h.handle)
+        .u64(h.version as u64)
+        .text(h.suite)
+        .field(h.ecdh_public)
+        .field(h.mlkem_public)
+        .field(h.signing_public)
+        .text(&h.fingerprints.ecdh)
+        .text(&h.fingerprints.mlkem)
+        .text(&h.fingerprints.signing)
+        .text(&h.fingerprints.identity)
+        .text(h.created_at)
+        .opt_text(h.rotated_at);
+    w = match &h.rotation {
+        Some(r) => w
+            .flag(true)
+            .text(r.prev_identity_fp)
+            .text(r.prev_signing_public_key)
+            .text(r.proof),
+        None => w.flag(false),
+    };
+    w.into_bytes()
+}
+
+/// Sign an identity record with its own Ed25519 key.
+pub fn sign_identity(signing: &Ed25519KeyPair, header: &IdentityHeader) -> [u8; 64] {
+    signing.sign(&identity_signing_transcript(header))
+}
+
+/// Verify an identity-record signature against its embedded signing public key. This proves the record
+/// is internally consistent and untampered; binding `did` to a real person is out-of-band (Shadow Seal).
+pub fn verify_identity(
+    signing_public: &[u8; 32],
+    header: &IdentityHeader,
+    signature: &[u8; 64],
+) -> Result<()> {
+    verify(
+        signing_public,
+        &identity_signing_transcript(header),
+        signature,
+    )
+}
+
+/// The bytes the rotation proof signs: the PREVIOUS key attesting to a new identity fingerprint.
+///
+/// Kept as a plain pipe-delimited string (byte-identical to the reference client): the three inputs
+/// contain no `|`, so the form is already unambiguous and interoperates with a v3 client unchanged.
+pub fn rotation_proof_payload(did: &str, new_identity_fp: &str, rotated_at: &str) -> Vec<u8> {
+    format!("sc|identity-rotation|v1|{did}|{new_identity_fp}|{rotated_at}").into_bytes()
+}
+
+// --- encrypted channel reference (metadata privacy, B6b) --------------------
+
+/// The channel-identifying fields moved OFF a public epoch record into an encrypted blob, so listing a
+/// repo's epoch collection reveals no channel identity. Members-only: recovered only with the epoch key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EpochRef {
+    /// Channel identifier.
+    pub channel_id: String,
+    /// Epoch identifier.
+    pub epoch_id: String,
+    /// Monotonic epoch number.
+    pub epoch_number: u64,
+    /// Previous epoch identifier, or `None` for the genesis epoch.
+    pub previous_epoch_id: Option<String>,
+}
+
+/// The encrypted-channel-reference blob as it sits on the public record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EpochRefEnvelope {
+    /// AES-GCM nonce.
+    pub iv: [u8; NONCE_LEN],
+    /// AES-GCM `ciphertext || tag`.
+    pub ciphertext: Vec<u8>,
+}
+
+/// AES-256-GCM subkey for the channel reference, domain-separated from message encryption.
+fn epoch_ref_key(epoch_key: &[u8; 32]) -> Zeroizing<[u8; 32]> {
+    let sub = hkdf_sha256(epoch_key, &[], &epoch_ref_info(), 32);
+    let mut key = Zeroizing::new([0u8; 32]);
+    key.copy_from_slice(sub.as_slice());
+    key
+}
+
+/// Encrypt the channel reference under the epoch key → opaque blob for the public record.
+pub fn encrypt_epoch_ref(epoch_key: &[u8; 32], r: &EpochRef) -> EpochRefEnvelope {
+    let key = epoch_ref_key(epoch_key);
+    let body = transcript(EPOCH_REF_DOMAIN)
+        .text(&r.channel_id)
+        .text(&r.epoch_id)
+        .u64(r.epoch_number)
+        .opt_text(r.previous_epoch_id.as_deref())
+        .into_bytes();
+    let mut iv = [0u8; NONCE_LEN];
+    getrandom::fill(&mut iv).expect("OS randomness is available");
+    let ciphertext = aead::seal(&key, &iv, &body, &[]);
+    EpochRefEnvelope { iv, ciphertext }
+}
+
+/// Recover the channel reference (members-only: needs the epoch key). [`CryptoError::Decryption`] on a
+/// wrong key, [`CryptoError::InvalidEncoding`] on a malformed body.
+pub fn decrypt_epoch_ref(epoch_key: &[u8; 32], env: &EpochRefEnvelope) -> Result<EpochRef> {
+    let key = epoch_ref_key(epoch_key);
+    let body = aead::open(&key, &env.iv, &env.ciphertext, &[])?;
+    let mut r = Reader::new(&body);
+    if r.text()? != EPOCH_REF_DOMAIN {
+        return Err(CryptoError::InvalidEncoding);
+    }
+    let channel_id = r.text()?;
+    let epoch_id = r.text()?;
+    let epoch_number = r.u64()?;
+    let previous_epoch_id = r.opt_text()?;
+    r.end()?;
+    Ok(EpochRef {
+        channel_id,
+        epoch_id,
+        epoch_number,
+        previous_epoch_id,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transcript_framing_is_byte_exact() {
+        // domain "ab" -> [len=2 LE][a b], then u64(1) -> 8 bytes LE.
+        let bytes = transcript("ab").u64(1).into_bytes();
+        assert_eq!(bytes, [2, 0, 0, 0, 97, 98, 1, 0, 0, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn optional_absent_and_present_differ() {
+        let absent = transcript("d").opt_text(None).into_bytes();
+        let present = transcript("d").opt_text(Some("")).into_bytes();
+        assert_eq!(absent, [1, 0, 0, 0, b'd', 0]);
+        // present: tag 1, then an empty length-prefixed field (len 0).
+        assert_eq!(present, [1, 0, 0, 0, b'd', 1, 0, 0, 0, 0]);
+    }
+
+    fn wrapped(member_byte: u8, kem: Option<Vec<u8>>) -> WrappedEpochKey {
+        WrappedEpochKey {
+            ephemeral_public: [member_byte; 65],
+            iv: [member_byte; NONCE_LEN],
+            encrypted_key: vec![member_byte; 48],
+            kem_ciphertext: kem,
+        }
+    }
+
+    #[test]
+    fn wrapped_keys_digest_is_order_independent() {
+        let a = wrapped(1, None);
+        let b = wrapped(2, Some(vec![9u8; 1088]));
+        let forward = wrapped_keys_digest(&[
+            WrappedKeyDigestEntry {
+                member_did: "did:plc:aaa",
+                wrapped: &a,
+            },
+            WrappedKeyDigestEntry {
+                member_did: "did:plc:bbb",
+                wrapped: &b,
+            },
+        ]);
+        let reversed = wrapped_keys_digest(&[
+            WrappedKeyDigestEntry {
+                member_did: "did:plc:bbb",
+                wrapped: &b,
+            },
+            WrappedKeyDigestEntry {
+                member_did: "did:plc:aaa",
+                wrapped: &a,
+            },
+        ]);
+        assert_eq!(forward, reversed);
+    }
+
+    #[test]
+    fn wrapped_keys_digest_reflects_kem_presence() {
+        let ecdh_only = wrapped(1, None);
+        let hybrid = wrapped(1, Some(vec![7u8; 1088]));
+        let d1 = wrapped_keys_digest(&[WrappedKeyDigestEntry {
+            member_did: "did:plc:aaa",
+            wrapped: &ecdh_only,
+        }]);
+        let d2 = wrapped_keys_digest(&[WrappedKeyDigestEntry {
+            member_did: "did:plc:aaa",
+            wrapped: &hybrid,
+        }]);
+        assert_ne!(d1, d2);
+    }
+
+    fn bundle<'a>(digest: &'a str, prev: Option<&'a str>) -> BundleHeader<'a> {
+        BundleHeader {
+            protocol_version: 4,
+            channel_id: "chan",
+            epoch_id: "ep2",
+            epoch_number: 2,
+            previous_epoch_id: prev,
+            created_by: "did:plc:alice",
+            created_at: 1_721_800_000_000,
+            member_set_hash: "msh",
+            wrapped_keys_digest: digest,
+        }
+    }
+
+    #[test]
+    fn bundle_sign_verify_roundtrip_and_tamper() {
+        let signer = Ed25519KeyPair::from_seed(&[7u8; 32]);
+        let header = bundle("wkd", Some("ep1"));
+        let sig = sign_bundle(&signer, &header);
+        assert!(verify_bundle(&signer.public_bytes(), &header, &sig).is_ok());
+
+        // Any field change breaks the signature.
+        let tampered = bundle("DIFFERENT", Some("ep1"));
+        assert_eq!(
+            verify_bundle(&signer.public_bytes(), &tampered, &sig).err(),
+            Some(CryptoError::BadSignature)
+        );
+        // A different signer never verifies.
+        let other = Ed25519KeyPair::from_seed(&[8u8; 32]);
+        assert!(verify_bundle(&other.public_bytes(), &header, &sig).is_err());
+    }
+
+    #[test]
+    fn bundle_previous_epoch_presence_changes_bytes() {
+        let genesis = bundle_signing_transcript(&bundle("wkd", None));
+        let chained = bundle_signing_transcript(&bundle("wkd", Some("ep1")));
+        assert_ne!(genesis, chained);
+    }
+
+    fn fingerprints() -> Fingerprints {
+        Fingerprints {
+            ecdh: "ecdh-fp".into(),
+            mlkem: "mlkem-fp".into(),
+            signing: "signing-fp".into(),
+            identity: "identity-fp".into(),
+        }
+    }
+
+    fn identity<'a>(
+        fp: &'a Fingerprints,
+        rotation: Option<RotationHeader<'a>>,
+    ) -> IdentityHeader<'a> {
+        IdentityHeader {
+            did: "did:plc:alice",
+            handle: Some("alice.wisy.network"),
+            version: 1,
+            suite: "shadowcaster-hybrid-v1",
+            ecdh_public: &[3u8; 65],
+            mlkem_public: &[4u8; 1184],
+            signing_public: &[5u8; 32],
+            fingerprints: fp,
+            created_at: "2026-07-24T00:00:00.000Z",
+            rotated_at: rotation.as_ref().map(|_| "2026-07-24T01:00:00.000Z"),
+            rotation,
+        }
+    }
+
+    #[test]
+    fn identity_sign_verify_roundtrip_and_tamper() {
+        let signer = Ed25519KeyPair::from_seed(&[11u8; 32]);
+        let fp = fingerprints();
+        let header = identity(&fp, None);
+        let sig = sign_identity(&signer, &header);
+        assert!(verify_identity(&signer.public_bytes(), &header, &sig).is_ok());
+
+        // Changing a single fingerprint (as an attacker swapping keys would) breaks the signature.
+        let mut swapped_fp = fingerprints();
+        swapped_fp.ecdh = "attacker-key".into();
+        let swapped = identity(&swapped_fp, None);
+        assert_eq!(
+            verify_identity(&signer.public_bytes(), &swapped, &sig).err(),
+            Some(CryptoError::BadSignature)
+        );
+    }
+
+    #[test]
+    fn identity_rotation_block_changes_the_signed_bytes() {
+        let fp = fingerprints();
+        let plain = identity_signing_transcript(&identity(&fp, None));
+        let rotated = identity_signing_transcript(&identity(
+            &fp,
+            Some(RotationHeader {
+                prev_identity_fp: "old-identity-fp",
+                prev_signing_public_key: "old-signing-key",
+                proof: "proof-sig",
+            }),
+        ));
+        assert_ne!(plain, rotated);
+    }
+
+    #[test]
+    fn rotation_proof_payload_is_byte_exact() {
+        assert_eq!(
+            rotation_proof_payload("did:plc:alice", "newfp", "2026-07-24T01:00:00.000Z"),
+            b"sc|identity-rotation|v1|did:plc:alice|newfp|2026-07-24T01:00:00.000Z".to_vec()
+        );
+    }
+
+    #[test]
+    fn epoch_ref_roundtrip_and_wrong_key() {
+        let key = [0x33u8; 32];
+        let reference = EpochRef {
+            channel_id: "chan".into(),
+            epoch_id: "ep2".into(),
+            epoch_number: 2,
+            previous_epoch_id: Some("ep1".into()),
+        };
+        let env = encrypt_epoch_ref(&key, &reference);
+        assert_eq!(decrypt_epoch_ref(&key, &env).unwrap(), reference);
+
+        // A non-member (wrong epoch key) cannot recover it.
+        let wrong = [0x44u8; 32];
+        assert_eq!(
+            decrypt_epoch_ref(&wrong, &env).err(),
+            Some(CryptoError::Decryption)
+        );
+    }
+
+    #[test]
+    fn epoch_ref_genesis_has_no_previous() {
+        let key = [0x55u8; 32];
+        let reference = EpochRef {
+            channel_id: "chan".into(),
+            epoch_id: "ep1".into(),
+            epoch_number: 1,
+            previous_epoch_id: None,
+        };
+        let env = encrypt_epoch_ref(&key, &reference);
+        let recovered = decrypt_epoch_ref(&key, &env).unwrap();
+        assert_eq!(recovered.previous_epoch_id, None);
+        assert_eq!(recovered, reference);
+    }
+}

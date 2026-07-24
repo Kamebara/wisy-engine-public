@@ -18,10 +18,8 @@ pub mod info;
 pub mod member_set;
 pub mod message;
 pub mod refs;
+pub mod wire;
 pub mod wrap;
-
-/// The wire shapes shared with clients: signed bundle, wrapped key, message envelope.
-pub mod wire {}
 
 /// Current protocol version. Bumped only on a breaking change; alpha starts clean at v4.
 pub const PROTOCOL_VERSION: u16 = 4;
