@@ -33,4 +33,4 @@ pub mod ecdh;
 pub mod sign;
 
 /// ML-KEM (FIPS 203) key encapsulation for the post-quantum hybrid.
-pub mod mlkem {}
+pub mod mlkem;
