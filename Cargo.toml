@@ -1,7 +1,7 @@
 # Workspace manifest for the Wisy cryptographic engine.
 #
-# The engine is a small set of pure-Rust crates. Platform bindings (WASM, UniFFI, napi)
-# are added under bindings/ as separate crates once the core stabilizes.
+# The engine is a small set of pure-Rust crates under rust/. Platform bindings live under
+# bindings/ as separate crates: wasm (web) is built; uniffi (mobile) and node (backend/CLI) follow.
 
 [workspace]
 resolver = "2"
@@ -9,6 +9,7 @@ members = [
     "rust/wisy-crypto",
     "rust/wisy-protocol",
     "rust/wisy-engine",
+    "bindings/wasm",
 ]
 
 [workspace.package]
@@ -46,6 +47,8 @@ base64ct = { version = "1", features = ["alloc"] }
 # Serialization for the wire/bundle shapes.
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Byte fields serialize as compact bytes (Uint8Array across the WASM boundary), not number arrays.
+serde_bytes = "0.11"
 
 [profile.release]
 # Smaller, safer release artifacts for the binding targets.

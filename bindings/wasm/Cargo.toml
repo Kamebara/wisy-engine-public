@@ -1,0 +1,26 @@
+[package]
+name = "wisy-wasm"
+version = "0.1.0"
+description = "WebAssembly binding for the Wisy cryptographic engine (consumed by the web client)."
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+wisy-engine = { path = "../../rust/wisy-engine" }
+wasm-bindgen = "0.2"
+serde-wasm-bindgen = "0.6"
+serde = "1"
+# Route key generation to Web Crypto on wasm32-unknown-unknown. Two getrandom majors are in the tree —
+# 0.3 (our keygen + ml-kem) and 0.4 (pulled by p256 / aes-gcm) — and each needs its own `wasm_js`
+# feature turned on. These direct deps unify that feature onto both; the feature alone selects the
+# Web Crypto backend (no extra build flag needed).
+getrandom = { workspace = true, features = ["wasm_js"] }
+getrandom_v04 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }
+
+[dev-dependencies]
+wasm-bindgen-test = "0.3"

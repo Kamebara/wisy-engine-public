@@ -1,0 +1,383 @@
+//! WebAssembly binding for the Wisy engine.
+//!
+//! A thin wrapper over [`wisy_engine`]: it adds no cryptography, only marshalling. The opaque
+//! [`WasmEngine`] holds a [`wisy_engine::Engine`] (its private keys and epoch keys stay inside the wasm
+//! linear memory and never cross to JS); calling `free()` drops it and zeroizes the held keys.
+//!
+//! Compound values cross as plain JS objects via `serde-wasm-bindgen`: object keys are `camelCase` and
+//! byte fields are `Uint8Array`. Numbers (`epochNumber`, `pos`, `createdAt`) are plain JS `number`s —
+//! all engine values are well under 2^53. Every fallible call returns a `Promise`-free `Result`, so an
+//! error becomes a thrown JS `Error` whose message is the engine's fixed, secret-free string.
+//!
+//! The compound params/returns are typed `any` in the generated `.d.ts` for now; the web client layers
+//! its own typed wrappers over this surface. The Rust DTOs in `wisy_engine::types` are the source shape.
+
+use wasm_bindgen::prelude::*;
+
+use wisy_engine::{
+    self as engine, EngineEncryptedRef, EngineEpochRef, EngineGateEnvelope, EngineIdentityRecord,
+    EnginePassphraseEnvelope, EngineProvisionParams, EngineRotationProof, EngineSealedMessage,
+    EngineUnwrapParams,
+};
+
+fn to_js<T: serde::Serialize>(value: &T) -> Result<JsValue, JsError> {
+    serde_wasm_bindgen::to_value(value).map_err(JsError::from)
+}
+
+fn from_js<T: serde::de::DeserializeOwned>(value: JsValue) -> Result<T, JsError> {
+    serde_wasm_bindgen::from_value(value).map_err(JsError::from)
+}
+
+/// A session identity plus the epoch keys it currently holds. The private key material lives in wasm
+/// memory and is never exposed to JS; `free()` drops it (zeroizing the held keys).
+#[wasm_bindgen]
+pub struct WasmEngine {
+    inner: engine::Engine,
+}
+
+#[wasm_bindgen]
+impl WasmEngine {
+    /// Load an identity from its 32-byte ECDH scalar (the DNA backup). ML-KEM is derived from the
+    /// scalar (legacy v1). Throws if the scalar is not a valid 32-byte P-256 private key.
+    #[wasm_bindgen(js_name = fromScalar)]
+    pub fn from_scalar(did: String, scalar: &[u8]) -> Result<WasmEngine, JsError> {
+        Ok(WasmEngine {
+            inner: engine::Engine::from_scalar(did, scalar)?,
+        })
+    }
+
+    /// Load an identity with an INDEPENDENT ML-KEM root seed (v2 post-quantum independence). The ECDH
+    /// and Ed25519 keys are unchanged. Throws if the scalar is invalid.
+    #[wasm_bindgen(js_name = fromScalarWithPqRoot)]
+    pub fn from_scalar_with_pq_root(
+        did: String,
+        scalar: &[u8],
+        pq_root: &[u8],
+    ) -> Result<WasmEngine, JsError> {
+        Ok(WasmEngine {
+            inner: engine::Engine::from_scalar_with_pq_root(did, scalar, pq_root)?,
+        })
+    }
+
+    // --- identity ----------------------------------------------------------
+
+    /// This identity's DID.
+    #[wasm_bindgen(getter)]
+    pub fn did(&self) -> String {
+        self.inner.did().to_string()
+    }
+
+    /// The raw uncompressed SEC1 ECDH public point (65 bytes).
+    #[wasm_bindgen(js_name = ecdhPublic)]
+    pub fn ecdh_public(&self) -> Vec<u8> {
+        self.inner.ecdh_public()
+    }
+
+    /// The raw ML-KEM-768 public key bytes.
+    #[wasm_bindgen(js_name = mlkemPublic)]
+    pub fn mlkem_public(&self) -> Vec<u8> {
+        self.inner.mlkem_public()
+    }
+
+    /// The raw Ed25519 signing public key (32 bytes).
+    #[wasm_bindgen(js_name = signingPublic)]
+    pub fn signing_public(&self) -> Vec<u8> {
+        self.inner.signing_public()
+    }
+
+    /// The four identity fingerprints.
+    #[wasm_bindgen(js_name = fingerprints)]
+    pub fn fingerprints(&self) -> Result<JsValue, JsError> {
+        to_js(&self.inner.fingerprints())
+    }
+
+    /// This identity's Shadow Seal (readable code + QR) to compare out of band.
+    #[wasm_bindgen(js_name = shadowSeal)]
+    pub fn shadow_seal(&self) -> Result<JsValue, JsError> {
+        to_js(&self.inner.shadow_seal())
+    }
+
+    // --- signed identity record --------------------------------------------
+
+    /// Build and sign this identity's public crypto-identity record (fresh, un-rotated).
+    #[wasm_bindgen(js_name = signIdentityRecord)]
+    pub fn sign_identity_record(
+        &self,
+        created_at: String,
+        handle: Option<String>,
+    ) -> Result<JsValue, JsError> {
+        to_js(
+            &self
+                .inner
+                .sign_identity_record(&created_at, handle.as_deref()),
+        )
+    }
+
+    /// Build and sign a rotated identity record continuing from a previous identity. `rotation` is the
+    /// proof from the previous identity's `attestSuccessor`.
+    #[wasm_bindgen(js_name = signRotatedIdentityRecord)]
+    pub fn sign_rotated_identity_record(
+        &self,
+        created_at: String,
+        handle: Option<String>,
+        rotated_at: String,
+        rotation: JsValue,
+    ) -> Result<JsValue, JsError> {
+        let rotation: EngineRotationProof = from_js(rotation)?;
+        to_js(&self.inner.sign_rotated_identity_record(
+            &created_at,
+            handle.as_deref(),
+            &rotated_at,
+            rotation,
+        ))
+    }
+
+    /// As the PREVIOUS identity, attest to a successor identity fingerprint (rotation continuity).
+    #[wasm_bindgen(js_name = attestSuccessor)]
+    pub fn attest_successor(
+        &self,
+        new_identity_fp: String,
+        rotated_at: String,
+    ) -> Result<JsValue, JsError> {
+        to_js(&self.inner.attest_successor(&new_identity_fp, &rotated_at))
+    }
+
+    // --- epoch lifecycle ---------------------------------------------------
+
+    /// Provision a fresh epoch: wrap the key per member, sign the bundle, and HOLD the key. Throws if
+    /// there are no members.
+    #[wasm_bindgen(js_name = provisionEpoch)]
+    pub fn provision_epoch(&mut self, params: JsValue) -> Result<JsValue, JsError> {
+        let params: EngineProvisionParams = from_js(params)?;
+        to_js(&self.inner.provision_epoch(params)?)
+    }
+
+    /// Unwrap an epoch key addressed to this identity and HOLD it. Throws (fail-closed) on a wrong
+    /// recipient, context, or ciphertext.
+    #[wasm_bindgen(js_name = unwrapEpoch)]
+    pub fn unwrap_epoch(&mut self, params: JsValue) -> Result<(), JsError> {
+        let params: EngineUnwrapParams = from_js(params)?;
+        self.inner.unwrap_epoch(params)?;
+        Ok(())
+    }
+
+    /// Whether this engine currently holds the key for `epochId`.
+    #[wasm_bindgen(js_name = holdsEpoch)]
+    pub fn holds_epoch(&self, epoch_id: String) -> bool {
+        self.inner.holds_epoch(&epoch_id)
+    }
+
+    /// Drop a single held epoch key (zeroized). No-op if not held.
+    #[wasm_bindgen(js_name = forgetEpoch)]
+    pub fn forget_epoch(&mut self, epoch_id: String) {
+        self.inner.forget_epoch(&epoch_id);
+    }
+
+    /// Drop every held epoch key (each zeroized).
+    #[wasm_bindgen(js_name = forgetAllEpochs)]
+    pub fn forget_all_epochs(&mut self) {
+        self.inner.forget_all_epochs();
+    }
+
+    // --- messages (v2 ratchet) --------------------------------------------
+
+    /// Seal a message under a held epoch key. `deviceId`/`pos` are the caller's send coordinates.
+    /// Throws if the key is not held or `pos` exceeds the chain cap.
+    #[wasm_bindgen(js_name = sealMessage)]
+    pub fn seal_message(
+        &self,
+        epoch_id: String,
+        device_id: String,
+        pos: f64,
+        plaintext: &[u8],
+    ) -> Result<JsValue, JsError> {
+        to_js(
+            &self
+                .inner
+                .seal_message(&epoch_id, &device_id, pos as u64, plaintext)?,
+        )
+    }
+
+    /// Open a sealed message with the held epoch key. Throws if the key is not held or authentication
+    /// fails. Returns the plaintext bytes.
+    #[wasm_bindgen(js_name = openMessage)]
+    pub fn open_message(&self, msg: JsValue) -> Result<Vec<u8>, JsError> {
+        let msg: EngineSealedMessage = from_js(msg)?;
+        Ok(self.inner.open_message(&msg)?)
+    }
+
+    // --- metadata-privacy references --------------------------------------
+
+    /// The per-epoch members-only channel pseudonym for a held epoch. Throws if the key is not held.
+    #[wasm_bindgen(js_name = channelTag)]
+    pub fn channel_tag(&self, epoch_id: String, channel_id: String) -> Result<String, JsError> {
+        Ok(self.inner.channel_tag(&epoch_id, &channel_id)?)
+    }
+
+    /// Encrypt a channel reference under a held epoch key → opaque blob for a public record.
+    #[wasm_bindgen(js_name = encryptEpochRef)]
+    pub fn encrypt_epoch_ref(
+        &self,
+        epoch_id: String,
+        reference: JsValue,
+    ) -> Result<JsValue, JsError> {
+        let reference: EngineEpochRef = from_js(reference)?;
+        to_js(&self.inner.encrypt_epoch_ref(&epoch_id, &reference)?)
+    }
+
+    /// Recover a channel reference from a held epoch key. Throws if not held or the blob is malformed.
+    #[wasm_bindgen(js_name = decryptEpochRef)]
+    pub fn decrypt_epoch_ref(&self, epoch_id: String, env: JsValue) -> Result<JsValue, JsError> {
+        let env: EngineEncryptedRef = from_js(env)?;
+        to_js(&self.inner.decrypt_epoch_ref(&epoch_id, &env)?)
+    }
+
+    // --- admission gates ---------------------------------------------------
+
+    /// Provisioner: wrap a held epoch key under a one-time code (epoch-code gate). Throws if not held.
+    #[wasm_bindgen(js_name = buildEpochCodeGate)]
+    pub fn build_epoch_code_gate(
+        &self,
+        epoch_id: String,
+        code: String,
+    ) -> Result<JsValue, JsError> {
+        to_js(&self.inner.build_epoch_code_gate(&epoch_id, &code)?)
+    }
+
+    /// Joiner: recover an epoch key from an epoch-code gate and HOLD it. A wrong code throws.
+    #[wasm_bindgen(js_name = redeemEpochCodeGate)]
+    pub fn redeem_epoch_code_gate(
+        &mut self,
+        epoch_id: String,
+        env: JsValue,
+        code: String,
+    ) -> Result<(), JsError> {
+        let env: EnginePassphraseEnvelope = from_js(env)?;
+        self.inner.redeem_epoch_code_gate(&epoch_id, &env, &code)?;
+        Ok(())
+    }
+
+    /// Provisioner: ECDH-wrap a held epoch key for a channel's question-gate public key. Throws if not
+    /// held.
+    #[wasm_bindgen(js_name = wrapEpochForGate)]
+    pub fn wrap_epoch_for_gate(
+        &self,
+        epoch_id: String,
+        channel_id: String,
+        gate_public: &[u8],
+    ) -> Result<JsValue, JsError> {
+        to_js(
+            &self
+                .inner
+                .wrap_epoch_for_gate(&epoch_id, &channel_id, gate_public)?,
+        )
+    }
+
+    /// Joiner: recover the gate private key with the answer, unwrap the epoch key, and HOLD it. A wrong
+    /// answer or mismatched context throws.
+    #[wasm_bindgen(js_name = redeemQuestionGate)]
+    pub fn redeem_question_gate(
+        &mut self,
+        epoch_id: String,
+        channel_id: String,
+        env: JsValue,
+        wrapped_private: JsValue,
+        answer: String,
+    ) -> Result<(), JsError> {
+        let env: EngineGateEnvelope = from_js(env)?;
+        let wrapped_private: EnginePassphraseEnvelope = from_js(wrapped_private)?;
+        self.inner
+            .redeem_question_gate(&epoch_id, &channel_id, &env, &wrapped_private, &answer)?;
+        Ok(())
+    }
+}
+
+// --- free functions --------------------------------------------------------
+
+/// Mint a fresh question-gate. The raw private key is generated, answer-wrapped, and dropped — only the
+/// public key and the wrapped blob are returned.
+#[wasm_bindgen(js_name = createQuestionGate)]
+pub fn create_question_gate(answer: String) -> Result<JsValue, JsError> {
+    to_js(&engine::create_question_gate(&answer))
+}
+
+/// Verify a public crypto-identity record end to end (fingerprint consistency, own signature, and the
+/// rotation proof if present). Returns the verified fingerprints; throws if verification fails.
+#[wasm_bindgen(js_name = verifyIdentityRecord)]
+pub fn verify_identity_record(record: JsValue) -> Result<JsValue, JsError> {
+    let record: EngineIdentityRecord = from_js(record)?;
+    to_js(&engine::verify_identity_record(&record)?)
+}
+
+/// The per-channel opaque reference derived from the channelId alone (participant-derivable, key-free).
+#[wasm_bindgen(js_name = deriveChannelRef)]
+pub fn derive_channel_ref(channel_id: String) -> String {
+    engine::derive_channel_ref(&channel_id)
+}
+
+/// The opaque per-(channel, invitee) reference (key-free).
+#[wasm_bindgen(js_name = deriveInviteeRef)]
+pub fn derive_invitee_ref(channel_id: String, invitee_did: String) -> String {
+    engine::derive_invitee_ref(&channel_id, &invitee_did)
+}
+
+// The binding is exercised on its real target (wasm) via `wasm-pack test --node`; these tests are
+// gated off the native build so the workspace's native `cargo test` stays clean.
+#[cfg(all(test, target_arch = "wasm32"))]
+mod tests {
+    use super::*;
+    use wasm_bindgen_test::wasm_bindgen_test;
+    use wisy_engine::{EngineMember, EngineProvisionParams};
+
+    fn scalar(seed: u8) -> Vec<u8> {
+        (0u8..32).map(|i| i.wrapping_add(seed)).collect()
+    }
+
+    // Exercises the full marshalling path AND getrandom-in-wasm (provision generates keys): build the
+    // provision params as JS, provision, seal a message, round-trip it back through JS, and open it.
+    #[wasm_bindgen_test]
+    fn provision_and_message_through_the_binding() {
+        let mut alice = WasmEngine::from_scalar("did:plc:alice".into(), &scalar(1)).unwrap();
+
+        let member = EngineMember {
+            did: alice.did(),
+            ecdh_public: alice.ecdh_public(),
+            mlkem_public: Some(alice.mlkem_public()),
+            is_operator: true,
+        };
+        let params = EngineProvisionParams {
+            channel_id: "chan".into(),
+            epoch_id: "ep1".into(),
+            epoch_number: 1,
+            previous_epoch_id: None,
+            created_at: 1_721_800_000_000,
+            members: vec![member],
+        };
+        alice
+            .provision_epoch(serde_wasm_bindgen::to_value(&params).unwrap())
+            .unwrap();
+        assert!(alice.holds_epoch("ep1".into()));
+
+        let msg = alice
+            .seal_message("ep1".into(), "devA".into(), 0.0, b"through wasm")
+            .unwrap();
+        let opened = alice.open_message(msg).unwrap();
+        assert_eq!(opened, b"through wasm");
+    }
+
+    // The identity record round-trips through JS and verifies.
+    #[wasm_bindgen_test]
+    fn identity_record_signs_and_verifies_through_the_binding() {
+        let alice = WasmEngine::from_scalar("did:plc:alice".into(), &scalar(2)).unwrap();
+        let record = alice
+            .sign_identity_record("2026-07-25T00:00:00.000Z".into(), Some("alice".into()))
+            .unwrap();
+        let fingerprints = verify_identity_record(record).unwrap();
+        // The returned fingerprints match the engine's own.
+        assert_eq!(
+            serde_wasm_bindgen::from_value::<wisy_engine::EngineFingerprints>(fingerprints)
+                .unwrap(),
+            alice.inner.fingerprints()
+        );
+    }
+}

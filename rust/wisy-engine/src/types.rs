@@ -4,9 +4,18 @@
 //! lifetimes or borrows, so a WASM / UniFFI / napi binding can map them mechanically. Raw public keys
 //! and ciphertext are `Vec<u8>`; the caller decides how to encode them for its own transport. No type
 //! here carries a private key or a raw epoch key — those never leave the [`crate::Engine`].
+//!
+//! The types derive `serde` so a binding can marshal them with no duplicate structs. Field names are
+//! `camelCase` on the wire (idiomatic for the JS/TS and Swift/Kotlin consumers), and byte fields use
+//! `serde_bytes` so they cross as compact bytes (a `Uint8Array` over the WASM boundary) rather than
+//! number arrays. This is the marshalling shape only; it does not affect any signed transcript, which
+//! is defined byte-for-byte in `wisy_protocol::wire`.
+
+use serde::{Deserialize, Serialize};
 
 /// The four identity fingerprints (Base64 SHA-256). `identity` is the Shadow Seal source.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct EngineFingerprints {
     /// Fingerprint of the ECDH public key.
     pub ecdh: String,
@@ -19,7 +28,8 @@ pub struct EngineFingerprints {
 }
 
 /// A human-verifiable identity fingerprint: a readable code and a QR payload.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct EngineShadowSeal {
     /// Grouped Crockford-Base32 code for out-of-band comparison.
     pub code: String,
@@ -28,35 +38,44 @@ pub struct EngineShadowSeal {
 }
 
 /// A member to wrap the epoch key for.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct EngineMember {
     /// The member's DID.
     pub did: String,
     /// Raw uncompressed SEC1 ECDH public point (65 bytes).
+    #[serde(with = "serde_bytes")]
     pub ecdh_public: Vec<u8>,
     /// Raw ML-KEM-768 public key bytes, if the member has published one (enables the hybrid wrap).
+    #[serde(with = "serde_bytes")]
     pub mlkem_public: Option<Vec<u8>>,
     /// Whether the member is a channel operator.
     pub is_operator: bool,
 }
 
 /// One recipient's wrapped epoch key, as produced by / fed back to the engine.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct EngineWrappedKey {
     /// DID of the member this wrapped key is addressed to.
     pub member_did: String,
     /// Raw uncompressed SEC1 ephemeral ECDH public point (65 bytes).
+    #[serde(with = "serde_bytes")]
     pub ephemeral_public: Vec<u8>,
     /// AES-GCM nonce (12 bytes).
+    #[serde(with = "serde_bytes")]
     pub iv: Vec<u8>,
     /// AES-GCM `ciphertext || tag` of the raw epoch key.
+    #[serde(with = "serde_bytes")]
     pub encrypted_key: Vec<u8>,
     /// ML-KEM ciphertext, present on the hybrid path.
+    #[serde(with = "serde_bytes")]
     pub kem_ciphertext: Option<Vec<u8>>,
 }
 
 /// One entry of the deterministic member-set snapshot.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct EngineMemberSetEntry {
     /// The member's DID.
     pub did: String,
@@ -69,7 +88,8 @@ pub struct EngineMemberSetEntry {
 }
 
 /// Inputs to provision a new epoch. The provisioner is always the engine's own identity.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct EngineProvisionParams {
     /// Channel identifier.
     pub channel_id: String,
@@ -87,7 +107,8 @@ pub struct EngineProvisionParams {
 
 /// A fully provisioned, signed epoch bundle ready to upload. The raw epoch key is NOT here — it is held
 /// inside the engine and used for message encryption.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct EngineBundle {
     /// Channel identifier.
     pub channel_id: String,
@@ -110,15 +131,18 @@ pub struct EngineBundle {
     /// Base64 SHA-256 of the wrapped-key list.
     pub wrapped_keys_digest: String,
     /// Ed25519 signature over the bundle header (64 bytes).
+    #[serde(with = "serde_bytes")]
     pub signature: Vec<u8>,
     /// The provisioner's Ed25519 public key (32 bytes).
+    #[serde(with = "serde_bytes")]
     pub signing_public_key: Vec<u8>,
     /// Protocol version.
     pub protocol_version: u16,
 }
 
 /// Inputs to unwrap an epoch key addressed to this engine's identity.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct EngineUnwrapParams {
     /// Channel identifier (bound into the wrap context).
     pub channel_id: String,
@@ -133,7 +157,8 @@ pub struct EngineUnwrapParams {
 }
 
 /// A sealed message: the ciphertext plus the coordinates needed to open it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct EngineSealedMessage {
     /// Epoch the message belongs to.
     pub epoch_id: String,
@@ -144,13 +169,16 @@ pub struct EngineSealedMessage {
     /// Position within the sender's per-device chain.
     pub pos: u64,
     /// AES-GCM nonce (12 bytes).
+    #[serde(with = "serde_bytes")]
     pub iv: Vec<u8>,
     /// AES-GCM `ciphertext || tag`.
+    #[serde(with = "serde_bytes")]
     pub ciphertext: Vec<u8>,
 }
 
 /// The channel-identifying fields moved off a public record into an encrypted blob (members-only).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct EngineEpochRef {
     /// Channel identifier.
     pub channel_id: String,
@@ -163,16 +191,20 @@ pub struct EngineEpochRef {
 }
 
 /// The encrypted channel-reference blob as it sits on a public record.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct EngineEncryptedRef {
     /// AES-GCM nonce (12 bytes).
+    #[serde(with = "serde_bytes")]
     pub iv: Vec<u8>,
     /// AES-GCM `ciphertext || tag`.
+    #[serde(with = "serde_bytes")]
     pub ciphertext: Vec<u8>,
 }
 
 /// A passphrase-wrapped payload (all Base64), safe to store on a public record.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct EnginePassphraseEnvelope {
     /// Base64 PBKDF2 salt (16 bytes).
     pub salt: String,
@@ -184,28 +216,35 @@ pub struct EnginePassphraseEnvelope {
 
 /// A freshly minted question-gate: the channel's stable pseudo-member public key and its private key
 /// wrapped under the human answer. The raw private key is never returned — only its wrapped form.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct EngineQuestionGate {
     /// Raw uncompressed SEC1 gate public point (65 bytes) — published on the channel record.
+    #[serde(with = "serde_bytes")]
     pub gate_public: Vec<u8>,
     /// The gate private key wrapped under the answer.
     pub wrapped_private: EnginePassphraseEnvelope,
 }
 
 /// An epoch key ECDH-wrapped for a channel's question-gate pseudo-member (rides the epoch upload).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct EngineGateEnvelope {
     /// Raw uncompressed SEC1 ephemeral ECDH public point (65 bytes).
+    #[serde(with = "serde_bytes")]
     pub ephemeral_public: Vec<u8>,
     /// AES-GCM nonce (12 bytes).
+    #[serde(with = "serde_bytes")]
     pub iv: Vec<u8>,
     /// AES-GCM `ciphertext || tag` of the raw epoch key.
+    #[serde(with = "serde_bytes")]
     pub ciphertext: Vec<u8>,
 }
 
 /// A rotation continuity proof: a PREVIOUS identity attesting, with its old key, to a successor
 /// identity fingerprint. Carried on the successor's identity record so a verifier can chain trust.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct EngineRotationProof {
     /// Identity fingerprint of the previous identity.
     pub prev_identity_fp: String,
@@ -217,7 +256,8 @@ pub struct EngineRotationProof {
 
 /// A signed public crypto-identity record — the client-authored document binding a DID to its keys.
 /// Public keys are the raw bytes the engine holds; a binding maps them to whatever the record shape uses.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct EngineIdentityRecord {
     /// The subject DID.
     pub did: String,
@@ -228,10 +268,13 @@ pub struct EngineIdentityRecord {
     /// Hybrid suite tag.
     pub suite: String,
     /// Raw uncompressed SEC1 ECDH public point (65 bytes).
+    #[serde(with = "serde_bytes")]
     pub ecdh_public: Vec<u8>,
     /// Raw ML-KEM-768 public key bytes.
+    #[serde(with = "serde_bytes")]
     pub mlkem_public: Vec<u8>,
     /// Raw Ed25519 signing public key (32 bytes).
+    #[serde(with = "serde_bytes")]
     pub signing_public: Vec<u8>,
     /// The four fingerprints (a verifier recomputes these from the keys above).
     pub fingerprints: EngineFingerprints,
@@ -242,5 +285,6 @@ pub struct EngineIdentityRecord {
     /// Continuity block, present only on a rotated record.
     pub rotation: Option<EngineRotationProof>,
     /// Ed25519 signature over the record header (64 bytes).
+    #[serde(with = "serde_bytes")]
     pub signature: Vec<u8>,
 }
