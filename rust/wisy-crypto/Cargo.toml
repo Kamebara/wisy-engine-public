@@ -1,6 +1,6 @@
 [package]
 name = "wisy-crypto"
-version = "0.0.0"
+version = "0.1.0"
 description = "Cryptographic primitives for the Wisy engine: ECDH P-256, AES-256-GCM, HKDF, SHA-256, Ed25519, ML-KEM. Constant-time, zeroizing."
 edition.workspace = true
 license.workspace = true

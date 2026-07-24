@@ -1,6 +1,6 @@
 [package]
 name = "wisy-protocol"
-version = "0.0.0"
+version = "0.1.0"
 description = "The Wisy epoch protocol: key generation, epoch key wrap/unwrap, member-set hashing, admission gates, and the message ratchet."
 edition.workspace = true
 license.workspace = true

@@ -1,0 +1,12 @@
+# Normalize line endings: store everything as LF in the repo, regardless of OS.
+* text=auto eol=lf
+
+# Source and config are always LF.
+*.rs   text eol=lf
+*.toml text eol=lf
+*.md   text eol=lf
+*.yml  text eol=lf
+*.yaml text eol=lf
+
+# Byte-exact test vectors must never pick up CRLF.
+tests/kat/** text eol=lf
