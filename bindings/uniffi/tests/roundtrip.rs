@@ -1,0 +1,113 @@
+//! Native round-trip tests for the UniFFI binding.
+//!
+//! The exported functions are ordinary Rust functions, so they run in-process here — no Swift/Kotlin
+//! toolchain needed. Each test builds the engine DTOs, serializes them to the exact JSON a foreign
+//! caller would send, drives the binding, and parses the JSON it returns: the same marshalling path
+//! the mobile app exercises, minus the language bridge (which UniFFI generates and CI bindgen-checks).
+
+use wisy_engine::{EngineBundle, EngineFingerprints, EngineMember, EngineProvisionParams};
+use wisy_uniffi::{derive_channel_ref, verify_identity_record, Engine};
+
+/// A deterministic, valid-looking 32-byte scalar (same helper shape as the Node smoke suite).
+fn scalar(seed: u8) -> Vec<u8> {
+    (0u8..32).map(|i| i.wrapping_add(seed)).collect()
+}
+
+/// Build the single-member provision params for `engine` as JSON, ready for `provision_epoch`.
+fn provision_json(engine: &Engine) -> String {
+    let params = EngineProvisionParams {
+        channel_id: "chan".to_string(),
+        epoch_id: "ep1".to_string(),
+        epoch_number: 1,
+        previous_epoch_id: None,
+        created_at: 1_721_800_000_000,
+        members: vec![EngineMember {
+            did: engine.did(),
+            ecdh_public: engine.ecdh_public(),
+            mlkem_public: Some(engine.mlkem_public()),
+            is_operator: true,
+        }],
+    };
+    serde_json::to_string(&params).unwrap()
+}
+
+// Full marshalling path AND OS randomness (provision mints a fresh epoch key): provision an epoch for
+// a single member, seal a message, round-trip the sealed JSON, and open it back to plaintext.
+#[test]
+fn provision_and_message_round_trip() {
+    let alice = Engine::from_scalar("did:plc:alice".to_string(), scalar(1)).unwrap();
+
+    let bundle_json = alice.provision_epoch(provision_json(&alice)).unwrap();
+    let bundle: EngineBundle = serde_json::from_str(&bundle_json).unwrap();
+    assert_eq!(bundle.epoch_id, "ep1");
+    assert_eq!(bundle.created_by, alice.did());
+    assert_eq!(bundle.signature.len(), 64, "signature crosses as raw bytes");
+    assert!(alice.holds_epoch("ep1".to_string()));
+
+    let sealed_json = alice
+        .seal_message(
+            "ep1".to_string(),
+            "devA".to_string(),
+            0,
+            b"through uniffi".to_vec(),
+        )
+        .unwrap();
+    let opened = alice.open_message(sealed_json).unwrap();
+    assert_eq!(opened, b"through uniffi");
+}
+
+// The identity record round-trips through JSON and verifies; the returned fingerprints match the engine.
+#[test]
+fn identity_record_signs_and_verifies() {
+    let alice = Engine::from_scalar("did:plc:alice".to_string(), scalar(2)).unwrap();
+
+    let record_json = alice
+        .sign_identity_record(
+            "2026-07-25T00:00:00.000Z".to_string(),
+            Some("alice".to_string()),
+        )
+        .unwrap();
+    let verified_json = verify_identity_record(record_json).unwrap();
+
+    let verified: EngineFingerprints = serde_json::from_str(&verified_json).unwrap();
+    let expected: EngineFingerprints =
+        serde_json::from_str(&alice.fingerprints().unwrap()).unwrap();
+    assert_eq!(verified, expected);
+}
+
+// Wrong key fails closed: a second identity cannot open Alice's epoch (it never held the key).
+#[test]
+fn non_member_cannot_open_foreign_epoch() {
+    let alice = Engine::from_scalar("did:plc:alice".to_string(), scalar(3)).unwrap();
+    alice.provision_epoch(provision_json(&alice)).unwrap();
+    let sealed_json = alice
+        .seal_message("ep1".to_string(), "devA".to_string(), 0, b"secret".to_vec())
+        .unwrap();
+
+    let mallory = Engine::from_scalar("did:plc:mallory".to_string(), scalar(9)).unwrap();
+    assert!(mallory.open_message(sealed_json).is_err());
+}
+
+// Malformed JSON is rejected with a generic, secret-free message — the offending input is not echoed.
+#[test]
+fn malformed_json_is_rejected_generically() {
+    let alice = Engine::from_scalar("did:plc:alice".to_string(), scalar(4)).unwrap();
+    let err = alice
+        .provision_epoch("{ not valid json".to_string())
+        .unwrap_err();
+    let wisy_uniffi::WisyError::Engine { message } = err;
+    assert_eq!(message, "invalid parameters");
+}
+
+// The key-free channel reference is deterministic and independent of any identity.
+#[test]
+fn derive_channel_ref_is_deterministic() {
+    assert_eq!(
+        derive_channel_ref("chan".to_string()),
+        derive_channel_ref("chan".to_string())
+    );
+    assert_ne!(
+        derive_channel_ref("chan".to_string()),
+        derive_channel_ref("other".to_string())
+    );
+}

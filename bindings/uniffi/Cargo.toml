@@ -1,0 +1,41 @@
+# UniFFI binding for the Wisy engine — native mobile (iOS + Android), consumed by `wisy-mobile`.
+#
+# A thin wrapper over `wisy-engine`: it adds no cryptography, only marshalling. Compound values cross
+# the FFI boundary as JSON strings built from the engine's own serde DTOs (no duplicate structs), byte
+# fields as native `bytes`, and numbers as native integers.
+
+[package]
+name = "wisy-uniffi"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+name = "wisy_uniffi"
+# cdylib for Android/host bindgen; staticlib for the iOS static archive; lib so the workspace can
+# link it for native round-trip tests.
+crate-type = ["cdylib", "staticlib", "lib"]
+
+[[bin]]
+# The library-mode bindgen driver: `cargo run --features cli --bin uniffi-bindgen -- generate ...`.
+name = "uniffi-bindgen"
+path = "uniffi-bindgen.rs"
+required-features = ["cli"]
+
+[features]
+default = []
+# Pulls in the foreign-bindings generator. Kept off the default build so the mobile cdylib/staticlib
+# doesn't compile the bindgen machinery.
+cli = ["uniffi/cli"]
+
+[dependencies]
+wisy-engine = { path = "../../rust/wisy-engine" }
+uniffi = "0.29"
+# Non-poisoning mutex for interior mutability behind the shared UniFFI object (no lock-poison panics).
+parking_lot = "0.12"
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = "2"

@@ -82,3 +82,29 @@ jobs:
       - name: Test the Node binding
         working-directory: bindings/node
         run: npm test
+
+  uniffi:
+    name: uniffi binding
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build the mobile library
+        run: cargo build -p wisy-uniffi
+
+      - name: Native round-trip tests
+        run: cargo test -p wisy-uniffi
+
+      - name: Generate the Swift and Kotlin bindings (surface check)
+        run: >
+          cargo run --features cli --bin uniffi-bindgen --
+          generate --no-format
+          --library target/debug/libwisy_uniffi.so
+          --language kotlin --language swift
+          --out-dir bindings/uniffi/out

@@ -1,0 +1,363 @@
+//! UniFFI binding for the Wisy engine — native mobile bindings (iOS + Android) for `wisy-mobile`.
+//!
+//! A thin wrapper over [`wisy_engine`]: it adds no cryptography, only marshalling. The [`Engine`]
+//! object holds a [`wisy_engine::Engine`] behind a non-poisoning mutex — its private identity key and
+//! every held epoch key stay in native memory and never cross the FFI boundary. When the foreign
+//! object is released the native engine is dropped, zeroizing the held keys.
+//!
+//! UniFFI has no serde bridge, so compound values cross as JSON strings built from the engine's own
+//! serde DTOs (the exact types that feed the WASM and Node bindings) — the binding needs no duplicate
+//! structs, and every binding marshals identical shapes. Byte fields cross as native `bytes`
+//! (`Vec<u8>`) and `pos` as a native `u64`. The foreign layer JSON-parses the compound values, just
+//! as the web and Node consumers parse the WASM/napi returns.
+//!
+//! Every fallible call surfaces a [`WisyError`] carrying a fixed, secret-free message. Malformed JSON
+//! is reported generically (never echoing the offending input), so no value an attacker supplied is
+//! reflected back.
+
+#![forbid(unsafe_code)]
+
+use parking_lot::Mutex;
+use serde::{de::DeserializeOwned, Serialize};
+use std::sync::Arc;
+
+use wisy_engine as engine;
+
+uniffi::setup_scaffolding!("wisy");
+
+/// Errors returned across the FFI boundary. The message is the engine's fixed, secret-free string (or
+/// a generic marshalling message); it never carries key material or reflected input.
+#[derive(Debug, thiserror::Error, uniffi::Error)]
+pub enum WisyError {
+    /// An engine or marshalling failure. `message` is safe to surface to the user.
+    #[error("{message}")]
+    Engine {
+        /// Human-readable, secret-free description.
+        message: String,
+    },
+}
+
+impl From<engine::EngineError> for WisyError {
+    fn from(e: engine::EngineError) -> Self {
+        WisyError::Engine {
+            message: e.to_string(),
+        }
+    }
+}
+
+/// Parse a JSON parameter into an engine DTO. A malformed value yields a generic message — the
+/// offending input is never reflected back (it could carry attacker-chosen bytes).
+fn parse<T: DeserializeOwned>(json: &str) -> Result<T, WisyError> {
+    serde_json::from_str(json).map_err(|_| WisyError::Engine {
+        message: "invalid parameters".to_string(),
+    })
+}
+
+/// Serialize an engine DTO to JSON for the return. The engine's own owned-data types never fail to
+/// serialize; a failure is still reported rather than panicked.
+fn dump<T: Serialize>(value: &T) -> Result<String, WisyError> {
+    serde_json::to_string(value).map_err(|_| WisyError::Engine {
+        message: "serialization failed".to_string(),
+    })
+}
+
+/// A session identity plus the epoch keys it currently holds. The private key material lives in native
+/// memory and never crosses the FFI boundary; releasing the foreign object drops it (zeroizing the
+/// held keys). Shared as an `Arc` by UniFFI, so mutation goes through an internal mutex.
+#[derive(uniffi::Object)]
+pub struct Engine {
+    inner: Mutex<engine::Engine>,
+}
+
+#[uniffi::export]
+impl Engine {
+    /// Load an identity from its 32-byte ECDH scalar (the DNA backup). ML-KEM is derived from the
+    /// scalar (legacy v1). Fails if the scalar is not a valid 32-byte P-256 private key.
+    #[uniffi::constructor]
+    pub fn from_scalar(did: String, scalar: Vec<u8>) -> Result<Arc<Self>, WisyError> {
+        Ok(Arc::new(Self {
+            inner: Mutex::new(engine::Engine::from_scalar(did, &scalar)?),
+        }))
+    }
+
+    /// Load an identity with an INDEPENDENT ML-KEM root seed (v2 post-quantum independence). The ECDH
+    /// and Ed25519 keys are unchanged. Fails if the scalar is invalid.
+    #[uniffi::constructor]
+    pub fn from_scalar_with_pq_root(
+        did: String,
+        scalar: Vec<u8>,
+        pq_root: Vec<u8>,
+    ) -> Result<Arc<Self>, WisyError> {
+        Ok(Arc::new(Self {
+            inner: Mutex::new(engine::Engine::from_scalar_with_pq_root(
+                did, &scalar, &pq_root,
+            )?),
+        }))
+    }
+
+    // --- identity ----------------------------------------------------------
+
+    /// This identity's DID.
+    pub fn did(&self) -> String {
+        self.inner.lock().did().to_string()
+    }
+
+    /// The raw uncompressed SEC1 ECDH public point (65 bytes).
+    pub fn ecdh_public(&self) -> Vec<u8> {
+        self.inner.lock().ecdh_public()
+    }
+
+    /// The raw ML-KEM-768 public key bytes.
+    pub fn mlkem_public(&self) -> Vec<u8> {
+        self.inner.lock().mlkem_public()
+    }
+
+    /// The raw Ed25519 signing public key (32 bytes).
+    pub fn signing_public(&self) -> Vec<u8> {
+        self.inner.lock().signing_public()
+    }
+
+    /// The four identity fingerprints (JSON).
+    pub fn fingerprints(&self) -> Result<String, WisyError> {
+        dump(&self.inner.lock().fingerprints())
+    }
+
+    /// This identity's Shadow Seal — readable code + QR to compare out of band (JSON).
+    pub fn shadow_seal(&self) -> Result<String, WisyError> {
+        dump(&self.inner.lock().shadow_seal())
+    }
+
+    // --- signed identity record --------------------------------------------
+
+    /// Build and sign this identity's public crypto-identity record, fresh and un-rotated (JSON).
+    pub fn sign_identity_record(
+        &self,
+        created_at: String,
+        handle: Option<String>,
+    ) -> Result<String, WisyError> {
+        dump(
+            &self
+                .inner
+                .lock()
+                .sign_identity_record(&created_at, handle.as_deref()),
+        )
+    }
+
+    /// Build and sign a rotated identity record continuing from a previous identity. `rotation_json`
+    /// is the proof from the previous identity's `attest_successor` (JSON in, JSON out).
+    pub fn sign_rotated_identity_record(
+        &self,
+        created_at: String,
+        handle: Option<String>,
+        rotated_at: String,
+        rotation_json: String,
+    ) -> Result<String, WisyError> {
+        let rotation: engine::EngineRotationProof = parse(&rotation_json)?;
+        dump(&self.inner.lock().sign_rotated_identity_record(
+            &created_at,
+            handle.as_deref(),
+            &rotated_at,
+            rotation,
+        ))
+    }
+
+    /// As the PREVIOUS identity, attest to a successor identity fingerprint (rotation continuity, JSON).
+    pub fn attest_successor(
+        &self,
+        new_identity_fp: String,
+        rotated_at: String,
+    ) -> Result<String, WisyError> {
+        dump(
+            &self
+                .inner
+                .lock()
+                .attest_successor(&new_identity_fp, &rotated_at),
+        )
+    }
+
+    // --- epoch lifecycle ---------------------------------------------------
+
+    /// Provision a fresh epoch: wrap the key per member, sign the bundle, and HOLD the key. `params_json`
+    /// is an `EngineProvisionParams`; returns the signed `EngineBundle` (JSON). Fails with no members.
+    pub fn provision_epoch(&self, params_json: String) -> Result<String, WisyError> {
+        let params: engine::EngineProvisionParams = parse(&params_json)?;
+        let bundle = self.inner.lock().provision_epoch(params)?;
+        dump(&bundle)
+    }
+
+    /// Unwrap an epoch key addressed to this identity and HOLD it. `params_json` is an
+    /// `EngineUnwrapParams`. Fails closed on a wrong recipient, context, or ciphertext.
+    pub fn unwrap_epoch(&self, params_json: String) -> Result<(), WisyError> {
+        let params: engine::EngineUnwrapParams = parse(&params_json)?;
+        self.inner.lock().unwrap_epoch(params)?;
+        Ok(())
+    }
+
+    /// Whether this engine currently holds the key for `epoch_id`.
+    pub fn holds_epoch(&self, epoch_id: String) -> bool {
+        self.inner.lock().holds_epoch(&epoch_id)
+    }
+
+    /// Drop a single held epoch key (zeroized). No-op if not held.
+    pub fn forget_epoch(&self, epoch_id: String) {
+        self.inner.lock().forget_epoch(&epoch_id);
+    }
+
+    /// Drop every held epoch key (each zeroized).
+    pub fn forget_all_epochs(&self) {
+        self.inner.lock().forget_all_epochs();
+    }
+
+    // --- messages (v2 ratchet) --------------------------------------------
+
+    /// Seal a message under a held epoch key. `device_id`/`pos` are the caller's send coordinates.
+    /// Returns the `EngineSealedMessage` (JSON). Fails if the key is not held or `pos` exceeds the cap.
+    pub fn seal_message(
+        &self,
+        epoch_id: String,
+        device_id: String,
+        pos: u64,
+        plaintext: Vec<u8>,
+    ) -> Result<String, WisyError> {
+        let sealed = self
+            .inner
+            .lock()
+            .seal_message(&epoch_id, &device_id, pos, &plaintext)?;
+        dump(&sealed)
+    }
+
+    /// Open a sealed message with the held epoch key. `msg_json` is an `EngineSealedMessage`. Returns
+    /// the plaintext bytes. Fails if the key is not held or authentication fails.
+    pub fn open_message(&self, msg_json: String) -> Result<Vec<u8>, WisyError> {
+        let msg: engine::EngineSealedMessage = parse(&msg_json)?;
+        Ok(self.inner.lock().open_message(&msg)?)
+    }
+
+    // --- metadata-privacy references --------------------------------------
+
+    /// The per-epoch members-only channel pseudonym for a held epoch. Fails if the key is not held.
+    pub fn channel_tag(&self, epoch_id: String, channel_id: String) -> Result<String, WisyError> {
+        Ok(self.inner.lock().channel_tag(&epoch_id, &channel_id)?)
+    }
+
+    /// Encrypt a channel reference under a held epoch key → opaque blob for a public record.
+    /// `reference_json` is an `EngineEpochRef`; returns an `EngineEncryptedRef` (JSON).
+    pub fn encrypt_epoch_ref(
+        &self,
+        epoch_id: String,
+        reference_json: String,
+    ) -> Result<String, WisyError> {
+        let reference: engine::EngineEpochRef = parse(&reference_json)?;
+        let out = self.inner.lock().encrypt_epoch_ref(&epoch_id, &reference)?;
+        dump(&out)
+    }
+
+    /// Recover a channel reference from a held epoch key. `env_json` is an `EngineEncryptedRef`;
+    /// returns an `EngineEpochRef` (JSON). Fails if not held or the blob is malformed.
+    pub fn decrypt_epoch_ref(
+        &self,
+        epoch_id: String,
+        env_json: String,
+    ) -> Result<String, WisyError> {
+        let env_ref: engine::EngineEncryptedRef = parse(&env_json)?;
+        let out = self.inner.lock().decrypt_epoch_ref(&epoch_id, &env_ref)?;
+        dump(&out)
+    }
+
+    // --- admission gates ---------------------------------------------------
+
+    /// Provisioner: wrap a held epoch key under a one-time code (epoch-code gate). Returns an
+    /// `EnginePassphraseEnvelope` (JSON). Fails if the key is not held.
+    pub fn build_epoch_code_gate(
+        &self,
+        epoch_id: String,
+        code: String,
+    ) -> Result<String, WisyError> {
+        let out = self.inner.lock().build_epoch_code_gate(&epoch_id, &code)?;
+        dump(&out)
+    }
+
+    /// Joiner: recover an epoch key from an epoch-code gate and HOLD it. `envelope_json` is an
+    /// `EnginePassphraseEnvelope`. A wrong code fails closed.
+    pub fn redeem_epoch_code_gate(
+        &self,
+        epoch_id: String,
+        envelope_json: String,
+        code: String,
+    ) -> Result<(), WisyError> {
+        let envelope: engine::EnginePassphraseEnvelope = parse(&envelope_json)?;
+        self.inner
+            .lock()
+            .redeem_epoch_code_gate(&epoch_id, &envelope, &code)?;
+        Ok(())
+    }
+
+    /// Provisioner: ECDH-wrap a held epoch key for a channel's question-gate public key. Returns an
+    /// `EngineGateEnvelope` (JSON). Fails if the key is not held.
+    pub fn wrap_epoch_for_gate(
+        &self,
+        epoch_id: String,
+        channel_id: String,
+        gate_public: Vec<u8>,
+    ) -> Result<String, WisyError> {
+        let out = self
+            .inner
+            .lock()
+            .wrap_epoch_for_gate(&epoch_id, &channel_id, &gate_public)?;
+        dump(&out)
+    }
+
+    /// Joiner: recover the gate private key with the answer, unwrap the epoch key, and HOLD it.
+    /// `envelope_json` is an `EngineGateEnvelope`, `wrapped_private_json` an `EnginePassphraseEnvelope`.
+    /// A wrong answer or mismatched context fails closed.
+    pub fn redeem_question_gate(
+        &self,
+        epoch_id: String,
+        channel_id: String,
+        envelope_json: String,
+        wrapped_private_json: String,
+        answer: String,
+    ) -> Result<(), WisyError> {
+        let envelope: engine::EngineGateEnvelope = parse(&envelope_json)?;
+        let wrapped_private: engine::EnginePassphraseEnvelope = parse(&wrapped_private_json)?;
+        self.inner.lock().redeem_question_gate(
+            &epoch_id,
+            &channel_id,
+            &envelope,
+            &wrapped_private,
+            &answer,
+        )?;
+        Ok(())
+    }
+}
+
+// --- free functions --------------------------------------------------------
+
+/// Mint a fresh question-gate. The raw private key is generated, answer-wrapped, and dropped — only
+/// the public key and the wrapped blob are returned (as an `EngineQuestionGate`, JSON).
+#[uniffi::export]
+pub fn create_question_gate(answer: String) -> Result<String, WisyError> {
+    dump(&engine::create_question_gate(&answer))
+}
+
+/// Verify a public crypto-identity record end to end (fingerprint consistency, own signature, and the
+/// rotation proof if present). `record_json` is an `EngineIdentityRecord`; returns the verified
+/// `EngineFingerprints` (JSON). Fails if verification fails.
+#[uniffi::export]
+pub fn verify_identity_record(record_json: String) -> Result<String, WisyError> {
+    let record: engine::EngineIdentityRecord = parse(&record_json)?;
+    let fingerprints = engine::verify_identity_record(&record)?;
+    dump(&fingerprints)
+}
+
+/// The per-channel opaque reference derived from the channelId alone (participant-derivable, key-free).
+#[uniffi::export]
+pub fn derive_channel_ref(channel_id: String) -> String {
+    engine::derive_channel_ref(&channel_id)
+}
+
+/// The opaque per-(channel, invitee) reference (key-free).
+#[uniffi::export]
+pub fn derive_invitee_ref(channel_id: String, invitee_did: String) -> String {
+    engine::derive_invitee_ref(&channel_id, &invitee_did)
+}
