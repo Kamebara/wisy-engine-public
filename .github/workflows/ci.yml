@@ -53,3 +53,32 @@ jobs:
       - name: Build and test the WASM binding (Node)
         working-directory: bindings/wasm
         run: wasm-pack test --node
+
+  node:
+    name: node binding
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install dependencies
+        working-directory: bindings/node
+        run: npm install --no-audit --no-fund
+
+      - name: Build the Node addon
+        working-directory: bindings/node
+        run: npm run build:debug
+
+      - name: Test the Node binding
+        working-directory: bindings/node
+        run: npm test

@@ -1,7 +1,7 @@
 # Workspace manifest for the Wisy cryptographic engine.
 #
 # The engine is a small set of pure-Rust crates under rust/. Platform bindings live under
-# bindings/ as separate crates: wasm (web) is built; uniffi (mobile) and node (backend/CLI) follow.
+# bindings/ as separate crates: wasm (web) and node (backend/CLI) are built; uniffi (mobile) follows.
 
 [workspace]
 resolver = "2"
@@ -10,6 +10,7 @@ members = [
     "rust/wisy-protocol",
     "rust/wisy-engine",
     "bindings/wasm",
+    "bindings/node",
 ]
 
 [workspace.package]

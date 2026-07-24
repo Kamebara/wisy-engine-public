@@ -1,0 +1,29 @@
+{
+  "name": "wisy-engine-node",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Node.js (N-API) binding for the Wisy cryptographic engine.",
+  "license": "Apache-2.0",
+  "type": "commonjs",
+  "main": "index.js",
+  "types": "index.d.ts",
+  "engines": {
+    "node": ">= 18"
+  },
+  "napi": {
+    "name": "wisy-engine",
+    "triples": {}
+  },
+  "files": [
+    "index.js",
+    "index.d.ts"
+  ],
+  "scripts": {
+    "build": "napi build --platform --release",
+    "build:debug": "napi build --platform",
+    "test": "node --test __test__/smoke.test.cjs"
+  },
+  "devDependencies": {
+    "@napi-rs/cli": "^2.18.4"
+  }
+}

@@ -1,0 +1,31 @@
+[package]
+name = "wisy-node"
+version = "0.1.0"
+description = "Node.js (N-API) binding for the Wisy cryptographic engine (consumed by wisy-core and wisy-cli)."
+edition.workspace = true
+license.workspace = true
+# The napi toolchain needs a newer compiler than the pure crates: napi-build emits the `cargo::`
+# build-script syntax added in Rust 1.77, so this binding pins a higher MSRV than the workspace.
+rust-version = "1.77"
+repository.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+# The engine is exercised on its real target (a loaded Node addon) via the JS smoke test under
+# __test__/, not via `cargo test`. Disabling the native test/doc/bench harnesses keeps the workspace's
+# `cargo test` from trying to link a test binary against the N-API symbols (which are resolved at
+# runtime by the host Node process, not at link time).
+test = false
+doctest = false
+bench = false
+
+[dependencies]
+wisy-engine = { path = "../../rust/wisy-engine" }
+# N-API bindings. `serde-json` enables `Env::to_js_value` / `Env::from_js_value`, so the engine's own
+# serde DTOs marshal with no duplicate structs (same approach as the WASM binding).
+napi = { version = "2", default-features = false, features = ["napi6", "serde-json"] }
+napi-derive = "2"
+serde = "1"
+
+[build-dependencies]
+napi-build = "2"

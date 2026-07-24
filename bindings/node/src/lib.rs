@@ -1,0 +1,351 @@
+//! Node.js (N-API) binding for the Wisy engine.
+//!
+//! A thin wrapper over [`wisy_engine`]: it adds no cryptography, only marshalling. The opaque
+//! [`Engine`] holds a [`wisy_engine::Engine`] — its private identity key and every held epoch key stay
+//! in native memory and never cross to JS. When the JS object is garbage-collected the native engine is
+//! dropped, zeroizing the held keys.
+//!
+//! Compound values cross via `serde` (`Env::to_js_value` / `Env::from_js_value`): object keys are
+//! `camelCase` and byte fields are Node `Buffer`s. Numbers (`epochNumber`, `pos`, `createdAt`) are plain
+//! JS `number`s — all engine values are well under 2^53. Every fallible call throws a JS `Error` whose
+//! message is the engine's fixed, secret-free string.
+//!
+//! Reusing the engine's own serde DTOs means the binding needs no duplicate structs; the compound
+//! params/returns are typed `any` in the generated `.d.ts` for now, and `wisy-core` / `wisy-cli` layer
+//! their own typed wrappers over this surface.
+
+use napi::bindgen_prelude::*;
+use napi::{Env, JsUnknown};
+use napi_derive::napi;
+
+use wisy_engine as engine;
+
+/// Map any engine error into a JS `Error`. The engine's messages are fixed and secret-free.
+fn to_napi(err: impl std::fmt::Display) -> Error {
+    Error::from_reason(err.to_string())
+}
+
+/// A session identity plus the epoch keys it currently holds. The private key material lives in native
+/// memory and is never exposed to JS; dropping the JS object drops it (zeroizing the held keys).
+#[napi(js_name = "Engine")]
+pub struct NodeEngine {
+    inner: engine::Engine,
+}
+
+#[napi]
+impl NodeEngine {
+    /// Load an identity from its 32-byte ECDH scalar (the DNA backup). ML-KEM is derived from the
+    /// scalar (legacy v1). Throws if the scalar is not a valid 32-byte P-256 private key.
+    #[napi(factory, js_name = "fromScalar")]
+    pub fn from_scalar(did: String, scalar: Buffer) -> Result<NodeEngine> {
+        Ok(NodeEngine {
+            inner: engine::Engine::from_scalar(did, &scalar).map_err(to_napi)?,
+        })
+    }
+
+    /// Load an identity with an INDEPENDENT ML-KEM root seed (v2 post-quantum independence). The ECDH
+    /// and Ed25519 keys are unchanged. Throws if the scalar is invalid.
+    #[napi(factory, js_name = "fromScalarWithPqRoot")]
+    pub fn from_scalar_with_pq_root(
+        did: String,
+        scalar: Buffer,
+        pq_root: Buffer,
+    ) -> Result<NodeEngine> {
+        Ok(NodeEngine {
+            inner: engine::Engine::from_scalar_with_pq_root(did, &scalar, &pq_root)
+                .map_err(to_napi)?,
+        })
+    }
+
+    // --- identity ----------------------------------------------------------
+
+    /// This identity's DID.
+    #[napi(getter)]
+    pub fn did(&self) -> String {
+        self.inner.did().to_string()
+    }
+
+    /// The raw uncompressed SEC1 ECDH public point (65 bytes).
+    #[napi(js_name = "ecdhPublic")]
+    pub fn ecdh_public(&self) -> Buffer {
+        self.inner.ecdh_public().into()
+    }
+
+    /// The raw ML-KEM-768 public key bytes.
+    #[napi(js_name = "mlkemPublic")]
+    pub fn mlkem_public(&self) -> Buffer {
+        self.inner.mlkem_public().into()
+    }
+
+    /// The raw Ed25519 signing public key (32 bytes).
+    #[napi(js_name = "signingPublic")]
+    pub fn signing_public(&self) -> Buffer {
+        self.inner.signing_public().into()
+    }
+
+    /// The four identity fingerprints.
+    #[napi(js_name = "fingerprints")]
+    pub fn fingerprints(&self, env: Env) -> Result<JsUnknown> {
+        env.to_js_value(&self.inner.fingerprints())
+    }
+
+    /// This identity's Shadow Seal (readable code + QR) to compare out of band.
+    #[napi(js_name = "shadowSeal")]
+    pub fn shadow_seal(&self, env: Env) -> Result<JsUnknown> {
+        env.to_js_value(&self.inner.shadow_seal())
+    }
+
+    // --- signed identity record --------------------------------------------
+
+    /// Build and sign this identity's public crypto-identity record (fresh, un-rotated).
+    #[napi(js_name = "signIdentityRecord")]
+    pub fn sign_identity_record(
+        &self,
+        env: Env,
+        created_at: String,
+        handle: Option<String>,
+    ) -> Result<JsUnknown> {
+        env.to_js_value(
+            &self
+                .inner
+                .sign_identity_record(&created_at, handle.as_deref()),
+        )
+    }
+
+    /// Build and sign a rotated identity record continuing from a previous identity. `rotation` is the
+    /// proof from the previous identity's `attestSuccessor`.
+    #[napi(js_name = "signRotatedIdentityRecord")]
+    pub fn sign_rotated_identity_record(
+        &self,
+        env: Env,
+        created_at: String,
+        handle: Option<String>,
+        rotated_at: String,
+        rotation: JsUnknown,
+    ) -> Result<JsUnknown> {
+        let rotation: engine::EngineRotationProof = env.from_js_value(rotation)?;
+        env.to_js_value(&self.inner.sign_rotated_identity_record(
+            &created_at,
+            handle.as_deref(),
+            &rotated_at,
+            rotation,
+        ))
+    }
+
+    /// As the PREVIOUS identity, attest to a successor identity fingerprint (rotation continuity).
+    #[napi(js_name = "attestSuccessor")]
+    pub fn attest_successor(
+        &self,
+        env: Env,
+        new_identity_fp: String,
+        rotated_at: String,
+    ) -> Result<JsUnknown> {
+        env.to_js_value(&self.inner.attest_successor(&new_identity_fp, &rotated_at))
+    }
+
+    // --- epoch lifecycle ---------------------------------------------------
+
+    /// Provision a fresh epoch: wrap the key per member, sign the bundle, and HOLD the key. Throws if
+    /// there are no members.
+    #[napi(js_name = "provisionEpoch")]
+    pub fn provision_epoch(&mut self, env: Env, params: JsUnknown) -> Result<JsUnknown> {
+        let params: engine::EngineProvisionParams = env.from_js_value(params)?;
+        let bundle = self.inner.provision_epoch(params).map_err(to_napi)?;
+        env.to_js_value(&bundle)
+    }
+
+    /// Unwrap an epoch key addressed to this identity and HOLD it. Throws (fail-closed) on a wrong
+    /// recipient, context, or ciphertext.
+    #[napi(js_name = "unwrapEpoch")]
+    pub fn unwrap_epoch(&mut self, env: Env, params: JsUnknown) -> Result<()> {
+        let params: engine::EngineUnwrapParams = env.from_js_value(params)?;
+        self.inner.unwrap_epoch(params).map_err(to_napi)
+    }
+
+    /// Whether this engine currently holds the key for `epochId`.
+    #[napi(js_name = "holdsEpoch")]
+    pub fn holds_epoch(&self, epoch_id: String) -> bool {
+        self.inner.holds_epoch(&epoch_id)
+    }
+
+    /// Drop a single held epoch key (zeroized). No-op if not held.
+    #[napi(js_name = "forgetEpoch")]
+    pub fn forget_epoch(&mut self, epoch_id: String) {
+        self.inner.forget_epoch(&epoch_id);
+    }
+
+    /// Drop every held epoch key (each zeroized).
+    #[napi(js_name = "forgetAllEpochs")]
+    pub fn forget_all_epochs(&mut self) {
+        self.inner.forget_all_epochs();
+    }
+
+    // --- messages (v2 ratchet) --------------------------------------------
+
+    /// Seal a message under a held epoch key. `deviceId`/`pos` are the caller's send coordinates.
+    /// Throws if the key is not held or `pos` exceeds the chain cap.
+    #[napi(js_name = "sealMessage")]
+    pub fn seal_message(
+        &self,
+        env: Env,
+        epoch_id: String,
+        device_id: String,
+        pos: f64,
+        plaintext: Buffer,
+    ) -> Result<JsUnknown> {
+        let sealed = self
+            .inner
+            .seal_message(&epoch_id, &device_id, pos as u64, &plaintext)
+            .map_err(to_napi)?;
+        env.to_js_value(&sealed)
+    }
+
+    /// Open a sealed message with the held epoch key. Throws if the key is not held or authentication
+    /// fails. Returns the plaintext bytes.
+    #[napi(js_name = "openMessage")]
+    pub fn open_message(&self, env: Env, msg: JsUnknown) -> Result<Buffer> {
+        let msg: engine::EngineSealedMessage = env.from_js_value(msg)?;
+        Ok(self.inner.open_message(&msg).map_err(to_napi)?.into())
+    }
+
+    // --- metadata-privacy references --------------------------------------
+
+    /// The per-epoch members-only channel pseudonym for a held epoch. Throws if the key is not held.
+    #[napi(js_name = "channelTag")]
+    pub fn channel_tag(&self, epoch_id: String, channel_id: String) -> Result<String> {
+        self.inner
+            .channel_tag(&epoch_id, &channel_id)
+            .map_err(to_napi)
+    }
+
+    /// Encrypt a channel reference under a held epoch key → opaque blob for a public record.
+    #[napi(js_name = "encryptEpochRef")]
+    pub fn encrypt_epoch_ref(
+        &self,
+        env: Env,
+        epoch_id: String,
+        reference: JsUnknown,
+    ) -> Result<JsUnknown> {
+        let reference: engine::EngineEpochRef = env.from_js_value(reference)?;
+        let out = self
+            .inner
+            .encrypt_epoch_ref(&epoch_id, &reference)
+            .map_err(to_napi)?;
+        env.to_js_value(&out)
+    }
+
+    /// Recover a channel reference from a held epoch key. Throws if not held or the blob is malformed.
+    #[napi(js_name = "decryptEpochRef")]
+    pub fn decrypt_epoch_ref(
+        &self,
+        env: Env,
+        epoch_id: String,
+        env_ref: JsUnknown,
+    ) -> Result<JsUnknown> {
+        let env_ref: engine::EngineEncryptedRef = env.from_js_value(env_ref)?;
+        let out = self
+            .inner
+            .decrypt_epoch_ref(&epoch_id, &env_ref)
+            .map_err(to_napi)?;
+        env.to_js_value(&out)
+    }
+
+    // --- admission gates ---------------------------------------------------
+
+    /// Provisioner: wrap a held epoch key under a one-time code (epoch-code gate). Throws if not held.
+    #[napi(js_name = "buildEpochCodeGate")]
+    pub fn build_epoch_code_gate(
+        &self,
+        env: Env,
+        epoch_id: String,
+        code: String,
+    ) -> Result<JsUnknown> {
+        let out = self
+            .inner
+            .build_epoch_code_gate(&epoch_id, &code)
+            .map_err(to_napi)?;
+        env.to_js_value(&out)
+    }
+
+    /// Joiner: recover an epoch key from an epoch-code gate and HOLD it. A wrong code throws.
+    #[napi(js_name = "redeemEpochCodeGate")]
+    pub fn redeem_epoch_code_gate(
+        &mut self,
+        env: Env,
+        epoch_id: String,
+        envelope: JsUnknown,
+        code: String,
+    ) -> Result<()> {
+        let envelope: engine::EnginePassphraseEnvelope = env.from_js_value(envelope)?;
+        self.inner
+            .redeem_epoch_code_gate(&epoch_id, &envelope, &code)
+            .map_err(to_napi)
+    }
+
+    /// Provisioner: ECDH-wrap a held epoch key for a channel's question-gate public key. Throws if not
+    /// held.
+    #[napi(js_name = "wrapEpochForGate")]
+    pub fn wrap_epoch_for_gate(
+        &self,
+        env: Env,
+        epoch_id: String,
+        channel_id: String,
+        gate_public: Buffer,
+    ) -> Result<JsUnknown> {
+        let out = self
+            .inner
+            .wrap_epoch_for_gate(&epoch_id, &channel_id, &gate_public)
+            .map_err(to_napi)?;
+        env.to_js_value(&out)
+    }
+
+    /// Joiner: recover the gate private key with the answer, unwrap the epoch key, and HOLD it. A wrong
+    /// answer or mismatched context throws.
+    #[napi(js_name = "redeemQuestionGate")]
+    pub fn redeem_question_gate(
+        &mut self,
+        env: Env,
+        epoch_id: String,
+        channel_id: String,
+        envelope: JsUnknown,
+        wrapped_private: JsUnknown,
+        answer: String,
+    ) -> Result<()> {
+        let envelope: engine::EngineGateEnvelope = env.from_js_value(envelope)?;
+        let wrapped_private: engine::EnginePassphraseEnvelope =
+            env.from_js_value(wrapped_private)?;
+        self.inner
+            .redeem_question_gate(&epoch_id, &channel_id, &envelope, &wrapped_private, &answer)
+            .map_err(to_napi)
+    }
+}
+
+// --- free functions --------------------------------------------------------
+
+/// Mint a fresh question-gate. The raw private key is generated, answer-wrapped, and dropped — only the
+/// public key and the wrapped blob are returned.
+#[napi(js_name = "createQuestionGate")]
+pub fn create_question_gate(env: Env, answer: String) -> Result<JsUnknown> {
+    env.to_js_value(&engine::create_question_gate(&answer))
+}
+
+/// Verify a public crypto-identity record end to end (fingerprint consistency, own signature, and the
+/// rotation proof if present). Returns the verified fingerprints; throws if verification fails.
+#[napi(js_name = "verifyIdentityRecord")]
+pub fn verify_identity_record(env: Env, record: JsUnknown) -> Result<JsUnknown> {
+    let record: engine::EngineIdentityRecord = env.from_js_value(record)?;
+    let fingerprints = engine::verify_identity_record(&record).map_err(to_napi)?;
+    env.to_js_value(&fingerprints)
+}
+
+/// The per-channel opaque reference derived from the channelId alone (participant-derivable, key-free).
+#[napi(js_name = "deriveChannelRef")]
+pub fn derive_channel_ref(channel_id: String) -> String {
+    engine::derive_channel_ref(&channel_id)
+}
+
+/// The opaque per-(channel, invitee) reference (key-free).
+#[napi(js_name = "deriveInviteeRef")]
+pub fn derive_invitee_ref(channel_id: String, invitee_did: String) -> String {
+    engine::derive_invitee_ref(&channel_id, &invitee_did)
+}

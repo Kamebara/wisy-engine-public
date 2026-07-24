@@ -1,0 +1,76 @@
+'use strict';
+
+// Smoke tests for the Node binding, run against the real loaded addon (built by `napi build`).
+// They exercise the serde marshalling in both directions and the full crypto path through N-API.
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+
+const { Engine, verifyIdentityRecord, deriveChannelRef } = require('../index.js');
+
+function scalar(seed) {
+  return Buffer.from(Array.from({ length: 32 }, (_, i) => (i + seed) & 0xff));
+}
+
+// Full marshalling path AND OS randomness (provision generates a fresh epoch key): provision an epoch
+// for a single member, seal a message, round-trip the sealed object back through JS, and open it.
+test('provision and message through the binding', () => {
+  const alice = Engine.fromScalar('did:plc:alice', scalar(1));
+
+  const member = {
+    did: alice.did,
+    ecdhPublic: alice.ecdhPublic(),
+    mlkemPublic: alice.mlkemPublic(),
+    isOperator: true,
+  };
+  const bundle = alice.provisionEpoch({
+    channelId: 'chan',
+    epochId: 'ep1',
+    epochNumber: 1,
+    previousEpochId: null,
+    createdAt: 1721800000000,
+    members: [member],
+  });
+
+  assert.equal(bundle.epochId, 'ep1');
+  assert.equal(bundle.createdBy, alice.did);
+  assert.ok(Buffer.isBuffer(bundle.signature), 'signature crosses as a Buffer');
+  assert.ok(alice.holdsEpoch('ep1'));
+
+  const sealed = alice.sealMessage('ep1', 'devA', 0, Buffer.from('through napi'));
+  assert.ok(Buffer.isBuffer(sealed.ciphertext));
+  const opened = alice.openMessage(sealed);
+  assert.equal(Buffer.from(opened).toString('utf8'), 'through napi');
+});
+
+// The identity record round-trips through JS and verifies; the returned fingerprints match the engine.
+test('identity record signs and verifies through the binding', () => {
+  const alice = Engine.fromScalar('did:plc:alice', scalar(2));
+  const record = alice.signIdentityRecord('2026-07-25T00:00:00.000Z', 'alice');
+  const fingerprints = verifyIdentityRecord(record);
+  assert.deepEqual(fingerprints, alice.fingerprints());
+});
+
+// Wrong key fails closed: a second identity cannot open Alice's epoch (it never held the key).
+test('a non-member cannot open a foreign epoch', () => {
+  const alice = Engine.fromScalar('did:plc:alice', scalar(3));
+  alice.provisionEpoch({
+    channelId: 'chan',
+    epochId: 'ep1',
+    epochNumber: 1,
+    previousEpochId: null,
+    createdAt: 1721800000000,
+    members: [
+      { did: alice.did, ecdhPublic: alice.ecdhPublic(), mlkemPublic: alice.mlkemPublic(), isOperator: true },
+    ],
+  });
+  const sealed = alice.sealMessage('ep1', 'devA', 0, Buffer.from('secret'));
+
+  const mallory = Engine.fromScalar('did:plc:mallory', scalar(9));
+  assert.throws(() => mallory.openMessage(sealed));
+});
+
+// The key-free channel reference is deterministic and independent of any identity.
+test('deriveChannelRef is deterministic', () => {
+  assert.equal(deriveChannelRef('chan'), deriveChannelRef('chan'));
+  assert.notEqual(deriveChannelRef('chan'), deriveChannelRef('other'));
+});
