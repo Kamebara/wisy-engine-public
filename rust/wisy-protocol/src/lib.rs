@@ -11,14 +11,16 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod info;
+pub mod member_set;
+pub mod refs;
+pub mod wrap;
+
 /// Long-term identity keys and derivation of the ECDH / ML-KEM keypairs.
 pub mod identity {}
 
 /// Epoch lifecycle: creation, per-recipient wrap, and unwrap.
 pub mod epoch {}
-
-/// Signed member-set construction and hashing (the epoch recipient authority).
-pub mod member_set {}
 
 /// Admission gates (open / question / request / verified / epoch-code).
 pub mod admission {}

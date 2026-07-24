@@ -1,0 +1,190 @@
+//! Domain-separated HKDF `info` strings.
+//!
+//! Every derived key in the protocol is bound to a distinct context string so that a key produced
+//! for one purpose can never be replayed for another (a member wrap can't become a gate wrap, a
+//! channel tag can't help derive a content key, and so on). These strings are **on the wire** — they
+//! must be byte-for-byte identical on the producing and consuming side, and across web, mobile, and
+//! CLI. They are ported verbatim from the reference client (`WEB/src/engine/cryptoPrimitives.ts`).
+//!
+//! **Provisional brand token.** The literals below begin with `shadowcaster` to match the current
+//! reference client exactly. Renaming that token to the `wisy` namespace is a deliberate protocol
+//! break to be made together with the protocol-v4 KAT vectors and the namespace decision — do not
+//! change it piecemeal, and re-pin the KATs when it changes. See
+//! `Plans/opensource-split-and-rust-engine.md`.
+
+/// Context passed to [`epoch_wrap_info_v3`].
+pub struct EpochWrapCtx<'a> {
+    /// Channel identifier (rkey / invite secret).
+    pub channel_id: &'a str,
+    /// Epoch identifier.
+    pub epoch_id: &'a str,
+    /// Monotonic epoch number.
+    pub epoch_number: u64,
+    /// DID of the member this wrap is addressed to.
+    pub member_did: &'a str,
+    /// DID of the provisioner who produced the wrap.
+    pub created_by: &'a str,
+    /// Whether the wrapping key includes the ML-KEM shared secret.
+    pub hybrid: bool,
+}
+
+/// Context passed to [`epoch_wrap_info_v4`] (metadata-privacy variant, bound to the opaque rkey).
+pub struct EpochWrapCtxV4<'a> {
+    /// Opaque, unique record rkey of the signed bundle.
+    pub bundle_rkey: &'a str,
+    /// Monotonic epoch number.
+    pub epoch_number: u64,
+    /// DID of the member this wrap is addressed to.
+    pub member_did: &'a str,
+    /// DID of the provisioner who produced the wrap.
+    pub created_by: &'a str,
+    /// Whether the wrapping key includes the ML-KEM shared secret.
+    pub hybrid: bool,
+}
+
+fn suite(hybrid: bool) -> &'static str {
+    if hybrid {
+        "hybrid"
+    } else {
+        "ecdh"
+    }
+}
+
+/// Member epoch-key wrap, v3 — binds channel, epoch, member, and provisioner.
+pub fn epoch_wrap_info_v3(ctx: &EpochWrapCtx) -> Vec<u8> {
+    format!(
+        "shadowcaster|v3|epoch-wrap|{}|{}|{}|{}|{}|{}",
+        ctx.channel_id,
+        ctx.epoch_id,
+        ctx.epoch_number,
+        ctx.member_did,
+        ctx.created_by,
+        suite(ctx.hybrid),
+    )
+    .into_bytes()
+}
+
+/// Member epoch-key wrap, v4 — binds the opaque bundle rkey instead of the plaintext channel/epoch.
+pub fn epoch_wrap_info_v4(ctx: &EpochWrapCtxV4) -> Vec<u8> {
+    format!(
+        "shadowcaster|v4|epoch-wrap|{}|{}|{}|{}|{}",
+        ctx.bundle_rkey,
+        ctx.epoch_number,
+        ctx.member_did,
+        ctx.created_by,
+        suite(ctx.hybrid),
+    )
+    .into_bytes()
+}
+
+/// Epoch-key wrap addressed to a channel's join-policy gate (question-gate pseudo-member).
+pub fn gate_wrap_info(channel_id: &str, epoch_id: &str) -> Vec<u8> {
+    format!("shadowcaster|v3|gate-wrap|{channel_id}|{epoch_id}").into_bytes()
+}
+
+/// Per-epoch opaque channel pseudonym ("channelTag").
+pub fn channel_tag_info(channel_id: &str) -> Vec<u8> {
+    format!("shadowcaster|v1|channel-tag|{channel_id}").into_bytes()
+}
+
+/// Per-channel opaque reference ("channelRef").
+pub fn channel_ref_info() -> Vec<u8> {
+    b"shadowcaster|v1|channel-ref".to_vec()
+}
+
+/// Opaque per-(channel, invitee) reference ("inviteeRef").
+pub fn invitee_ref_info() -> Vec<u8> {
+    b"shadowcaster|v1|invitee-ref".to_vec()
+}
+
+/// Key that encrypts an invite/secret channel's display fields (channelId-derived).
+pub fn channel_name_key_info() -> Vec<u8> {
+    b"shadowcaster|v1|channel-name".to_vec()
+}
+
+/// Identity-derived key that encrypts a member's own channel index (self-discovery).
+pub fn self_index_key_info() -> Vec<u8> {
+    b"shadowcaster|v1|self-index".to_vec()
+}
+
+/// Epoch-key-derived subkey that encrypts the channel reference on a public epoch record.
+pub fn epoch_ref_info() -> Vec<u8> {
+    b"shadowcaster|v1|epoch-ref".to_vec()
+}
+
+/// Legacy (v1) ML-KEM seed derivation label — keyed on the ECDH scalar (the HNDL gap).
+pub fn mlkem_seed_info_v1() -> Vec<u8> {
+    b"shadowcaster-mlkem768-seed-v1".to_vec()
+}
+
+/// Independent (v2) ML-KEM seed derivation label — keyed on a dedicated root seed (the HNDL fix).
+pub fn mlkem_independent_seed_info() -> Vec<u8> {
+    b"shadowcaster|v2|mlkem768-independent-seed".to_vec()
+}
+
+/// Ed25519 signing-seed derivation label (separate signing keypair, never the ECDH key).
+pub fn signing_seed_info() -> Vec<u8> {
+    b"shadowcaster-signing-seed-v1".to_vec()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(v: Vec<u8>) -> String {
+        String::from_utf8(v).unwrap()
+    }
+
+    #[test]
+    fn wrap_v3_is_byte_exact() {
+        let ctx = EpochWrapCtx {
+            channel_id: "chan1",
+            epoch_id: "ep1",
+            epoch_number: 2,
+            member_did: "did:plc:bob",
+            created_by: "did:plc:alice",
+            hybrid: true,
+        };
+        assert_eq!(
+            s(epoch_wrap_info_v3(&ctx)),
+            "shadowcaster|v3|epoch-wrap|chan1|ep1|2|did:plc:bob|did:plc:alice|hybrid"
+        );
+        let ecdh_ctx = EpochWrapCtx {
+            hybrid: false,
+            ..ctx
+        };
+        assert!(s(epoch_wrap_info_v3(&ecdh_ctx)).ends_with("|ecdh"));
+    }
+
+    #[test]
+    fn wrap_v4_is_byte_exact() {
+        let ctx = EpochWrapCtxV4 {
+            bundle_rkey: "3kabc",
+            epoch_number: 5,
+            member_did: "did:plc:bob",
+            created_by: "did:plc:alice",
+            hybrid: false,
+        };
+        assert_eq!(
+            s(epoch_wrap_info_v4(&ctx)),
+            "shadowcaster|v4|epoch-wrap|3kabc|5|did:plc:bob|did:plc:alice|ecdh"
+        );
+    }
+
+    #[test]
+    fn fixed_labels_are_byte_exact() {
+        assert_eq!(s(gate_wrap_info("c", "e")), "shadowcaster|v3|gate-wrap|c|e");
+        assert_eq!(s(channel_tag_info("c")), "shadowcaster|v1|channel-tag|c");
+        assert_eq!(s(channel_ref_info()), "shadowcaster|v1|channel-ref");
+        assert_eq!(s(invitee_ref_info()), "shadowcaster|v1|invitee-ref");
+        assert_eq!(s(channel_name_key_info()), "shadowcaster|v1|channel-name");
+        assert_eq!(s(self_index_key_info()), "shadowcaster|v1|self-index");
+        assert_eq!(s(epoch_ref_info()), "shadowcaster|v1|epoch-ref");
+        assert_eq!(s(mlkem_seed_info_v1()), "shadowcaster-mlkem768-seed-v1");
+        assert_eq!(
+            s(mlkem_independent_seed_info()),
+            "shadowcaster|v2|mlkem768-independent-seed"
+        );
+        assert_eq!(s(signing_seed_info()), "shadowcaster-signing-seed-v1");
+    }
+}
