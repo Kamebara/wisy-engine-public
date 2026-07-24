@@ -691,6 +691,7 @@ name = "wisy-crypto"
 version = "0.1.0"
 dependencies = [
  "aes-gcm",
+ "base64ct",
  "ed25519-dalek",
  "hkdf",
  "ml-kem",

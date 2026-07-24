@@ -12,17 +12,22 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
-/// Elliptic-curve Diffie-Hellman over NIST P-256.
-pub mod ecdh {}
+pub mod encoding;
+pub mod error;
 
 /// AES-256-GCM authenticated encryption.
-pub mod aead {}
+pub mod aead;
 
 /// HKDF-SHA256 key derivation.
-pub mod kdf {}
+pub mod kdf;
 
 /// SHA-256 hashing (member-set hashes, transcript digests).
-pub mod hash {}
+pub mod hash;
+
+pub use error::{CryptoError, Result};
+
+/// Elliptic-curve Diffie-Hellman over NIST P-256.
+pub mod ecdh {}
 
 /// Ed25519 signing and verification.
 pub mod sign {}
