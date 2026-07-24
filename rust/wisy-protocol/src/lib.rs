@@ -13,6 +13,7 @@
 
 pub mod info;
 pub mod member_set;
+pub mod message;
 pub mod refs;
 pub mod wrap;
 
@@ -24,9 +25,6 @@ pub mod epoch {}
 
 /// Admission gates (open / question / request / verified / epoch-code).
 pub mod admission {}
-
-/// Message sealing and the forward-secure ratchet.
-pub mod message {}
 
 /// The wire shapes shared with clients: signed bundle, wrapped key, message envelope.
 pub mod wire {}
