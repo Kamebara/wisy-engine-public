@@ -8,6 +8,7 @@
 
 use hkdf::Hkdf;
 use sha2::Sha256;
+use unicode_normalization::UnicodeNormalization;
 use zeroize::Zeroizing;
 
 /// Derive `out_len` bytes with HKDF-SHA256 (extract-then-expand).
@@ -20,6 +21,18 @@ pub fn hkdf_sha256(ikm: &[u8], salt: &[u8], info: &[u8], out_len: usize) -> Zero
     hk.expand(info, &mut okm)
         .expect("HKDF output length within SHA-256 limit");
     okm
+}
+
+/// Derive a 32-byte key from a human passphrase with PBKDF2-HMAC-SHA256.
+///
+/// The passphrase is NFKC-normalized before hashing, matching the reference client's
+/// `passphrase.normalize('NFKC')`, so a passphrase typed on any platform derives the same key. Used
+/// for the low-entropy join-policy gates (question answers, join codes), where a slow KDF is what
+/// makes offline guessing of a world-readable wrapped envelope costly.
+pub fn pbkdf2_passphrase_sha256(passphrase: &str, salt: &[u8], rounds: u32) -> Zeroizing<[u8; 32]> {
+    let normalized: String = passphrase.nfkc().collect();
+    let key = pbkdf2::pbkdf2_hmac_array::<Sha256, 32>(normalized.as_bytes(), salt, rounds);
+    Zeroizing::new(key)
 }
 
 #[cfg(test)]
@@ -39,6 +52,18 @@ mod tests {
             0xec, 0xc4, 0xc5, 0xbf, 0x34, 0x00, 0x72, 0x08, 0xd5, 0xb8, 0x87, 0x18, 0x58, 0x65,
         ];
         assert_eq!(okm.as_slice(), expected);
+    }
+
+    #[test]
+    fn pbkdf2_hmac_sha256_known_vector() {
+        // Standard PBKDF2-HMAC-SHA256 vector: P="password", S="salt", c=1, dkLen=32.
+        let key = pbkdf2_passphrase_sha256("password", b"salt", 1);
+        let expected = [
+            0x12, 0x0f, 0xb6, 0xcf, 0xfc, 0xf8, 0xb3, 0x2c, 0x43, 0xe7, 0x22, 0x52, 0x56, 0xc4,
+            0xf8, 0x37, 0xa8, 0x65, 0x48, 0xc9, 0x2c, 0xcc, 0x35, 0x48, 0x08, 0x05, 0x98, 0x7c,
+            0xb7, 0x0b, 0xe1, 0x7b,
+        ];
+        assert_eq!(*key, expected);
     }
 
     #[test]

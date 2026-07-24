@@ -11,6 +11,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod admission;
 pub mod epoch;
 pub mod identity;
 pub mod info;
@@ -18,9 +19,6 @@ pub mod member_set;
 pub mod message;
 pub mod refs;
 pub mod wrap;
-
-/// Admission gates (open / question / request / verified / epoch-code).
-pub mod admission {}
 
 /// The wire shapes shared with clients: signed bundle, wrapped key, message envelope.
 pub mod wire {}
