@@ -1,0 +1,20 @@
+# Rust build output. Cargo.lock is committed on purpose: this engine builds binding
+# artifacts, and a pinned lockfile keeps those builds reproducible.
+/target
+**/target
+
+# Binding build output
+bindings/wasm/pkg
+bindings/node/*.node
+bindings/uniffi/out
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+
+# Editor / OS
+.DS_Store
+.idea
+.vscode
+*.swp

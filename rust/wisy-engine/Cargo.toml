@@ -1,0 +1,14 @@
+[package]
+name = "wisy-engine"
+version = "0.0.0"
+description = "Public API of the Wisy cryptographic engine. Bindings (WASM, UniFFI, napi) call this crate; it is the only surface clients depend on."
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+wisy-protocol = { path = "../wisy-protocol" }
+wisy-crypto = { path = "../wisy-crypto" }
+serde.workspace = true
+serde_json.workspace = true

@@ -1,0 +1,43 @@
+# Workspace manifest for the Wisy cryptographic engine.
+#
+# The engine is a small set of pure-Rust crates. Platform bindings (WASM, UniFFI, napi)
+# are added under bindings/ as separate crates once the core stabilizes.
+
+[workspace]
+resolver = "2"
+members = [
+    "rust/wisy-crypto",
+    "rust/wisy-protocol",
+    "rust/wisy-engine",
+]
+
+[workspace.package]
+edition = "2021"
+license = "Apache-2.0"
+rust-version = "1.75"
+repository = "https://github.com/Kamebara/wisy-engine"
+
+[workspace.dependencies]
+# Memory hygiene and constant-time helpers.
+zeroize = { version = "1", features = ["zeroize_derive"] }
+subtle = "2"
+rand_core = { version = "0.6", features = ["getrandom"] }
+
+# Primitives (RustCrypto): ECDH P-256, AES-256-GCM, HKDF-SHA256, SHA-256,
+# Ed25519 signatures, and ML-KEM (FIPS 203) for the post-quantum hybrid.
+p256 = { version = "0.13", default-features = false, features = ["ecdh", "std"] }
+aes-gcm = "0.10"
+hkdf = "0.12"
+sha2 = "0.10"
+ed25519-dalek = "2"
+ml-kem = "0.2"
+
+# Serialization for the wire/bundle shapes.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+# Smaller, safer release artifacts for the binding targets.
+lto = true
+codegen-units = 1
+panic = "abort"
