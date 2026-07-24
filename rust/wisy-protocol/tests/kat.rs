@@ -1,18 +1,27 @@
 //! Cross-client Known-Answer Tests (protocol v4).
 //!
 //! Asserts the Rust engine reproduces, byte-for-byte, the vectors generated from the reference client
-//! (`WEB/src/engine/cryptoPrimitives.ts`) — see `tests/kat/vectors.json` and `tests/kat/generate.mts`.
+//! (the WEB engine, `WEB/src/engine/*`) — see `tests/kat/vectors.json` and `tests/kat/generate.mts`.
 //! The pure primitives are already checked against public standard KATs; this pins the reference's
-//! specific COMPOSITIONS (domain-bound HKDF info strings, base64url ref encoding, Crockford base32) so a
-//! subtle encoding/ordering divergence between the JS reference and this engine is caught.
+//! specific COMPOSITIONS (domain-bound HKDF info strings, base64url ref encoding, Crockford base32,
+//! the identity fingerprint layout, the member-set canonicalization, the message ratchet) AND the two
+//! third-party keygens the engine re-implements against a different library (ML-KEM-768 vs `@noble`,
+//! Ed25519 vs `tweetnacl`), so a subtle divergence between the JS reference and this engine is caught.
 //!
 //! The vectors are embedded at build time, so editing them forces a recompile of this test.
 
 use serde::Deserialize;
 
+use wisy_crypto::aead;
+use wisy_crypto::ecdh::EcdhKeyPair;
 use wisy_crypto::encoding::base32_crockford;
 use wisy_crypto::kdf::hkdf_sha256;
+use wisy_crypto::mlkem::MlKemKeyPair;
+use wisy_crypto::sign::Ed25519KeyPair;
+use wisy_protocol::identity::{fingerprints_from_public, shadow_seal};
 use wisy_protocol::info::mlkem_independent_seed_info;
+use wisy_protocol::member_set::{compute_member_set, MemberDescriptor, Role};
+use wisy_protocol::message::{advance_chain_key, derive_chain_root, seal_v2, RatchetPos};
 use wisy_protocol::refs::{derive_channel_ref, derive_channel_tag, derive_invitee_ref};
 
 const VECTORS_JSON: &str = include_str!("../../../tests/kat/vectors.json");
@@ -29,6 +38,22 @@ struct Vectors {
     channel_tag: Vec<ChannelTagVec>,
     #[serde(rename = "mlkemSeedFromRoot")]
     mlkem_seed_from_root: Vec<MlkemSeedVec>,
+    #[serde(rename = "ecdhPointFromScalar")]
+    ecdh_point_from_scalar: Vec<EcdhPointVec>,
+    #[serde(rename = "mlkemKeygen")]
+    mlkem_keygen: Vec<KeygenVec>,
+    #[serde(rename = "ed25519Keygen")]
+    ed25519_keygen: Vec<KeygenVec>,
+    #[serde(rename = "identityFingerprints")]
+    identity_fingerprints: Vec<IdentityVec>,
+    #[serde(rename = "memberSet")]
+    member_set: MemberSetVec,
+    #[serde(rename = "aeadGcm")]
+    aead_gcm: Vec<AeadVec>,
+    #[serde(rename = "ratchetChain")]
+    ratchet_chain: Vec<RatchetChainVec>,
+    #[serde(rename = "ratchetSeal")]
+    ratchet_seal: Vec<RatchetSealVec>,
 }
 
 #[derive(Deserialize)]
@@ -73,6 +98,119 @@ struct MlkemSeedVec {
     seed_hex: String,
 }
 
+#[derive(Deserialize)]
+struct EcdhPointVec {
+    #[serde(rename = "scalarHex")]
+    scalar_hex: String,
+    #[serde(rename = "publicRawHex")]
+    public_raw_hex: String,
+}
+
+#[derive(Deserialize)]
+struct KeygenVec {
+    #[serde(rename = "seedHex")]
+    seed_hex: String,
+    #[serde(rename = "publicHex")]
+    public_hex: String,
+}
+
+#[derive(Deserialize)]
+struct IdentityVec {
+    did: String,
+    #[serde(rename = "ecdhRawHex")]
+    ecdh_raw_hex: String,
+    #[serde(rename = "mlkemPublicHex")]
+    mlkem_public_hex: String,
+    #[serde(rename = "signingPublicHex")]
+    signing_public_hex: String,
+    #[serde(rename = "ecdhFp")]
+    ecdh_fp: String,
+    #[serde(rename = "mlkemFp")]
+    mlkem_fp: String,
+    #[serde(rename = "signingFp")]
+    signing_fp: String,
+    #[serde(rename = "identityFp")]
+    identity_fp: String,
+    #[serde(rename = "sealCode")]
+    seal_code: String,
+    #[serde(rename = "sealQr")]
+    seal_qr: String,
+}
+
+#[derive(Deserialize)]
+struct MemberSetVec {
+    members: Vec<MemberInputVec>,
+    entries: Vec<MemberEntryVec>,
+    hash: String,
+}
+
+#[derive(Deserialize)]
+struct MemberInputVec {
+    did: String,
+    #[serde(rename = "ecdhRawHex")]
+    ecdh_raw_hex: String,
+    #[serde(rename = "mlkemPublicHex")]
+    mlkem_public_hex: Option<String>,
+    role: String,
+}
+
+#[derive(Deserialize)]
+struct MemberEntryVec {
+    did: String,
+    #[serde(rename = "ecdhFp")]
+    ecdh_fp: String,
+    #[serde(rename = "mlkemFp")]
+    mlkem_fp: String,
+    role: String,
+}
+
+#[derive(Deserialize)]
+struct AeadVec {
+    #[serde(rename = "keyHex")]
+    key_hex: String,
+    #[serde(rename = "nonceHex")]
+    nonce_hex: String,
+    #[serde(rename = "aadHex")]
+    aad_hex: String,
+    #[serde(rename = "plaintextHex")]
+    plaintext_hex: String,
+    #[serde(rename = "ciphertextHex")]
+    ciphertext_hex: String,
+}
+
+#[derive(Deserialize)]
+struct RatchetChainVec {
+    #[serde(rename = "rawEpochKeyHex")]
+    raw_epoch_key_hex: String,
+    #[serde(rename = "epochId")]
+    epoch_id: String,
+    #[serde(rename = "senderDid")]
+    sender_did: String,
+    #[serde(rename = "deviceId")]
+    device_id: String,
+    #[serde(rename = "chainKeysHex")]
+    chain_keys_hex: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct RatchetSealVec {
+    #[serde(rename = "rawEpochKeyHex")]
+    raw_epoch_key_hex: String,
+    #[serde(rename = "epochId")]
+    epoch_id: String,
+    #[serde(rename = "senderDid")]
+    sender_did: String,
+    #[serde(rename = "deviceId")]
+    device_id: String,
+    pos: u64,
+    #[serde(rename = "nonceHex")]
+    nonce_hex: String,
+    #[serde(rename = "plaintextHex")]
+    plaintext_hex: String,
+    #[serde(rename = "ciphertextHex")]
+    ciphertext_hex: String,
+}
+
 /// Decode a lowercase-hex string into bytes (test-local, no hex crate dependency).
 fn from_hex(h: &str) -> Vec<u8> {
     assert!(h.len() % 2 == 0, "hex string must have even length: {h:?}");
@@ -82,9 +220,30 @@ fn from_hex(h: &str) -> Vec<u8> {
         .collect()
 }
 
+fn arr<const N: usize>(h: &str) -> [u8; N] {
+    from_hex(h).try_into().expect("hex decodes to fixed length")
+}
+
+fn role_of(s: &str) -> Role {
+    match s {
+        "operator" => Role::Operator,
+        "member" => Role::Member,
+        other => panic!("unknown role {other:?}"),
+    }
+}
+
+fn role_str(r: Role) -> &'static str {
+    match r {
+        Role::Operator => "operator",
+        Role::Member => "member",
+    }
+}
+
 fn vectors() -> Vectors {
     serde_json::from_str(VECTORS_JSON).expect("vectors.json parses")
 }
+
+// --- increment 1: deterministic, keypair-free ------------------------------------------------------
 
 #[test]
 fn base32_crockford_matches_reference() {
@@ -159,6 +318,173 @@ fn mlkem_independent_seed_matches_reference() {
             from_hex(&c.seed_hex).as_slice(),
             "mlkemSeed from {}",
             c.root_seed_hex
+        );
+    }
+}
+
+// --- increment 2: identity keygen + compositions ---------------------------------------------------
+
+#[test]
+fn ecdh_point_from_scalar_matches_openssl() {
+    // The reference has no scalar->point; OpenSSL is the independent standard oracle (see generate.mts).
+    let v = vectors();
+    assert!(!v.ecdh_point_from_scalar.is_empty());
+    for c in &v.ecdh_point_from_scalar {
+        let kp = EcdhKeyPair::from_scalar(&arr::<32>(&c.scalar_hex)).expect("valid P-256 scalar");
+        assert_eq!(
+            kp.public_raw().as_slice(),
+            from_hex(&c.public_raw_hex).as_slice(),
+            "ecdh point for scalar {}",
+            c.scalar_hex
+        );
+    }
+}
+
+#[test]
+fn mlkem_keygen_matches_noble() {
+    let v = vectors();
+    assert!(!v.mlkem_keygen.is_empty());
+    for c in &v.mlkem_keygen {
+        let kp = MlKemKeyPair::from_seed(&arr::<64>(&c.seed_hex));
+        assert_eq!(
+            kp.public_bytes().as_slice(),
+            from_hex(&c.public_hex).as_slice(),
+            "ml-kem public for seed {}",
+            c.seed_hex
+        );
+    }
+}
+
+#[test]
+fn ed25519_keygen_matches_tweetnacl() {
+    let v = vectors();
+    assert!(!v.ed25519_keygen.is_empty());
+    for c in &v.ed25519_keygen {
+        let kp = Ed25519KeyPair::from_seed(&arr::<32>(&c.seed_hex));
+        assert_eq!(
+            kp.public_bytes().as_slice(),
+            from_hex(&c.public_hex).as_slice(),
+            "ed25519 public for seed {}",
+            c.seed_hex
+        );
+    }
+}
+
+#[test]
+fn identity_fingerprints_and_shadow_seal_match_reference() {
+    let v = vectors();
+    assert!(!v.identity_fingerprints.is_empty());
+    for c in &v.identity_fingerprints {
+        let fp = fingerprints_from_public(
+            &c.did,
+            &from_hex(&c.ecdh_raw_hex),
+            &from_hex(&c.mlkem_public_hex),
+            &arr::<32>(&c.signing_public_hex),
+        );
+        assert_eq!(fp.ecdh, c.ecdh_fp, "ecdh fp for {}", c.did);
+        assert_eq!(fp.mlkem, c.mlkem_fp, "mlkem fp for {}", c.did);
+        assert_eq!(fp.signing, c.signing_fp, "signing fp for {}", c.did);
+        assert_eq!(fp.identity, c.identity_fp, "identity fp for {}", c.did);
+
+        let seal = shadow_seal(&fp.identity, &c.did).expect("valid base64 identity fp");
+        assert_eq!(seal.code, c.seal_code, "shadow seal code for {}", c.did);
+        assert_eq!(seal.qr, c.seal_qr, "shadow seal qr for {}", c.did);
+    }
+}
+
+#[test]
+fn member_set_matches_reference() {
+    let v = vectors();
+    let members: Vec<MemberDescriptor> = v
+        .member_set
+        .members
+        .iter()
+        .map(|m| MemberDescriptor {
+            did: m.did.clone(),
+            ecdh_public: from_hex(&m.ecdh_raw_hex),
+            mlkem_public: m.mlkem_public_hex.as_deref().map(from_hex),
+            role: role_of(&m.role),
+        })
+        .collect();
+
+    let (entries, hash) = compute_member_set(&members);
+    assert_eq!(hash, v.member_set.hash, "member set hash");
+    assert_eq!(entries.len(), v.member_set.entries.len());
+    for (got, want) in entries.iter().zip(&v.member_set.entries) {
+        assert_eq!(got.did, want.did, "entry did (order)");
+        assert_eq!(got.ecdh_fp, want.ecdh_fp, "entry ecdh fp for {}", want.did);
+        assert_eq!(
+            got.mlkem_fp, want.mlkem_fp,
+            "entry mlkem fp for {}",
+            want.did
+        );
+        assert_eq!(role_str(got.role), want.role, "entry role for {}", want.did);
+    }
+}
+
+#[test]
+fn aead_gcm_matches_webcrypto() {
+    let v = vectors();
+    assert!(!v.aead_gcm.is_empty());
+    for c in &v.aead_gcm {
+        let ct = aead::seal(
+            &arr::<32>(&c.key_hex),
+            &arr::<12>(&c.nonce_hex),
+            &from_hex(&c.plaintext_hex),
+            &from_hex(&c.aad_hex),
+        );
+        assert_eq!(
+            ct.as_slice(),
+            from_hex(&c.ciphertext_hex).as_slice(),
+            "aes-gcm ct for key {}",
+            c.key_hex
+        );
+    }
+}
+
+#[test]
+fn ratchet_chain_keys_match_reference() {
+    let v = vectors();
+    assert!(!v.ratchet_chain.is_empty());
+    for c in &v.ratchet_chain {
+        let raw = from_hex(&c.raw_epoch_key_hex);
+        let mut chain = derive_chain_root(&raw, &c.epoch_id, &c.sender_did, &c.device_id);
+        for (i, want) in c.chain_keys_hex.iter().enumerate() {
+            assert_eq!(
+                chain.as_slice(),
+                from_hex(want).as_slice(),
+                "chain key pos {i} for {}",
+                c.epoch_id
+            );
+            chain = advance_chain_key(&chain);
+        }
+    }
+}
+
+#[test]
+fn ratchet_seal_matches_reference() {
+    let v = vectors();
+    assert!(!v.ratchet_seal.is_empty());
+    for c in &v.ratchet_seal {
+        let coord = RatchetPos {
+            epoch_id: &c.epoch_id,
+            sender_did: &c.sender_did,
+            device_id: &c.device_id,
+            pos: c.pos,
+        };
+        let ct = seal_v2(
+            &from_hex(&c.raw_epoch_key_hex),
+            &coord,
+            &arr::<12>(&c.nonce_hex),
+            &from_hex(&c.plaintext_hex),
+        )
+        .expect("seal within position cap");
+        assert_eq!(
+            ct.as_slice(),
+            from_hex(&c.ciphertext_hex).as_slice(),
+            "ratchet seal ct for {} pos {}",
+            c.epoch_id,
+            c.pos
         );
     }
 }

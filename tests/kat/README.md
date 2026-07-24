@@ -20,26 +20,34 @@ editing a vector recompiles the test). It runs as part of `cargo test`.
 
 ## Coverage
 
-Landed — the deterministic, keypair-free surface:
+Increment 1 — the deterministic, keypair-free surface (no npm deps):
 
 - **Crockford base32** (the Shadow-Seal readable encoding).
 - **channel-ref / invitee-ref / channel-tag** — the three opaque, domain-bound references (HKDF
   composition + base64url encoding).
 - **ML-KEM independent seed (v2)** — `HKDF(rootSeed, "", "…|v2|mlkem768-independent-seed")[0..64]`.
 
-Still to add (need real keypairs / captured IVs):
+Increment 2 — identity keygen + the compositions and AEAD:
 
-- **Identity keygen** — ML-KEM-768 (`@noble`) and Ed25519 (`tweetnacl`) public keys from a scalar, the
-  four fingerprints, and the Shadow Seal. This is the highest-value cross-implementation check
-  (`@noble` / `tweetnacl` vs RustCrypto).
-- **Member set** — sorted snapshot + hash over real member public keys.
-- **AEAD paths** — message v2 seal/open and the epoch-ref / passphrase envelopes, pinned with fixed IVs.
+- **ML-KEM-768 keygen** — public key from a 64-byte seed. Rust (RustCrypto `ml-kem`) vs the reference's
+  `@noble/post-quantum`; the highest-value cross-library check.
+- **Ed25519 keygen** — public key from a 32-byte seed. Rust (`ed25519-dalek`) vs `tweetnacl`.
+- **ECDH point from scalar** — the reference never derives a P-256 point from a scalar (it keeps the
+  WebCrypto JWK), so OpenSSL (`node:crypto`) is the independent standard oracle; Rust (`p256`) matches it.
+- **Identity fingerprints + Shadow Seal** — the four fingerprints and the readable seal code + QR.
+- **Member set** — sorted snapshot + hash over real member public keys (mixed roles, a keyless member).
+- **AES-256-GCM** — `ciphertext‖tag` for fixed key / nonce / AAD / plaintext. Rust (`aes-gcm`) vs WebCrypto.
+- **Message ratchet (v2)** — chain keys at positions 0–2 and a full `seal_v2` ciphertext.
 
 ## Regenerate
 
-Node ≥ 22 (uses native type-stripping and WebCrypto; no install needed — the reference module imports
-nothing but WebCrypto globals):
+Increment 2 drives the reference through the `@engine/*` alias, so it needs `WEB/node_modules`
+(for `@noble`/`tweetnacl`) and the alias hook the WEB conformance gate uses. Node ≥ 22:
 
 ```
-node --experimental-strip-types tests/kat/generate.mts
+node --experimental-strip-types \
+  --import file://<abs>/WEB/tests/engine-alias.register.mjs \
+  tests/kat/generate.mts
 ```
+
+(The increment-1 sections are byte-identical regardless; only increment 2 needs the reference libs.)
