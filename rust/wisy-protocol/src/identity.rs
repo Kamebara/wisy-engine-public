@@ -8,12 +8,13 @@
 //! Ported from `deriveAuxSecrets` / `installAuxSecrets` / `computeIdentityFingerprints` /
 //! `computeShadowSeal` in the reference client.
 //!
-//! **PQ independence (v2).** [`Identity::from_scalar`] derives the ML-KEM seed from the ECDH scalar
-//! (legacy v1 — a quantum adversary who recovers the scalar recovers the ML-KEM secret too).
-//! [`Identity::from_scalar_with_pq_root`] derives it from an independent root seed instead, restoring
-//! independent post-quantum protection. See `[[crypto_pq_hybrid_not_independent]]`.
+//! **PQ independence.** The ML-KEM seed comes from an INDEPENDENT root seed (`pq_root`), never from
+//! the ECDH scalar. Deriving it from the scalar (the legacy v1 form) would give no independent
+//! post-quantum protection — a quantum adversary who recovered the scalar from the P-256 public key
+//! would recover the ML-KEM secret too. The DNA backup therefore carries both the scalar and the
+//! `pq_root`. See `[[crypto_pq_hybrid_not_independent]]`.
 
-use crate::info::{mlkem_independent_seed_info, mlkem_seed_info_v1, signing_seed_info};
+use crate::info::{mlkem_independent_seed_info, signing_seed_info};
 use wisy_crypto::ecdh::EcdhKeyPair;
 use wisy_crypto::encoding::{b64, b64_decode, base32_crockford};
 use wisy_crypto::error::Result;
@@ -60,21 +61,10 @@ pub struct Identity {
 }
 
 impl Identity {
-    /// Derive the identity from the 32-byte ECDH scalar (v1: ML-KEM seed keyed on the scalar).
-    /// Errors if the scalar is not a valid P-256 private key.
-    pub fn from_scalar(scalar: &[u8; 32]) -> Result<Self> {
-        let ecdh = EcdhKeyPair::from_scalar(scalar)?;
-        let mlkem_seed = hkdf_sha256(scalar, &[], &mlkem_seed_info_v1(), 64);
-        let sign_seed = hkdf_sha256(scalar, &[], &signing_seed_info(), 32);
-        Ok(Self {
-            ecdh,
-            mlkem: MlKemKeyPair::from_seed(seed64(&mlkem_seed)),
-            signing: Ed25519KeyPair::from_seed(seed32(&sign_seed)),
-        })
-    }
-
-    /// Derive the identity with an INDEPENDENT ML-KEM root seed (v2 HNDL fix). The ECDH and Ed25519
-    /// keys are unchanged; only the ML-KEM seed comes from `pq_root` instead of the ECDH scalar.
+    /// Derive the identity from the 32-byte ECDH scalar and an INDEPENDENT ML-KEM root seed. The ECDH
+    /// agreement key and the Ed25519 signing key come from the scalar; the ML-KEM key comes from
+    /// `pq_root`, so recovering the scalar reveals nothing about the post-quantum secret. Errors if the
+    /// scalar is not a valid P-256 private key.
     pub fn from_scalar_with_pq_root(scalar: &[u8; 32], pq_root: &[u8]) -> Result<Self> {
         let ecdh = EcdhKeyPair::from_scalar(scalar)?;
         let mlkem_seed = hkdf_sha256(pq_root, &[], &mlkem_independent_seed_info(), 64);
@@ -197,17 +187,23 @@ mod tests {
         s
     }
 
+    const PQ_ROOT: &[u8] = b"independent-root-seed";
+
+    fn identity() -> Identity {
+        Identity::from_scalar_with_pq_root(&scalar(), PQ_ROOT).unwrap()
+    }
+
     #[test]
     fn derivation_is_deterministic() {
-        let a = Identity::from_scalar(&scalar()).unwrap();
-        let b = Identity::from_scalar(&scalar()).unwrap();
+        let a = identity();
+        let b = identity();
         assert_eq!(a.fingerprints("did:plc:x"), b.fingerprints("did:plc:x"));
         assert_eq!(a.mlkem_public().len(), 1184);
     }
 
     #[test]
     fn identity_fp_binds_did_and_keys() {
-        let id = Identity::from_scalar(&scalar()).unwrap();
+        let id = identity();
         let fp_x = id.fingerprints("did:plc:x");
         let fp_y = id.fingerprints("did:plc:y");
         assert_ne!(fp_x.identity, fp_y.identity); // DID is bound
@@ -215,19 +211,21 @@ mod tests {
     }
 
     #[test]
-    fn independent_pq_changes_only_mlkem() {
-        let v1 = Identity::from_scalar(&scalar()).unwrap();
-        let v2 = Identity::from_scalar_with_pq_root(&scalar(), b"independent-root-seed").unwrap();
-        let f1 = v1.fingerprints("did:plc:x");
-        let f2 = v2.fingerprints("did:plc:x");
-        assert_eq!(f1.ecdh, f2.ecdh);
-        assert_eq!(f1.signing, f2.signing);
-        assert_ne!(f1.mlkem, f2.mlkem);
+    fn pq_root_is_an_independent_input() {
+        // The same scalar under two different PQ roots keeps ECDH + Ed25519 but re-keys ML-KEM: the
+        // ML-KEM secret is a function of the independent root alone, not of the ECDH scalar.
+        let a = Identity::from_scalar_with_pq_root(&scalar(), b"root-a").unwrap();
+        let b = Identity::from_scalar_with_pq_root(&scalar(), b"root-b").unwrap();
+        let fa = a.fingerprints("did:plc:x");
+        let fb = b.fingerprints("did:plc:x");
+        assert_eq!(fa.ecdh, fb.ecdh);
+        assert_eq!(fa.signing, fb.signing);
+        assert_ne!(fa.mlkem, fb.mlkem);
     }
 
     #[test]
     fn public_only_fingerprints_match_the_identity() {
-        let id = Identity::from_scalar(&scalar()).unwrap();
+        let id = identity();
         let from_keys = fingerprints_from_public(
             "did:plc:x",
             &id.ecdh_public_raw(),

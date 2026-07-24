@@ -34,17 +34,9 @@ pub struct NodeEngine {
 
 #[napi]
 impl NodeEngine {
-    /// Load an identity from its 32-byte ECDH scalar (the DNA backup). ML-KEM is derived from the
-    /// scalar (legacy v1). Throws if the scalar is not a valid 32-byte P-256 private key.
-    #[napi(factory, js_name = "fromScalar")]
-    pub fn from_scalar(did: String, scalar: Buffer) -> Result<NodeEngine> {
-        Ok(NodeEngine {
-            inner: engine::Engine::from_scalar(did, &scalar).map_err(to_napi)?,
-        })
-    }
-
-    /// Load an identity with an INDEPENDENT ML-KEM root seed (v2 post-quantum independence). The ECDH
-    /// and Ed25519 keys are unchanged. Throws if the scalar is invalid.
+    /// Load an identity from its DNA backup: the 32-byte ECDH scalar and an INDEPENDENT ML-KEM root
+    /// seed. The ECDH and Ed25519 keys come from the scalar; ML-KEM comes from `pq_root`, so recovering
+    /// the scalar reveals nothing about the post-quantum secret. Throws if the scalar is invalid.
     #[napi(factory, js_name = "fromScalarWithPqRoot")]
     pub fn from_scalar_with_pq_root(
         did: String,

@@ -112,12 +112,8 @@ pub fn epoch_ref_info() -> Vec<u8> {
     b"shadowcaster|v1|epoch-ref".to_vec()
 }
 
-/// Legacy (v1) ML-KEM seed derivation label — keyed on the ECDH scalar (the HNDL gap).
-pub fn mlkem_seed_info_v1() -> Vec<u8> {
-    b"shadowcaster-mlkem768-seed-v1".to_vec()
-}
-
-/// Independent (v2) ML-KEM seed derivation label — keyed on a dedicated root seed (the HNDL fix).
+/// Independent ML-KEM seed derivation label — keyed on a dedicated root seed (the HNDL fix). Keeping
+/// the `v2` marker distinguishes it from the retired scalar-keyed label so the two can never collide.
 pub fn mlkem_independent_seed_info() -> Vec<u8> {
     b"shadowcaster|v2|mlkem768-independent-seed".to_vec()
 }
@@ -180,7 +176,6 @@ mod tests {
         assert_eq!(s(channel_name_key_info()), "shadowcaster|v1|channel-name");
         assert_eq!(s(self_index_key_info()), "shadowcaster|v1|self-index");
         assert_eq!(s(epoch_ref_info()), "shadowcaster|v1|epoch-ref");
-        assert_eq!(s(mlkem_seed_info_v1()), "shadowcaster-mlkem768-seed-v1");
         assert_eq!(
             s(mlkem_independent_seed_info()),
             "shadowcaster|v2|mlkem768-independent-seed"

@@ -141,7 +141,7 @@ mod tests {
         for (i, b) in scalar.iter_mut().enumerate() {
             *b = (i as u8).wrapping_add(seed);
         }
-        Identity::from_scalar(&scalar).unwrap()
+        Identity::from_scalar_with_pq_root(&scalar, &[seed; 16]).unwrap()
     }
 
     fn ctx<'a>(member_did: &'a str) -> WrapContext<'a> {

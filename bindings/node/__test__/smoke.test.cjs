@@ -11,10 +11,15 @@ function scalar(seed) {
   return Buffer.from(Array.from({ length: 32 }, (_, i) => (i + seed) & 0xff));
 }
 
+// The INDEPENDENT ML-KEM root seed carried alongside the scalar in the DNA backup.
+function pqRoot(seed) {
+  return Buffer.from(Array.from({ length: 16 }, () => seed & 0xff));
+}
+
 // Full marshalling path AND OS randomness (provision generates a fresh epoch key): provision an epoch
 // for a single member, seal a message, round-trip the sealed object back through JS, and open it.
 test('provision and message through the binding', () => {
-  const alice = Engine.fromScalar('did:plc:alice', scalar(1));
+  const alice = Engine.fromScalarWithPqRoot('did:plc:alice', scalar(1), pqRoot(1));
 
   const member = {
     did: alice.did,
@@ -44,7 +49,7 @@ test('provision and message through the binding', () => {
 
 // The identity record round-trips through JS and verifies; the returned fingerprints match the engine.
 test('identity record signs and verifies through the binding', () => {
-  const alice = Engine.fromScalar('did:plc:alice', scalar(2));
+  const alice = Engine.fromScalarWithPqRoot('did:plc:alice', scalar(2), pqRoot(2));
   const record = alice.signIdentityRecord('2026-07-25T00:00:00.000Z', 'alice');
   const fingerprints = verifyIdentityRecord(record);
   assert.deepEqual(fingerprints, alice.fingerprints());
@@ -52,7 +57,7 @@ test('identity record signs and verifies through the binding', () => {
 
 // Wrong key fails closed: a second identity cannot open Alice's epoch (it never held the key).
 test('a non-member cannot open a foreign epoch', () => {
-  const alice = Engine.fromScalar('did:plc:alice', scalar(3));
+  const alice = Engine.fromScalarWithPqRoot('did:plc:alice', scalar(3), pqRoot(3));
   alice.provisionEpoch({
     channelId: 'chan',
     epochId: 'ep1',
@@ -65,7 +70,7 @@ test('a non-member cannot open a foreign epoch', () => {
   });
   const sealed = alice.sealMessage('ep1', 'devA', 0, Buffer.from('secret'));
 
-  const mallory = Engine.fromScalar('did:plc:mallory', scalar(9));
+  const mallory = Engine.fromScalarWithPqRoot('did:plc:mallory', scalar(9), pqRoot(9));
   assert.throws(() => mallory.openMessage(sealed));
 });
 

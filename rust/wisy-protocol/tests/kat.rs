@@ -18,7 +18,7 @@ use wisy_crypto::encoding::base32_crockford;
 use wisy_crypto::kdf::hkdf_sha256;
 use wisy_crypto::mlkem::MlKemKeyPair;
 use wisy_crypto::sign::Ed25519KeyPair;
-use wisy_protocol::identity::{fingerprints_from_public, shadow_seal};
+use wisy_protocol::identity::{fingerprints_from_public, shadow_seal, Identity};
 use wisy_protocol::info::mlkem_independent_seed_info;
 use wisy_protocol::member_set::{compute_member_set, MemberDescriptor, Role};
 use wisy_protocol::message::{advance_chain_key, derive_chain_root, seal_v2, RatchetPos};
@@ -46,6 +46,8 @@ struct Vectors {
     ed25519_keygen: Vec<KeygenVec>,
     #[serde(rename = "identityFingerprints")]
     identity_fingerprints: Vec<IdentityVec>,
+    #[serde(rename = "identityV2")]
+    identity_v2: Vec<IdentityV2Vec>,
     #[serde(rename = "memberSet")]
     member_set: MemberSetVec,
     #[serde(rename = "aeadGcm")]
@@ -117,6 +119,33 @@ struct KeygenVec {
 #[derive(Deserialize)]
 struct IdentityVec {
     did: String,
+    #[serde(rename = "ecdhRawHex")]
+    ecdh_raw_hex: String,
+    #[serde(rename = "mlkemPublicHex")]
+    mlkem_public_hex: String,
+    #[serde(rename = "signingPublicHex")]
+    signing_public_hex: String,
+    #[serde(rename = "ecdhFp")]
+    ecdh_fp: String,
+    #[serde(rename = "mlkemFp")]
+    mlkem_fp: String,
+    #[serde(rename = "signingFp")]
+    signing_fp: String,
+    #[serde(rename = "identityFp")]
+    identity_fp: String,
+    #[serde(rename = "sealCode")]
+    seal_code: String,
+    #[serde(rename = "sealQr")]
+    seal_qr: String,
+}
+
+#[derive(Deserialize)]
+struct IdentityV2Vec {
+    did: String,
+    #[serde(rename = "ecdhScalarHex")]
+    ecdh_scalar_hex: String,
+    #[serde(rename = "pqRootHex")]
+    pq_root_hex: String,
     #[serde(rename = "ecdhRawHex")]
     ecdh_raw_hex: String,
     #[serde(rename = "mlkemPublicHex")]
@@ -387,6 +416,50 @@ fn identity_fingerprints_and_shadow_seal_match_reference() {
         assert_eq!(fp.identity, c.identity_fp, "identity fp for {}", c.did);
 
         let seal = shadow_seal(&fp.identity, &c.did).expect("valid base64 identity fp");
+        assert_eq!(seal.code, c.seal_code, "shadow seal code for {}", c.did);
+        assert_eq!(seal.qr, c.seal_qr, "shadow seal qr for {}", c.did);
+    }
+}
+
+#[test]
+fn identity_v2_from_independent_seed_matches_reference() {
+    // The FLIPPED default: `Identity::from_scalar_with_pq_root` — ML-KEM keyed on an independent root,
+    // ECDH + Ed25519 on the scalar — must reproduce the reference's full v2 identity byte-for-byte.
+    let v = vectors();
+    assert!(!v.identity_v2.is_empty());
+    for c in &v.identity_v2 {
+        let id = Identity::from_scalar_with_pq_root(
+            &arr::<32>(&c.ecdh_scalar_hex),
+            &from_hex(&c.pq_root_hex),
+        )
+        .expect("valid P-256 scalar");
+
+        assert_eq!(
+            id.ecdh_public_raw().as_slice(),
+            from_hex(&c.ecdh_raw_hex).as_slice(),
+            "ecdh public for {}",
+            c.did
+        );
+        assert_eq!(
+            id.mlkem_public().as_slice(),
+            from_hex(&c.mlkem_public_hex).as_slice(),
+            "independent ml-kem public for {}",
+            c.did
+        );
+        assert_eq!(
+            id.signing_public().as_slice(),
+            from_hex(&c.signing_public_hex).as_slice(),
+            "signing public for {}",
+            c.did
+        );
+
+        let fp = id.fingerprints(&c.did);
+        assert_eq!(fp.ecdh, c.ecdh_fp, "ecdh fp for {}", c.did);
+        assert_eq!(fp.mlkem, c.mlkem_fp, "mlkem fp for {}", c.did);
+        assert_eq!(fp.signing, c.signing_fp, "signing fp for {}", c.did);
+        assert_eq!(fp.identity, c.identity_fp, "identity fp for {}", c.did);
+
+        let seal = id.shadow_seal(&c.did);
         assert_eq!(seal.code, c.seal_code, "shadow seal code for {}", c.did);
         assert_eq!(seal.qr, c.seal_qr, "shadow seal qr for {}", c.did);
     }

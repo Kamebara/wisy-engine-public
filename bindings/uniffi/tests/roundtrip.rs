@@ -13,6 +13,11 @@ fn scalar(seed: u8) -> Vec<u8> {
     (0u8..32).map(|i| i.wrapping_add(seed)).collect()
 }
 
+/// The INDEPENDENT ML-KEM root seed carried alongside the scalar in the DNA backup.
+fn pq_root(seed: u8) -> Vec<u8> {
+    vec![seed; 16]
+}
+
 /// Build the single-member provision params for `engine` as JSON, ready for `provision_epoch`.
 fn provision_json(engine: &Engine) -> String {
     let params = EngineProvisionParams {
@@ -35,7 +40,9 @@ fn provision_json(engine: &Engine) -> String {
 // a single member, seal a message, round-trip the sealed JSON, and open it back to plaintext.
 #[test]
 fn provision_and_message_round_trip() {
-    let alice = Engine::from_scalar("did:plc:alice".to_string(), scalar(1)).unwrap();
+    let alice =
+        Engine::from_scalar_with_pq_root("did:plc:alice".to_string(), scalar(1), pq_root(1))
+            .unwrap();
 
     let bundle_json = alice.provision_epoch(provision_json(&alice)).unwrap();
     let bundle: EngineBundle = serde_json::from_str(&bundle_json).unwrap();
@@ -59,7 +66,9 @@ fn provision_and_message_round_trip() {
 // The identity record round-trips through JSON and verifies; the returned fingerprints match the engine.
 #[test]
 fn identity_record_signs_and_verifies() {
-    let alice = Engine::from_scalar("did:plc:alice".to_string(), scalar(2)).unwrap();
+    let alice =
+        Engine::from_scalar_with_pq_root("did:plc:alice".to_string(), scalar(2), pq_root(2))
+            .unwrap();
 
     let record_json = alice
         .sign_identity_record(
@@ -78,20 +87,26 @@ fn identity_record_signs_and_verifies() {
 // Wrong key fails closed: a second identity cannot open Alice's epoch (it never held the key).
 #[test]
 fn non_member_cannot_open_foreign_epoch() {
-    let alice = Engine::from_scalar("did:plc:alice".to_string(), scalar(3)).unwrap();
+    let alice =
+        Engine::from_scalar_with_pq_root("did:plc:alice".to_string(), scalar(3), pq_root(3))
+            .unwrap();
     alice.provision_epoch(provision_json(&alice)).unwrap();
     let sealed_json = alice
         .seal_message("ep1".to_string(), "devA".to_string(), 0, b"secret".to_vec())
         .unwrap();
 
-    let mallory = Engine::from_scalar("did:plc:mallory".to_string(), scalar(9)).unwrap();
+    let mallory =
+        Engine::from_scalar_with_pq_root("did:plc:mallory".to_string(), scalar(9), pq_root(9))
+            .unwrap();
     assert!(mallory.open_message(sealed_json).is_err());
 }
 
 // Malformed JSON is rejected with a generic, secret-free message — the offending input is not echoed.
 #[test]
 fn malformed_json_is_rejected_generically() {
-    let alice = Engine::from_scalar("did:plc:alice".to_string(), scalar(4)).unwrap();
+    let alice =
+        Engine::from_scalar_with_pq_root("did:plc:alice".to_string(), scalar(4), pq_root(4))
+            .unwrap();
     let err = alice
         .provision_epoch("{ not valid json".to_string())
         .unwrap_err();

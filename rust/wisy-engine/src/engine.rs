@@ -49,15 +49,10 @@ pub struct Engine {
 }
 
 impl Engine {
-    /// Load an identity from its 32-byte ECDH scalar (the DNA backup). The ML-KEM key is derived from
-    /// the scalar (legacy v1). Errors if the scalar is not a valid P-256 private key or not 32 bytes.
-    pub fn from_scalar(did: impl Into<String>, scalar: &[u8]) -> Result<Self> {
-        let scalar = to_array::<32>(scalar, "identity scalar must be 32 bytes")?;
-        Ok(Self::new(did.into(), Identity::from_scalar(&scalar)?))
-    }
-
-    /// Load an identity with an INDEPENDENT ML-KEM root seed (v2 — restores independent post-quantum
-    /// protection). The ECDH and Ed25519 keys are unchanged.
+    /// Load an identity from its DNA backup: the 32-byte ECDH scalar and an INDEPENDENT ML-KEM root
+    /// seed. The ECDH agreement key and the Ed25519 signing key come from the scalar; the ML-KEM key
+    /// comes from `pq_root`, so a quantum adversary who recovers the scalar learns nothing about the
+    /// post-quantum secret. Errors if the scalar is not a valid P-256 private key or not 32 bytes.
     pub fn from_scalar_with_pq_root(
         did: impl Into<String>,
         scalar: &[u8],
@@ -654,7 +649,7 @@ mod tests {
     }
 
     fn engine(did: &str, seed: u8) -> Engine {
-        Engine::from_scalar(did, &scalar(seed)).unwrap()
+        Engine::from_scalar_with_pq_root(did, &scalar(seed), &[seed; 16]).unwrap()
     }
 
     fn member_of(e: &Engine, operator: bool) -> EngineMember {
@@ -786,7 +781,7 @@ mod tests {
     #[test]
     fn bad_scalar_length_is_rejected() {
         assert_eq!(
-            Engine::from_scalar("did:plc:x", &[0u8; 16]).err(),
+            Engine::from_scalar_with_pq_root("did:plc:x", &[0u8; 16], b"pq").err(),
             Some(EngineError::Invalid("identity scalar must be 32 bytes"))
         );
     }

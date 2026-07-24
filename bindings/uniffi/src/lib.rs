@@ -71,17 +71,9 @@ pub struct Engine {
 
 #[uniffi::export]
 impl Engine {
-    /// Load an identity from its 32-byte ECDH scalar (the DNA backup). ML-KEM is derived from the
-    /// scalar (legacy v1). Fails if the scalar is not a valid 32-byte P-256 private key.
-    #[uniffi::constructor]
-    pub fn from_scalar(did: String, scalar: Vec<u8>) -> Result<Arc<Self>, WisyError> {
-        Ok(Arc::new(Self {
-            inner: Mutex::new(engine::Engine::from_scalar(did, &scalar)?),
-        }))
-    }
-
-    /// Load an identity with an INDEPENDENT ML-KEM root seed (v2 post-quantum independence). The ECDH
-    /// and Ed25519 keys are unchanged. Fails if the scalar is invalid.
+    /// Load an identity from its DNA backup: the 32-byte ECDH scalar and an INDEPENDENT ML-KEM root
+    /// seed. The ECDH and Ed25519 keys come from the scalar; ML-KEM comes from `pq_root`, so recovering
+    /// the scalar reveals nothing about the post-quantum secret. Fails if the scalar is invalid.
     #[uniffi::constructor]
     pub fn from_scalar_with_pq_root(
         did: String,

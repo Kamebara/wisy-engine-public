@@ -35,6 +35,10 @@ Increment 2 — identity keygen + the compositions and AEAD:
 - **ECDH point from scalar** — the reference never derives a P-256 point from a scalar (it keeps the
   WebCrypto JWK), so OpenSSL (`node:crypto`) is the independent standard oracle; Rust (`p256`) matches it.
 - **Identity fingerprints + Shadow Seal** — the four fingerprints and the readable seal code + QR.
+- **Full v2 identity** — the flipped default: a whole identity from an ECDH scalar + an INDEPENDENT
+  ML-KEM root seed (ML-KEM keyed on the root, ECDH + Ed25519 on the scalar), driven through the
+  reference's own `deriveAuxSecrets` + `deriveMlkemSeedFromRoot`. Pins the sole engine constructor
+  (`Identity::from_scalar_with_pq_root`) end to end.
 - **Member set** — sorted snapshot + hash over real member public keys (mixed roles, a keyless member).
 - **AES-256-GCM** — `ciphertext‖tag` for fixed key / nonce / AAD / plaintext. Rust (`aes-gcm`) vs WebCrypto.
 - **Message ratchet (v2)** — chain keys at positions 0–2 and a full `seal_v2` ciphertext.

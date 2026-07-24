@@ -107,6 +107,51 @@ async function referenceKeygen(mlkemSeed: Uint8Array, signSeed: Uint8Array) {
   };
 }
 
+/** Full v2 identity from a (scalar, pqRoot) pair — the FLIPPED default: the ECDH agreement key and the
+ *  Ed25519 signing key come from the scalar (via the reference's own `deriveAuxSecrets`), while the
+ *  ML-KEM key comes from the INDEPENDENT pqRoot (via `deriveMlkemSeedFromRoot`). This is exactly what
+ *  the Rust `Identity::from_scalar_with_pq_root` produces, so it pins the sole engine constructor. */
+async function referenceIdentityV2(scalar: Uint8Array, pqRoot: Uint8Array, did: string) {
+  const { raw, jwk } = ecdhPoint(scalar);
+  const privateJwk: JsonWebKey = { ...jwk, d: Buffer.from(scalar).toString('base64url'), ext: true };
+  const privateKey = await subtle.importKey(
+    'jwk', privateJwk, { name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits'],
+  );
+  const core = new EngineCryptoCore();
+  // The reference derives the Ed25519 sign seed from the scalar here (HKDF over `d`); its v1 ML-KEM
+  // seed is ignored — the live ML-KEM key comes from the independent pqRoot below.
+  const aux = await (core as unknown as {
+    deriveAuxSecrets(pk: CryptoKey): Promise<{ signSeed: Uint8Array; selfIndexKey: unknown } | null>;
+  }).deriveAuxSecrets(privateKey);
+  if (!aux) throw new Error('deriveAuxSecrets returned null');
+  const mlkemSeedV2 = await deriveMlkemSeedFromRoot(pqRoot);
+  await (core as unknown as {
+    installAuxSecrets(a: { mlkemSeed: Uint8Array; signSeed: Uint8Array; selfIndexKey: unknown }): Promise<void>;
+  }).installAuxSecrets({ mlkemSeed: mlkemSeedV2, signSeed: aux.signSeed, selfIndexKey: aux.selfIndexKey });
+  const mlkemPublicB64 = core.getMlkemPublicKeyBase64() as string;
+  const signingPublicB64 = core.getSigningPublicKeyBase64() as string;
+  const fp = await (core as unknown as {
+    computeIdentityFingerprints(
+      did: string, ecdh: JsonWebKey, mlkem: string, signing: string, suite: string,
+    ): Promise<{ ecdh: string; mlkem: string; signing: string; identity: string }>;
+  }).computeIdentityFingerprints(did, jwk, mlkemPublicB64, signingPublicB64, SUITE);
+  const seal = core.computeShadowSeal(fp.identity, did);
+  return {
+    did,
+    ecdhScalarHex: hex(scalar),
+    pqRootHex: hex(pqRoot),
+    ecdhRawHex: hex(raw),
+    mlkemPublicHex: hex(b64ToBytes(mlkemPublicB64)),
+    signingPublicHex: hex(b64ToBytes(signingPublicB64)),
+    ecdhFp: fp.ecdh,
+    mlkemFp: fp.mlkem,
+    signingFp: fp.signing,
+    identityFp: fp.identity,
+    sealCode: seal.code,
+    sealQr: seal.qr,
+  };
+}
+
 /** A valid P-256 point from a scalar, via OpenSSL (independent oracle). Returns raw 65 bytes + JWK. */
 function ecdhPoint(scalar: Uint8Array): { raw: Uint8Array; jwk: JsonWebKey } {
   const ec = createECDH('prime256v1');
@@ -133,6 +178,12 @@ const ecdhScalars: Uint8Array[] = [
   range(32, (i) => (i + 1) & 0xff),
   range(32, () => 0x02),
   fromHex('00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff'),
+];
+
+// Full v2 identities: (ECDH scalar, INDEPENDENT ML-KEM root, DID). Pins the flipped default keygen.
+const identityV2Cases: Array<{ scalar: Uint8Array; pqRoot: Uint8Array; did: string }> = [
+  { scalar: ecdhScalars[0], pqRoot: rootSeeds[0], did: 'did:plc:alice' },
+  { scalar: ecdhScalars[2], pqRoot: rootSeeds[1], did: 'did:web:example.com' },
 ];
 
 // Fixed AES-256-GCM cases (key, nonce, aad, plaintext).
@@ -185,6 +236,11 @@ const identityFingerprints = await Promise.all(
       sealQr: seal.qr,
     };
   }),
+);
+
+// Full v2 identities (the flipped default): ML-KEM from an independent root, ECDH + Ed25519 from the scalar.
+const identityV2 = await Promise.all(
+  identityV2Cases.map((c) => referenceIdentityV2(c.scalar, c.pqRoot, c.did)),
 );
 
 // Member set: mixed roles, one member without an ML-KEM key, unsorted input to exercise the DID sort.
@@ -267,6 +323,7 @@ const vectors = {
     seedHex: hex(s.sign), publicHex: hex(b64ToBytes(keygenResults[i].signingPublicB64)),
   })),
   identityFingerprints,
+  identityV2,
   memberSet: {
     members: memberInputs.map((m) => ({
       did: m.did, ecdhRawHex: hex(points[m.pointIdx].raw),

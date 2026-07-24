@@ -37,17 +37,9 @@ pub struct WasmEngine {
 
 #[wasm_bindgen]
 impl WasmEngine {
-    /// Load an identity from its 32-byte ECDH scalar (the DNA backup). ML-KEM is derived from the
-    /// scalar (legacy v1). Throws if the scalar is not a valid 32-byte P-256 private key.
-    #[wasm_bindgen(js_name = fromScalar)]
-    pub fn from_scalar(did: String, scalar: &[u8]) -> Result<WasmEngine, JsError> {
-        Ok(WasmEngine {
-            inner: engine::Engine::from_scalar(did, scalar)?,
-        })
-    }
-
-    /// Load an identity with an INDEPENDENT ML-KEM root seed (v2 post-quantum independence). The ECDH
-    /// and Ed25519 keys are unchanged. Throws if the scalar is invalid.
+    /// Load an identity from its DNA backup: the 32-byte ECDH scalar and an INDEPENDENT ML-KEM root
+    /// seed. The ECDH and Ed25519 keys come from the scalar; ML-KEM comes from `pq_root`, so recovering
+    /// the scalar reveals nothing about the post-quantum secret. Throws if the scalar is invalid.
     #[wasm_bindgen(js_name = fromScalarWithPqRoot)]
     pub fn from_scalar_with_pq_root(
         did: String,
@@ -337,7 +329,9 @@ mod tests {
     // provision params as JS, provision, seal a message, round-trip it back through JS, and open it.
     #[wasm_bindgen_test]
     fn provision_and_message_through_the_binding() {
-        let mut alice = WasmEngine::from_scalar("did:plc:alice".into(), &scalar(1)).unwrap();
+        let mut alice =
+            WasmEngine::from_scalar_with_pq_root("did:plc:alice".into(), &scalar(1), &[1u8; 16])
+                .unwrap();
 
         let member = EngineMember {
             did: alice.did(),
@@ -368,7 +362,9 @@ mod tests {
     // The identity record round-trips through JS and verifies.
     #[wasm_bindgen_test]
     fn identity_record_signs_and_verifies_through_the_binding() {
-        let alice = WasmEngine::from_scalar("did:plc:alice".into(), &scalar(2)).unwrap();
+        let alice =
+            WasmEngine::from_scalar_with_pq_root("did:plc:alice".into(), &scalar(2), &[2u8; 16])
+                .unwrap();
         let record = alice
             .sign_identity_record("2026-07-25T00:00:00.000Z".into(), Some("alice".into()))
             .unwrap();
