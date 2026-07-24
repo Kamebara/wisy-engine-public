@@ -4,22 +4,24 @@
 //! UniFFI for mobile, napi for Node and the CLI — is a thin wrapper over this crate and adds no
 //! cryptography of its own. Keeping the API here means all clients get identical behavior, verified
 //! against the same Known-Answer Test vectors.
+//!
+//! The core object is [`Engine`]: a session identity plus the epoch keys it holds. Private keys and
+//! raw epoch keys never cross this boundary — only ciphertext, signatures, and public metadata. All
+//! boundary types ([`crate::types`]) are owned plain data, so a binding maps them mechanically.
+//!
+//! The metadata-privacy references that need no key ([`derive_channel_ref`], [`derive_invitee_ref`])
+//! are re-exported as free functions; the epoch-key-derived tag is [`Engine::channel_tag`].
 
+#![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+mod engine;
+mod error;
+pub mod types;
+
+pub use engine::Engine;
+pub use error::{EngineError, Result};
+pub use types::*;
+
+pub use wisy_protocol::refs::{derive_channel_ref, derive_invitee_ref};
 pub use wisy_protocol::PROTOCOL_VERSION;
-
-/// Errors returned across the engine API. Never carries secret material.
-#[derive(Debug)]
-#[non_exhaustive]
-pub enum EngineError {
-    /// A supplied value was malformed or failed validation.
-    Invalid(&'static str),
-    /// A cryptographic operation failed (bad signature, failed decrypt, and so on).
-    Crypto(&'static str),
-    /// The protocol version of an input is not supported by this build.
-    UnsupportedVersion(u16),
-}
-
-/// Result type for engine operations.
-pub type Result<T> = core::result::Result<T, EngineError>;
