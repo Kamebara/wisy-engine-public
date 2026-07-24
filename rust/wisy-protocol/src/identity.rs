@@ -118,19 +118,12 @@ impl Identity {
 
     /// The four fingerprints for this identity under `did`.
     pub fn fingerprints(&self, did: &str) -> Fingerprints {
-        let ecdh = sha256_b64(&self.ecdh_public_raw());
-        let mlkem = sha256_b64(&self.mlkem_public());
-        let signing_pub = self.signing_public();
-        let signing = sha256_b64(&signing_pub);
-        let signing_b64 = b64(&signing_pub);
-        let identity_source = format!("{did}|{signing_b64}|{ecdh}|{mlkem}|{CRYPTO_SUITE}");
-        let identity = sha256_b64(identity_source.as_bytes());
-        Fingerprints {
-            ecdh,
-            mlkem,
-            signing,
-            identity,
-        }
+        fingerprints_from_public(
+            did,
+            &self.ecdh_public_raw(),
+            &self.mlkem_public(),
+            &self.signing_public(),
+        )
     }
 
     /// This identity's Shadow Seal under `did`.
@@ -138,6 +131,29 @@ impl Identity {
         // The identity fingerprint is always valid Base64 we just produced, so this never errs.
         shadow_seal(&self.fingerprints(did).identity, did)
             .expect("self fingerprint is valid base64")
+    }
+}
+
+/// Compute the four fingerprints from PUBLIC keys alone (no private material). A verifier uses this to
+/// check that a public identity record's claimed fingerprints actually match its keys, and to source a
+/// Shadow Seal from a peer's published keys. Identical formula to [`Identity::fingerprints`].
+pub fn fingerprints_from_public(
+    did: &str,
+    ecdh_public: &[u8],
+    mlkem_public: &[u8],
+    signing_public: &[u8; 32],
+) -> Fingerprints {
+    let ecdh = sha256_b64(ecdh_public);
+    let mlkem = sha256_b64(mlkem_public);
+    let signing = sha256_b64(signing_public);
+    let signing_b64 = b64(signing_public);
+    let identity_source = format!("{did}|{signing_b64}|{ecdh}|{mlkem}|{CRYPTO_SUITE}");
+    let identity = sha256_b64(identity_source.as_bytes());
+    Fingerprints {
+        ecdh,
+        mlkem,
+        signing,
+        identity,
     }
 }
 
@@ -207,6 +223,18 @@ mod tests {
         assert_eq!(f1.ecdh, f2.ecdh);
         assert_eq!(f1.signing, f2.signing);
         assert_ne!(f1.mlkem, f2.mlkem);
+    }
+
+    #[test]
+    fn public_only_fingerprints_match_the_identity() {
+        let id = Identity::from_scalar(&scalar()).unwrap();
+        let from_keys = fingerprints_from_public(
+            "did:plc:x",
+            &id.ecdh_public_raw(),
+            &id.mlkem_public(),
+            &id.signing_public(),
+        );
+        assert_eq!(from_keys, id.fingerprints("did:plc:x"));
     }
 
     #[test]

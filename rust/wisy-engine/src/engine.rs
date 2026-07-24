@@ -14,22 +14,31 @@ use std::collections::HashMap;
 use zeroize::Zeroizing;
 
 use wisy_crypto::aead::NONCE_LEN;
+use wisy_crypto::encoding::{b64, b64_decode};
+use wisy_crypto::sign::verify;
+use wisy_protocol::admission;
 use wisy_protocol::epoch::{
     generate_epoch_key, unwrap_epoch_key, wrap_epoch_key, WrapContext, WrappedEpochKey,
     EPOCH_KEY_LEN,
 };
-use wisy_protocol::identity::Identity;
+use wisy_protocol::identity::{
+    fingerprints_from_public, Fingerprints, Identity, CRYPTO_IDENTITY_VERSION, CRYPTO_SUITE,
+};
 use wisy_protocol::member_set::{compute_member_set, MemberDescriptor, MemberSetEntry, Role};
 use wisy_protocol::message::{open_v2, seal_v2, RatchetPos};
 use wisy_protocol::refs::derive_channel_tag;
-use wisy_protocol::wire::{self, BundleHeader, EpochRef, EpochRefEnvelope, WrappedKeyDigestEntry};
+use wisy_protocol::wire::{
+    self, BundleHeader, EpochRef, EpochRefEnvelope, IdentityHeader, RotationHeader,
+    WrappedKeyDigestEntry,
+};
 use wisy_protocol::PROTOCOL_VERSION;
 
 use crate::error::{EngineError, Result};
 use crate::types::{
-    EngineBundle, EngineEncryptedRef, EngineEpochRef, EngineFingerprints, EngineMemberSetEntry,
-    EngineProvisionParams, EngineSealedMessage, EngineShadowSeal, EngineUnwrapParams,
-    EngineWrappedKey,
+    EngineBundle, EngineEncryptedRef, EngineEpochRef, EngineFingerprints, EngineGateEnvelope,
+    EngineIdentityRecord, EngineMemberSetEntry, EnginePassphraseEnvelope, EngineProvisionParams,
+    EngineQuestionGate, EngineRotationProof, EngineSealedMessage, EngineShadowSeal,
+    EngineUnwrapParams, EngineWrappedKey,
 };
 
 /// A session identity plus the epoch keys it currently holds.
@@ -93,13 +102,7 @@ impl Engine {
 
     /// The four identity fingerprints under this identity's DID.
     pub fn fingerprints(&self) -> EngineFingerprints {
-        let fp = self.identity.fingerprints(&self.did);
-        EngineFingerprints {
-            ecdh: fp.ecdh,
-            mlkem: fp.mlkem,
-            signing: fp.signing,
-            identity: fp.identity,
-        }
+        to_engine_fp(self.identity.fingerprints(&self.did))
     }
 
     /// This identity's Shadow Seal (readable code + QR) to compare out of band.
@@ -108,6 +111,92 @@ impl Engine {
         EngineShadowSeal {
             code: seal.code,
             qr: seal.qr,
+        }
+    }
+
+    // --- signed identity record --------------------------------------------
+
+    /// Build and sign this identity's public crypto-identity record (a fresh, un-rotated identity).
+    /// `created_at` is an ISO-8601 string; `handle` is display-only and never a trust input.
+    pub fn sign_identity_record(
+        &self,
+        created_at: &str,
+        handle: Option<&str>,
+    ) -> EngineIdentityRecord {
+        self.build_identity_record(created_at, handle, None, None)
+    }
+
+    /// Build and sign a rotated identity record that continues from a previous identity. `rotation` is
+    /// the [`EngineRotationProof`] produced by the previous identity via [`Engine::attest_successor`].
+    pub fn sign_rotated_identity_record(
+        &self,
+        created_at: &str,
+        handle: Option<&str>,
+        rotated_at: &str,
+        rotation: EngineRotationProof,
+    ) -> EngineIdentityRecord {
+        self.build_identity_record(created_at, handle, Some(rotated_at), Some(rotation))
+    }
+
+    /// As the PREVIOUS identity, attest to a successor identity fingerprint: sign the rotation proof so
+    /// a verifier can chain trust from this identity to the new one. `new_identity_fp` is the successor's
+    /// `fingerprints().identity`; `rotated_at` is an ISO-8601 string.
+    pub fn attest_successor(&self, new_identity_fp: &str, rotated_at: &str) -> EngineRotationProof {
+        let payload = wire::rotation_proof_payload(&self.did, new_identity_fp, rotated_at);
+        let sig = self.identity.signing().sign(&payload);
+        let fp = self.identity.fingerprints(&self.did);
+        EngineRotationProof {
+            prev_identity_fp: fp.identity,
+            prev_signing_public_key: b64(&self.identity.signing_public()),
+            proof: b64(&sig),
+        }
+    }
+
+    fn build_identity_record(
+        &self,
+        created_at: &str,
+        handle: Option<&str>,
+        rotated_at: Option<&str>,
+        rotation: Option<EngineRotationProof>,
+    ) -> EngineIdentityRecord {
+        let fp = self.identity.fingerprints(&self.did);
+        let ecdh = self.identity.ecdh_public_raw();
+        let mlkem = self.identity.mlkem_public();
+        let signing = self.identity.signing_public();
+
+        let rotation_header = rotation.as_ref().map(|r| RotationHeader {
+            prev_identity_fp: &r.prev_identity_fp,
+            prev_signing_public_key: &r.prev_signing_public_key,
+            proof: &r.proof,
+        });
+        let header = IdentityHeader {
+            did: &self.did,
+            handle,
+            version: CRYPTO_IDENTITY_VERSION,
+            suite: CRYPTO_SUITE,
+            ecdh_public: &ecdh,
+            mlkem_public: &mlkem,
+            signing_public: &signing,
+            fingerprints: &fp,
+            created_at,
+            rotated_at,
+            rotation: rotation_header,
+        };
+        let signature = wire::sign_identity(self.identity.signing(), &header).to_vec();
+
+        EngineIdentityRecord {
+            did: self.did.clone(),
+            handle: handle.map(str::to_string),
+            version: CRYPTO_IDENTITY_VERSION,
+            suite: CRYPTO_SUITE.to_string(),
+            ecdh_public: ecdh.to_vec(),
+            mlkem_public: mlkem,
+            signing_public: signing.to_vec(),
+            fingerprints: to_engine_fp(fp),
+            created_at: created_at.to_string(),
+            rotated_at: rotated_at.map(str::to_string),
+            rotation,
+            signature,
         }
     }
 
@@ -308,6 +397,73 @@ impl Engine {
         Ok(from_epoch_ref(reference))
     }
 
+    // --- admission gates ---------------------------------------------------
+
+    /// Provisioner side: wrap a held epoch key under a one-time code (an epoch-code gate). The wrap uses
+    /// PBKDF2, so the low-entropy code stays costly to guess offline. Errors if the key is not held.
+    pub fn build_epoch_code_gate(
+        &self,
+        epoch_id: &str,
+        code: &str,
+    ) -> Result<EnginePassphraseEnvelope> {
+        let key = self.epoch_key(epoch_id)?;
+        Ok(to_engine_env(admission::build_epoch_code_gate(key, code)))
+    }
+
+    /// Joiner side: recover an epoch key from an epoch-code gate and HOLD it under `epoch_id`. A wrong
+    /// code fails closed.
+    pub fn redeem_epoch_code_gate(
+        &mut self,
+        epoch_id: &str,
+        env: &EnginePassphraseEnvelope,
+        code: &str,
+    ) -> Result<()> {
+        let key = admission::redeem_epoch_code_gate(&from_engine_env(env), code)?;
+        self.epoch_keys.insert(epoch_id.to_string(), key);
+        Ok(())
+    }
+
+    /// Provisioner side: ECDH-wrap a held epoch key for a channel's question-gate public key (needs no
+    /// answer). Rides the epoch upload so rotation keeps the gate live. Errors if the key is not held.
+    pub fn wrap_epoch_for_gate(
+        &self,
+        epoch_id: &str,
+        channel_id: &str,
+        gate_public: &[u8],
+    ) -> Result<EngineGateEnvelope> {
+        let key = self.epoch_key(epoch_id)?;
+        let env = admission::wrap_epoch_for_gate(key, gate_public, channel_id, epoch_id)?;
+        Ok(EngineGateEnvelope {
+            ephemeral_public: env.ephemeral_public.to_vec(),
+            iv: env.iv.to_vec(),
+            ciphertext: env.ciphertext,
+        })
+    }
+
+    /// Joiner side: recover the gate private key with the answer, ECDH-unwrap the epoch key, and HOLD it
+    /// under `epoch_id`. A wrong answer or a mismatched channel/epoch context fails closed.
+    pub fn redeem_question_gate(
+        &mut self,
+        epoch_id: &str,
+        channel_id: &str,
+        env: &EngineGateEnvelope,
+        wrapped_private: &EnginePassphraseEnvelope,
+        answer: &str,
+    ) -> Result<()> {
+        let gate = admission::recover_gate_private(&from_engine_env(wrapped_private), answer)?;
+        let gate_env = admission::GateEnvelope {
+            ephemeral_public: to_array::<65>(
+                &env.ephemeral_public,
+                "gate ephemeral public must be 65 bytes",
+            )?,
+            iv: to_array::<NONCE_LEN>(&env.iv, "gate iv must be 12 bytes")?,
+            ciphertext: env.ciphertext.clone(),
+        };
+        let key = admission::unwrap_epoch_with_gate(&gate_env, &gate, channel_id, epoch_id)?;
+        self.epoch_keys.insert(epoch_id.to_string(), key);
+        Ok(())
+    }
+
     // --- internals ---------------------------------------------------------
 
     fn epoch_key(&self, epoch_id: &str) -> Result<&Zeroizing<[u8; EPOCH_KEY_LEN]>> {
@@ -315,6 +471,78 @@ impl Engine {
             .get(epoch_id)
             .ok_or(EngineError::Invalid("epoch key not held"))
     }
+}
+
+/// Mint a fresh question-gate: a stable ECDH pseudo-member for a channel whose private key is wrapped
+/// under the human answer. The raw private key is generated, wrapped, and dropped — never returned. The
+/// provisioner publishes [`EngineQuestionGate::gate_public`] on the channel record and wraps each epoch
+/// for it with [`Engine::wrap_epoch_for_gate`]; a joiner redeems with [`Engine::redeem_question_gate`].
+pub fn create_question_gate(answer: &str) -> EngineQuestionGate {
+    let gate = admission::generate_gate_keypair();
+    let wrapped_private = admission::wrap_gate_private(&gate, answer);
+    EngineQuestionGate {
+        gate_public: gate.public_raw().to_vec(),
+        wrapped_private: to_engine_env(wrapped_private),
+    }
+}
+
+/// Verify a public crypto-identity record end to end: its fingerprints match its keys, its own signature
+/// is valid, and (if it claims to continue a previous identity) the previous key attested to it. Returns
+/// the verified fingerprints. This is pure cryptography — deciding whether the DID or the previous
+/// identity is TRUSTED (via a Shadow Seal or a prior contact) is a separate, out-of-band decision.
+pub fn verify_identity_record(record: &EngineIdentityRecord) -> Result<EngineFingerprints> {
+    let ecdh = to_array::<65>(&record.ecdh_public, "identity ecdh public must be 65 bytes")?;
+    let signing = to_array::<32>(
+        &record.signing_public,
+        "identity signing public must be 32 bytes",
+    )?;
+    let signature = to_array::<64>(&record.signature, "identity signature must be 64 bytes")?;
+
+    // A signer cannot claim a fingerprint it did not derive from its own keys.
+    let expected = fingerprints_from_public(&record.did, &ecdh, &record.mlkem_public, &signing);
+    let claimed = from_engine_fp(&record.fingerprints);
+    if expected != claimed {
+        return Err(EngineError::Invalid(
+            "identity fingerprints do not match keys",
+        ));
+    }
+
+    let rotation_header = record.rotation.as_ref().map(|r| RotationHeader {
+        prev_identity_fp: &r.prev_identity_fp,
+        prev_signing_public_key: &r.prev_signing_public_key,
+        proof: &r.proof,
+    });
+    let header = IdentityHeader {
+        did: &record.did,
+        handle: record.handle.as_deref(),
+        version: record.version,
+        suite: &record.suite,
+        ecdh_public: &ecdh,
+        mlkem_public: &record.mlkem_public,
+        signing_public: &signing,
+        fingerprints: &claimed,
+        created_at: &record.created_at,
+        rotated_at: record.rotated_at.as_deref(),
+        rotation: rotation_header,
+    };
+    wire::verify_identity(&signing, &header, &signature)?;
+
+    // If it continues a previous identity, the PREVIOUS key must have signed this identity's fingerprint.
+    if let Some(r) = &record.rotation {
+        let rotated_at = record
+            .rotated_at
+            .as_deref()
+            .ok_or(EngineError::Invalid("rotated record missing rotatedAt"))?;
+        let prev_pub = to_array::<32>(
+            &b64_decode(&r.prev_signing_public_key)?,
+            "previous signing public must be 32 bytes",
+        )?;
+        let proof = to_array::<64>(&b64_decode(&r.proof)?, "rotation proof must be 64 bytes")?;
+        let payload = wire::rotation_proof_payload(&record.did, &claimed.identity, rotated_at);
+        verify(&prev_pub, &payload, &proof)?;
+    }
+
+    Ok(record.fingerprints.clone())
 }
 
 fn role_of(is_operator: bool) -> Role {
@@ -376,6 +604,40 @@ fn from_epoch_ref(r: EpochRef) -> EngineEpochRef {
 
 fn to_array<const N: usize>(bytes: &[u8], err: &'static str) -> Result<[u8; N]> {
     bytes.try_into().map_err(|_| EngineError::Invalid(err))
+}
+
+fn to_engine_fp(fp: Fingerprints) -> EngineFingerprints {
+    EngineFingerprints {
+        ecdh: fp.ecdh,
+        mlkem: fp.mlkem,
+        signing: fp.signing,
+        identity: fp.identity,
+    }
+}
+
+fn from_engine_fp(fp: &EngineFingerprints) -> Fingerprints {
+    Fingerprints {
+        ecdh: fp.ecdh.clone(),
+        mlkem: fp.mlkem.clone(),
+        signing: fp.signing.clone(),
+        identity: fp.identity.clone(),
+    }
+}
+
+fn to_engine_env(env: admission::PassphraseEnvelope) -> EnginePassphraseEnvelope {
+    EnginePassphraseEnvelope {
+        salt: env.salt,
+        iv: env.iv,
+        ciphertext: env.ciphertext,
+    }
+}
+
+fn from_engine_env(env: &EnginePassphraseEnvelope) -> admission::PassphraseEnvelope {
+    admission::PassphraseEnvelope {
+        salt: env.salt.clone(),
+        iv: env.iv.clone(),
+        ciphertext: env.ciphertext.clone(),
+    }
 }
 
 #[cfg(test)]
@@ -527,5 +789,156 @@ mod tests {
             Engine::from_scalar("did:plc:x", &[0u8; 16]).err(),
             Some(EngineError::Invalid("identity scalar must be 32 bytes"))
         );
+    }
+
+    // --- identity records ---------------------------------------------------
+
+    #[test]
+    fn identity_record_sign_and_verify() {
+        let alice = engine("did:plc:alice", 1);
+        let record =
+            alice.sign_identity_record("2026-07-25T00:00:00.000Z", Some("alice.wisy.network"));
+        assert_eq!(
+            verify_identity_record(&record).unwrap(),
+            alice.fingerprints()
+        );
+    }
+
+    #[test]
+    fn identity_record_lying_about_a_fingerprint_is_rejected() {
+        let alice = engine("did:plc:alice", 1);
+        let mut record = alice.sign_identity_record("2026-07-25T00:00:00.000Z", None);
+        // Claim a signing fingerprint the keys don't produce (as a key-swap attacker would).
+        record.fingerprints.signing = "forged-fingerprint".into();
+        assert_eq!(
+            verify_identity_record(&record).err(),
+            Some(EngineError::Invalid(
+                "identity fingerprints do not match keys"
+            ))
+        );
+    }
+
+    #[test]
+    fn identity_record_tampered_key_breaks_the_signature() {
+        let alice = engine("did:plc:alice", 1);
+        let mut record = alice.sign_identity_record("2026-07-25T00:00:00.000Z", None);
+        // Flip a signing-public byte AND update its fingerprint so the consistency check passes but the
+        // signature (over the original key) no longer verifies.
+        record.signing_public[0] ^= 0xff;
+        record.fingerprints = to_engine_fp(fingerprints_from_public(
+            &record.did,
+            &record.ecdh_public,
+            &record.mlkem_public,
+            &to_array::<32>(&record.signing_public, "32").unwrap(),
+        ));
+        assert!(verify_identity_record(&record).is_err());
+    }
+
+    #[test]
+    fn rotation_continuity_chain_verifies() {
+        // Same DID, re-keyed (a new scalar). The old identity attests to the new one.
+        let old = engine("did:plc:alice", 1);
+        let new = engine("did:plc:alice", 5);
+        let new_fp = new.fingerprints().identity;
+        let rotated_at = "2026-07-25T01:00:00.000Z";
+
+        let proof = old.attest_successor(&new_fp, rotated_at);
+        assert_eq!(proof.prev_identity_fp, old.fingerprints().identity);
+
+        let record = new.sign_rotated_identity_record(
+            "2026-07-25T01:00:00.000Z",
+            Some("alice.wisy.network"),
+            rotated_at,
+            proof,
+        );
+        assert_eq!(verify_identity_record(&record).unwrap(), new.fingerprints());
+    }
+
+    #[test]
+    fn rotation_proof_from_the_wrong_previous_key_fails() {
+        let old = engine("did:plc:alice", 1);
+        let new = engine("did:plc:alice", 5);
+        let rotated_at = "2026-07-25T01:00:00.000Z";
+        let mut proof = old.attest_successor(&new.fingerprints().identity, rotated_at);
+
+        // Substitute a different previous key: the proof no longer verifies under it.
+        let impostor = engine("did:plc:eve", 9);
+        proof.prev_signing_public_key = b64(&impostor.identity.signing_public());
+
+        let record =
+            new.sign_rotated_identity_record("2026-07-25T01:00:00.000Z", None, rotated_at, proof);
+        assert_eq!(
+            verify_identity_record(&record).err(),
+            Some(EngineError::Crypto("bad signature"))
+        );
+    }
+
+    // --- admission gates ----------------------------------------------------
+
+    #[test]
+    fn epoch_code_gate_admits_a_joiner_through_the_engine() {
+        let mut alice = engine("did:plc:alice", 1);
+        let members = vec![member_of(&alice, true)];
+        provision(&mut alice, members);
+
+        // Alice mints a one-time code gate from the held epoch; Bob redeems it and holds the key.
+        let gate = alice.build_epoch_code_gate("ep1", "J4K7-Q2ZP").unwrap();
+        let mut bob = engine("did:plc:bob", 2);
+        bob.redeem_epoch_code_gate("ep1", &gate, "J4K7-Q2ZP")
+            .unwrap();
+        assert!(bob.holds_epoch("ep1"));
+
+        // Proof the key is right: Alice's message opens for Bob.
+        let msg = alice
+            .seal_message("ep1", "devA", 0, b"code-gate hi")
+            .unwrap();
+        assert_eq!(bob.open_message(&msg).unwrap(), b"code-gate hi");
+
+        // A wrong code fails closed.
+        let mut mallory = engine("did:plc:mallory", 9);
+        assert_eq!(
+            mallory.redeem_epoch_code_gate("ep1", &gate, "WRONG").err(),
+            Some(EngineError::Crypto("decryption failed"))
+        );
+        assert!(!mallory.holds_epoch("ep1"));
+    }
+
+    #[test]
+    fn question_gate_admits_a_joiner_through_the_engine() {
+        let mut alice = engine("did:plc:alice", 1);
+        let members = vec![member_of(&alice, true)];
+        provision(&mut alice, members);
+
+        // Channel mints a question-gate; Alice wraps the held epoch for its public key (no answer).
+        let q = create_question_gate("favorite color?blue");
+        let env = alice
+            .wrap_epoch_for_gate("ep1", "chan", &q.gate_public)
+            .unwrap();
+
+        // Bob joins with the answer and holds the epoch key.
+        let mut bob = engine("did:plc:bob", 2);
+        bob.redeem_question_gate(
+            "ep1",
+            "chan",
+            &env,
+            &q.wrapped_private,
+            "favorite color?blue",
+        )
+        .unwrap();
+        assert!(bob.holds_epoch("ep1"));
+        let msg = alice
+            .seal_message("ep1", "devA", 0, b"answer-gate hi")
+            .unwrap();
+        assert_eq!(bob.open_message(&msg).unwrap(), b"answer-gate hi");
+
+        // A wrong answer never recovers the gate key.
+        let mut mallory = engine("did:plc:mallory", 9);
+        assert_eq!(
+            mallory
+                .redeem_question_gate("ep1", "chan", &env, &q.wrapped_private, "red")
+                .err(),
+            Some(EngineError::Crypto("decryption failed"))
+        );
+        assert!(!mallory.holds_epoch("ep1"));
     }
 }

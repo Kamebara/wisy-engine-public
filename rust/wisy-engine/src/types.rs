@@ -170,3 +170,77 @@ pub struct EngineEncryptedRef {
     /// AES-GCM `ciphertext || tag`.
     pub ciphertext: Vec<u8>,
 }
+
+/// A passphrase-wrapped payload (all Base64), safe to store on a public record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnginePassphraseEnvelope {
+    /// Base64 PBKDF2 salt (16 bytes).
+    pub salt: String,
+    /// Base64 AES-GCM nonce (12 bytes).
+    pub iv: String,
+    /// Base64 AES-GCM `ciphertext || tag`.
+    pub ciphertext: String,
+}
+
+/// A freshly minted question-gate: the channel's stable pseudo-member public key and its private key
+/// wrapped under the human answer. The raw private key is never returned — only its wrapped form.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EngineQuestionGate {
+    /// Raw uncompressed SEC1 gate public point (65 bytes) — published on the channel record.
+    pub gate_public: Vec<u8>,
+    /// The gate private key wrapped under the answer.
+    pub wrapped_private: EnginePassphraseEnvelope,
+}
+
+/// An epoch key ECDH-wrapped for a channel's question-gate pseudo-member (rides the epoch upload).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EngineGateEnvelope {
+    /// Raw uncompressed SEC1 ephemeral ECDH public point (65 bytes).
+    pub ephemeral_public: Vec<u8>,
+    /// AES-GCM nonce (12 bytes).
+    pub iv: Vec<u8>,
+    /// AES-GCM `ciphertext || tag` of the raw epoch key.
+    pub ciphertext: Vec<u8>,
+}
+
+/// A rotation continuity proof: a PREVIOUS identity attesting, with its old key, to a successor
+/// identity fingerprint. Carried on the successor's identity record so a verifier can chain trust.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EngineRotationProof {
+    /// Identity fingerprint of the previous identity.
+    pub prev_identity_fp: String,
+    /// Base64 Ed25519 public key of the previous identity.
+    pub prev_signing_public_key: String,
+    /// Base64 Ed25519 signature by the PREVIOUS key over the rotation proof payload.
+    pub proof: String,
+}
+
+/// A signed public crypto-identity record — the client-authored document binding a DID to its keys.
+/// Public keys are the raw bytes the engine holds; a binding maps them to whatever the record shape uses.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EngineIdentityRecord {
+    /// The subject DID.
+    pub did: String,
+    /// Optional handle (display-only; never a trust input).
+    pub handle: Option<String>,
+    /// Record schema version.
+    pub version: u16,
+    /// Hybrid suite tag.
+    pub suite: String,
+    /// Raw uncompressed SEC1 ECDH public point (65 bytes).
+    pub ecdh_public: Vec<u8>,
+    /// Raw ML-KEM-768 public key bytes.
+    pub mlkem_public: Vec<u8>,
+    /// Raw Ed25519 signing public key (32 bytes).
+    pub signing_public: Vec<u8>,
+    /// The four fingerprints (a verifier recomputes these from the keys above).
+    pub fingerprints: EngineFingerprints,
+    /// Creation timestamp (ISO-8601).
+    pub created_at: String,
+    /// Rotation timestamp, present only on a rotated record.
+    pub rotated_at: Option<String>,
+    /// Continuity block, present only on a rotated record.
+    pub rotation: Option<EngineRotationProof>,
+    /// Ed25519 signature over the record header (64 bytes).
+    pub signature: Vec<u8>,
+}
