@@ -12,6 +12,11 @@
 # fails to load at startup with a message about a missing shared object, and it fails there and only
 # there — CI stays green the whole way, because CI is glibc.
 #
+# The Linux targets build inside images that already carry a Node and a Rust known to agree with each
+# other, which is the whole difficulty with musl. macOS and Windows build directly on their runners.
+# They are separate jobs rather than one matrix because a job either has a container or does not —
+# there is no "empty" container, and a matrix that tries to express one is not a valid workflow.
+#
 # Publishing is deliberately hard to do by accident. It runs on a `node-v*` tag or by hand, and by
 # hand it defaults to a rehearsal that builds and packs everything without sending anything anywhere.
 name: Release (node binding)
@@ -39,49 +44,21 @@ defaults:
     working-directory: bindings/node
 
 jobs:
-  build:
+  linux:
     name: ${{ matrix.target }}
-    runs-on: ${{ matrix.host }}
-    container: ${{ matrix.container }}
+    runs-on: ubuntu-latest
+    container: ${{ matrix.image }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          # The napi images carry a Node and a Rust that are known to agree with each other, which
-          # is the whole difficulty with the musl target.
           - target: x86_64-unknown-linux-gnu
-            host: ubuntu-latest
-            container: ghcr.io/napi-rs/napi-rs/nodejs-rust:lts-debian
+            image: ghcr.io/napi-rs/napi-rs/nodejs-rust:lts-debian
           - target: x86_64-unknown-linux-musl
-            host: ubuntu-latest
-            container: ghcr.io/napi-rs/napi-rs/nodejs-rust:lts-alpine
-          - target: aarch64-apple-darwin
-            host: macos-14
-            container: ''
-          - target: x86_64-pc-windows-msvc
-            host: windows-latest
-            container: ''
+            image: ghcr.io/napi-rs/napi-rs/nodejs-rust:lts-alpine
 
     steps:
       - uses: actions/checkout@v4
-
-      - name: Set up Node
-        if: matrix.container == ''
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-
-      - name: Install Rust toolchain
-        if: matrix.container == ''
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-
-      - name: Cache
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: . -> target
-          key: ${{ matrix.target }}
 
       - name: Install dependencies
         run: npm install --no-audit --no-fund
@@ -113,12 +90,59 @@ jobs:
             bindings/node/index.d.ts
           if-no-files-found: error
 
+  native:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.host }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            host: macos-14
+          - target: x86_64-pc-windows-msvc
+            host: windows-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: . -> target
+          key: ${{ matrix.target }}
+
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Build
+        run: npx napi build --platform --release --target ${{ matrix.target }}
+
+      - name: Smoke-test the addon
+        run: npm test
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: addon-${{ matrix.target }}
+          path: bindings/node/*.node
+          if-no-files-found: error
+
   publish:
     name: publish
-    needs: build
+    needs: [linux, native]
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      # Present so this can move to npm's trusted publishing later without touching the workflow.
       id-token: write
     steps:
       - uses: actions/checkout@v4
@@ -155,9 +179,9 @@ jobs:
         run: npm pack --dry-run
 
       - name: Publish
-        if: github.event_name != 'workflow_dispatch' || !inputs.dry_run
+        if: github.event_name != 'workflow_dispatch' || inputs.dry_run == false
         # `prepublishOnly` publishes the per-platform packages and rewrites this package's optional
         # dependencies to point at them, so `npm publish` here publishes the whole set.
-        run: npm publish --access ${{ github.event_name == 'workflow_dispatch' && inputs.access || 'restricted' }}
+        run: npm publish --access ${{ inputs.access || 'restricted' }}
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
