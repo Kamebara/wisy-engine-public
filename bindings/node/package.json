@@ -1,18 +1,33 @@
 {
-  "name": "wisy-engine-node",
+  "name": "@kamebara/wisy-engine-node",
   "version": "0.1.0",
-  "private": true,
   "description": "Node.js (N-API) binding for the Wisy cryptographic engine.",
   "license": "Apache-2.0",
   "type": "commonjs",
   "main": "index.js",
   "types": "index.d.ts",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Kamebara/wisy-engine.git",
+    "directory": "bindings/node"
+  },
   "engines": {
     "node": ">= 18"
   },
   "napi": {
     "name": "wisy-engine",
-    "triples": {}
+    "package": {
+      "name": "@kamebara/wisy-engine-node"
+    },
+    "triples": {
+      "defaults": false,
+      "additional": [
+        "x86_64-unknown-linux-gnu",
+        "x86_64-unknown-linux-musl",
+        "aarch64-apple-darwin",
+        "x86_64-pc-windows-msvc"
+      ]
+    }
   },
   "files": [
     "index.js",
@@ -21,6 +36,10 @@
   "scripts": {
     "build": "napi build --platform --release",
     "build:debug": "napi build --platform",
+    "artifacts": "napi artifacts",
+    "npm-dirs": "napi create-npm-dir -t .",
+    "prepublishOnly": "napi prepublish -t npm --skip-gh-release",
+    "version": "napi version",
     "test": "node --test __test__/smoke.test.cjs"
   },
   "devDependencies": {

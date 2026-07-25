@@ -33,3 +33,34 @@ npm test              # run the binding smoke tests under Node's test runner
 ```
 
 `index.js`, `index.d.ts`, and the `.node` addon are build artifacts and are git-ignored.
+
+## Install
+
+```
+npm install @kamebara/wisy-engine-node
+```
+
+The addon itself is not in that package. npm resolves one of four per-platform packages instead,
+picked by `os`, `cpu` and `libc`, so an install pulls exactly the one binary the machine can load:
+
+| target | what needs it |
+|---|---|
+| `x86_64-unknown-linux-gnu` | GitHub's runners — this is what a consumer's CI installs |
+| `x86_64-unknown-linux-musl` | Alpine, which the production container is built from |
+| `aarch64-apple-darwin` | Apple Silicon: development, and the mobile work |
+| `x86_64-pc-windows-msvc` | Windows development |
+
+The two Linux entries are not interchangeable and both are required. A glibc addon inside an Alpine
+image fails to load at startup, and it fails **only** there: CI is glibc, so CI stays green the whole
+way and the first sign of trouble is a container that will not start.
+
+## Release
+
+Tag `node-v<version>` and the release workflow builds all four targets, smoke-tests each on its own
+platform, and publishes the per-platform packages together with this one. Running it by hand from the
+Actions tab defaults to a rehearsal that builds and packs without publishing anything.
+
+Publishing needs an `NPM_TOKEN` repository secret. The scope defaults to `restricted` — a private
+package, which npm only allows on a paid organisation; choose `public` in the manual run to publish
+openly. Nothing here reads a private key or an environment secret, and the published files are the
+loader, the type declarations, and the compiled addon.
