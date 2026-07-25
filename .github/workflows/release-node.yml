@@ -60,6 +60,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Each image carries the Rust that was current when the image was built (1.82 on Debian, 1.83 on
+      # Alpine), and `rust-toolchain.toml` asks for "stable", which rustup reads as "the stable you
+      # already have" — not "fetch a newer one". The dependency tree needs edition 2024, which no Rust
+      # before 1.85 can even parse, so the toolchain is replaced here. The other two targets get this
+      # for free from `dtolnay/rust-toolchain@stable`, which installs the real latest.
+      #
+      # Replaced rather than updated: an in-place `rustup update` renames the old toolchain aside, and
+      # renaming a directory that came from an image layer fails on overlayfs with a cross-device link
+      # error. Removing it first leaves nothing to rename.
+      - name: Install a current Rust
+        run: |
+          rustup toolchain uninstall stable
+          rustup toolchain install stable --profile minimal --component rustfmt --component clippy --no-self-update
+          rustc -V
+
       - name: Install dependencies
         run: npm install --no-audit --no-fund
 
