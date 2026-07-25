@@ -189,6 +189,22 @@ jobs:
           npm run artifacts
           ls -R npm
 
+      # Each per-platform package is published on its own, so the licence travels with each one. npm
+      # always includes a LICENSE, but not a NOTICE, and the generated manifests list only the addon —
+      # so NOTICE is named explicitly.
+      - name: Give every package its licence
+        run: |
+          for dir in npm/*/; do cp LICENSE NOTICE "$dir"; done
+          node -e '
+            const fs = require("fs");
+            for (const dir of fs.readdirSync("npm")) {
+              const path = `npm/${dir}/package.json`;
+              const pkg = JSON.parse(fs.readFileSync(path, "utf8"));
+              if (!pkg.files.includes("NOTICE")) pkg.files.push("NOTICE");
+              fs.writeFileSync(path, JSON.stringify(pkg, null, 2) + "\n");
+            }
+          '
+
       - name: Rehearse
         if: github.event_name == 'workflow_dispatch' && inputs.dry_run
         run: npm pack --dry-run
