@@ -33,8 +33,8 @@ on:
       access:
         description: 'npm access for the scoped package.'
         type: choice
-        options: [restricted, public]
-        default: restricted
+        options: [public, restricted]
+        default: public
 
 env:
   CARGO_TERM_COLOR: always
@@ -213,6 +213,8 @@ jobs:
         if: github.event_name != 'workflow_dispatch' || inputs.dry_run == false
         # `prepublishOnly` publishes the per-platform packages and rewrites this package's optional
         # dependencies to point at them, so `npm publish` here publishes the whole set.
-        run: npm publish --access ${{ inputs.access || 'restricted' }}
+        # `public` rather than `restricted`, because a private scoped package needs a paid npm
+        # organisation. A tag carries no inputs, so this fallback is what a tagged release publishes as.
+        run: npm publish --access ${{ inputs.access || 'public' }}
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

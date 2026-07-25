@@ -64,7 +64,7 @@ Tag `node-v<version>` and the release workflow builds all four targets, smoke-te
 platform, and publishes the per-platform packages together with this one. Running it by hand from the
 Actions tab defaults to a rehearsal that builds and packs without publishing anything.
 
-Publishing needs an `NPM_TOKEN` repository secret. The scope defaults to `restricted` — a private
-package, which npm only allows on a paid organisation; choose `public` in the manual run to publish
-openly. Nothing here reads a private key or an environment secret, and the published files are the
-loader, the type declarations, and the compiled addon.
+Publishing needs an `NPM_TOKEN` repository secret. The scope is `public`, because a private scoped
+package needs a paid npm organisation; `restricted` is offered in the manual run for when that changes.
+Nothing here reads a private key or an environment secret, and the published files are the loader, the
+type declarations, the compiled addon, and the licence.
