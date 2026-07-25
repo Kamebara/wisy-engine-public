@@ -21,9 +21,13 @@ structs.
 
 ## Build
 
-Key generation uses the OS randomness source on the host platform — no special build flag. The napi
-toolchain needs Rust ≥ 1.77 (higher than the pure crates' MSRV), because napi-build emits the newer
-`cargo::` build-script syntax.
+Key generation uses the OS randomness source on the host platform — no special build flag. This binding
+needs Rust ≥ 1.88, higher than the ≥ 1.85 the pure crates need, because napi-build declares that MSRV.
+
+Watch the compiler version when building inside a prepared image: the napi images ship the Rust that was
+current when they were built, and a `rust-toolchain.toml` asking for `stable` reuses whatever is already
+installed rather than fetching a newer one. The release workflow replaces the toolchain for exactly this
+reason.
 
 ```
 npm install

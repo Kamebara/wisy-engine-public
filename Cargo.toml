@@ -17,7 +17,10 @@ members = [
 [workspace.package]
 edition = "2021"
 license = "Apache-2.0"
-rust-version = "1.75"
+# Set by the dependency tree rather than by our own code: the RustCrypto releases below pull in crates
+# written in edition 2024, which no earlier compiler can even parse. Verified — the three pure crates
+# check clean on 1.85 and the manifests fail to load on anything older.
+rust-version = "1.85"
 repository = "https://github.com/Kamebara/wisy-engine"
 
 [workspace.dependencies]

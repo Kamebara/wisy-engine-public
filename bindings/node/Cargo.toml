@@ -4,9 +4,9 @@ version = "0.1.0"
 description = "Node.js (N-API) binding for the Wisy cryptographic engine (consumed by wisy-core and wisy-cli)."
 edition.workspace = true
 license.workspace = true
-# The napi toolchain needs a newer compiler than the pure crates: napi-build emits the `cargo::`
-# build-script syntax added in Rust 1.77, so this binding pins a higher MSRV than the workspace.
-rust-version = "1.77"
+# The napi toolchain needs a newer compiler than the pure crates: napi-build declares an MSRV of
+# 1.88, so this binding pins a higher one than the workspace.
+rust-version = "1.88"
 repository.workspace = true
 
 [lib]
