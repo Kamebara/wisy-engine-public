@@ -33,7 +33,10 @@ cli = ["uniffi/cli"]
 
 [dependencies]
 wisy-engine = { path = "../../rust/wisy-engine" }
-uniffi = "0.29"
+# Pinned exactly, not as a range: the React Native bindings generator compiles its C++/JSI runtime
+# against one specific UniFFI release and the two must agree on the scaffolding ABI. A patch-level
+# drift still compiles and then fails at run time, so the pin is the contract. Bump both together.
+uniffi = "=0.31.0"
 # Non-poisoning mutex for interior mutability behind the shared UniFFI object (no lock-poison panics).
 parking_lot = "0.12"
 serde = { workspace = true }
