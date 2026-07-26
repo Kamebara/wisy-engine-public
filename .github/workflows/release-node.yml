@@ -209,6 +209,24 @@ jobs:
         if: github.event_name == 'workflow_dispatch' && inputs.dry_run
         run: npm pack --dry-run
 
+      # A release is five separate `npm publish` calls — the four per-platform packages, then this one —
+      # and an npm version can never be replaced once it exists. So the credential is proven before the
+      # first of them runs, rather than discovered partway through with a half-published set stranded
+      # behind. An empty token is called out by name because npm reports it as "you need to log in",
+      # which reads like a machine problem rather than a missing secret.
+      - name: Check the npm credential
+        if: github.event_name != 'workflow_dispatch' || inputs.dry_run == false
+        run: |
+          if [ -z "$NODE_AUTH_TOKEN" ]; then
+            echo "::error::NPM_TOKEN reached this job empty. It must exist as a repository secret named" \
+                 "NPM_TOKEN under Settings -> Secrets and variables -> Actions. An organisation secret" \
+                 "also has to grant this repository access."
+            exit 1
+          fi
+          npm whoami
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
       - name: Publish
         if: github.event_name != 'workflow_dispatch' || inputs.dry_run == false
         # `prepublishOnly` publishes the per-platform packages and rewrites this package's optional
