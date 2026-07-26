@@ -1,0 +1,45 @@
+{
+  "name": "@kamebara/wisy-engine-wasm",
+  "version": "0.1.0",
+  "description": "WebAssembly binding for the Wisy cryptographic engine.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "main": "bundler/wisy_wasm.js",
+  "module": "bundler/wisy_wasm.js",
+  "types": "bundler/wisy_wasm.d.ts",
+  "exports": {
+    ".": {
+      "types": "./bundler/wisy_wasm.d.ts",
+      "default": "./bundler/wisy_wasm.js"
+    },
+    "./web": {
+      "types": "./web/wisy_wasm.d.ts",
+      "default": "./web/wisy_wasm.js"
+    },
+    "./web/wisy_wasm_bg.wasm": "./web/wisy_wasm_bg.wasm",
+    "./package.json": "./package.json"
+  },
+  "sideEffects": [
+    "./bundler/wisy_wasm.js",
+    "./web/wisy_wasm.js"
+  ],
+  "files": [
+    "bundler",
+    "web",
+    "LICENSE",
+    "NOTICE"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Kamebara/wisy-engine.git",
+    "directory": "bindings/wasm"
+  },
+  "homepage": "https://github.com/Kamebara/wisy-engine/tree/main/bindings/wasm#readme",
+  "engines": {
+    "node": ">= 18"
+  },
+  "scripts": {
+    "build": "wasm-pack build --release --target bundler --out-dir bundler && wasm-pack build --release --target web --out-dir web",
+    "test": "wasm-pack test --node"
+  }
+}

@@ -5,6 +5,9 @@
 
 # Binding build output
 bindings/wasm/pkg
+# The two wasm-pack targets that make up the published package.
+bindings/wasm/bundler
+bindings/wasm/web
 bindings/node/*.node
 bindings/node/index.js
 bindings/node/index.d.ts

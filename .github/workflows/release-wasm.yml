@@ -1,0 +1,131 @@
+# Build the WASM binding and publish it to npm.
+#
+# Unlike the Node addon, this is not a matrix: WebAssembly is one artifact that runs on every platform
+# a browser runs on, so there is a single build and a single package.
+#
+# Two targets ship inside that one package, because "works in a bundler" is not one thing:
+#
+#   bundler/   wasm-pack's `bundler` target — the wasm is an ordinary import, and the bundler resolves
+#              it. What a webpack or rollup app wants, and the package's default export.
+#   web/       wasm-pack's `web` target — an explicit `await init()` that fetches the wasm at runtime.
+#              For anything that will not do the import above, and for a plain `<script type=module>`.
+#
+# Publishing is deliberately hard to do by accident. It runs on a `wasm-v*` tag or by hand, and by hand
+# it defaults to a rehearsal that builds and packs without sending anything anywhere.
+name: Release (wasm binding)
+
+on:
+  push:
+    tags: ['wasm-v*']
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Rehearse: build and pack, publish nothing.'
+        type: boolean
+        default: true
+      access:
+        description: 'npm access for the scoped package.'
+        type: choice
+        options: [public, restricted]
+        default: public
+
+env:
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    working-directory: bindings/wasm
+
+jobs:
+  publish:
+    name: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # Present so this can move to npm's trusted publishing later without touching the workflow.
+      id-token: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: . -> target
+
+      - name: Install wasm-pack
+        uses: jetli/wasm-pack-action@v0.4.0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+
+      # Proof the thing loads and computes, before anything is packed. A binding that builds and does
+      # not run is the failure this step exists to catch, so it runs here rather than being trusted to
+      # the publish.
+      - name: Smoke-test the binding
+        run: wasm-pack test --node
+
+      - name: Build both targets
+        run: npm run build
+
+      # wasm-pack writes a manifest of its own into each output directory, generated from the crate.
+      # The published package has one manifest — the committed one — and a nested `package.json` inside
+      # a published directory changes how Node resolves the files under it, so these are removed rather
+      # than shipped and ignored. The README and LICENSE go for the same reason: wasm-pack copies them
+      # into every target, and npm publishes the pair at the root once.
+      - name: Remove the copies wasm-pack leaves in each target
+        run: |
+          rm -f bundler/package.json bundler/README.md bundler/LICENSE bundler/.gitignore
+          rm -f web/package.json web/README.md web/LICENSE web/.gitignore
+
+      # The npm version is written by hand and the crate version is the real one, so they can drift.
+      # They may not: an npm version is immutable, and a package claiming a version it was not built
+      # from is not correctable afterwards. wasm-pack derives its manifest from the crate, so the
+      # version it just generated is what the build actually is.
+      - name: Check the version matches the crate
+        run: |
+          crate=$(cargo metadata --no-deps --format-version 1 \
+            | node -e 'const m=JSON.parse(require("fs").readFileSync(0,"utf8"));
+                       process.stdout.write(m.packages.find(p=>p.name==="wisy-wasm").version)')
+          npm_version=$(node -p 'require("./package.json").version')
+          if [ "$crate" != "$npm_version" ]; then
+            echo "::error::package.json says $npm_version, Cargo.toml says $crate. They must agree."
+            exit 1
+          fi
+          echo "version $crate"
+
+      - name: Rehearse
+        if: github.event_name == 'workflow_dispatch' && inputs.dry_run
+        run: npm pack --dry-run
+
+      # An npm version can never be replaced once it exists, so the credential is proven before the
+      # publish rather than discovered by a failure halfway through it. An empty token is called out by
+      # name because npm reports it as "you need to log in", which reads like a machine problem rather
+      # than a missing secret.
+      - name: Check the npm credential
+        if: github.event_name != 'workflow_dispatch' || inputs.dry_run == false
+        run: |
+          if [ -z "$NODE_AUTH_TOKEN" ]; then
+            echo "::error::NPM_TOKEN reached this job empty. It must exist as a repository secret named" \
+                 "NPM_TOKEN under Settings -> Secrets and variables -> Actions. An organisation secret" \
+                 "also has to grant this repository access."
+            exit 1
+          fi
+          npm whoami
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
+      # `public` rather than `restricted`, because a private scoped package needs a paid npm
+      # organisation. A tag carries no inputs, so this fallback is what a tagged release publishes as.
+      - name: Publish
+        if: github.event_name != 'workflow_dispatch' || inputs.dry_run == false
+        run: npm publish --access ${{ inputs.access || 'public' }}
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
