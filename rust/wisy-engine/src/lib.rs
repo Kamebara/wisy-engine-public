@@ -19,7 +19,7 @@ mod engine;
 mod error;
 pub mod types;
 
-pub use engine::{create_question_gate, verify_identity_record, Engine};
+pub use engine::{create_question_gate, verify_epoch_bundle, verify_identity_record, Engine};
 pub use error::{EngineError, Result};
 pub use types::*;
 

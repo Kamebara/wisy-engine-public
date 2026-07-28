@@ -69,13 +69,26 @@ pub fn compute_member_set(members: &[MemberDescriptor]) -> (Vec<MemberSetEntry>,
         .collect();
     entries.sort_by(|a, b| a.did.cmp(&b.did));
 
+    let hash = member_set_hash(&entries);
+    (entries, hash)
+}
+
+/// The Base64 SHA-256 of a snapshot that already exists.
+///
+/// A verifier is handed the snapshot and the signed hash as two separate things, and the signature
+/// covers only the hash. Recomputing it here is what stops a member set from being swapped for
+/// another one under a signature that still checks out.
+///
+/// The entries are hashed in the order given, deliberately: the canonical form is DID-sorted, so a
+/// list that arrives out of order produces a different hash and is refused rather than quietly
+/// repaired.
+pub fn member_set_hash(entries: &[MemberSetEntry]) -> String {
     let canonical = entries
         .iter()
         .map(|e| format!("{}|{}|{}|{}", e.did, e.ecdh_fp, e.mlkem_fp, e.role.as_str()))
         .collect::<Vec<_>>()
         .join("\n");
-    let hash = sha256_b64(canonical.as_bytes());
-    (entries, hash)
+    sha256_b64(canonical.as_bytes())
 }
 
 #[cfg(test)]

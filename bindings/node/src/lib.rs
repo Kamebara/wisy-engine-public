@@ -330,6 +330,18 @@ pub fn verify_identity_record(env: Env, record: JsUnknown) -> Result<JsUnknown> 
     env.to_js_value(&fingerprints)
 }
 
+/// Verify a signed epoch bundle: its member set and wrap list hash to the values the header claims,
+/// and the provisioner's signature covers that header. Throws if any of it fails.
+///
+/// ⚠ Cryptography, not authorization — it proves the bundle is intact and that whoever holds
+/// `signingPublicKey` produced it. Whether that key belongs to `createdBy`, and whether `createdBy`
+/// was entitled to mint this epoch, is the caller's decision against the previous epoch's member set.
+#[napi(js_name = "verifyEpochBundle")]
+pub fn verify_epoch_bundle(env: Env, bundle: JsUnknown) -> Result<()> {
+    let bundle: engine::EngineBundle = env.from_js_value(bundle)?;
+    engine::verify_epoch_bundle(&bundle).map_err(to_napi)
+}
+
 /// The per-channel opaque reference derived from the channelId alone (participant-derivable, key-free).
 #[napi(js_name = "deriveChannelRef")]
 pub fn derive_channel_ref(channel_id: String) -> String {

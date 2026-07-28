@@ -6,7 +6,7 @@
 //! the mobile app exercises, minus the language bridge (which UniFFI generates and CI bindgen-checks).
 
 use wisy_engine::{EngineBundle, EngineFingerprints, EngineMember, EngineProvisionParams};
-use wisy_uniffi::{derive_channel_ref, verify_identity_record, Engine};
+use wisy_uniffi::{derive_channel_ref, verify_epoch_bundle, verify_identity_record, Engine};
 
 /// A deterministic, valid-looking 32-byte scalar (same helper shape as the Node smoke suite).
 fn scalar(seed: u8) -> Vec<u8> {
@@ -82,6 +82,22 @@ fn identity_record_signs_and_verifies() {
     let expected: EngineFingerprints =
         serde_json::from_str(&alice.fingerprints().unwrap()).unwrap();
     assert_eq!(verified, expected);
+}
+
+// A bundle survives the JSON crossing intact and verifies; a member set edited on the far side does
+// not. The edit is the one that matters — the member set decides who may mint the next epoch, and the
+// signature covers only its hash, so nothing but the recomputation catches this.
+#[test]
+fn epoch_bundle_verifies_and_a_swapped_member_set_does_not() {
+    let alice =
+        Engine::from_scalar_with_pq_root("did:plc:alice".to_string(), scalar(5), pq_root(5))
+            .unwrap();
+    let bundle_json = alice.provision_epoch(provision_json(&alice)).unwrap();
+    verify_epoch_bundle(bundle_json.clone()).unwrap();
+
+    let mut bundle: EngineBundle = serde_json::from_str(&bundle_json).unwrap();
+    bundle.member_set[0].did = "did:plc:mallory".to_string();
+    assert!(verify_epoch_bundle(serde_json::to_string(&bundle).unwrap()).is_err());
 }
 
 // Wrong key fails closed: a second identity cannot open Alice's epoch (it never held the key).

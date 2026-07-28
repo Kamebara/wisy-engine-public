@@ -342,6 +342,20 @@ pub fn verify_identity_record(record_json: String) -> Result<String, WisyError> 
     dump(&fingerprints)
 }
 
+/// Verify a signed epoch bundle: its member set and wrap list hash to the values the header claims,
+/// and the provisioner's signature covers that header. `bundle_json` is an `EngineBundle`; fails if
+/// any of it fails.
+///
+/// ⚠ Cryptography, not authorization — it proves the bundle is intact and that whoever holds
+/// `signingPublicKey` produced it. Whether that key belongs to `createdBy`, and whether `createdBy`
+/// was entitled to mint this epoch, is the caller's decision against the previous epoch's member set.
+#[uniffi::export]
+pub fn verify_epoch_bundle(bundle_json: String) -> Result<(), WisyError> {
+    let bundle: engine::EngineBundle = parse(&bundle_json)?;
+    engine::verify_epoch_bundle(&bundle)?;
+    Ok(())
+}
+
 /// The per-channel opaque reference derived from the channelId alone (participant-derivable, key-free).
 #[uniffi::export]
 pub fn derive_channel_ref(channel_id: String) -> String {

@@ -24,7 +24,9 @@ use wisy_protocol::epoch::{
 use wisy_protocol::identity::{
     fingerprints_from_public, Fingerprints, Identity, CRYPTO_IDENTITY_VERSION, CRYPTO_SUITE,
 };
-use wisy_protocol::member_set::{compute_member_set, MemberDescriptor, MemberSetEntry, Role};
+use wisy_protocol::member_set::{
+    compute_member_set, member_set_hash, MemberDescriptor, MemberSetEntry, Role,
+};
 use wisy_protocol::message::{open_v2, seal_v2, RatchetPos};
 use wisy_protocol::refs::derive_channel_tag;
 use wisy_protocol::wire::{
@@ -540,6 +542,81 @@ pub fn verify_identity_record(record: &EngineIdentityRecord) -> Result<EngineFin
     Ok(record.fingerprints.clone())
 }
 
+/// Verify a signed epoch bundle end to end: its member set and its wrap list hash to the values the
+/// header claims, and the provisioner's signature covers that header.
+///
+/// The signature covers two *hashes*, not the two lists themselves — which means a signature that
+/// checks out proves nothing on its own about the member set attached beside it. Both are recomputed
+/// here first, so a swapped member set is a failure rather than a bundle that still verifies. That
+/// member set is the thing a reader acts on: it decides who is allowed to mint the next epoch.
+///
+/// ⚠ This is cryptography, not authorization. It proves the bundle is intact and that whoever holds
+/// `signing_public_key` produced it. Whether that key belongs to `created_by`, and whether
+/// `created_by` was entitled to mint this epoch, are decisions a trust layer makes with the previous
+/// epoch's member set — the engine has no opinion on either.
+///
+/// Refuses any protocol version other than the current one. Version 3 exists in deployed data and is
+/// a signature over `JSON.stringify` of the header; this build cannot reproduce those bytes, and
+/// pretending otherwise would turn "cannot check" into "checked".
+pub fn verify_epoch_bundle(bundle: &EngineBundle) -> Result<()> {
+    if bundle.protocol_version != PROTOCOL_VERSION {
+        return Err(EngineError::UnsupportedVersion(bundle.protocol_version));
+    }
+
+    let signing = to_array::<32>(
+        &bundle.signing_public_key,
+        "bundle signing public must be 32 bytes",
+    )?;
+    let signature = to_array::<64>(&bundle.signature, "bundle signature must be 64 bytes")?;
+
+    let entries: Vec<MemberSetEntry> = bundle
+        .member_set
+        .iter()
+        .map(|e| MemberSetEntry {
+            did: e.did.clone(),
+            ecdh_fp: e.ecdh_fp.clone(),
+            mlkem_fp: e.mlkem_fp.clone(),
+            role: role_of(e.is_operator),
+        })
+        .collect();
+    if member_set_hash(&entries) != bundle.member_set_hash {
+        return Err(EngineError::Invalid(
+            "member set does not hash to the signed memberSetHash",
+        ));
+    }
+
+    let wrapped: Vec<(String, WrappedEpochKey)> = bundle
+        .wrapped_keys
+        .iter()
+        .map(|w| to_wrapped_epoch_key(w.clone()).map(|converted| (w.member_did.clone(), converted)))
+        .collect::<Result<_>>()?;
+    let digest_entries: Vec<WrappedKeyDigestEntry> = wrapped
+        .iter()
+        .map(|(did, w)| WrappedKeyDigestEntry {
+            member_did: did,
+            wrapped: w,
+        })
+        .collect();
+    if wire::wrapped_keys_digest(&digest_entries) != bundle.wrapped_keys_digest {
+        return Err(EngineError::Invalid(
+            "wrapped keys do not hash to the signed wrappedKeysDigest",
+        ));
+    }
+
+    let header = BundleHeader {
+        protocol_version: bundle.protocol_version,
+        channel_id: &bundle.channel_id,
+        epoch_id: &bundle.epoch_id,
+        epoch_number: bundle.epoch_number,
+        previous_epoch_id: bundle.previous_epoch_id.as_deref(),
+        created_by: &bundle.created_by,
+        created_at: bundle.created_at,
+        member_set_hash: &bundle.member_set_hash,
+        wrapped_keys_digest: &bundle.wrapped_keys_digest,
+    };
+    Ok(wire::verify_bundle(&signing, &header, &signature)?)
+}
+
 fn role_of(is_operator: bool) -> Role {
     if is_operator {
         Role::Operator
@@ -935,5 +1012,94 @@ mod tests {
             Some(EngineError::Crypto("decryption failed"))
         );
         assert!(!mallory.holds_epoch("ep1"));
+    }
+
+    // --- verify_epoch_bundle ------------------------------------------------
+    //
+    // The signature covers two hashes rather than the two lists, so every test here that tampers
+    // with a list leaves the signature itself perfectly valid. That is the whole point: without the
+    // recomputation, each of these bundles verifies.
+
+    fn signed_bundle() -> EngineBundle {
+        let mut alice = engine("did:plc:alice", 1);
+        let bob = engine("did:plc:bob", 2);
+        let members = vec![member_of(&alice, true), member_of(&bob, false)];
+        provision(&mut alice, members)
+    }
+
+    #[test]
+    fn a_bundle_straight_from_provision_verifies() {
+        verify_epoch_bundle(&signed_bundle()).unwrap();
+    }
+
+    #[test]
+    fn a_swapped_member_set_is_refused() {
+        // Mallory writes herself into the set an accepted epoch names, which would let her mint the
+        // next one. The signature still checks out; the hash does not.
+        let mut bundle = signed_bundle();
+        bundle.member_set[1].did = "did:plc:mallory".into();
+
+        assert_eq!(
+            verify_epoch_bundle(&bundle).err(),
+            Some(EngineError::Invalid(
+                "member set does not hash to the signed memberSetHash"
+            ))
+        );
+    }
+
+    #[test]
+    fn a_member_set_out_of_canonical_order_is_refused() {
+        let mut bundle = signed_bundle();
+        bundle.member_set.reverse();
+
+        assert!(verify_epoch_bundle(&bundle).is_err());
+    }
+
+    #[test]
+    fn a_tampered_wrap_is_refused() {
+        let mut bundle = signed_bundle();
+        bundle.wrapped_keys[0].encrypted_key[0] ^= 0xff;
+
+        assert_eq!(
+            verify_epoch_bundle(&bundle).err(),
+            Some(EngineError::Invalid(
+                "wrapped keys do not hash to the signed wrappedKeysDigest"
+            ))
+        );
+    }
+
+    #[test]
+    fn a_header_field_moved_after_signing_is_refused() {
+        let mut bundle = signed_bundle();
+        bundle.created_by = "did:plc:mallory".into();
+
+        assert_eq!(
+            verify_epoch_bundle(&bundle).err(),
+            Some(EngineError::Crypto("bad signature"))
+        );
+    }
+
+    #[test]
+    fn another_identitys_key_does_not_verify_the_signature() {
+        let mut bundle = signed_bundle();
+        bundle.signing_public_key = engine("did:plc:mallory", 9).signing_public();
+
+        assert_eq!(
+            verify_epoch_bundle(&bundle).err(),
+            Some(EngineError::Crypto("bad signature"))
+        );
+    }
+
+    #[test]
+    fn a_protocol_this_build_cannot_reproduce_is_refused_rather_than_guessed_at() {
+        // Version 3 signs `JSON.stringify` of the header. Verifying it with the v4 transcript would
+        // be a check that always fails; claiming it passed would be worse.
+        let mut bundle = signed_bundle();
+        bundle.protocol_version = 3;
+
+        assert_eq!(
+            verify_epoch_bundle(&bundle).err(),
+            Some(EngineError::UnsupportedVersion(3))
+        );
     }
 }

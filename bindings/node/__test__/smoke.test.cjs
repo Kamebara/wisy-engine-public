@@ -5,7 +5,12 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 
-const { Engine, verifyIdentityRecord, deriveChannelRef } = require('../index.js');
+const {
+  Engine,
+  verifyIdentityRecord,
+  verifyEpochBundle,
+  deriveChannelRef,
+} = require('../index.js');
 
 function scalar(seed) {
   return Buffer.from(Array.from({ length: 32 }, (_, i) => (i + seed) & 0xff));
@@ -53,6 +58,28 @@ test('identity record signs and verifies through the binding', () => {
   const record = alice.signIdentityRecord('2026-07-25T00:00:00.000Z', 'alice');
   const fingerprints = verifyIdentityRecord(record);
   assert.deepEqual(fingerprints, alice.fingerprints());
+});
+
+// A bundle survives the crossing into JS intact and verifies; a member set edited on the JS side does
+// not. The edit is the one that matters — the member set decides who may mint the next epoch, and the
+// signature covers only its hash.
+test('an epoch bundle verifies, and a swapped member set does not', () => {
+  const alice = Engine.fromScalarWithPqRoot('did:plc:alice', scalar(5), pqRoot(5));
+  const bundle = alice.provisionEpoch({
+    channelId: 'chan',
+    epochId: 'ep1',
+    epochNumber: 1,
+    previousEpochId: null,
+    createdAt: 1721800000000,
+    members: [
+      { did: alice.did, ecdhPublic: alice.ecdhPublic(), mlkemPublic: alice.mlkemPublic(), isOperator: true },
+    ],
+  });
+
+  verifyEpochBundle(bundle);
+
+  bundle.memberSet[0].did = 'did:plc:mallory';
+  assert.throws(() => verifyEpochBundle(bundle));
 });
 
 // Wrong key fails closed: a second identity cannot open Alice's epoch (it never held the key).

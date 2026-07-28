@@ -15,9 +15,9 @@
 use wasm_bindgen::prelude::*;
 
 use wisy_engine::{
-    self as engine, EngineEncryptedRef, EngineEpochRef, EngineGateEnvelope, EngineIdentityRecord,
-    EnginePassphraseEnvelope, EngineProvisionParams, EngineRotationProof, EngineSealedMessage,
-    EngineUnwrapParams,
+    self as engine, EngineBundle, EngineEncryptedRef, EngineEpochRef, EngineGateEnvelope,
+    EngineIdentityRecord, EnginePassphraseEnvelope, EngineProvisionParams, EngineRotationProof,
+    EngineSealedMessage, EngineUnwrapParams,
 };
 
 fn to_js<T: serde::Serialize>(value: &T) -> Result<JsValue, JsError> {
@@ -301,6 +301,19 @@ pub fn verify_identity_record(record: JsValue) -> Result<JsValue, JsError> {
     to_js(&engine::verify_identity_record(&record)?)
 }
 
+/// Verify a signed epoch bundle: its member set and wrap list hash to the values the header claims,
+/// and the provisioner's signature covers that header. Throws if any of it fails.
+///
+/// ⚠ Cryptography, not authorization — it proves the bundle is intact and that whoever holds
+/// `signingPublicKey` produced it. Whether that key belongs to `createdBy`, and whether `createdBy`
+/// was entitled to mint this epoch, is the caller's decision against the previous epoch's member set.
+#[wasm_bindgen(js_name = verifyEpochBundle)]
+pub fn verify_epoch_bundle(bundle: JsValue) -> Result<(), JsError> {
+    let bundle: EngineBundle = from_js(bundle)?;
+    engine::verify_epoch_bundle(&bundle)?;
+    Ok(())
+}
+
 /// The per-channel opaque reference derived from the channelId alone (participant-derivable, key-free).
 #[wasm_bindgen(js_name = deriveChannelRef)]
 pub fn derive_channel_ref(channel_id: String) -> String {
@@ -357,6 +370,37 @@ mod tests {
             .unwrap();
         let opened = alice.open_message(msg).unwrap();
         assert_eq!(opened, b"through wasm");
+    }
+
+    // A bundle survives the crossing into JS intact and verifies; a member set edited on the JS side
+    // does not. The edit is the one that matters — the member set decides who may mint the next
+    // epoch, and the signature covers only its hash.
+    #[wasm_bindgen_test]
+    fn epoch_bundle_verifies_and_a_swapped_member_set_does_not() {
+        let mut alice =
+            WasmEngine::from_scalar_with_pq_root("did:plc:alice".into(), &scalar(3), &[3u8; 16])
+                .unwrap();
+        let params = EngineProvisionParams {
+            channel_id: "chan".into(),
+            epoch_id: "ep1".into(),
+            epoch_number: 1,
+            previous_epoch_id: None,
+            created_at: 1_721_800_000_000,
+            members: vec![EngineMember {
+                did: alice.did(),
+                ecdh_public: alice.ecdh_public(),
+                mlkem_public: Some(alice.mlkem_public()),
+                is_operator: true,
+            }],
+        };
+        let bundle = alice
+            .provision_epoch(serde_wasm_bindgen::to_value(&params).unwrap())
+            .unwrap();
+        verify_epoch_bundle(bundle.clone()).unwrap();
+
+        let mut edited: EngineBundle = serde_wasm_bindgen::from_value(bundle).unwrap();
+        edited.member_set[0].did = "did:plc:mallory".into();
+        assert!(verify_epoch_bundle(serde_wasm_bindgen::to_value(&edited).unwrap()).is_err());
     }
 
     // The identity record round-trips through JS and verifies.
