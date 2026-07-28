@@ -356,6 +356,23 @@ pub fn verify_epoch_bundle(bundle_json: String) -> Result<(), WisyError> {
     Ok(())
 }
 
+/// Seal one display field of a channel record (name, description, tags, note) under the
+/// channelId-derived key. Returns an `EngineSealedField` (JSON) to store on the record.
+///
+/// ⚠ Metadata privacy, not message secrecy: anyone holding the record can open it.
+#[uniffi::export]
+pub fn seal_channel_field(channel_id: String, plaintext: String) -> Result<String, WisyError> {
+    dump(&engine::seal_channel_field(&channel_id, &plaintext))
+}
+
+/// Recover one sealed display field. `field_json` is an `EngineSealedField`. Fails on a wrong
+/// channelId or tampered bytes — to a caller both mean "a channel this record cannot name".
+#[uniffi::export]
+pub fn open_channel_field(channel_id: String, field_json: String) -> Result<String, WisyError> {
+    let field: engine::EngineSealedField = parse(&field_json)?;
+    Ok(engine::open_channel_field(&channel_id, &field)?)
+}
+
 /// The per-channel opaque reference derived from the channelId alone (participant-derivable, key-free).
 #[uniffi::export]
 pub fn derive_channel_ref(channel_id: String) -> String {

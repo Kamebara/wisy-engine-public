@@ -214,6 +214,20 @@ pub struct EnginePassphraseEnvelope {
     pub ciphertext: String,
 }
 
+/// A sealed display field of a channel record (all Base64), exactly as it is stored.
+///
+/// The field names are the ones already on deployed records — `iv` and `ciphertext` — because this
+/// type *is* the wire shape, not a translation of it. Standard padded Base64, matching what the
+/// reference client's `encryptChannelName` writes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineSealedField {
+    /// Base64 AES-GCM nonce (12 bytes).
+    pub iv: String,
+    /// Base64 AES-GCM `ciphertext || tag`.
+    pub ciphertext: String,
+}
+
 /// A freshly minted question-gate: the channel's stable pseudo-member public key and its private key
 /// wrapped under the human answer. The raw private key is never returned — only its wrapped form.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

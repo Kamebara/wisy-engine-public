@@ -29,6 +29,7 @@ use wisy_protocol::member_set::{
 };
 use wisy_protocol::message::{open_v2, seal_v2, RatchetPos};
 use wisy_protocol::refs::derive_channel_tag;
+use wisy_protocol::sealing;
 use wisy_protocol::wire::{
     self, BundleHeader, EpochRef, EpochRefEnvelope, IdentityHeader, RotationHeader,
     WrappedKeyDigestEntry,
@@ -39,8 +40,8 @@ use crate::error::{EngineError, Result};
 use crate::types::{
     EngineBundle, EngineEncryptedRef, EngineEpochRef, EngineFingerprints, EngineGateEnvelope,
     EngineIdentityRecord, EngineMemberSetEntry, EnginePassphraseEnvelope, EngineProvisionParams,
-    EngineQuestionGate, EngineRotationProof, EngineSealedMessage, EngineShadowSeal,
-    EngineUnwrapParams, EngineWrappedKey,
+    EngineQuestionGate, EngineRotationProof, EngineSealedField, EngineSealedMessage,
+    EngineShadowSeal, EngineUnwrapParams, EngineWrappedKey,
 };
 
 /// A session identity plus the epoch keys it currently holds.
@@ -481,6 +482,36 @@ pub fn create_question_gate(answer: &str) -> EngineQuestionGate {
         gate_public: gate.public_raw().to_vec(),
         wrapped_private: to_engine_env(wrapped_private),
     }
+}
+
+/// Seal one display field of a channel record — its name, description, tags or note.
+///
+/// Keyed on the `channel_id` alone (the record's own rkey), so every participant can open it and a
+/// later joiner is not locked out by forward secrecy. Each field is sealed separately.
+///
+/// ⚠ This is metadata privacy, **not** message secrecy: it keeps the field out of an index, a log or
+/// a relay, and anyone holding the record can open it. See [`wisy_protocol::sealing`].
+pub fn seal_channel_field(channel_id: &str, plaintext: &str) -> EngineSealedField {
+    let sealed = sealing::seal_channel_field(channel_id, plaintext);
+    EngineSealedField {
+        iv: b64(&sealed.iv),
+        ciphertext: b64(&sealed.ciphertext),
+    }
+}
+
+/// Recover one sealed display field. Needs only the `channel_id`.
+///
+/// Fails on a wrong channelId, tampered bytes, or a malformed envelope — all of which mean the same
+/// thing to a caller: this record belongs to a channel it cannot name. Show the reader that honestly
+/// rather than a blank.
+pub fn open_channel_field(channel_id: &str, field: &EngineSealedField) -> Result<String> {
+    let iv = b64_decode(&field.iv).map_err(EngineError::from)?;
+    let ciphertext = b64_decode(&field.ciphertext).map_err(EngineError::from)?;
+    let sealed = sealing::SealedField {
+        iv: to_array::<12>(&iv, "sealed field iv must be 12 bytes")?,
+        ciphertext,
+    };
+    Ok(sealing::open_channel_field(channel_id, &sealed)?)
 }
 
 /// Verify a public crypto-identity record end to end: its fingerprints match its keys, its own signature

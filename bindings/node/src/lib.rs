@@ -342,6 +342,23 @@ pub fn verify_epoch_bundle(env: Env, bundle: JsUnknown) -> Result<()> {
     engine::verify_epoch_bundle(&bundle).map_err(to_napi)
 }
 
+/// Seal one display field of a channel record (name, description, tags, note) under the
+/// channelId-derived key — the `{ iv, ciphertext }` to store on the record.
+///
+/// ⚠ Metadata privacy, not message secrecy: anyone holding the record can open it.
+#[napi(js_name = "sealChannelField")]
+pub fn seal_channel_field(env: Env, channel_id: String, plaintext: String) -> Result<JsUnknown> {
+    env.to_js_value(&engine::seal_channel_field(&channel_id, &plaintext))
+}
+
+/// Recover one sealed display field. Fails on a wrong channelId or tampered bytes — to a caller both
+/// mean "a channel this record cannot name".
+#[napi(js_name = "openChannelField")]
+pub fn open_channel_field(env: Env, channel_id: String, field: JsUnknown) -> Result<String> {
+    let field: engine::EngineSealedField = env.from_js_value(field)?;
+    engine::open_channel_field(&channel_id, &field).map_err(to_napi)
+}
+
 /// The per-channel opaque reference derived from the channelId alone (participant-derivable, key-free).
 #[napi(js_name = "deriveChannelRef")]
 pub fn derive_channel_ref(channel_id: String) -> String {

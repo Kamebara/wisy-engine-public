@@ -17,7 +17,7 @@ use wasm_bindgen::prelude::*;
 use wisy_engine::{
     self as engine, EngineBundle, EngineEncryptedRef, EngineEpochRef, EngineGateEnvelope,
     EngineIdentityRecord, EnginePassphraseEnvelope, EngineProvisionParams, EngineRotationProof,
-    EngineSealedMessage, EngineUnwrapParams,
+    EngineSealedField, EngineSealedMessage, EngineUnwrapParams,
 };
 
 fn to_js<T: serde::Serialize>(value: &T) -> Result<JsValue, JsError> {
@@ -314,6 +314,23 @@ pub fn verify_epoch_bundle(bundle: JsValue) -> Result<(), JsError> {
     Ok(())
 }
 
+/// Seal one display field of a channel record (name, description, tags, note) under the
+/// channelId-derived key — the `{ iv, ciphertext }` to store on the record.
+///
+/// ⚠ Metadata privacy, not message secrecy: anyone holding the record can open it.
+#[wasm_bindgen(js_name = sealChannelField)]
+pub fn seal_channel_field(channel_id: String, plaintext: String) -> Result<JsValue, JsError> {
+    to_js(&engine::seal_channel_field(&channel_id, &plaintext))
+}
+
+/// Recover one sealed display field. Fails on a wrong channelId or tampered bytes — to a caller both
+/// mean "a channel this record cannot name".
+#[wasm_bindgen(js_name = openChannelField)]
+pub fn open_channel_field(channel_id: String, field: JsValue) -> Result<String, JsError> {
+    let field: EngineSealedField = from_js(field)?;
+    Ok(engine::open_channel_field(&channel_id, &field)?)
+}
+
 /// The per-channel opaque reference derived from the channelId alone (participant-derivable, key-free).
 #[wasm_bindgen(js_name = deriveChannelRef)]
 pub fn derive_channel_ref(channel_id: String) -> String {
@@ -418,6 +435,33 @@ mod tests {
             serde_wasm_bindgen::from_value::<wisy_engine::EngineFingerprints>(fingerprints)
                 .unwrap(),
             alice.inner.fingerprints()
+        );
+    }
+
+    // A sealed display field survives the JS marshalling both ways, and a wrong channelId fails
+    // closed rather than returning something.
+    #[wasm_bindgen_test]
+    fn channel_field_seals_and_opens_through_the_binding() {
+        let sealed = seal_channel_field("chan".into(), "Ghost Market".into()).unwrap();
+        assert_eq!(
+            open_channel_field("chan".into(), sealed.clone()).unwrap(),
+            "Ghost Market"
+        );
+        assert!(open_channel_field("other".into(), sealed).is_err());
+    }
+
+    // Byte parity with the deployed TypeScript client, which is why this primitive moved into the
+    // engine. These bytes came out of `WEB/src/engine/cryptoPrimitives.ts` (`encryptChannelName`).
+    #[wasm_bindgen_test]
+    fn opens_a_field_sealed_by_the_reference_client() {
+        let field = serde_wasm_bindgen::to_value(&EngineSealedField {
+            iv: "mLWL0zRlVILQIRKn".into(),
+            ciphertext: "lSyTqQxoteBxXE6ZvyHF7sQcdug=".into(),
+        })
+        .unwrap();
+        assert_eq!(
+            open_channel_field("nyjbadqeeirow".into(), field).unwrap(),
+            "nika"
         );
     }
 }

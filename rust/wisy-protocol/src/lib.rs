@@ -18,6 +18,7 @@ pub mod info;
 pub mod member_set;
 pub mod message;
 pub mod refs;
+pub mod sealing;
 pub mod wire;
 pub mod wrap;
 

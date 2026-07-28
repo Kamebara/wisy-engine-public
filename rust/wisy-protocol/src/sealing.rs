@@ -1,0 +1,142 @@
+//! Sealing the readable display fields of a world-readable record.
+//!
+//! A channel's name, description, tags and note sit on a record anyone can list — and, where the
+//! server federates, one that rides the firehose past anyone running a consumer. They are sealed
+//! under a key derived from the **channelId alone**, which is the record's own rkey.
+//!
+//! ⚠ The channelId is the right key material and an epoch key would be the wrong one. The record is
+//! written once and never re-encrypted, but a member who joins at epoch M does not hold epoch 1's key
+//! — that is forward secrecy working — so an epoch-sealed title would be permanently unreadable to
+//! every later joiner. Deriving from the channelId has no bootstrap, rotation or joiner problem, and
+//! it matches the trust boundary exactly: knowing the channelId is already the way in.
+//!
+//! **Honest residual**, the same one [`crate::refs::derive_channel_ref`] carries: anyone who learns
+//! the channelId — an invitee, a former member, a passer-by on a listed channel — can open these
+//! fields. This is not confidentiality against a reader of the record. It is confidentiality against
+//! everything that handles a channel *without* its record: an index, a log, a relay, a mirror. Worth
+//! stating plainly, because the same reader who could see a plaintext name also sees the rkey that
+//! opens a sealed one — which is exactly why sealing costs nothing and is therefore not a choice.
+//!
+//! The domain label is a **wire constant**: a value sealed by one client must open on every other.
+
+use crate::info::channel_name_key_info;
+use wisy_crypto::aead::{self, KEY_LEN, NONCE_LEN};
+use wisy_crypto::error::{CryptoError, Result};
+use wisy_crypto::kdf::hkdf_sha256;
+use zeroize::Zeroizing;
+
+/// A sealed display field, as it sits on the record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SealedField {
+    /// AES-GCM nonce.
+    pub iv: [u8; NONCE_LEN],
+    /// AES-GCM `ciphertext || tag`.
+    pub ciphertext: Vec<u8>,
+}
+
+/// AES-256-GCM key for one channel's display fields, derived from the channelId alone.
+///
+/// Domain-separated from every reference and wrap label, so publishing one derived value never helps
+/// against another.
+fn channel_field_key(channel_id: &str) -> Zeroizing<[u8; KEY_LEN]> {
+    let derived = hkdf_sha256(
+        channel_id.as_bytes(),
+        &[],
+        &channel_name_key_info(),
+        KEY_LEN,
+    );
+    let mut key = Zeroizing::new([0u8; KEY_LEN]);
+    key.copy_from_slice(derived.as_slice());
+    key
+}
+
+/// Seal one display field under the channelId-derived key.
+///
+/// A fresh random nonce per call — never derived, never reused. Callers seal each field separately
+/// (name, description, tags, note), which is what lets a reader recover the ones it can and drop the
+/// ones it cannot.
+pub fn seal_channel_field(channel_id: &str, plaintext: &str) -> SealedField {
+    let key = channel_field_key(channel_id);
+    let mut iv = [0u8; NONCE_LEN];
+    getrandom::fill(&mut iv).expect("OS randomness is available");
+    let ciphertext = aead::seal(&key, &iv, plaintext.as_bytes(), &[]);
+    SealedField { iv, ciphertext }
+}
+
+/// Recover one display field. Needs only the channelId, which every participant already has.
+///
+/// [`CryptoError::Decryption`] on a wrong channelId or tampered bytes — indistinguishable by design,
+/// and the caller's cue that this record belongs to a channel it cannot name.
+pub fn open_channel_field(channel_id: &str, field: &SealedField) -> Result<String> {
+    let key = channel_field_key(channel_id);
+    let plaintext = aead::open(&key, &field.iv, &field.ciphertext, &[])?;
+    String::from_utf8(plaintext).map_err(|_| CryptoError::InvalidEncoding)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seals_and_opens_with_the_channel_id() {
+        let sealed = seal_channel_field("nyjbadqeeirow", "Ghost Market");
+        assert_eq!(
+            open_channel_field("nyjbadqeeirow", &sealed).unwrap(),
+            "Ghost Market"
+        );
+    }
+
+    #[test]
+    fn a_wrong_channel_id_fails_closed() {
+        let sealed = seal_channel_field("nyjbadqeeirow", "Ghost Market");
+        assert_eq!(
+            open_channel_field("someotherchannel", &sealed),
+            Err(CryptoError::Decryption)
+        );
+    }
+
+    #[test]
+    fn tampered_ciphertext_fails_closed() {
+        let mut sealed = seal_channel_field("chan", "a name");
+        sealed.ciphertext[0] ^= 0x01;
+        assert_eq!(
+            open_channel_field("chan", &sealed),
+            Err(CryptoError::Decryption)
+        );
+    }
+
+    #[test]
+    fn the_nonce_is_fresh_every_time() {
+        // Same input twice must not produce the same bytes; a derived or reused nonce under one key
+        // is the classic AES-GCM break, so this is worth asserting rather than assuming.
+        let a = seal_channel_field("chan", "a name");
+        let b = seal_channel_field("chan", "a name");
+        assert_ne!(a.iv, b.iv);
+        assert_ne!(a.ciphertext, b.ciphertext);
+    }
+
+    #[test]
+    fn holds_text_a_channel_name_actually_contains() {
+        for name in ["ნიკა", "🔒 שלום", "a".repeat(200).as_str()] {
+            let sealed = seal_channel_field("chan", name);
+            assert_eq!(open_channel_field("chan", &sealed).unwrap(), name);
+        }
+    }
+
+    /// Byte-parity with the deployed TypeScript client, which is the whole point of moving this
+    /// primitive into the engine. Produced by `WEB/src/engine/cryptoPrimitives.ts`
+    /// (`encryptChannelName`) and pasted verbatim: if the KDF, the label, the empty salt or the
+    /// nonce placement ever drift, this stops opening.
+    #[test]
+    fn opens_a_field_sealed_by_the_reference_client() {
+        use wisy_crypto::encoding::b64_decode;
+
+        let iv = b64_decode("mLWL0zRlVILQIRKn").unwrap();
+        let ciphertext = b64_decode("lSyTqQxoteBxXE6ZvyHF7sQcdug=").unwrap();
+        let field = SealedField {
+            iv: iv.try_into().expect("a 12-byte nonce"),
+            ciphertext,
+        };
+        assert_eq!(open_channel_field("nyjbadqeeirow", &field).unwrap(), "nika");
+    }
+}

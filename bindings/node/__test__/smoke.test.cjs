@@ -10,6 +10,8 @@ const {
   verifyIdentityRecord,
   verifyEpochBundle,
   deriveChannelRef,
+  sealChannelField,
+  openChannelField,
 } = require('../index.js');
 
 function scalar(seed) {
@@ -105,4 +107,26 @@ test('a non-member cannot open a foreign epoch', () => {
 test('deriveChannelRef is deterministic', () => {
   assert.equal(deriveChannelRef('chan'), deriveChannelRef('chan'));
   assert.notEqual(deriveChannelRef('chan'), deriveChannelRef('other'));
+});
+
+// A sealed display field survives the JS marshalling both ways, and a wrong channelId fails closed
+// rather than returning something.
+test('a channel field seals and opens through the binding', () => {
+  const sealed = sealChannelField('chan', 'Ghost Market');
+  assert.equal(typeof sealed.iv, 'string');
+  assert.equal(typeof sealed.ciphertext, 'string');
+  assert.equal(openChannelField('chan', sealed), 'Ghost Market');
+  assert.throws(() => openChannelField('other', sealed));
+});
+
+// Byte parity with the deployed TypeScript client — the reason this primitive moved into the engine
+// at all. These bytes came out of `WEB/src/engine/cryptoPrimitives.ts` (`encryptChannelName`).
+test('opens a field sealed by the reference client', () => {
+  assert.equal(
+    openChannelField('nyjbadqeeirow', {
+      iv: 'mLWL0zRlVILQIRKn',
+      ciphertext: 'lSyTqQxoteBxXE6ZvyHF7sQcdug=',
+    }),
+    'nika',
+  );
 });
