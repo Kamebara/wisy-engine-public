@@ -224,6 +224,23 @@ impl WasmEngine {
         to_js(&self.inner.decrypt_epoch_ref(&epoch_id, &env)?)
     }
 
+    /// Seal a short value — a channel address — so only this identity can read it back. Keyed on the
+    /// identity scalar, so it survives a DNA restore onto another machine.
+    ///
+    /// ⚠ Fresh bytes on every call over identical input: compare this field's presence, not its value.
+    #[wasm_bindgen(js_name = sealSelfIndex)]
+    pub fn seal_self_index(&self, plaintext: String) -> Result<JsValue, JsError> {
+        to_js(&self.inner.seal_self_index(&plaintext))
+    }
+
+    /// Recover a value sealed to this identity. Throws under another identity's key, which is an
+    /// ordinary answer when sweeping a repository — not every record on it was sealed by this scalar.
+    #[wasm_bindgen(js_name = openSelfIndex)]
+    pub fn open_self_index(&self, field: JsValue) -> Result<String, JsError> {
+        let field: EngineSealedField = from_js(field)?;
+        Ok(self.inner.open_self_index(&field)?)
+    }
+
     // --- admission gates ---------------------------------------------------
 
     /// Provisioner: wrap a held epoch key under a one-time code (epoch-code gate). Throws if not held.

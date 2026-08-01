@@ -19,6 +19,7 @@ pub mod member_set;
 pub mod message;
 pub mod refs;
 pub mod sealing;
+pub mod self_index;
 pub mod wire;
 pub mod wrap;
 

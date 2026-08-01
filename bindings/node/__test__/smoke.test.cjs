@@ -130,3 +130,37 @@ test('opens a field sealed by the reference client', () => {
     'nika',
   );
 });
+
+// A value sealed to an identity comes back on a SECOND engine built from the same scalar — which is
+// the claim the primitive exists for, since the scalar is what a DNA backup restores. And it does not
+// come back for anybody else, which is the only thing keeping a membership graph private.
+test('a self-index value seals to the identity and to nobody else', () => {
+  const alice = Engine.fromScalarWithPqRoot('did:plc:alice', scalar(1), pqRoot(1));
+  const restored = Engine.fromScalarWithPqRoot('did:plc:alice', scalar(1), pqRoot(1));
+  const bob = Engine.fromScalarWithPqRoot('did:plc:bob', scalar(2), pqRoot(2));
+
+  const uri = 'at://did:plc:alice/ge.shadowcaster.wsync.channel/nyjbadqeeirow';
+  const sealed = alice.sealSelfIndex(uri);
+  assert.equal(typeof sealed.iv, 'string');
+  assert.equal(typeof sealed.ciphertext, 'string');
+
+  assert.equal(restored.openSelfIndex(sealed), uri);
+  assert.throws(() => bob.openSelfIndex(sealed));
+
+  // Fresh bytes over identical input — a caller must compare the field's presence, not its value.
+  assert.notEqual(alice.sealSelfIndex(uri).ciphertext, sealed.ciphertext);
+});
+
+// Byte parity again, for the field the retired client already wrote onto real membership records.
+// These bytes came out of `deriveSelfIndexKey` + `encryptToSelfIndex` in the same file.
+test('opens a self-index value sealed by the reference client', () => {
+  const alice = Engine.fromScalarWithPqRoot('did:plc:alice', scalar(1), pqRoot(1));
+  assert.equal(
+    alice.openSelfIndex({
+      iv: 'U46mZKshE0Je5kmP',
+      ciphertext:
+        'Ym4yE/JFIBL9zTVmAyxE7q2vD5XGwt9LRj/28cvbgS2eCPKj+tcwOXrMgvV3niUwpkb2aH7NZpGim7TSFhNWzESC5jX8ZkEWXGuyn9ObPqjq5m+w9isCT3Y66pKqOkG+SA==',
+    }),
+    'at://did:plc:z72i7hdynmk6r22z27h6tvur/ge.shadowcaster.wsync.channel/nyjbadqeeirow',
+  );
+});

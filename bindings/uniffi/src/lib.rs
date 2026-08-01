@@ -256,6 +256,23 @@ impl Engine {
         dump(&out)
     }
 
+    /// Seal a short value — a channel address — so only this identity can read it back. Returns an
+    /// `EngineSealedField` (JSON). Keyed on the identity scalar, so it survives a DNA restore onto
+    /// another device.
+    ///
+    /// ⚠ Fresh bytes on every call over identical input: compare this field's presence, not its value.
+    pub fn seal_self_index(&self, plaintext: String) -> Result<String, WisyError> {
+        dump(&self.inner.lock().seal_self_index(&plaintext))
+    }
+
+    /// Recover a value sealed to this identity. `field_json` is an `EngineSealedField`. Fails under
+    /// another identity's key, which is an ordinary answer when sweeping a repository — not every
+    /// record on it was sealed by this scalar.
+    pub fn open_self_index(&self, field_json: String) -> Result<String, WisyError> {
+        let field: engine::EngineSealedField = parse(&field_json)?;
+        Ok(self.inner.lock().open_self_index(&field)?)
+    }
+
     // --- admission gates ---------------------------------------------------
 
     /// Provisioner: wrap a held epoch key under a one-time code (epoch-code gate). Returns an

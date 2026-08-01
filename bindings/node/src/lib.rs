@@ -242,6 +242,23 @@ impl NodeEngine {
         env.to_js_value(&out)
     }
 
+    /// Seal a short value — a channel address — so only this identity can read it back. Keyed on the
+    /// identity scalar, so it survives a DNA restore onto another machine.
+    ///
+    /// ⚠ Fresh bytes on every call over identical input: compare this field's presence, not its value.
+    #[napi(js_name = "sealSelfIndex")]
+    pub fn seal_self_index(&self, env: Env, plaintext: String) -> Result<JsUnknown> {
+        env.to_js_value(&self.inner.seal_self_index(&plaintext))
+    }
+
+    /// Recover a value sealed to this identity. Throws under another identity's key, which is an
+    /// ordinary answer when sweeping a repository — not every record on it was sealed by this scalar.
+    #[napi(js_name = "openSelfIndex")]
+    pub fn open_self_index(&self, env: Env, field: JsUnknown) -> Result<String> {
+        let field: engine::EngineSealedField = env.from_js_value(field)?;
+        self.inner.open_self_index(&field).map_err(to_napi)
+    }
+
     // --- admission gates ---------------------------------------------------
 
     /// Provisioner: wrap a held epoch key under a one-time code (epoch-code gate). Throws if not held.

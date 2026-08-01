@@ -142,3 +142,22 @@ fn derive_channel_ref_is_deterministic() {
         derive_channel_ref("other".to_string())
     );
 }
+
+// A value sealed to an identity survives the JSON boundary, comes back on a device rebuilt from the
+// same scalar, and comes back for nobody else — which is the whole of what the field protects.
+#[test]
+fn self_index_seals_to_the_identity_and_to_nobody_else() {
+    let uri = "at://did:plc:alice/ge.shadowcaster.wsync.channel/nyjbadqeeirow".to_string();
+    let alice =
+        Engine::from_scalar_with_pq_root("did:plc:alice".to_string(), scalar(6), pq_root(6))
+            .unwrap();
+    let restored =
+        Engine::from_scalar_with_pq_root("did:plc:alice".to_string(), scalar(6), pq_root(6))
+            .unwrap();
+    let bob =
+        Engine::from_scalar_with_pq_root("did:plc:bob".to_string(), scalar(7), pq_root(7)).unwrap();
+
+    let sealed = alice.seal_self_index(uri.clone()).unwrap();
+    assert_eq!(restored.open_self_index(sealed.clone()).unwrap(), uri);
+    assert!(bob.open_self_index(sealed).is_err());
+}

@@ -30,6 +30,7 @@ use wisy_protocol::member_set::{
 use wisy_protocol::message::{open_v2, seal_v2, RatchetPos};
 use wisy_protocol::refs::derive_channel_tag;
 use wisy_protocol::sealing;
+use wisy_protocol::self_index;
 use wisy_protocol::wire::{
     self, BundleHeader, EpochRef, EpochRefEnvelope, IdentityHeader, RotationHeader,
     WrappedKeyDigestEntry,
@@ -148,6 +149,41 @@ impl Engine {
             prev_signing_public_key: b64(&self.identity.signing_public()),
             proof: b64(&sig),
         }
+    }
+
+    /// Seal a short value so that only this identity can read it back — a channel address on the
+    /// member's own participation record, which is otherwise addressed opaquely.
+    ///
+    /// ⚡ Keyed on the identity scalar and on nothing about the machine, so the same person recovers
+    /// the value after restoring their DNA backup somewhere else. See [`wisy_protocol::self_index`]
+    /// for what this does and does not hide.
+    ///
+    /// ⚠ A fresh nonce per call: the bytes differ every time over identical input, so a caller
+    /// deciding whether a record needs rewriting must compare this field's presence, not its value.
+    pub fn seal_self_index(&self, plaintext: &str) -> EngineSealedField {
+        let scalar = self.identity.ecdh().scalar_bytes();
+        let sealed = self_index::seal_self_index(&scalar, plaintext);
+        EngineSealedField {
+            iv: b64(&sealed.iv),
+            ciphertext: b64(&sealed.ciphertext),
+        }
+    }
+
+    /// Recover a value this identity sealed to itself.
+    ///
+    /// Fails on a value sealed by another identity, on tampered bytes and on a malformed envelope —
+    /// the same answer to a caller in each case, and an ordinary one: a repository swept after a
+    /// re-key holds fields the current scalar cannot open, and refusing them one at a time is what
+    /// lets the rest of the sweep succeed.
+    pub fn open_self_index(&self, field: &EngineSealedField) -> Result<String> {
+        let iv = b64_decode(&field.iv).map_err(EngineError::from)?;
+        let ciphertext = b64_decode(&field.ciphertext).map_err(EngineError::from)?;
+        let sealed = sealing::SealedField {
+            iv: to_array::<12>(&iv, "sealed field iv must be 12 bytes")?,
+            ciphertext,
+        };
+        let scalar = self.identity.ecdh().scalar_bytes();
+        Ok(self_index::open_self_index(&scalar, &sealed)?)
     }
 
     fn build_identity_record(
@@ -891,6 +927,38 @@ mod tests {
         assert_eq!(
             Engine::from_scalar_with_pq_root("did:plc:x", &[0u8; 16], b"pq").err(),
             Some(EngineError::Invalid("identity scalar must be 32 bytes"))
+        );
+    }
+
+    // --- sealing a value to yourself ----------------------------------------
+
+    #[test]
+    fn a_self_index_value_comes_back_on_a_new_engine_from_the_same_scalar() {
+        // The claim the whole primitive exists for: restore the identity somewhere that has never
+        // seen this channel, and the address on your own record still reads.
+        let sealed = engine("did:plc:a", 1).seal_self_index("at://did:plc:a/coll/rkey");
+        assert_eq!(
+            engine("did:plc:a", 1).open_self_index(&sealed).unwrap(),
+            "at://did:plc:a/coll/rkey"
+        );
+    }
+
+    #[test]
+    fn another_identity_cannot_open_a_self_index_value() {
+        let sealed = engine("did:plc:a", 1).seal_self_index("at://did:plc:a/coll/rkey");
+        assert!(engine("did:plc:b", 2).open_self_index(&sealed).is_err());
+    }
+
+    #[test]
+    fn a_malformed_self_index_envelope_is_refused_rather_than_panicking() {
+        let e = engine("did:plc:a", 1);
+        let short = EngineSealedField {
+            iv: b64(&[0u8; 8]),
+            ciphertext: b64(&[0u8; 32]),
+        };
+        assert_eq!(
+            e.open_self_index(&short).err(),
+            Some(EngineError::Invalid("sealed field iv must be 12 bytes"))
         );
     }
 
