@@ -65,7 +65,7 @@ pub struct WrappedEpochKey {
     pub kem_ciphertext: Option<Vec<u8>>,
 }
 
-fn wrap_info(ctx: &WrapContext, hybrid: bool) -> Vec<u8> {
+fn wrap_info(ctx: &WrapContext, hybrid: bool) -> Result<Vec<u8>> {
     epoch_wrap_info_v3(&EpochWrapCtx {
         channel_id: ctx.channel_id,
         epoch_id: ctx.epoch_id,
@@ -96,7 +96,7 @@ pub fn wrap_epoch_key(
     };
 
     let hybrid = kem_shared.is_some();
-    let info = wrap_info(ctx, hybrid);
+    let info = wrap_info(ctx, hybrid)?;
     let kem_ref = kem_shared.as_ref().map(|z| z.as_slice());
     let wrapping_key = hybrid_wrapping_key(ecdh_shared.as_slice(), kem_ref, &info);
 
@@ -128,7 +128,7 @@ pub fn unwrap_epoch_key(
     };
 
     let hybrid = kem_shared.is_some();
-    let info = wrap_info(ctx, hybrid);
+    let info = wrap_info(ctx, hybrid)?;
     let kem_ref = kem_shared.as_ref().map(|z| z.as_slice());
     let wrapping_key = hybrid_wrapping_key(ecdh_shared.as_slice(), kem_ref, &info);
 
@@ -155,7 +155,7 @@ pub struct DeviceWrapContext<'a> {
     pub created_by: &'a str,
 }
 
-fn device_wrap_info(ctx: &DeviceWrapContext) -> Vec<u8> {
+fn device_wrap_info(ctx: &DeviceWrapContext) -> Result<Vec<u8>> {
     epoch_wrap_info_v5(&EpochWrapCtxV5 {
         bundle_rkey: ctx.bundle_rkey,
         epoch_number: ctx.epoch_number,
@@ -180,7 +180,7 @@ pub fn wrap_epoch_key_for_device(
     let ecdh_shared = ephemeral.diffie_hellman(device_ecdh_public)?;
     let (kem_ciphertext, kem_shared) = mlkem::encapsulate(device_mlkem_public)?;
 
-    let info = device_wrap_info(ctx);
+    let info = device_wrap_info(ctx)?;
     let wrapping_key =
         hybrid_wrapping_key(ecdh_shared.as_slice(), Some(kem_shared.as_slice()), &info);
 
@@ -214,7 +214,7 @@ pub fn unwrap_epoch_key_for_device(
     let ecdh_shared = me.agree(&wrapped.ephemeral_public)?;
     let kem_shared = me.decapsulate(kem_ciphertext)?;
 
-    let info = device_wrap_info(ctx);
+    let info = device_wrap_info(ctx)?;
     let wrapping_key =
         hybrid_wrapping_key(ecdh_shared.as_slice(), Some(kem_shared.as_slice()), &info);
 

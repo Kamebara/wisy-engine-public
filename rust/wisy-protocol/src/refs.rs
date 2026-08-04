@@ -11,15 +11,19 @@
 
 use crate::info::{channel_ref_info, channel_tag_info, invitee_ref_info};
 use wisy_crypto::encoding::b64url;
+use wisy_crypto::error::Result;
 use wisy_crypto::kdf::hkdf_sha256;
 
 /// Bytes of the derived reference (128 bits).
 const REF_LEN: usize = 16;
 
 /// Per-epoch opaque channel pseudonym, derived from the raw epoch key.
-pub fn derive_channel_tag(epoch_key: &[u8], channel_id: &str) -> String {
-    let bits = hkdf_sha256(epoch_key, &[], &channel_tag_info(channel_id), REF_LEN);
-    b64url(&bits)
+///
+/// ⓘ Fallible since the label registry: a channel id carrying the label separator is refused rather
+/// than folded into a tag that a second implementation would derive differently.
+pub fn derive_channel_tag(epoch_key: &[u8], channel_id: &str) -> Result<String> {
+    let bits = hkdf_sha256(epoch_key, &[], &channel_tag_info(channel_id)?, REF_LEN);
+    Ok(b64url(&bits))
 }
 
 /// Per-channel opaque reference, derived from the channelId alone (participant-derivable).
@@ -63,11 +67,19 @@ mod tests {
     fn channel_tag_depends_on_epoch_key_and_channel() {
         let key1 = [1u8; 32];
         let key2 = [2u8; 32];
-        let tag = derive_channel_tag(&key1, "chan");
+        let tag = derive_channel_tag(&key1, "chan").unwrap();
         assert!(is_urlsafe_unpadded(&tag));
-        assert_eq!(tag, derive_channel_tag(&key1, "chan"));
-        assert_ne!(derive_channel_tag(&key2, "chan"), tag); // different epoch key
-        assert_ne!(derive_channel_tag(&key1, "other"), tag); // different channel
+        assert_eq!(tag, derive_channel_tag(&key1, "chan").unwrap());
+        assert_ne!(derive_channel_tag(&key2, "chan").unwrap(), tag); // different epoch key
+        assert_ne!(derive_channel_tag(&key1, "other").unwrap(), tag); // different channel
+    }
+
+    #[test]
+    fn a_channel_id_carrying_the_label_separator_is_refused() {
+        // ⚠ Not reachable from a real channel id — an rkey has no `|` — which is exactly why it was
+        // an assumption worth turning into a refusal. A tag derived from an ambiguous label is one
+        // that a second implementation splits differently and then cannot find.
+        assert!(derive_channel_tag(&[1u8; 32], "chan|other").is_err());
     }
 
     #[test]

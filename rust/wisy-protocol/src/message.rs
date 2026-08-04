@@ -18,6 +18,7 @@
 //! AAD           = utf8("sc|v2|<epochId>|<sdid>|<dev>|<pos>")
 //! ```
 
+use crate::info::{message_chain_info, message_key_info, message_next_info};
 use wisy_crypto::aead::{self, KEY_LEN, NONCE_LEN};
 use wisy_crypto::error::{CryptoError, Result};
 use wisy_crypto::kdf::hkdf_sha256;
@@ -25,9 +26,6 @@ use zeroize::Zeroizing;
 
 /// Hard cap on how far a chain may be advanced for one message (hostile-position DoS bound).
 pub const MAX_CHAIN_POSITION: u64 = 100_000;
-
-const MSG_KEY_INFO: &[u8] = b"shadowcaster|v2|msgkey";
-const NEXT_KEY_INFO: &[u8] = b"shadowcaster|v2|msgnext";
 
 /// AAD binding the wire coordinates to a v2 ciphertext (splice protection).
 pub fn ratchet_aad(epoch_id: &str, sender_did: &str, device_id: &str, pos: u64) -> Vec<u8> {
@@ -47,19 +45,19 @@ pub fn derive_chain_root(
     epoch_id: &str,
     sender_did: &str,
     device_id: &str,
-) -> Zeroizing<[u8; KEY_LEN]> {
-    let info = format!("shadowcaster|v2|msgchain|{epoch_id}|{sender_did}|{device_id}");
-    hkdf32(raw_epoch_key, info.as_bytes())
+) -> Result<Zeroizing<[u8; KEY_LEN]>> {
+    let info = message_chain_info(epoch_id, sender_did, device_id)?;
+    Ok(hkdf32(raw_epoch_key, &info))
 }
 
 /// One ratchet step: `chainKey[i]` -> `chainKey[i+1]`.
 pub fn advance_chain_key(chain_key: &[u8; KEY_LEN]) -> Zeroizing<[u8; KEY_LEN]> {
-    hkdf32(chain_key, NEXT_KEY_INFO)
+    hkdf32(chain_key, &message_next_info())
 }
 
 /// `chainKey[i]` -> the AES-256-GCM message key for position `i`.
 pub fn message_key_from_chain(chain_key: &[u8; KEY_LEN]) -> Zeroizing<[u8; KEY_LEN]> {
-    hkdf32(chain_key, MSG_KEY_INFO)
+    hkdf32(chain_key, &message_key_info())
 }
 
 /// The AES-256-GCM message key for `pos` of the given chain, derived from the epoch root.
@@ -74,7 +72,7 @@ pub fn message_key_at(
     if pos > MAX_CHAIN_POSITION {
         return Err(CryptoError::InvalidInput);
     }
-    let mut chain_key = derive_chain_root(raw_epoch_key, epoch_id, sender_did, device_id);
+    let mut chain_key = derive_chain_root(raw_epoch_key, epoch_id, sender_did, device_id)?;
     for _ in 0..pos {
         chain_key = advance_chain_key(&chain_key);
     }
@@ -188,7 +186,7 @@ mod tests {
     fn message_key_at_matches_manual_chain() {
         let root = [3u8; KEY_LEN];
         let k0 = message_key_at(&root, "ep", "did:a", "dev", 0).unwrap();
-        let chain0 = derive_chain_root(&root, "ep", "did:a", "dev");
+        let chain0 = derive_chain_root(&root, "ep", "did:a", "dev").unwrap();
         assert_eq!(*k0, *message_key_from_chain(&chain0));
 
         let k1 = message_key_at(&root, "ep", "did:a", "dev", 1).unwrap();

@@ -440,7 +440,7 @@ impl Engine {
     /// each epoch, and only a holder of the epoch key can compute it. Errors if the key is not held.
     pub fn channel_tag(&self, epoch_id: &str, channel_id: &str) -> Result<String> {
         let key = self.epoch_key(epoch_id)?;
-        Ok(derive_channel_tag(key.as_slice(), channel_id))
+        Ok(derive_channel_tag(key.as_slice(), channel_id)?)
     }
 
     /// Encrypt the channel reference under a held epoch key → opaque blob for a public record.

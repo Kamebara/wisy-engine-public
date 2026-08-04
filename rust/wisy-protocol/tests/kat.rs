@@ -323,7 +323,7 @@ fn channel_tag_matches_reference() {
     assert!(!v.channel_tag.is_empty());
     for c in &v.channel_tag {
         assert_eq!(
-            derive_channel_tag(&from_hex(&c.epoch_key_hex), &c.channel_id),
+            derive_channel_tag(&from_hex(&c.epoch_key_hex), &c.channel_id).unwrap(),
             c.tag,
             "channelTag of {:?}",
             c.channel_id,
@@ -521,7 +521,7 @@ fn ratchet_chain_keys_match_reference() {
     assert!(!v.ratchet_chain.is_empty());
     for c in &v.ratchet_chain {
         let raw = from_hex(&c.raw_epoch_key_hex);
-        let mut chain = derive_chain_root(&raw, &c.epoch_id, &c.sender_did, &c.device_id);
+        let mut chain = derive_chain_root(&raw, &c.epoch_id, &c.sender_did, &c.device_id).unwrap();
         for (i, want) in c.chain_keys_hex.iter().enumerate() {
             assert_eq!(
                 chain.as_slice(),
