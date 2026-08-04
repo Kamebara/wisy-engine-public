@@ -356,11 +356,22 @@ pub fn verify_epoch_bundle(bundle: JsValue) -> Result<(), JsError> {
 /// member set nobody checked is a list its own author chose.
 ///
 /// ⚠ `removed` is reported, never validated — this layer cannot tell a departure from an outage.
+///
+/// `creatorDid` is the channel's creator — the DID `mayMint`/`mayAdmit: creator` are measured
+/// against. A caller walking a chain already holds it from `verifyEpochGenesis`.
 #[wasm_bindgen(js_name = verifyEpochTransition)]
-pub fn verify_epoch_transition(previous: JsValue, next: JsValue) -> Result<JsValue, JsError> {
+pub fn verify_epoch_transition(
+    previous: JsValue,
+    next: JsValue,
+    creator_did: String,
+) -> Result<JsValue, JsError> {
     let previous: EngineBundle = from_js(previous)?;
     let next: EngineBundle = from_js(next)?;
-    to_js(&engine::verify_epoch_transition(&previous, &next)?)
+    to_js(&engine::verify_epoch_transition(
+        &previous,
+        &next,
+        &creator_did,
+    )?)
 }
 
 /// Whether a channel's first epoch is one a chain may start from: minted by the channel's creator,

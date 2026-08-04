@@ -8,15 +8,19 @@
 //! That rule lived in one predicate per client, which is four implementations of one sentence and
 //! exactly the divergence this protocol exists to prevent. It lives here now, and the clients call it.
 //!
-//! **Three things are checked and a fourth is deliberately not.**
+//! **What is checked, and one thing that deliberately is not.**
 //!
 //! - **Height.** The next epoch follows the previous one by number *and* names it, in the same
 //!   channel. A record claiming a predecessor it does not follow is not a link in this chain. ⚠ An
-//!   epoch id is the channel and the number, so this is a consistency check and **not** a fork
-//!   discriminator: two rival bundles at one height name the same predecessor and both pass. Choosing
-//!   between them is the caller's, on the rule in `docs/DESIGN_REVIEW.md`.
-//! - **Entitlement.** The minter is named by the previous signed member set. ⚠ Whether the signing
-//!   key belongs to that DID is the identity record's job and out of band by design.
+//!   epoch id is the channel and the number, so *that* part is a consistency check and not a fork
+//!   discriminator. What discriminates is [`EpochView::previous_member_set_hash`], which names the
+//!   member set the successor was actually built on.
+//! - **Rules.** The channel's own [`crate::policy::Policy`], as the **predecessor** signed it (D42):
+//!   who may mint, who may admit, whether the channel is closed, whether a newcomer may admit
+//!   themselves, and which arithmetic a verifier must implement to answer any of it at all.
+//! - **Entitlement.** The minter is named by the previous signed member set — or is a newcomer the
+//!   previous policy lets admit themselves, and nobody else. ⚠ Whether the signing key belongs to
+//!   that DID is [`crate::coverage::verify_minter_key`]'s.
 //! - **Roles.** A continuing member keeps the role the previous set gave them, and a newcomer arrives
 //!   as an ordinary member. Without this a member can promote themselves in the act of minting, and
 //!   nothing anywhere would refuse it — the writing side carries roles forward correctly today, but
@@ -34,6 +38,7 @@
 //! that can read.
 
 use crate::member_set::{MemberSetEntry, Role};
+use crate::policy::{Join, Policy, RULES_VERSION_FLOOR};
 use std::collections::BTreeMap;
 
 /// The parts of a signed epoch bundle the acceptance rule reads. Everything here is already covered
@@ -58,6 +63,23 @@ pub struct EpochView<'a> {
     pub created_at: u64,
     /// The signed member-set snapshot.
     pub member_set: &'a [MemberSetEntry],
+    /// This bundle's own signed member-set hash.
+    pub member_set_hash: &'a str,
+    /// The member-set hash of the epoch this one says it was **built on** (D31), `None` when the
+    /// record does not state one.
+    ///
+    /// ⚡⚡ **This turns the caller's choice of predecessor from an assumption into a check.** An epoch
+    /// id is the channel and the height, so at a contested height two rival predecessors carry the
+    /// *same* id and the rule below would silently compare against whichever one it was handed. Now
+    /// the successor says which. ⓘ `None` is protocol 4, which has no such field; in protocol 5 the
+    /// record type refuses to omit it except at genesis — **the rule checks a claim, and the record
+    /// decides whether the claim is omissible.**
+    pub previous_member_set_hash: Option<&'a str>,
+    /// The channel's rules as **this** bundle states them (D42).
+    ///
+    /// ⚠ A verifier judges a transition by the *predecessor's* policy; this one is only ever read as
+    /// a claim about what the rules become next.
+    pub policy: &'a Policy,
 }
 
 /// What one accepted transition changed, oldest set to newest.
@@ -108,6 +130,35 @@ pub enum Refusal {
         /// The instant this epoch claims.
         claimed: u64,
     },
+    /// The epoch says it was built on a member set the predecessor in hand does not have.
+    BuiltOnADifferentPredecessor {
+        /// The member-set hash this epoch names.
+        cited: String,
+        /// The member-set hash of the predecessor it is being checked against.
+        held: String,
+    },
+    /// The epoch asks for admission arithmetic older than this build implements.
+    RulesVersionBelowFloor {
+        /// The lowest version this build still has.
+        floor: u16,
+        /// The version the epoch names.
+        claimed: u16,
+    },
+    /// The epoch moves the channel's rules **backwards**, which is a downgrade.
+    RulesVersionWentBackwards {
+        /// The version the predecessor had reached.
+        previous: u16,
+        /// The version this epoch names.
+        claimed: u16,
+    },
+    /// The minter is a member, and the previous policy does not let them mint.
+    NotPermittedToMint(String),
+    /// The minter is a member, and the previous policy does not let them admit anybody.
+    NotPermittedToAdmit(String),
+    /// The channel is closed and this epoch adds somebody.
+    ChannelIsClosed,
+    /// A newcomer's own admission does something besides admitting exactly them.
+    SelfAdmissionIsNotJustThemselves(String),
     /// A DID appears more than once in a member set.
     DuplicateMember(String),
     /// A continuing member's role changed across the transition.
@@ -151,6 +202,31 @@ impl core::fmt::Display for Refusal {
                 f,
                 "it is dated {claimed}, before the epoch it follows at {predecessor}"
             ),
+            Refusal::BuiltOnADifferentPredecessor { cited, held } => write!(
+                f,
+                "it was built on member set {cited}, and the epoch before it has {held}"
+            ),
+            Refusal::RulesVersionBelowFloor { floor, claimed } => write!(
+                f,
+                "it asks for rules version {claimed}, and this build implements {floor} at the oldest"
+            ),
+            Refusal::RulesVersionWentBackwards { previous, claimed } => write!(
+                f,
+                "it moves the channel's rules back to version {claimed} from {previous}"
+            ),
+            Refusal::NotPermittedToMint(did) => {
+                write!(f, "{did} is not allowed to mint in this channel")
+            }
+            Refusal::NotPermittedToAdmit(did) => {
+                write!(f, "{did} is not allowed to admit anybody to this channel")
+            }
+            Refusal::ChannelIsClosed => {
+                write!(f, "the channel is closed and this epoch adds someone")
+            }
+            Refusal::SelfAdmissionIsNotJustThemselves(did) => write!(
+                f,
+                "{did} admitted themselves and changed the membership of others in the same epoch"
+            ),
             Refusal::DuplicateMember(did) => write!(f, "{did} is named twice in one member set"),
             Refusal::RoleChanged(did) => write!(f, "{did}'s role changed in a mint"),
             Refusal::NewcomerIsOperator(did) => write!(f, "{did} arrived as an operator"),
@@ -170,9 +246,19 @@ impl core::fmt::Display for Refusal {
 ///
 /// Both bundles must already have passed signature and digest verification — this reads the member
 /// sets, and a member set nobody checked is a list its epoch's author chose.
+///
+/// `creator_did` is the channel creator, which a chain walker already holds: it is the genesis
+/// epoch's `createdBy`, established by [`verify_epoch_genesis`] and anchored in an rkey no index can
+/// move. ⚡ It is a parameter rather than a field of either view because it belongs to the *channel*,
+/// and a value that appears in two views is a value two views can disagree about.
+///
+/// ⚠⚠ **The policy applied is `previous.policy`** (D42) — never `next`'s and never local
+/// configuration. A bundle that authorised itself could unlock itself, which is the same rule the
+/// chain already applies to membership.
 pub fn verify_epoch_transition(
     previous: &EpochView,
     next: &EpochView,
+    creator_did: &str,
 ) -> Result<TransitionDelta, Refusal> {
     if previous.channel_id != next.channel_id {
         return Err(Refusal::NotThisChannel);
@@ -205,10 +291,46 @@ pub fn verify_epoch_transition(
         });
     }
 
+    // ⚡⚡ Which predecessor this was built on, not merely which height. An epoch id is the channel and
+    // the number, so at a contested height the rule below would compare `next` against whichever rival
+    // predecessor the caller happened to hand it and answer confidently either way.
+    if let Some(cited) = next.previous_member_set_hash {
+        if cited != previous.member_set_hash {
+            return Err(Refusal::BuiltOnADifferentPredecessor {
+                cited: cited.to_string(),
+                held: previous.member_set_hash.to_string(),
+            });
+        }
+    }
+
+    // The rules this transition is judged by, and they are the *previous* epoch's (D42).
+    let policy = previous.policy;
+
+    // ⚠ Before anything the rules govern: a version this build cannot apply is refused, never
+    // approximated. And it may not go backwards — a channel talked down to older arithmetic is a
+    // channel talked out of whatever the newer arithmetic added.
+    if next.policy.rules_version < RULES_VERSION_FLOOR {
+        return Err(Refusal::RulesVersionBelowFloor {
+            floor: RULES_VERSION_FLOOR,
+            claimed: next.policy.rules_version,
+        });
+    }
+    if next.policy.rules_version < policy.rules_version {
+        return Err(Refusal::RulesVersionWentBackwards {
+            previous: policy.rules_version,
+            claimed: next.policy.rules_version,
+        });
+    }
+
     let before = indexed(previous.member_set)?;
     let after = indexed(next.member_set)?;
 
-    if !before.contains_key(next.created_by) {
+    // ⚡⚡ `mayMint` and `mayAdmit` are predicates over the **previous** set's roles, so for somebody
+    // the previous set does not name they have no value — not false, undefined. `selfAdmit` is the
+    // rule for exactly that case rather than an exception to those two, which is why there is no
+    // precedence question to get wrong: the two branches below are disjoint.
+    let minters_role = before.get(next.created_by).copied();
+    if minters_role.is_none() && !policy.self_admit {
         return Err(Refusal::MinterNotNamed);
     }
 
@@ -233,6 +355,38 @@ pub fn verify_epoch_transition(
         .cloned()
         .collect();
 
+    match minters_role {
+        Some(role) => {
+            if !policy.may_mint.permits(next.created_by, role, creator_did) {
+                return Err(Refusal::NotPermittedToMint(next.created_by.to_string()));
+            }
+            if !added.is_empty() {
+                if policy.join == Join::Closed {
+                    return Err(Refusal::ChannelIsClosed);
+                }
+                if !policy.may_admit.permits(next.created_by, role, creator_did) {
+                    return Err(Refusal::NotPermittedToAdmit(next.created_by.to_string()));
+                }
+            }
+        }
+        // A newcomer minting their own admission (D31). `self_admit` was already required above.
+        None => {
+            if policy.join == Join::Closed {
+                return Err(Refusal::ChannelIsClosed);
+            }
+            // ⚠⚠ **A self-admission adds exactly its own minter and does nothing else.** An empty
+            // `added` means a stranger minted something that is not an admission at all, and a
+            // non-empty `removed` is a stranger reporting other people's departures — the "removals
+            // are reported, never validated" rule above rests on a verifier being unable to tell a
+            // departure from an outage, and a stranger has no standing to report either.
+            if added.len() != 1 || added[0] != next.created_by || !removed.is_empty() {
+                return Err(Refusal::SelfAdmissionIsNotJustThemselves(
+                    next.created_by.to_string(),
+                ));
+            }
+        }
+    }
+
     // `BTreeMap` iterates in key order, so both lists are already DID-sorted and two clients that
     // agree on the sets agree on the delta byte for byte.
     Ok(TransitionDelta { added, removed })
@@ -250,6 +404,15 @@ pub fn verify_epoch_transition(
 /// lowest epoch it *found*, and refusing that turns one unreachable repository into a channel
 /// nobody can open. The gap is bounded: the record is still the creator's own.
 pub fn verify_epoch_genesis(first: &EpochView, creator_did: &str) -> Result<(), Refusal> {
+    // ⚡ The genesis policy has no predecessor to be authorised by and nothing to be compared with —
+    // it is the creator's, anchored in the same rkey the channel is. The one question left is whether
+    // this build implements the arithmetic it names.
+    if first.policy.rules_version < RULES_VERSION_FLOOR {
+        return Err(Refusal::RulesVersionBelowFloor {
+            floor: RULES_VERSION_FLOOR,
+            claimed: first.policy.rules_version,
+        });
+    }
     if first.created_by != creator_did {
         return Err(Refusal::GenesisNotByTheCreator);
     }
@@ -309,6 +472,10 @@ fn indexed(entries: &[MemberSetEntry]) -> Result<BTreeMap<String, Role>, Refusal
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::policy::{Authority, Gate};
+
+    /// The channel's creator in every test below, and the DID `Authority::Creator` names.
+    const CREATOR: &str = "did:plc:aaa";
 
     fn entry(did: &str, role: Role) -> MemberSetEntry {
         MemberSetEntry {
@@ -319,11 +486,17 @@ mod tests {
         }
     }
 
+    /// Protocol 4's rules, which every test that is not about the policy runs under.
+    fn open() -> Policy {
+        Policy::unrestricted()
+    }
+
     fn view<'a>(
         number: u64,
         previous: Option<&'a str>,
         created_by: &'a str,
         members: &'a [MemberSetEntry],
+        policy: &'a Policy,
     ) -> EpochView<'a> {
         EpochView {
             channel_id: "chan",
@@ -340,20 +513,35 @@ mod tests {
             // so by overriding this and no other test has to think about it.
             created_at: 1_721_800_000_000 + number,
             member_set: members,
+            // Distinct per height, so a test that cares which predecessor was used says so by
+            // overriding `previous_member_set_hash` and no other test has to think about it.
+            member_set_hash: match number {
+                1 => "hash-of-1",
+                2 => "hash-of-2",
+                _ => "hash-of-n",
+            },
+            previous_member_set_hash: None,
+            policy,
         }
+    }
+
+    /// A transition under protocol 4's rules — the shape almost every test here wants.
+    fn step(previous: &EpochView, next: &EpochView) -> Result<TransitionDelta, Refusal> {
+        verify_epoch_transition(previous, next, CREATOR)
     }
 
     #[test]
     fn an_epoch_dated_before_the_one_it_follows_is_refused() {
-        let members = [entry("did:plc:aaa", Role::Operator)];
-        let previous = view(1, None, "did:plc:aaa", &members);
-        let mut next = view(2, Some("chan_epoch_1"), "did:plc:aaa", &members);
+        let policy = open();
+        let members = [entry(CREATOR, Role::Operator)];
+        let previous = view(1, None, CREATOR, &members, &policy);
+        let mut next = view(2, Some("chan_epoch_1"), CREATOR, &members, &policy);
         // The positive control is the same pair untouched, which every other test here relies on.
-        assert!(verify_epoch_transition(&previous, &next).is_ok());
+        assert!(step(&previous, &next).is_ok());
 
         next.created_at = previous.created_at - 1;
         assert_eq!(
-            verify_epoch_transition(&previous, &next),
+            step(&previous, &next),
             Err(Refusal::MintedBeforeItsPredecessor {
                 predecessor: previous.created_at,
                 claimed: previous.created_at - 1,
@@ -362,11 +550,330 @@ mod tests {
 
         // ⓘ Equal is fine: two epochs inside one millisecond is a clock's resolution, not a claim.
         next.created_at = previous.created_at;
-        assert!(verify_epoch_transition(&previous, &next).is_ok());
+        assert!(step(&previous, &next).is_ok());
+    }
+
+    #[test]
+    fn an_epoch_names_the_member_set_it_was_built_on() {
+        // ⚡⚡ The contested-height case. Both rivals at height 1 carry epoch id `chan_epoch_1`, so
+        // without this the rule compares against whichever one the caller happened to hold.
+        let policy = open();
+        let members = [entry(CREATOR, Role::Operator)];
+        let previous = view(1, None, CREATOR, &members, &policy);
+        let mut next = view(2, Some("chan_epoch_1"), CREATOR, &members, &policy);
+
+        next.previous_member_set_hash = Some("hash-of-1");
+        assert!(step(&previous, &next).is_ok());
+
+        next.previous_member_set_hash = Some("hash-of-the-other-fork");
+        assert_eq!(
+            step(&previous, &next),
+            Err(Refusal::BuiltOnADifferentPredecessor {
+                cited: "hash-of-the-other-fork".into(),
+                held: "hash-of-1".into(),
+            })
+        );
+
+        // ⓘ Stating nothing is protocol 4, and is accepted here. What makes it unproducible in
+        // protocol 5 is the record type, not this rule.
+        next.previous_member_set_hash = None;
+        assert!(step(&previous, &next).is_ok());
+    }
+
+    #[test]
+    fn arithmetic_this_build_does_not_have_is_refused_rather_than_approximated() {
+        let mut policy = open();
+        policy.rules_version = 4;
+        let members = [entry(CREATOR, Role::Operator)];
+        let previous = view(1, None, CREATOR, &members, &policy);
+
+        let same = view(2, Some("chan_epoch_1"), CREATOR, &members, &policy);
+        assert!(step(&previous, &same).is_ok());
+
+        // Forward is a channel adopting new arithmetic on its own chain.
+        let mut ahead_policy = open();
+        ahead_policy.rules_version = 5;
+        let ahead = view(2, Some("chan_epoch_1"), CREATOR, &members, &ahead_policy);
+        assert!(step(&previous, &ahead).is_ok());
+
+        // Backward is a downgrade: whatever version 4 added, version 3 does not check.
+        let mut back_policy = open();
+        back_policy.rules_version = 3;
+        let back = view(2, Some("chan_epoch_1"), CREATOR, &members, &back_policy);
+        assert_eq!(
+            step(&previous, &back),
+            Err(Refusal::RulesVersionWentBackwards {
+                previous: 4,
+                claimed: 3,
+            })
+        );
+
+        // And below the engine's own floor nothing is applied at all.
+        let mut ancient_policy = open();
+        ancient_policy.rules_version = 0;
+        let ancient = view(2, Some("chan_epoch_1"), CREATOR, &members, &ancient_policy);
+        assert_eq!(
+            step(&previous, &ancient),
+            Err(Refusal::RulesVersionBelowFloor {
+                floor: RULES_VERSION_FLOOR,
+                claimed: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn a_narrowed_minter_set_is_enforced_against_the_previous_policy() {
+        let mut narrow = open();
+        narrow.may_mint = Authority::Operators;
+        let before = [
+            entry(CREATOR, Role::Operator),
+            entry("did:plc:bbb", Role::Member),
+        ];
+        let previous = view(1, None, CREATOR, &before, &narrow);
+
+        // The operator may.
+        assert!(step(
+            &previous,
+            &view(2, Some("chan_epoch_1"), CREATOR, &before, &narrow)
+        )
+        .is_ok());
+
+        // The ordinary member may not — and note the refusal comes from `previous.policy`, so a
+        // bundle cannot widen its own authority on the way in.
+        let mut wide_on_the_way_in = open();
+        wide_on_the_way_in.may_mint = Authority::AnyMember;
+        assert_eq!(
+            step(
+                &previous,
+                &view(
+                    2,
+                    Some("chan_epoch_1"),
+                    "did:plc:bbb",
+                    &before,
+                    &wide_on_the_way_in
+                )
+            ),
+            Err(Refusal::NotPermittedToMint("did:plc:bbb".into()))
+        );
+    }
+
+    #[test]
+    fn admitting_is_a_separate_grant_from_minting() {
+        let mut policy = open();
+        policy.may_admit = Authority::Creator;
+        let before = [
+            entry(CREATOR, Role::Operator),
+            entry("did:plc:bbb", Role::Member),
+        ];
+        let with_newcomer = [
+            entry(CREATOR, Role::Operator),
+            entry("did:plc:bbb", Role::Member),
+            entry("did:plc:ccc", Role::Member),
+        ];
+        let previous = view(1, None, CREATOR, &before, &policy);
+
+        // ⓘ The positive control is the same minter changing nothing: `mayAdmit` is only consulted
+        // when somebody arrives, so an ordinary rotation by an ordinary member still passes.
+        assert!(step(
+            &previous,
+            &view(2, Some("chan_epoch_1"), "did:plc:bbb", &before, &policy)
+        )
+        .is_ok());
+
+        assert_eq!(
+            step(
+                &previous,
+                &view(
+                    2,
+                    Some("chan_epoch_1"),
+                    "did:plc:bbb",
+                    &with_newcomer,
+                    &policy
+                )
+            ),
+            Err(Refusal::NotPermittedToAdmit("did:plc:bbb".into()))
+        );
+        // The creator may.
+        assert!(step(
+            &previous,
+            &view(2, Some("chan_epoch_1"), CREATOR, &with_newcomer, &policy)
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn a_closed_channel_refuses_an_arrival_and_nothing_else() {
+        let mut closed = open();
+        closed.join = Join::Closed;
+        let before = [
+            entry(CREATOR, Role::Operator),
+            entry("did:plc:bbb", Role::Member),
+        ];
+        let after = [entry(CREATOR, Role::Operator)];
+        let with_newcomer = [
+            entry(CREATOR, Role::Operator),
+            entry("did:plc:bbb", Role::Member),
+            entry("did:plc:ccc", Role::Member),
+        ];
+        let previous = view(1, None, CREATOR, &before, &closed);
+
+        // A departure and a plain rotation are untouched — `closed` is about arrivals.
+        assert!(step(
+            &previous,
+            &view(2, Some("chan_epoch_1"), CREATOR, &after, &closed)
+        )
+        .is_ok());
+        assert_eq!(
+            step(
+                &previous,
+                &view(2, Some("chan_epoch_1"), CREATOR, &with_newcomer, &closed)
+            ),
+            Err(Refusal::ChannelIsClosed)
+        );
+    }
+
+    #[test]
+    fn a_newcomer_admits_themselves_only_where_the_channel_says_so() {
+        let mut allowed = open();
+        allowed.self_admit = true;
+        let before = [entry(CREATOR, Role::Operator)];
+        let with_them = [
+            entry(CREATOR, Role::Operator),
+            entry("did:plc:zzz", Role::Member),
+        ];
+
+        // Under protocol 4's rules a stranger is refused for the plain reason: nobody named them.
+        let strict = open();
+        assert_eq!(
+            step(
+                &view(1, None, CREATOR, &before, &strict),
+                &view(2, Some("chan_epoch_1"), "did:plc:zzz", &with_them, &strict)
+            ),
+            Err(Refusal::MinterNotNamed)
+        );
+
+        // With `selfAdmit`, exactly this shape is accepted.
+        let previous = view(1, None, CREATOR, &before, &allowed);
+        let delta = step(
+            &previous,
+            &view(2, Some("chan_epoch_1"), "did:plc:zzz", &with_them, &allowed),
+        )
+        .unwrap();
+        assert_eq!(delta.added, vec!["did:plc:zzz".to_string()]);
+    }
+
+    #[test]
+    fn a_self_admission_admits_exactly_its_own_minter() {
+        // ⚠⚠ The three ways a stranger's mint stops being an admission of themselves.
+        let mut allowed = open();
+        allowed.self_admit = true;
+        let before = [
+            entry(CREATOR, Role::Operator),
+            entry("did:plc:bbb", Role::Member),
+        ];
+        let previous = view(1, None, CREATOR, &before, &allowed);
+
+        // Bringing a friend.
+        let with_friends = [
+            entry(CREATOR, Role::Operator),
+            entry("did:plc:bbb", Role::Member),
+            entry("did:plc:zzz", Role::Member),
+            entry("did:plc:yyy", Role::Member),
+        ];
+        assert_eq!(
+            step(
+                &previous,
+                &view(
+                    2,
+                    Some("chan_epoch_1"),
+                    "did:plc:zzz",
+                    &with_friends,
+                    &allowed
+                )
+            ),
+            Err(Refusal::SelfAdmissionIsNotJustThemselves(
+                "did:plc:zzz".into()
+            ))
+        );
+
+        // Joining and kicking somebody in the same epoch. ⚡ A member's removal is reported and not
+        // judged because a verifier cannot tell a departure from an outage — a stranger has no
+        // standing to report either one.
+        let joined_and_kicked = [
+            entry(CREATOR, Role::Operator),
+            entry("did:plc:zzz", Role::Member),
+        ];
+        assert_eq!(
+            step(
+                &previous,
+                &view(
+                    2,
+                    Some("chan_epoch_1"),
+                    "did:plc:zzz",
+                    &joined_and_kicked,
+                    &allowed
+                )
+            ),
+            Err(Refusal::SelfAdmissionIsNotJustThemselves(
+                "did:plc:zzz".into()
+            ))
+        );
+
+        // Minting without joining at all — a stranger rotating somebody else's channel.
+        assert_eq!(
+            step(
+                &previous,
+                &view(2, Some("chan_epoch_1"), "did:plc:zzz", &before, &allowed)
+            ),
+            Err(Refusal::SelfAdmissionIsNotJustThemselves(
+                "did:plc:zzz".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn a_closed_channel_refuses_a_self_admission_too() {
+        let mut closed = open();
+        closed.self_admit = true;
+        closed.join = Join::Closed;
+        let before = [entry(CREATOR, Role::Operator)];
+        let with_them = [
+            entry(CREATOR, Role::Operator),
+            entry("did:plc:zzz", Role::Member),
+        ];
+        assert_eq!(
+            step(
+                &view(1, None, CREATOR, &before, &closed),
+                &view(2, Some("chan_epoch_1"), "did:plc:zzz", &with_them, &closed)
+            ),
+            Err(Refusal::ChannelIsClosed)
+        );
+    }
+
+    #[test]
+    fn a_gate_is_carried_and_never_consulted() {
+        // ⓘ Stated as a test because it is the kind of thing a reader assumes is checked. A gate is a
+        // shortcut for delivering a key, and a shortcut being taken is not visible to a chain.
+        let mut gated = open();
+        gated.join = Join::Gated;
+        gated.gate = Some(Gate::Question {
+            public_key: "not-a-real-key".into(),
+        });
+        let before = [entry(CREATOR, Role::Operator)];
+        let after = [
+            entry(CREATOR, Role::Operator),
+            entry("did:plc:ccc", Role::Member),
+        ];
+        assert!(step(
+            &view(1, None, CREATOR, &before, &gated),
+            &view(2, Some("chan_epoch_1"), CREATOR, &after, &gated)
+        )
+        .is_ok());
     }
 
     #[test]
     fn an_ordinary_admission_is_accepted_and_reports_the_newcomer() {
+        let policy = open();
         let before = [
             entry("did:plc:aaa", Role::Operator),
             entry("did:plc:bbb", Role::Member),
@@ -376,9 +883,9 @@ mod tests {
             entry("did:plc:bbb", Role::Member),
             entry("did:plc:ccc", Role::Member),
         ];
-        let delta = verify_epoch_transition(
-            &view(1, None, "did:plc:aaa", &before),
-            &view(2, Some("chan_epoch_1"), "did:plc:bbb", &after),
+        let delta = step(
+            &view(1, None, "did:plc:aaa", &before, &policy),
+            &view(2, Some("chan_epoch_1"), "did:plc:bbb", &after, &policy),
         )
         .unwrap();
         assert_eq!(delta.added, vec!["did:plc:ccc".to_string()]);
@@ -387,15 +894,16 @@ mod tests {
 
     #[test]
     fn a_stranger_may_not_mint() {
+        let policy = open();
         let before = [entry("did:plc:aaa", Role::Member)];
         let after = [
             entry("did:plc:aaa", Role::Member),
             entry("did:plc:zzz", Role::Member),
         ];
         assert_eq!(
-            verify_epoch_transition(
-                &view(1, None, "did:plc:aaa", &before),
-                &view(2, Some("chan_epoch_1"), "did:plc:zzz", &after),
+            step(
+                &view(1, None, "did:plc:aaa", &before, &policy),
+                &view(2, Some("chan_epoch_1"), "did:plc:zzz", &after, &policy),
             ),
             Err(Refusal::MinterNotNamed)
         );
@@ -403,6 +911,7 @@ mod tests {
 
     #[test]
     fn a_member_may_not_promote_themselves_in_a_mint() {
+        let policy = open();
         let before = [
             entry("did:plc:aaa", Role::Operator),
             entry("did:plc:bbb", Role::Member),
@@ -412,9 +921,9 @@ mod tests {
             entry("did:plc:bbb", Role::Operator),
         ];
         assert_eq!(
-            verify_epoch_transition(
-                &view(1, None, "did:plc:aaa", &before),
-                &view(2, Some("chan_epoch_1"), "did:plc:bbb", &after),
+            step(
+                &view(1, None, "did:plc:aaa", &before, &policy),
+                &view(2, Some("chan_epoch_1"), "did:plc:bbb", &after, &policy),
             ),
             Err(Refusal::RoleChanged("did:plc:bbb".into()))
         );
@@ -422,6 +931,7 @@ mod tests {
 
     #[test]
     fn an_operator_may_not_be_demoted_in_a_mint_either() {
+        let policy = open();
         let before = [
             entry("did:plc:aaa", Role::Operator),
             entry("did:plc:bbb", Role::Member),
@@ -431,9 +941,9 @@ mod tests {
             entry("did:plc:bbb", Role::Member),
         ];
         assert_eq!(
-            verify_epoch_transition(
-                &view(1, None, "did:plc:aaa", &before),
-                &view(2, Some("chan_epoch_1"), "did:plc:bbb", &after),
+            step(
+                &view(1, None, "did:plc:aaa", &before, &policy),
+                &view(2, Some("chan_epoch_1"), "did:plc:bbb", &after, &policy),
             ),
             Err(Refusal::RoleChanged("did:plc:aaa".into()))
         );
@@ -441,15 +951,16 @@ mod tests {
 
     #[test]
     fn a_newcomer_never_arrives_as_an_operator() {
+        let policy = open();
         let before = [entry("did:plc:aaa", Role::Operator)];
         let after = [
             entry("did:plc:aaa", Role::Operator),
             entry("did:plc:ccc", Role::Operator),
         ];
         assert_eq!(
-            verify_epoch_transition(
-                &view(1, None, "did:plc:aaa", &before),
-                &view(2, Some("chan_epoch_1"), "did:plc:aaa", &after),
+            step(
+                &view(1, None, "did:plc:aaa", &before, &policy),
+                &view(2, Some("chan_epoch_1"), "did:plc:aaa", &after, &policy),
             ),
             Err(Refusal::NewcomerIsOperator("did:plc:ccc".into()))
         );
@@ -457,14 +968,15 @@ mod tests {
 
     #[test]
     fn a_departure_is_reported_and_not_refused() {
+        let policy = open();
         let before = [
             entry("did:plc:aaa", Role::Member),
             entry("did:plc:bbb", Role::Member),
         ];
         let after = [entry("did:plc:aaa", Role::Member)];
-        let delta = verify_epoch_transition(
-            &view(1, None, "did:plc:aaa", &before),
-            &view(2, Some("chan_epoch_1"), "did:plc:aaa", &after),
+        let delta = step(
+            &view(1, None, "did:plc:aaa", &before, &policy),
+            &view(2, Some("chan_epoch_1"), "did:plc:aaa", &after, &policy),
         )
         .unwrap();
         assert_eq!(delta.removed, vec!["did:plc:bbb".to_string()]);
@@ -473,11 +985,12 @@ mod tests {
 
     #[test]
     fn a_height_must_follow_the_predecessor_by_number_and_by_name() {
+        let policy = open();
         let members = [entry("did:plc:aaa", Role::Member)];
         assert_eq!(
-            verify_epoch_transition(
-                &view(1, None, "did:plc:aaa", &members),
-                &view(3, Some("chan_epoch_1"), "did:plc:aaa", &members),
+            step(
+                &view(1, None, "did:plc:aaa", &members, &policy),
+                &view(3, Some("chan_epoch_1"), "did:plc:aaa", &members, &policy),
             ),
             Err(Refusal::NotTheNextNumber {
                 expected: 2,
@@ -486,9 +999,9 @@ mod tests {
         );
         // Right number, wrong predecessor: the fork case a number alone cannot see.
         assert_eq!(
-            verify_epoch_transition(
-                &view(1, None, "did:plc:aaa", &members),
-                &view(2, Some("other_epoch_1"), "did:plc:aaa", &members),
+            step(
+                &view(1, None, "did:plc:aaa", &members, &policy),
+                &view(2, Some("other_epoch_1"), "did:plc:aaa", &members, &policy),
             ),
             Err(Refusal::DoesNotFollowThePredecessor)
         );
@@ -496,26 +1009,28 @@ mod tests {
 
     #[test]
     fn another_channels_epoch_is_never_this_chains_next_height() {
+        let policy = open();
         let members = [entry("did:plc:aaa", Role::Member)];
-        let mut elsewhere = view(2, Some("chan_epoch_1"), "did:plc:aaa", &members);
+        let mut elsewhere = view(2, Some("chan_epoch_1"), "did:plc:aaa", &members, &policy);
         elsewhere.channel_id = "other";
         assert_eq!(
-            verify_epoch_transition(&view(1, None, "did:plc:aaa", &members), &elsewhere),
+            step(&view(1, None, "did:plc:aaa", &members, &policy), &elsewhere),
             Err(Refusal::NotThisChannel)
         );
     }
 
     #[test]
     fn a_member_set_naming_somebody_twice_is_refused() {
+        let policy = open();
         let before = [entry("did:plc:aaa", Role::Member)];
         let after = [
             entry("did:plc:aaa", Role::Member),
             entry("did:plc:aaa", Role::Operator),
         ];
         assert_eq!(
-            verify_epoch_transition(
-                &view(1, None, "did:plc:aaa", &before),
-                &view(2, Some("chan_epoch_1"), "did:plc:aaa", &after),
+            step(
+                &view(1, None, "did:plc:aaa", &before, &policy),
+                &view(2, Some("chan_epoch_1"), "did:plc:aaa", &after, &policy),
             ),
             Err(Refusal::DuplicateMember("did:plc:aaa".into()))
         );
@@ -523,18 +1038,47 @@ mod tests {
 
     #[test]
     fn genesis_is_the_creators_and_names_them() {
+        let policy = open();
         let members = [entry("did:plc:aaa", Role::Operator)];
-        assert!(
-            verify_epoch_genesis(&view(1, None, "did:plc:aaa", &members), "did:plc:aaa").is_ok()
-        );
+        assert!(verify_epoch_genesis(
+            &view(1, None, "did:plc:aaa", &members, &policy),
+            "did:plc:aaa"
+        )
+        .is_ok());
         assert_eq!(
-            verify_epoch_genesis(&view(1, None, "did:plc:bbb", &members), "did:plc:aaa"),
+            verify_epoch_genesis(
+                &view(1, None, "did:plc:bbb", &members, &policy),
+                "did:plc:aaa"
+            ),
             Err(Refusal::GenesisNotByTheCreator)
         );
         let without = [entry("did:plc:bbb", Role::Member)];
         assert_eq!(
-            verify_epoch_genesis(&view(1, None, "did:plc:aaa", &without), "did:plc:aaa"),
+            verify_epoch_genesis(
+                &view(1, None, "did:plc:aaa", &without, &policy),
+                "did:plc:aaa"
+            ),
             Err(Refusal::CreatorNotInGenesis)
+        );
+    }
+
+    #[test]
+    fn a_genesis_policy_is_checked_against_the_floor_and_nothing_else() {
+        // ⚡ There is nothing for a genesis policy to be *compared* to — it is the creator's, anchored
+        // in an rkey in their own repository, so the only question a verifier can ask is whether this
+        // build implements the arithmetic it names.
+        let mut ancient = open();
+        ancient.rules_version = 0;
+        let members = [entry("did:plc:aaa", Role::Operator)];
+        assert_eq!(
+            verify_epoch_genesis(
+                &view(1, None, "did:plc:aaa", &members, &ancient),
+                "did:plc:aaa"
+            ),
+            Err(Refusal::RulesVersionBelowFloor {
+                floor: RULES_VERSION_FLOOR,
+                claimed: 0,
+            })
         );
     }
 

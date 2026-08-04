@@ -398,10 +398,11 @@ pub fn verify_epoch_transition(
     env: Env,
     previous: JsUnknown,
     next: JsUnknown,
+    creator_did: String,
 ) -> Result<JsUnknown> {
     let previous: engine::EngineBundle = env.from_js_value(previous)?;
     let next: engine::EngineBundle = env.from_js_value(next)?;
-    let delta = engine::verify_epoch_transition(&previous, &next).map_err(to_napi)?;
+    let delta = engine::verify_epoch_transition(&previous, &next, &creator_did).map_err(to_napi)?;
     env.to_js_value(&delta)
 }
 

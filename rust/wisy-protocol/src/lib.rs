@@ -19,6 +19,7 @@ pub mod identity;
 pub mod info;
 pub mod member_set;
 pub mod message;
+pub mod policy;
 pub mod refs;
 pub mod sealing;
 pub mod self_index;

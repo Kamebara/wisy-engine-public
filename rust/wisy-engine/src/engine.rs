@@ -29,6 +29,7 @@ use wisy_protocol::member_set::{
     compute_member_set, member_set_hash, MemberDescriptor, MemberSetEntry, Role,
 };
 use wisy_protocol::message::{open_v2, seal_v2, RatchetPos};
+use wisy_protocol::policy::Policy;
 use wisy_protocol::refs::derive_channel_tag;
 use wisy_protocol::sealing;
 use wisy_protocol::self_index;
@@ -774,18 +775,35 @@ pub fn verify_epoch_bundle(bundle: &EngineBundle) -> Result<()> {
 ///
 /// ⚠ It is not an identity check. That the signing key belongs to `createdBy` is the identity
 /// record's job and is out of band by design.
+///
+/// `creator_did` is the channel's creator, which a caller walking a chain already established with
+/// [`verify_epoch_genesis`]. It is what `mayMint`/`mayAdmit: creator` are measured against.
 pub fn verify_epoch_transition(
     previous: &EngineBundle,
     next: &EngineBundle,
+    creator_did: &str,
 ) -> Result<EngineTransitionDelta> {
     verify_epoch_bundle(previous)?;
     verify_epoch_bundle(next)?;
     let before = entries_of(previous);
     let after = entries_of(next);
-    let delta = transition::verify_epoch_transition(&view(previous, &before), &view(next, &after))
-        .map_err(refused)?;
+    let delta = transition::verify_epoch_transition(
+        &view(previous, &before),
+        &view(next, &after),
+        creator_did,
+    )
+    .map_err(refused)?;
     Ok(delta_of(delta))
 }
+
+/// The rules a protocol-4 bundle is read under.
+///
+/// ⚡ A protocol-4 record carries no policy field, and the answer is not to skip the policy checks —
+/// "no field ⇒ no check" is how a rule gets omitted by omitting a field. It is to say what protocol 4
+/// was already enforcing: any member may mint, any member may admit, nobody admits themselves. Every
+/// check runs; none of them refuses anything that was not already refused. ⓘ Goes away with
+/// `EngineBundle` in phase 5.
+static PROTOCOL_FOUR_POLICY: Policy = Policy::unrestricted();
 
 /// Whether a channel's first epoch is one a chain may start from: minted by the channel's creator,
 /// and naming them.
@@ -809,6 +827,10 @@ fn view<'a>(bundle: &'a EngineBundle, entries: &'a [MemberSetEntry]) -> EpochVie
         created_by: &bundle.created_by,
         created_at: bundle.created_at,
         member_set: entries,
+        member_set_hash: &bundle.member_set_hash,
+        // A protocol-4 record states neither of these; protocol 5's header does.
+        previous_member_set_hash: None,
+        policy: &PROTOCOL_FOUR_POLICY,
     }
 }
 
@@ -1606,7 +1628,7 @@ mod tests {
         verify_epoch_bundle(&second).unwrap();
 
         verify_epoch_genesis(&first, "did:plc:alice").unwrap();
-        let delta = verify_epoch_transition(&first, &second).unwrap();
+        let delta = verify_epoch_transition(&first, &second, "did:plc:alice").unwrap();
         assert_eq!(delta.added, vec!["did:plc:bob".to_string()]);
         assert!(delta.removed.is_empty());
     }
@@ -1625,7 +1647,7 @@ mod tests {
         // Intact, and that is exactly the problem the transition rule exists for.
         verify_epoch_bundle(&hers).unwrap();
         assert_eq!(
-            verify_epoch_transition(&first, &hers).err(),
+            verify_epoch_transition(&first, &hers, "did:plc:alice").err(),
             Some(EngineError::Invalid(
                 "it was minted by somebody the previous epoch did not name"
             ))
@@ -1645,7 +1667,7 @@ mod tests {
 
         verify_epoch_bundle(&bobs).unwrap();
         assert_eq!(
-            verify_epoch_transition(&first, &bobs).err(),
+            verify_epoch_transition(&first, &bobs, "did:plc:alice").err(),
             Some(EngineError::Invalid("a member's role changed in a mint"))
         );
     }
@@ -1661,7 +1683,7 @@ mod tests {
         let first = provision_at(&mut alice, 1, None, both);
         let second = provision_at(&mut alice, 2, Some(1), alone);
 
-        let delta = verify_epoch_transition(&first, &second).unwrap();
+        let delta = verify_epoch_transition(&first, &second, "did:plc:alice").unwrap();
         assert_eq!(delta.removed, vec!["did:plc:bob".to_string()]);
     }
 
@@ -1687,7 +1709,7 @@ mod tests {
         });
 
         assert_eq!(
-            verify_epoch_transition(&first, &hers).err(),
+            verify_epoch_transition(&first, &hers, "did:plc:alice").err(),
             Some(EngineError::Invalid(
                 "member set does not hash to the signed memberSetHash"
             ))

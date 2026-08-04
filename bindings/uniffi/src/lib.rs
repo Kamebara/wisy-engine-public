@@ -404,10 +404,15 @@ pub fn verify_epoch_bundle(bundle_json: String) -> Result<(), WisyError> {
 pub fn verify_epoch_transition(
     previous_json: String,
     next_json: String,
+    creator_did: String,
 ) -> Result<String, WisyError> {
     let previous: engine::EngineBundle = parse(&previous_json)?;
     let next: engine::EngineBundle = parse(&next_json)?;
-    dump(&engine::verify_epoch_transition(&previous, &next)?)
+    dump(&engine::verify_epoch_transition(
+        &previous,
+        &next,
+        &creator_did,
+    )?)
 }
 
 /// Whether a channel's first epoch is one a chain may start from: minted by the channel's creator,
