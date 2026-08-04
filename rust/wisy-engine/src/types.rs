@@ -37,28 +37,40 @@ pub struct EngineShadowSeal {
     pub qr: String,
 }
 
-/// A member to wrap the epoch key for.
+/// A member of the epoch about to be minted, **as the minter read them**.
+///
+/// ⚡⚡ **Every field but the first two is evidence rather than opinion.** `identityCid` is the record
+/// the minter actually resolved and `deviceKeys` is what that record listed — which is why a member the
+/// minter could not resolve simply cannot be expressed here. That is D35's rule in the shape of a type:
+/// there is no `unreachable` reason on `notWrapped` and there must not be, so a minter with no CID to
+/// cite stalls instead of publishing an epoch that says somebody was unreachable.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EngineMember {
     /// The member's DID.
     pub did: String,
-    /// Raw uncompressed SEC1 ECDH public point (65 bytes).
-    #[serde(with = "serde_bytes")]
-    pub ecdh_public: Vec<u8>,
-    /// Raw ML-KEM-768 public key bytes, if the member has published one (enables the hybrid wrap).
-    #[serde(with = "serde_bytes")]
-    pub mlkem_public: Option<Vec<u8>>,
     /// Whether the member is a channel operator.
     pub is_operator: bool,
+    /// Content address of the identity record the minter resolved for them.
+    pub identity_cid: String,
+    /// That record's `identitySeq`.
+    pub identity_seq: u64,
+    /// The device key packages that record listed.
+    ///
+    /// ⚠ Which of them are *live* is not the caller's call — the engine selects them at the epoch's own
+    /// signed `createdAt`, for the same reason a device key's lifetime is computed rather than accepted.
+    /// A member with no live key at that instant lands in `notWrapped`, which is a statement, not a gap.
+    pub device_keys: Vec<EngineDeviceKey>,
 }
 
-/// One recipient's wrapped epoch key, as produced by / fed back to the engine.
+/// One device key's wrapped epoch key, as produced by / fed back to the engine.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EngineWrappedKey {
-    /// DID of the member this wrapped key is addressed to.
+    /// DID of the identity whose device this wrap is addressed to.
     pub member_did: String,
+    /// The addressed device key id — the recipient proper.
+    pub key_id: String,
     /// Raw uncompressed SEC1 ephemeral ECDH public point (65 bytes).
     #[serde(with = "serde_bytes")]
     pub ephemeral_public: Vec<u8>,
@@ -68,9 +80,74 @@ pub struct EngineWrappedKey {
     /// AES-GCM `ciphertext || tag` of the raw epoch key.
     #[serde(with = "serde_bytes")]
     pub encrypted_key: Vec<u8>,
-    /// ML-KEM ciphertext, present on the hybrid path.
+    /// ML-KEM ciphertext. ⚠ Always present: a device wrap is always hybrid, so an absent one can only
+    /// mean somebody stripped it.
     #[serde(with = "serde_bytes")]
     pub kem_ciphertext: Option<Vec<u8>>,
+}
+
+/// What the minter says it read about one member's devices.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineDeviceSnapshot {
+    /// The member's DID.
+    pub did: String,
+    /// Content address of the identity record the minter read.
+    pub identity_cid: String,
+    /// That record's `identitySeq`.
+    pub identity_seq: u64,
+    /// The key ids the minter treated as live, and therefore wrapped for.
+    pub key_ids: Vec<String>,
+}
+
+/// A member the minter could address no live key of.
+///
+/// ⓘ There is no `reason` field, and the wire writes the one legal reason as a literal. A reason field
+/// with one legal value is a field that invites a second one, and the second one is always
+/// *unreachable* — which is the claim D35 refuses to let a minter make.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineNotWrapped {
+    /// The member's DID.
+    pub did: String,
+    /// Content address of the identity record the minter read.
+    pub identity_cid: String,
+    /// That record's `identitySeq`.
+    pub identity_seq: u64,
+}
+
+/// A channel's admission gate as it crosses the boundary.
+///
+/// ⓘ `publicKey` is `None` for an epoch-code gate, which has none — the code is never on the record.
+/// The protocol type is an enum for that reason; this shape mirrors the **wire**, where a kind and an
+/// optional key is what is written, and the conversion refuses a pairing that cannot exist.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineGate {
+    /// `epoch-code` or `question`.
+    pub kind: String,
+    /// Base64 SEC1 public key, for a question gate.
+    pub public_key: Option<String>,
+}
+
+/// The channel's rules as one epoch states them (D42).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnginePolicy {
+    /// Which admission arithmetic a verifier must apply.
+    pub rules_version: u16,
+    /// `open` · `invite` · `gated` · `closed`.
+    pub join: String,
+    /// The channel's admission gate, when it has one.
+    pub gate: Option<EngineGate>,
+    /// Who may mint at all: `any-member` · `operators` · `creator`.
+    pub may_mint: String,
+    /// Who may mint an epoch that adds somebody.
+    pub may_admit: String,
+    /// Who may rewrite this policy — every field of it, including this one.
+    pub may_change_policy: String,
+    /// Whether a newcomer may mint their own admission.
+    pub self_admit: bool,
 }
 
 /// One entry of the deterministic member-set snapshot.
@@ -109,13 +186,29 @@ pub struct EngineProvisionParams {
     pub channel_id: String,
     /// Epoch identifier.
     pub epoch_id: String,
+    /// The record key this bundle will be written at.
+    ///
+    /// ⚠ Bound into every wrap, so it has to be chosen before the epoch is minted rather than after the
+    /// record lands. That is the ordinary AT Protocol shape — a client picks its own rkey — and it is
+    /// what lets the wrap context be opaque instead of naming the channel.
+    pub bundle_rkey: String,
     /// Monotonic epoch number.
     pub epoch_number: u64,
     /// Previous epoch's identifier, or `None` for the genesis epoch.
     pub previous_epoch_id: Option<String>,
-    /// Creation timestamp (milliseconds since the Unix epoch).
+    /// The predecessor's member-set hash, or `None` at genesis.
+    pub previous_member_set_hash: Option<String>,
+    /// Content address of the predecessor bundle, or `None` at genesis.
+    ///
+    /// ⚠⚠ Bound into the epoch-key commitment, which is what closes a contested height: two rivals at
+    /// height `N` otherwise commit over identical inputs.
+    pub previous_bundle_cid: Option<String>,
+    /// Creation timestamp (milliseconds since the Unix epoch). ⚠ Also the instant device liveness is
+    /// judged at, which is why it is signed.
     pub created_at: u64,
-    /// Every member the epoch key must be wrapped for (include the provisioner).
+    /// The channel's rules as this epoch states them.
+    pub policy: EnginePolicy,
+    /// Every member of the new epoch, as the minter read them (include the minter).
     pub members: Vec<EngineMember>,
 }
 
@@ -140,10 +233,24 @@ pub struct EngineBundle {
     pub member_set: Vec<EngineMemberSetEntry>,
     /// Base64 SHA-256 of the member-set snapshot.
     pub member_set_hash: String,
-    /// One wrapped key per member.
-    pub wrapped_keys: Vec<EngineWrappedKey>,
-    /// Base64 SHA-256 of the wrapped-key list.
-    pub wrapped_keys_digest: String,
+    /// The predecessor's member-set hash, or `None` at genesis.
+    pub previous_member_set_hash: Option<String>,
+    /// Content address of the predecessor bundle, or `None` at genesis.
+    pub previous_bundle_cid: Option<String>,
+    /// Base64 commitment to this epoch's root key.
+    pub epoch_key_commitment: String,
+    /// The channel's rules as this epoch states them.
+    pub policy: EnginePolicy,
+    /// One wrapped key per live device key of every member.
+    pub device_wraps: Vec<EngineWrappedKey>,
+    /// Base64 SHA-256 of the device wrap list.
+    pub device_wraps_digest: String,
+    /// What the minter read about each member's devices.
+    pub device_snapshot: Vec<EngineDeviceSnapshot>,
+    /// The members it could address no live key of.
+    pub not_wrapped: Vec<EngineNotWrapped>,
+    /// Base64 SHA-256 of the two lists above.
+    pub device_claims_digest: String,
     /// Ed25519 signature over the bundle header (64 bytes).
     #[serde(with = "serde_bytes")]
     pub signature: Vec<u8>,
@@ -152,22 +259,6 @@ pub struct EngineBundle {
     pub signing_public_key: Vec<u8>,
     /// Protocol version.
     pub protocol_version: u16,
-}
-
-/// Inputs to unwrap an epoch key addressed to this engine's identity.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct EngineUnwrapParams {
-    /// Channel identifier (bound into the wrap context).
-    pub channel_id: String,
-    /// Epoch identifier (bound into the wrap context; the key is held under it).
-    pub epoch_id: String,
-    /// Monotonic epoch number (bound into the wrap context).
-    pub epoch_number: u64,
-    /// DID of the provisioner who produced the wrap (bound into the wrap context).
-    pub created_by: String,
-    /// The wrapped key addressed to this identity.
-    pub wrapped: EngineWrappedKey,
 }
 
 /// A sealed message: the ciphertext plus the coordinates needed to open it.

@@ -17,7 +17,7 @@ use wasm_bindgen::prelude::*;
 use wisy_engine::{
     self as engine, EngineBundle, EngineDeviceList, EngineEncryptedRef, EngineEpochRef,
     EngineGateEnvelope, EngineIdentityRecord, EnginePassphraseEnvelope, EngineProvisionParams,
-    EngineRotationProof, EngineSealedField, EngineSealedMessage, EngineUnwrapParams,
+    EngineRotationProof, EngineSealedField, EngineSealedMessage,
 };
 
 fn to_js<T: serde::Serialize>(value: &T) -> Result<JsValue, JsError> {
@@ -96,8 +96,31 @@ impl WasmEngine {
     /// ⚠⚠ `seed` is the one secret this engine hands out and the host must store it secretly — a
     /// device key is deliberately not reachable from the DNA backup, so nothing else can reproduce it.
     #[wasm_bindgen(js_name = mintDeviceKey)]
-    pub fn mint_device_key(&self, device_id: String, created_at: f64) -> Result<JsValue, JsError> {
+    pub fn mint_device_key(
+        &mut self,
+        device_id: String,
+        created_at: f64,
+    ) -> Result<JsValue, JsError> {
         to_js(&self.inner.mint_device_key(&device_id, created_at as u64))
+    }
+
+    /// Reproduce a device key from the seed the host stored, and hold it under `keyId`.
+    #[wasm_bindgen(js_name = loadDeviceKey)]
+    pub fn load_device_key(&mut self, key_id: String, seed: String) -> Result<(), JsError> {
+        self.inner.load_device_key(&key_id, &seed)?;
+        Ok(())
+    }
+
+    /// Whether this engine can open a wrap addressed to `keyId`.
+    #[wasm_bindgen(js_name = holdsDeviceKey)]
+    pub fn holds_device_key(&self, key_id: String) -> bool {
+        self.inner.holds_device_key(&key_id)
+    }
+
+    /// Drop one device key pair — the erasure half of D37's schedule.
+    #[wasm_bindgen(js_name = forgetDeviceKey)]
+    pub fn forget_device_key(&mut self, key_id: String) {
+        self.inner.forget_device_key(&key_id);
     }
 
     /// Build and sign this identity's public crypto-identity record (fresh, un-rotated).
@@ -153,20 +176,21 @@ impl WasmEngine {
 
     // --- epoch lifecycle ---------------------------------------------------
 
-    /// Provision a fresh epoch: wrap the key per member, sign the bundle, and HOLD the key. Throws if
-    /// there are no members.
+    /// Provision a fresh epoch: wrap the root to every live device key of every member, sign the
+    /// bundle, and HOLD the root. Throws if there are no members or the minter is not one of them.
     #[wasm_bindgen(js_name = provisionEpoch)]
     pub fn provision_epoch(&mut self, params: JsValue) -> Result<JsValue, JsError> {
         let params: EngineProvisionParams = from_js(params)?;
         to_js(&self.inner.provision_epoch(params)?)
     }
 
-    /// Unwrap an epoch key addressed to this identity and HOLD it. Throws (fail-closed) on a wrong
-    /// recipient, context, or ciphertext.
+    /// Open the wrap this device is addressed by in `bundle`, read from the record at `bundleRkey`,
+    /// and HOLD the root. Throws (fail-closed) if no wrap is for a key this engine holds, if the
+    /// context does not match, or if the root does not commit to this epoch.
     #[wasm_bindgen(js_name = unwrapEpoch)]
-    pub fn unwrap_epoch(&mut self, params: JsValue) -> Result<(), JsError> {
-        let params: EngineUnwrapParams = from_js(params)?;
-        self.inner.unwrap_epoch(params)?;
+    pub fn unwrap_epoch(&mut self, bundle: JsValue, bundle_rkey: String) -> Result<(), JsError> {
+        let bundle: EngineBundle = from_js(bundle)?;
+        self.inner.unwrap_epoch(&bundle, &bundle_rkey)?;
         Ok(())
     }
 
@@ -327,6 +351,12 @@ pub fn create_question_gate(answer: String) -> Result<JsValue, JsError> {
     to_js(&engine::create_question_gate(&answer))
 }
 
+/// The rules a new channel is created with — so a caller says what it wants to differ, not all seven.
+#[wasm_bindgen(js_name = defaultPolicy)]
+pub fn default_policy() -> Result<JsValue, JsError> {
+    to_js(&engine::default_policy())
+}
+
 /// Verify a public crypto-identity record end to end (fingerprint consistency, own signature, and the
 /// rotation proof if present). Returns the verified fingerprints; throws if verification fails.
 #[wasm_bindgen(js_name = verifyIdentityRecord)]
@@ -418,10 +448,44 @@ pub fn derive_invitee_ref(channel_id: String, invitee_did: String) -> String {
 mod tests {
     use super::*;
     use wasm_bindgen_test::wasm_bindgen_test;
-    use wisy_engine::{EngineMember, EngineProvisionParams};
+    use wisy_engine::{EngineDeviceKeyMint, EngineMember, EngineProvisionParams};
+
+    const NOW: f64 = 1_721_800_000_000.0;
 
     fn scalar(seed: u8) -> Vec<u8> {
         (0u8..32).map(|i| i.wrapping_add(seed)).collect()
+    }
+
+    /// A member with one freshly minted device key, marshalled the way a JS caller would build it.
+    fn member(e: &mut WasmEngine, operator: bool) -> EngineMember {
+        let minted = e.mint_device_key("dev".into(), NOW).unwrap();
+        let mint: EngineDeviceKeyMint = serde_wasm_bindgen::from_value(minted).unwrap();
+        EngineMember {
+            did: e.did(),
+            is_operator: operator,
+            identity_cid: format!("bafy-{}", e.did()),
+            identity_seq: 1,
+            device_keys: vec![mint.key],
+        }
+    }
+
+    fn params(
+        number: u64,
+        previous: Option<&EngineBundle>,
+        members: Vec<EngineMember>,
+    ) -> EngineProvisionParams {
+        EngineProvisionParams {
+            channel_id: "chan".into(),
+            epoch_id: format!("chan_epoch_{number}"),
+            bundle_rkey: format!("3kbundle{number}"),
+            epoch_number: number,
+            previous_epoch_id: previous.map(|p| p.epoch_id.clone()),
+            previous_member_set_hash: previous.map(|p| p.member_set_hash.clone()),
+            previous_bundle_cid: previous.map(|p| format!("bafy-{}", p.epoch_id)),
+            created_at: NOW as u64,
+            policy: engine::default_policy(),
+            members,
+        }
     }
 
     // Exercises the full marshalling path AND getrandom-in-wasm (provision generates keys): build the
@@ -432,30 +496,54 @@ mod tests {
             WasmEngine::from_scalar_with_pq_root("did:plc:alice".into(), &scalar(1), &[1u8; 16])
                 .unwrap();
 
-        let member = EngineMember {
-            did: alice.did(),
-            ecdh_public: alice.ecdh_public(),
-            mlkem_public: Some(alice.mlkem_public()),
-            is_operator: true,
-        };
-        let params = EngineProvisionParams {
-            channel_id: "chan".into(),
-            epoch_id: "ep1".into(),
-            epoch_number: 1,
-            previous_epoch_id: None,
-            created_at: 1_721_800_000_000,
-            members: vec![member],
-        };
+        let alone = vec![member(&mut alice, true)];
         alice
-            .provision_epoch(serde_wasm_bindgen::to_value(&params).unwrap())
+            .provision_epoch(serde_wasm_bindgen::to_value(&params(1, None, alone)).unwrap())
             .unwrap();
-        assert!(alice.holds_epoch("ep1".into()));
+        assert!(alice.holds_epoch("chan_epoch_1".into()));
 
         let msg = alice
-            .seal_message("ep1".into(), "devA".into(), 0.0, b"through wasm")
+            .seal_message("chan_epoch_1".into(), "devA".into(), 0.0, b"through wasm")
             .unwrap();
         let opened = alice.open_message(msg).unwrap();
         assert_eq!(opened, b"through wasm");
+    }
+
+    // The device half of the crossing: a second engine loads the stored seed and opens the wrap that
+    // was addressed to that key id. This is the lifecycle a browser actually runs — the seed leaves as
+    // Base64 into an origin-private store and comes back next session.
+    #[wasm_bindgen_test]
+    fn a_device_key_loaded_from_its_seed_opens_the_wrap_through_the_binding() {
+        let mut alice =
+            WasmEngine::from_scalar_with_pq_root("did:plc:alice".into(), &scalar(7), &[7u8; 16])
+                .unwrap();
+        let mut bob =
+            WasmEngine::from_scalar_with_pq_root("did:plc:bob".into(), &scalar(8), &[8u8; 16])
+                .unwrap();
+        let minted = bob.mint_device_key("phone".into(), NOW).unwrap();
+        let mint: EngineDeviceKeyMint = serde_wasm_bindgen::from_value(minted).unwrap();
+
+        let members = vec![
+            member(&mut alice, true),
+            EngineMember {
+                did: bob.did(),
+                is_operator: false,
+                identity_cid: "bafy-bob".into(),
+                identity_seq: 1,
+                device_keys: vec![mint.key.clone()],
+            },
+        ];
+        let bundle = alice
+            .provision_epoch(serde_wasm_bindgen::to_value(&params(1, None, members)).unwrap())
+            .unwrap();
+
+        let mut next =
+            WasmEngine::from_scalar_with_pq_root("did:plc:bob".into(), &scalar(8), &[8u8; 16])
+                .unwrap();
+        next.load_device_key(mint.key.key_id.clone(), mint.seed)
+            .unwrap();
+        next.unwrap_epoch(bundle, "3kbundle1".into()).unwrap();
+        assert!(next.holds_epoch("chan_epoch_1".into()));
     }
 
     // A bundle survives the crossing into JS intact and verifies; a member set edited on the JS side
@@ -466,21 +554,9 @@ mod tests {
         let mut alice =
             WasmEngine::from_scalar_with_pq_root("did:plc:alice".into(), &scalar(3), &[3u8; 16])
                 .unwrap();
-        let params = EngineProvisionParams {
-            channel_id: "chan".into(),
-            epoch_id: "ep1".into(),
-            epoch_number: 1,
-            previous_epoch_id: None,
-            created_at: 1_721_800_000_000,
-            members: vec![EngineMember {
-                did: alice.did(),
-                ecdh_public: alice.ecdh_public(),
-                mlkem_public: Some(alice.mlkem_public()),
-                is_operator: true,
-            }],
-        };
+        let alone = vec![member(&mut alice, true)];
         let bundle = alice
-            .provision_epoch(serde_wasm_bindgen::to_value(&params).unwrap())
+            .provision_epoch(serde_wasm_bindgen::to_value(&params(1, None, alone)).unwrap())
             .unwrap();
         verify_epoch_bundle(bundle.clone()).unwrap();
 
@@ -503,30 +579,17 @@ mod tests {
             WasmEngine::from_scalar_with_pq_root("did:plc:bob".into(), &scalar(6), &[6u8; 16])
                 .unwrap();
 
-        let member = |e: &WasmEngine, operator: bool| EngineMember {
-            did: e.did(),
-            ecdh_public: e.ecdh_public(),
-            mlkem_public: Some(e.mlkem_public()),
-            is_operator: operator,
-        };
-        let at = |number: u64, previous: Option<u64>, members: Vec<EngineMember>| {
-            serde_wasm_bindgen::to_value(&EngineProvisionParams {
-                channel_id: "chan".into(),
-                epoch_id: format!("chan_epoch_{number}"),
-                epoch_number: number,
-                previous_epoch_id: previous.map(|n| format!("chan_epoch_{n}")),
-                created_at: 1_721_800_000_000,
-                members,
-            })
-            .unwrap()
+        let at = |number: u64, previous: Option<&EngineBundle>, members: Vec<EngineMember>| {
+            serde_wasm_bindgen::to_value(&params(number, previous, members)).unwrap()
         };
 
-        let alone = vec![member(&alice, true)];
-        let both = vec![member(&alice, true), member(&bob, false)];
-        let promoted = vec![member(&alice, true), member(&bob, true)];
+        let alone = vec![member(&mut alice, true)];
+        let both = vec![member(&mut alice, true), member(&mut bob, false)];
+        let promoted = vec![member(&mut alice, true), member(&mut bob, true)];
 
         let first = alice.provision_epoch(at(1, None, alone)).unwrap();
-        let second = alice.provision_epoch(at(2, Some(1), both)).unwrap();
+        let head: EngineBundle = serde_wasm_bindgen::from_value(first.clone()).unwrap();
+        let second = alice.provision_epoch(at(2, Some(&head), both)).unwrap();
 
         verify_epoch_genesis(first.clone(), "did:plc:alice".into()).unwrap();
         let delta: wisy_engine::EngineTransitionDelta = serde_wasm_bindgen::from_value(
@@ -538,7 +601,7 @@ mod tests {
 
         // Bob is a member and may mint the next height; he signs it himself, so it is intact and
         // verifies. What refuses it is that he arrived at that height as an operator.
-        let bobs = bob.provision_epoch(at(2, Some(1), promoted)).unwrap();
+        let bobs = bob.provision_epoch(at(2, Some(&head), promoted)).unwrap();
         verify_epoch_bundle(bobs.clone()).unwrap();
         assert!(verify_epoch_transition(first, bobs, "did:plc:alice".into()).is_err());
     }
@@ -546,7 +609,7 @@ mod tests {
     // The identity record round-trips through JS and verifies.
     #[wasm_bindgen_test]
     fn identity_record_signs_and_verifies_through_the_binding() {
-        let alice =
+        let mut alice =
             WasmEngine::from_scalar_with_pq_root("did:plc:alice".into(), &scalar(2), &[2u8; 16])
                 .unwrap();
         // A minted device key crosses into JS and comes back inside the record that lists it.

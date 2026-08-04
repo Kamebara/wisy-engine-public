@@ -59,9 +59,6 @@ pub enum Kind {
     /// Text that may be absent. Framed as a tag byte then the value — so **absent and empty are
     /// different statements**, which is the whole reason the kind exists (see [`EpochKeyCommitCtx`]).
     OptionalText,
-    /// Text drawn from a fixed set of canonical tokens, listed here. Framed as [`Kind::Text`]; what the
-    /// kind adds is that the set is *published* rather than hidden in whichever function builds it.
-    Enum(&'static [&'static str]),
 }
 
 /// One named, typed segment of a label.
@@ -91,13 +88,6 @@ const fn opt_text(name: &'static str) -> InputSpec {
         kind: Kind::OptionalText,
     }
 }
-const fn token(name: &'static str, allowed: &'static [&'static str]) -> InputSpec {
-    InputSpec {
-        name,
-        kind: Kind::Enum(allowed),
-    }
-}
-
 /// One interpolated segment's value, at a call site.
 ///
 /// ⓘ Crate-private, like [`Label::render`]: the registry publishes *what the labels are*, and the
@@ -110,8 +100,6 @@ pub(crate) enum Seg<'a> {
     Num(u64),
     /// A [`Kind::OptionalText`] value.
     OptText(Option<&'a str>),
-    /// A [`Kind::Enum`] value. Asserted to be one of the row's registered tokens.
-    Token(&'a str),
 }
 
 /// One row of the label registry: what the string is, what it is for, and what goes into it.
@@ -132,10 +120,10 @@ pub struct Label {
 impl Label {
     /// Render this label with `segs`.
     ///
-    /// ⚠⚠ **Panics** if the segments do not match [`Label::inputs`] in count, in kind, or — for a
-    /// [`Kind::Enum`] — in registered token. All three are statements about the *caller*, not about a
-    /// person's input: nothing a peer or a server can send reaches this function, so a mismatch is a
-    /// build-time fault and returning a `Result` would only give it somewhere to be ignored.
+    /// ⚠⚠ **Panics** if the segments do not match [`Label::inputs`] in count or in kind. Both are
+    /// statements about the *caller*, not about a person's input: nothing a peer or a server can send
+    /// reaches this function, so a mismatch is a build-time fault and returning a `Result` would only
+    /// give it somewhere to be ignored.
     ///
     /// ⚡ **Crate-private for exactly that reason, and the two halves of this module divide there.**
     /// *A build-time fault* is only true of callers this crate compiles; a `pub fn` that panics hands
@@ -161,15 +149,6 @@ impl Label {
                 (Seg::Text(v), Kind::Text) => w.text(v),
                 (Seg::Num(n), Kind::U64) => w.u64(*n),
                 (Seg::OptText(v), Kind::OptionalText) => w.opt_text(*v),
-                (Seg::Token(t), Kind::Enum(allowed)) => {
-                    assert!(
-                        allowed.contains(t),
-                        "label {}: {t:?} is not a registered token for {}",
-                        self.name,
-                        spec.name
-                    );
-                    w.text(t)
-                }
                 _ => panic!(
                     "label {}: {} is {:?}, given {seg:?}",
                     self.name, spec.name, spec.kind
@@ -185,33 +164,6 @@ impl Label {
 /// ⚠⚠ **A label added anywhere else is a label no binding can be written from and no KAT covers.** The
 /// accessors below are the public surface; this is the source they render from.
 pub const LABELS: &[Label] = &[
-    Label {
-        name: "epoch-wrap-v3",
-        head: "shadowcaster|v3|epoch-wrap",
-        purpose: "epoch-key wrap addressed to a member identity, bound to the plaintext channel",
-        inputs: &[
-            text("channelId"),
-            text("epochId"),
-            num("epochNumber"),
-            text("memberDid"),
-            text("createdBy"),
-            token("suite", SUITES),
-        ],
-        introduced_in: 3,
-    },
-    Label {
-        name: "epoch-wrap-v4",
-        head: "shadowcaster|v4|epoch-wrap",
-        purpose: "epoch-key wrap addressed to a member identity, bound to the opaque bundle rkey",
-        inputs: &[
-            text("bundleRkey"),
-            num("epochNumber"),
-            text("memberDid"),
-            text("createdBy"),
-            token("suite", SUITES),
-        ],
-        introduced_in: 4,
-    },
     Label {
         name: "epoch-wrap-v5",
         head: "wisy|v5|epoch-wrap",
@@ -374,15 +326,6 @@ pub const LABELS: &[Label] = &[
     },
 ];
 
-/// The two wrapping suites a v3/v4 member wrap can be built with.
-///
-/// ⓘ Published here rather than left inside [`suite`] because the registry is meant to be enough to
-/// write a binding from, and *"one of exactly these two spellings"* is part of the label. ⚠ Both rows
-/// that use it are the identity-keyed wrap paths protocol 5 removes — a device wrap is always hybrid
-/// ([`epoch_wrap_info_v5`]) — so [`Kind::Enum`] is expected to leave with them rather than linger as a
-/// kind nothing has.
-const SUITES: &[&str] = &["ecdh", "hybrid"];
-
 /// Look a label up by [`Label::name`]. Panics if the name is not registered, which is a build-time
 /// fact rather than a runtime one — every caller below passes a literal that a test asserts exists.
 fn label(name: &'static str) -> &'static Label {
@@ -390,67 +333,6 @@ fn label(name: &'static str) -> &'static Label {
         Some(l) => l,
         None => panic!("unregistered label: {name}"),
     }
-}
-
-/// Context passed to [`epoch_wrap_info_v3`].
-pub struct EpochWrapCtx<'a> {
-    /// Channel identifier (rkey / invite secret).
-    pub channel_id: &'a str,
-    /// Epoch identifier.
-    pub epoch_id: &'a str,
-    /// Monotonic epoch number.
-    pub epoch_number: u64,
-    /// DID of the member this wrap is addressed to.
-    pub member_did: &'a str,
-    /// DID of the provisioner who produced the wrap.
-    pub created_by: &'a str,
-    /// Whether the wrapping key includes the ML-KEM shared secret.
-    pub hybrid: bool,
-}
-
-/// Context passed to [`epoch_wrap_info_v4`] (metadata-privacy variant, bound to the opaque rkey).
-pub struct EpochWrapCtxV4<'a> {
-    /// Opaque, unique record rkey of the signed bundle.
-    pub bundle_rkey: &'a str,
-    /// Monotonic epoch number.
-    pub epoch_number: u64,
-    /// DID of the member this wrap is addressed to.
-    pub member_did: &'a str,
-    /// DID of the provisioner who produced the wrap.
-    pub created_by: &'a str,
-    /// Whether the wrapping key includes the ML-KEM shared secret.
-    pub hybrid: bool,
-}
-
-fn suite(hybrid: bool) -> &'static str {
-    if hybrid {
-        "hybrid"
-    } else {
-        "ecdh"
-    }
-}
-
-/// Member epoch-key wrap, v3 — binds channel, epoch, member, and provisioner.
-pub fn epoch_wrap_info_v3(ctx: &EpochWrapCtx) -> Vec<u8> {
-    label("epoch-wrap-v3").render(&[
-        Seg::Text(ctx.channel_id),
-        Seg::Text(ctx.epoch_id),
-        Seg::Num(ctx.epoch_number),
-        Seg::Text(ctx.member_did),
-        Seg::Text(ctx.created_by),
-        Seg::Token(suite(ctx.hybrid)),
-    ])
-}
-
-/// Member epoch-key wrap, v4 — binds the opaque bundle rkey instead of the plaintext channel/epoch.
-pub fn epoch_wrap_info_v4(ctx: &EpochWrapCtxV4) -> Vec<u8> {
-    label("epoch-wrap-v4").render(&[
-        Seg::Text(ctx.bundle_rkey),
-        Seg::Num(ctx.epoch_number),
-        Seg::Text(ctx.member_did),
-        Seg::Text(ctx.created_by),
-        Seg::Token(suite(ctx.hybrid)),
-    ])
 }
 
 /// Context passed to [`epoch_wrap_info_v5`] — the wrap is addressed to a **device key**, not a person.
@@ -796,51 +678,11 @@ mod tests {
     }
 
     #[test]
-    fn the_wrap_labels_carry_their_whole_context() {
-        let ctx = EpochWrapCtx {
-            channel_id: "chan1",
-            epoch_id: "ep1",
-            epoch_number: 2,
-            member_did: "did:plc:bob",
-            created_by: "did:plc:alice",
-            hybrid: true,
-        };
-        assert_eq!(
-            epoch_wrap_info_v3(&ctx),
-            cat(&[
-                f("shadowcaster|v3|epoch-wrap"),
-                f("chan1"),
-                f("ep1"),
-                2u64.to_le_bytes().to_vec(),
-                f("did:plc:bob"),
-                f("did:plc:alice"),
-                f("hybrid"),
-            ])
-        );
-        let ecdh_ctx = EpochWrapCtx {
-            hybrid: false,
-            ..ctx
-        };
-        assert_ne!(epoch_wrap_info_v3(&ecdh_ctx), epoch_wrap_info_v3(&ctx));
-
-        assert_eq!(
-            epoch_wrap_info_v4(&EpochWrapCtxV4 {
-                bundle_rkey: "3kabc",
-                epoch_number: 5,
-                member_did: "did:plc:bob",
-                created_by: "did:plc:alice",
-                hybrid: false,
-            }),
-            cat(&[
-                f("shadowcaster|v4|epoch-wrap"),
-                f("3kabc"),
-                5u64.to_le_bytes().to_vec(),
-                f("did:plc:bob"),
-                f("did:plc:alice"),
-                f("ecdh"),
-            ])
-        );
-
+    fn the_wrap_label_carries_its_whole_context() {
+        // ⓘ There is one wrap label now. v3 bound the plaintext channel and v4 the member's DID; both
+        // addressed an identity, which is the recipient protocol 5 replaced, so they ship nothing and
+        // are gone rather than deprecated — a label kept past its use is a label something can still
+        // derive under.
         assert_eq!(
             epoch_wrap_info_v5(&EpochWrapCtxV5 {
                 bundle_rkey: "3kabc",
@@ -904,7 +746,6 @@ mod tests {
                     Kind::Text => Seg::Text("x"),
                     Kind::U64 => Seg::Num(0),
                     Kind::OptionalText => Seg::OptText(Some("x")),
-                    Kind::Enum(allowed) => Seg::Token(allowed[0]),
                 })
                 .collect();
             let bytes = spec.render(&segs);
@@ -930,8 +771,8 @@ mod tests {
 
     #[test]
     fn every_row_is_described() {
-        // ⓘ The registry is meant to be what a fifth binding is written from, so a row with no purpose,
-        // an unnamed input, or an enum with no published tokens is a row that does not do its job.
+        // ⓘ The registry is meant to be what a fifth binding is written from, so a row with no purpose
+        // or an unnamed input is a row that does not do its job.
         for spec in LABELS {
             assert!(!spec.name.is_empty());
             assert!(!spec.head.is_empty());
@@ -939,14 +780,6 @@ mod tests {
             assert!(spec.introduced_in >= 1, "{} has no version", spec.name);
             for input in spec.inputs {
                 assert!(!input.name.is_empty(), "{} has an unnamed input", spec.name);
-                if let Kind::Enum(allowed) = input.kind {
-                    assert!(
-                        !allowed.is_empty(),
-                        "{}: {} is an enum with no tokens",
-                        spec.name,
-                        input.name
-                    );
-                }
             }
         }
     }
@@ -976,15 +809,16 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "not a registered token")]
-    fn an_unregistered_token_is_a_fault() {
-        label("epoch-wrap-v3").render(&[
+    #[should_panic(expected = "previousBundleCid is OptionalText")]
+    fn an_optional_segment_given_as_plain_text_is_a_fault() {
+        // ⓘ The kind that replaced the enum as the interesting one. `Text("x")` and `OptText(Some("x"))`
+        // are different bytes by one tag byte, so passing the first where the second belongs would be a
+        // silently different key rather than a compile error — the arity failure's quieter sibling.
+        label("epoch-key-commit").render(&[
             Seg::Text("chan"),
-            Seg::Text("ep"),
             Seg::Num(1),
-            Seg::Text("did:plc:bob"),
-            Seg::Text("did:plc:alice"),
-            Seg::Token("quantum"),
+            Seg::Text("bafy"),
+            Seg::Text("msh"),
         ]);
     }
 }

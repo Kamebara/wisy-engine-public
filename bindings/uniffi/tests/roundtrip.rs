@@ -5,7 +5,9 @@
 //! caller would send, drives the binding, and parses the JSON it returns: the same marshalling path
 //! the mobile app exercises, minus the language bridge (which UniFFI generates and CI bindgen-checks).
 
-use wisy_engine::{EngineBundle, EngineFingerprints, EngineMember, EngineProvisionParams};
+use wisy_engine::{
+    EngineBundle, EngineDeviceKeyMint, EngineFingerprints, EngineMember, EngineProvisionParams,
+};
 use wisy_uniffi::{derive_channel_ref, verify_epoch_bundle, verify_identity_record, Engine};
 
 /// A deterministic, valid-looking 32-byte scalar (same helper shape as the Node smoke suite).
@@ -18,19 +20,32 @@ fn pq_root(seed: u8) -> Vec<u8> {
     vec![seed; 16]
 }
 
+const NOW: u64 = 1_721_800_000_000;
+
 /// Build the single-member provision params for `engine` as JSON, ready for `provision_epoch`.
+///
+/// ⓘ Minting the device key here is part of the path under test: the seed crosses the bridge as
+/// Base64 inside the returned JSON, and the package that names it goes straight back in as a member's
+/// `deviceKeys`.
 fn provision_json(engine: &Engine) -> String {
+    let mint: EngineDeviceKeyMint =
+        serde_json::from_str(&engine.mint_device_key("dev".to_string(), NOW).unwrap()).unwrap();
     let params = EngineProvisionParams {
         channel_id: "chan".to_string(),
         epoch_id: "ep1".to_string(),
+        bundle_rkey: "3kbundleone".to_string(),
         epoch_number: 1,
         previous_epoch_id: None,
-        created_at: 1_721_800_000_000,
+        previous_member_set_hash: None,
+        previous_bundle_cid: None,
+        created_at: NOW,
+        policy: serde_json::from_str(&wisy_uniffi::default_policy().unwrap()).unwrap(),
         members: vec![EngineMember {
             did: engine.did(),
-            ecdh_public: engine.ecdh_public(),
-            mlkem_public: Some(engine.mlkem_public()),
             is_operator: true,
+            identity_cid: "bafy-alice".to_string(),
+            identity_seq: 1,
+            device_keys: vec![mint.key],
         }],
     };
     serde_json::to_string(&params).unwrap()

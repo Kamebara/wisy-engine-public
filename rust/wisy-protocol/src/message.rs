@@ -1,13 +1,14 @@
-//! Message sealing under an epoch key, and the P4 per-(sender, device) message ratchet.
+//! Message sealing under an epoch key: the per-(sender, device) message ratchet.
 //!
-//! Two shapes, both decryptable by any holder of the epoch root key (so forward secrecy on join is
-//! unchanged — no root, no read):
+//! One shape, decryptable by any holder of the epoch root key (so forward secrecy on join is
+//! unchanged — no root, no read): each message uses a unique key from an HKDF chain hung off the
+//! epoch root, and the epoch key never encrypts a message directly. Chains are deterministic by
+//! `(epochId, senderDid, deviceId, pos)`, so any member holding the root can derive any position, and
+//! the wire coordinates are bound as AAD to prevent mix-and-match splicing.
 //!
-//! - **v1** — AES-256-GCM directly under the epoch key, no associated data. Legacy, always readable.
-//! - **v2** — each message uses a unique key from an HKDF chain hung off the epoch root; the epoch
-//!   key never encrypts a message directly. Chains are deterministic by `(epochId, senderDid,
-//!   deviceId, pos)`, so any member holding the epoch root can derive any position. The wire
-//!   coordinates are bound as AAD to prevent mix-and-match splicing.
+//! ⓘ **v1 is gone with protocol 5.** It sealed directly under the epoch key with no associated data —
+//! always readable, and a second way to say the same thing. A shape kept "for legacy" past a clean
+//! break is a shape a sender can choose, and the weaker of the two is the one an attacker would pick.
 //!
 //! Ported from `messageRatchet.ts` + `encryptMessage`/`decryptMessage` in the reference client:
 //!
@@ -84,20 +85,6 @@ pub fn message_key_at(
     Ok(message_key_from_chain(&chain_key))
 }
 
-/// Seal a message directly under the epoch key (v1 shape). Returns `ciphertext || tag`.
-pub fn seal_v1(epoch_key: &[u8; KEY_LEN], nonce: &[u8; NONCE_LEN], plaintext: &[u8]) -> Vec<u8> {
-    aead::seal(epoch_key, nonce, plaintext, &[])
-}
-
-/// Open a v1 message. [`CryptoError::Decryption`] on any authentication failure.
-pub fn open_v1(
-    epoch_key: &[u8; KEY_LEN],
-    nonce: &[u8; NONCE_LEN],
-    ciphertext: &[u8],
-) -> Result<Vec<u8>> {
-    aead::open(epoch_key, nonce, ciphertext, &[])
-}
-
 /// Coordinates identifying a v2 message on its per-(sender, device) chain.
 pub struct RatchetPos<'a> {
     /// Epoch the message belongs to.
@@ -156,14 +143,6 @@ mod tests {
             String::from_utf8(ratchet_aad("ep", "did:bob", "dev1", 3)).unwrap(),
             "sc|v2|ep|did:bob|dev1|3"
         );
-    }
-
-    #[test]
-    fn v1_roundtrip() {
-        let key = [4u8; KEY_LEN];
-        let nonce = [1u8; NONCE_LEN];
-        let ct = seal_v1(&key, &nonce, b"hello epoch");
-        assert_eq!(open_v1(&key, &nonce, &ct).unwrap(), b"hello epoch");
     }
 
     #[test]

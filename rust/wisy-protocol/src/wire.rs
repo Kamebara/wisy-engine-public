@@ -38,8 +38,6 @@ use wisy_crypto::kdf::hkdf_sha256;
 use wisy_crypto::sign::{verify, Ed25519KeyPair};
 use zeroize::Zeroizing;
 
-const BUNDLE_DOMAIN: &str = "shadowcaster|v4|epoch-bundle";
-const WRAPPED_KEYS_DOMAIN: &str = "shadowcaster|v4|wrapped-keys";
 // Already `wisy|v5|`: there is no v4 form of either transcript to stay compatible with, so writing
 // them under the old token would mean renaming a label that never shipped.
 const DEVICE_BUNDLE_DOMAIN: &str = "wisy|v5|epoch-bundle";
@@ -49,14 +47,6 @@ const IDENTITY_DOMAIN: &str = "shadowcaster|v4|identity";
 const EPOCH_REF_DOMAIN: &str = "shadowcaster|v4|epoch-ref";
 
 // --- wrapped-keys digest ----------------------------------------------------
-
-/// One wrapped key paired with the DID it is addressed to, for the digest.
-pub struct WrappedKeyDigestEntry<'a> {
-    /// DID of the member this wrapped key is addressed to.
-    pub member_did: &'a str,
-    /// The wrapped epoch key produced for that member.
-    pub wrapped: &'a WrappedEpochKey,
-}
 
 /// One wrapped key paired with the **device** it is addressed to, for the protocol-5 digest.
 ///
@@ -126,78 +116,14 @@ pub fn device_claims_digest(snapshots: &[DeviceSnapshot], not_wrapped: &[NotWrap
     sha256_b64(&w.into_bytes())
 }
 
-/// Base64 SHA-256 over the canonical, DID-sorted wrapped-key list. This digest is signed as part of
-/// the bundle, binding the exact set of per-member wraps to the signature. Sorting by DID makes it
-/// independent of the order the wraps were produced in.
-pub fn wrapped_keys_digest(entries: &[WrappedKeyDigestEntry]) -> String {
-    let mut sorted: Vec<&WrappedKeyDigestEntry> = entries.iter().collect();
-    sorted.sort_by(|a, b| a.member_did.cmp(b.member_did));
-
-    let mut w = transcript(WRAPPED_KEYS_DOMAIN).u64(sorted.len() as u64);
-    for e in sorted {
-        w = w
-            .text(e.member_did)
-            .field(&e.wrapped.ephemeral_public)
-            .field(&e.wrapped.iv)
-            .field(&e.wrapped.encrypted_key)
-            .opt_field(e.wrapped.kem_ciphertext.as_deref());
-    }
-    sha256_b64(&w.into_bytes())
-}
-
 // --- signed epoch bundle ----------------------------------------------------
 
-/// The signed header of an epoch bundle — the fields every client reproduces to verify the signature.
-/// The public keys and wraps themselves are bound in via [`wrapped_keys_digest`] and the member-set
-/// hash, so they need not be repeated here.
-pub struct BundleHeader<'a> {
-    /// Protocol version (see [`crate::PROTOCOL_VERSION`]).
-    pub protocol_version: u16,
-    /// Channel identifier.
-    pub channel_id: &'a str,
-    /// Epoch identifier.
-    pub epoch_id: &'a str,
-    /// Monotonic epoch number.
-    pub epoch_number: u64,
-    /// Previous epoch's identifier, or `None` for the genesis epoch.
-    pub previous_epoch_id: Option<&'a str>,
-    /// DID of the provisioner who produced and signed the bundle.
-    pub created_by: &'a str,
-    /// Creation timestamp (milliseconds since the Unix epoch).
-    pub created_at: u64,
-    /// Base64 SHA-256 of the member-set snapshot (see [`crate::member_set`]).
-    pub member_set_hash: &'a str,
-    /// Base64 SHA-256 of the wrapped-key list (see [`wrapped_keys_digest`]).
-    pub wrapped_keys_digest: &'a str,
-}
-
-/// The canonical bytes an epoch-bundle signature covers.
-pub fn bundle_signing_transcript(h: &BundleHeader) -> Vec<u8> {
-    transcript(BUNDLE_DOMAIN)
-        .u64(h.protocol_version as u64)
-        .text(h.channel_id)
-        .text(h.epoch_id)
-        .u64(h.epoch_number)
-        .opt_text(h.previous_epoch_id)
-        .text(h.created_by)
-        .u64(h.created_at)
-        .text(h.member_set_hash)
-        .text(h.wrapped_keys_digest)
-        .into_bytes()
-}
-
-/// Sign an epoch-bundle header with the provisioner's Ed25519 key.
-pub fn sign_bundle(signing: &Ed25519KeyPair, header: &BundleHeader) -> [u8; 64] {
-    signing.sign(&bundle_signing_transcript(header))
-}
-
-/// The signed header of a **protocol-5** epoch bundle, whose recipients are device keys.
+/// The signed header of a protocol-5 epoch bundle, whose recipients are device keys.
 ///
-/// ⚡ A separate type rather than optional fields on [`BundleHeader`], because protocol 5 is a clean
-/// break with no dual read: a v5 bundle signs two digests a v4 bundle has no notion of, and a v4 bundle
-/// signs a wrapped-keys digest that v5 cannot produce. ⓘ [`BundleHeader`] and its transcript go away in
-/// phase 5, when `PROTOCOL_VERSION` flips and 4 is refused the way 3 already is — until then both exist
-/// so the engine keeps building while the pieces land one at a time.
+/// ⓘ The protocol-4 header stood beside this one while the pieces landed one at a time. It is gone with
+/// the version flip: 4 signed a wrapped-keys digest v5 cannot produce, and v5 signs two digests 4 has
+/// no notion of, so there was never a shape both could be read as — which is what *clean break* means
+/// when it is written down rather than announced.
 pub struct DeviceBundleHeader<'a> {
     /// Protocol version (see [`crate::PROTOCOL_VERSION`]).
     pub protocol_version: u16,
@@ -305,20 +231,6 @@ pub fn verify_device_bundle(
     verify(
         signing_public,
         &device_bundle_signing_transcript(header),
-        signature,
-    )
-}
-
-/// Verify an epoch-bundle signature against the claimed signing public key. A trust layer still has
-/// to decide whether that key is authorized — this only proves the bytes are intact and self-consistent.
-pub fn verify_bundle(
-    signing_public: &[u8; 32],
-    header: &BundleHeader,
-    signature: &[u8; 64],
-) -> Result<()> {
-    verify(
-        signing_public,
-        &bundle_signing_transcript(header),
         signature,
     )
 }
@@ -726,84 +638,25 @@ mod tests {
     }
 
     #[test]
-    fn wrapped_keys_digest_is_order_independent() {
-        let a = wrapped(1, None);
-        let b = wrapped(2, Some(vec![9u8; 1088]));
-        let forward = wrapped_keys_digest(&[
-            WrappedKeyDigestEntry {
-                member_did: "did:plc:aaa",
-                wrapped: &a,
-            },
-            WrappedKeyDigestEntry {
-                member_did: "did:plc:bbb",
-                wrapped: &b,
-            },
-        ]);
-        let reversed = wrapped_keys_digest(&[
-            WrappedKeyDigestEntry {
-                member_did: "did:plc:bbb",
-                wrapped: &b,
-            },
-            WrappedKeyDigestEntry {
-                member_did: "did:plc:aaa",
-                wrapped: &a,
-            },
-        ]);
-        assert_eq!(forward, reversed);
-    }
-
-    #[test]
-    fn wrapped_keys_digest_reflects_kem_presence() {
-        let ecdh_only = wrapped(1, None);
-        let hybrid = wrapped(1, Some(vec![7u8; 1088]));
-        let d1 = wrapped_keys_digest(&[WrappedKeyDigestEntry {
-            member_did: "did:plc:aaa",
-            wrapped: &ecdh_only,
-        }]);
-        let d2 = wrapped_keys_digest(&[WrappedKeyDigestEntry {
-            member_did: "did:plc:aaa",
-            wrapped: &hybrid,
-        }]);
-        assert_ne!(d1, d2);
-    }
-
-    fn bundle<'a>(digest: &'a str, prev: Option<&'a str>) -> BundleHeader<'a> {
-        BundleHeader {
-            protocol_version: 4,
-            channel_id: "chan",
-            epoch_id: "ep2",
-            epoch_number: 2,
-            previous_epoch_id: prev,
-            created_by: "did:plc:alice",
-            created_at: 1_721_800_000_000,
-            member_set_hash: "msh",
-            wrapped_keys_digest: digest,
-        }
-    }
-
-    #[test]
-    fn bundle_sign_verify_roundtrip_and_tamper() {
-        let signer = Ed25519KeyPair::from_seed(&[7u8; 32]);
-        let header = bundle("wkd", Some("ep1"));
-        let sig = sign_bundle(&signer, &header);
-        assert!(verify_bundle(&signer.public_bytes(), &header, &sig).is_ok());
-
-        // Any field change breaks the signature.
-        let tampered = bundle("DIFFERENT", Some("ep1"));
-        assert_eq!(
-            verify_bundle(&signer.public_bytes(), &tampered, &sig).err(),
-            Some(CryptoError::BadSignature)
+    fn the_device_wrap_digest_reflects_kem_presence() {
+        // ⓘ A device wrap is always hybrid, so this is not about a legitimate choice any more — it is
+        // about the digest noticing when the post-quantum half is taken away.
+        let recipient = DeviceRecipient {
+            did: "did:plc:aaa",
+            key_id: "aaa-key",
+        };
+        let stripped = wrapped(1, None);
+        let whole = wrapped(1, Some(vec![7u8; 1088]));
+        assert_ne!(
+            device_wraps_digest(&[DeviceWrapDigestEntry {
+                recipient: &recipient,
+                wrapped: &stripped,
+            }]),
+            device_wraps_digest(&[DeviceWrapDigestEntry {
+                recipient: &recipient,
+                wrapped: &whole,
+            }])
         );
-        // A different signer never verifies.
-        let other = Ed25519KeyPair::from_seed(&[8u8; 32]);
-        assert!(verify_bundle(&other.public_bytes(), &header, &sig).is_err());
-    }
-
-    #[test]
-    fn bundle_previous_epoch_presence_changes_bytes() {
-        let genesis = bundle_signing_transcript(&bundle("wkd", None));
-        let chained = bundle_signing_transcript(&bundle("wkd", Some("ep1")));
-        assert_ne!(genesis, chained);
     }
 
     fn fingerprints() -> Fingerprints {

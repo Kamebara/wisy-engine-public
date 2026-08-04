@@ -20,8 +20,9 @@ mod error;
 pub mod types;
 
 pub use engine::{
-    create_question_gate, open_channel_field, seal_channel_field, verify_epoch_bundle,
-    verify_epoch_genesis, verify_epoch_transition, verify_identity_record, Engine,
+    create_question_gate, default_policy, open_channel_field, seal_channel_field,
+    verify_epoch_bundle, verify_epoch_genesis, verify_epoch_transition, verify_identity_record,
+    Engine,
 };
 pub use error::{EngineError, Result};
 pub use types::*;

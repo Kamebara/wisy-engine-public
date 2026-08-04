@@ -29,5 +29,11 @@ pub mod transition;
 pub mod wire;
 pub mod wrap;
 
-/// Current protocol version. Bumped only on a breaking change; alpha starts clean at v4.
-pub const PROTOCOL_VERSION: u16 = 4;
+/// Current protocol version.
+///
+/// ⚠⚠ **No dual read, and no shim.** 4 is refused exactly the way 3 already was: a live chain read
+/// under two sets of rules is two answers to one question, and the whole value of a clean break is
+/// that there is only one. ⓘ The one thing that survives a later version is an **archive entry** — it
+/// is in no chain, one account opens it, it yields one root and is compared with nothing — so the
+/// argument that makes the break clean does not reach it, and its decoder may never be dropped (D38.4).
+pub const PROTOCOL_VERSION: u16 = 5;

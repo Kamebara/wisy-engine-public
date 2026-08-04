@@ -95,7 +95,7 @@ impl NodeEngine {
     /// device key is deliberately not reachable from the DNA backup, so nothing else can reproduce it.
     #[napi(js_name = "mintDeviceKey")]
     pub fn mint_device_key(
-        &self,
+        &mut self,
         env: Env,
         device_id: String,
         created_at: BigInt,
@@ -105,6 +105,24 @@ impl NodeEngine {
                 .inner
                 .mint_device_key(&device_id, created_at.get_u64().1),
         )
+    }
+
+    /// Reproduce a device key from the seed the host stored, and hold it under `keyId`.
+    #[napi(js_name = "loadDeviceKey")]
+    pub fn load_device_key(&mut self, key_id: String, seed: String) -> Result<()> {
+        self.inner.load_device_key(&key_id, &seed).map_err(to_napi)
+    }
+
+    /// Whether this engine can open a wrap addressed to `keyId`.
+    #[napi(js_name = "holdsDeviceKey")]
+    pub fn holds_device_key(&self, key_id: String) -> bool {
+        self.inner.holds_device_key(&key_id)
+    }
+
+    /// Drop one device key pair — the erasure half of D37's schedule.
+    #[napi(js_name = "forgetDeviceKey")]
+    pub fn forget_device_key(&mut self, key_id: String) {
+        self.inner.forget_device_key(&key_id);
     }
 
     /// Build and sign this identity's public crypto-identity record (fresh, un-rotated).
@@ -163,8 +181,8 @@ impl NodeEngine {
 
     // --- epoch lifecycle ---------------------------------------------------
 
-    /// Provision a fresh epoch: wrap the key per member, sign the bundle, and HOLD the key. Throws if
-    /// there are no members.
+    /// Provision a fresh epoch: wrap the root to every live device key of every member, sign the
+    /// bundle, and HOLD the root. Throws if there are no members or the minter is not one of them.
     #[napi(js_name = "provisionEpoch")]
     pub fn provision_epoch(&mut self, env: Env, params: JsUnknown) -> Result<JsUnknown> {
         let params: engine::EngineProvisionParams = env.from_js_value(params)?;
@@ -172,12 +190,15 @@ impl NodeEngine {
         env.to_js_value(&bundle)
     }
 
-    /// Unwrap an epoch key addressed to this identity and HOLD it. Throws (fail-closed) on a wrong
-    /// recipient, context, or ciphertext.
+    /// Open the wrap this device is addressed by in `bundle`, read from the record at `bundleRkey`,
+    /// and HOLD the root. Throws (fail-closed) if no wrap is for a key this engine holds, if the
+    /// context does not match, or if the root does not commit to this epoch.
     #[napi(js_name = "unwrapEpoch")]
-    pub fn unwrap_epoch(&mut self, env: Env, params: JsUnknown) -> Result<()> {
-        let params: engine::EngineUnwrapParams = env.from_js_value(params)?;
-        self.inner.unwrap_epoch(params).map_err(to_napi)
+    pub fn unwrap_epoch(&mut self, env: Env, bundle: JsUnknown, bundle_rkey: String) -> Result<()> {
+        let bundle: engine::EngineBundle = env.from_js_value(bundle)?;
+        self.inner
+            .unwrap_epoch(&bundle, &bundle_rkey)
+            .map_err(to_napi)
     }
 
     /// Whether this engine currently holds the key for `epochId`.
@@ -362,6 +383,12 @@ impl NodeEngine {
 #[napi(js_name = "createQuestionGate")]
 pub fn create_question_gate(env: Env, answer: String) -> Result<JsUnknown> {
     env.to_js_value(&engine::create_question_gate(&answer))
+}
+
+/// The rules a new channel is created with — so a caller says what it wants to differ, not all seven.
+#[napi(js_name = "defaultPolicy")]
+pub fn default_policy(env: Env) -> Result<JsUnknown> {
+    env.to_js_value(&engine::default_policy())
 }
 
 /// Verify a public crypto-identity record end to end (fingerprint consistency, own signature, and the

@@ -130,6 +130,22 @@ impl Engine {
         dump(&self.inner.lock().mint_device_key(&device_id, created_at))
     }
 
+    /// Reproduce a device key from the seed the host stored, and hold it under `key_id`.
+    pub fn load_device_key(&self, key_id: String, seed: String) -> Result<(), WisyError> {
+        self.inner.lock().load_device_key(&key_id, &seed)?;
+        Ok(())
+    }
+
+    /// Whether this engine can open a wrap addressed to `key_id`.
+    pub fn holds_device_key(&self, key_id: String) -> bool {
+        self.inner.lock().holds_device_key(&key_id)
+    }
+
+    /// Drop one device key pair — the erasure half of D37's schedule.
+    pub fn forget_device_key(&self, key_id: String) {
+        self.inner.lock().forget_device_key(&key_id);
+    }
+
     /// Build and sign this identity's public crypto-identity record, fresh and un-rotated (JSON).
     ///
     /// `devices_json` is `{ identitySeq, keys }` — the packages from `mint_device_key`, and a counter
@@ -187,19 +203,21 @@ impl Engine {
 
     // --- epoch lifecycle ---------------------------------------------------
 
-    /// Provision a fresh epoch: wrap the key per member, sign the bundle, and HOLD the key. `params_json`
-    /// is an `EngineProvisionParams`; returns the signed `EngineBundle` (JSON). Fails with no members.
+    /// Provision a fresh epoch: wrap the root to every live device key of every member, sign the
+    /// bundle, and HOLD the root. `params_json` is an `EngineProvisionParams`; returns the signed
+    /// `EngineBundle` (JSON). Fails with no members, or a minter who is not one of them.
     pub fn provision_epoch(&self, params_json: String) -> Result<String, WisyError> {
         let params: engine::EngineProvisionParams = parse(&params_json)?;
         let bundle = self.inner.lock().provision_epoch(params)?;
         dump(&bundle)
     }
 
-    /// Unwrap an epoch key addressed to this identity and HOLD it. `params_json` is an
-    /// `EngineUnwrapParams`. Fails closed on a wrong recipient, context, or ciphertext.
-    pub fn unwrap_epoch(&self, params_json: String) -> Result<(), WisyError> {
-        let params: engine::EngineUnwrapParams = parse(&params_json)?;
-        self.inner.lock().unwrap_epoch(params)?;
+    /// Open the wrap this device is addressed by in `bundle_json` (an `EngineBundle`), read from the
+    /// record at `bundle_rkey`, and HOLD the root. Fails closed if no wrap is for a key this engine
+    /// holds, if the context does not match, or if the root does not commit to this epoch.
+    pub fn unwrap_epoch(&self, bundle_json: String, bundle_rkey: String) -> Result<(), WisyError> {
+        let bundle: engine::EngineBundle = parse(&bundle_json)?;
+        self.inner.lock().unwrap_epoch(&bundle, &bundle_rkey)?;
         Ok(())
     }
 
@@ -365,6 +383,13 @@ impl Engine {
 #[uniffi::export]
 pub fn create_question_gate(answer: String) -> Result<String, WisyError> {
     dump(&engine::create_question_gate(&answer))
+}
+
+/// The rules a new channel is created with, as an `EnginePolicy` (JSON) — so a caller says what it
+/// wants to differ, not all seven fields.
+#[uniffi::export]
+pub fn default_policy() -> Result<String, WisyError> {
+    dump(&engine::default_policy())
 }
 
 /// Verify a public crypto-identity record end to end (fingerprint consistency, own signature, and the

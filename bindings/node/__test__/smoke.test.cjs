@@ -14,6 +14,7 @@ const {
   deriveChannelRef,
   sealChannelField,
   openChannelField,
+  defaultPolicy,
 } = require('../index.js');
 
 function scalar(seed) {
@@ -25,35 +26,85 @@ function pqRoot(seed) {
   return Buffer.from(Array.from({ length: 16 }, () => seed & 0xff));
 }
 
+const NOW = 1721800000000;
+
+// A member with one freshly minted device key, built the way a JS caller would.
+function member(e, isOperator) {
+  const mint = e.mintDeviceKey('dev', BigInt(NOW));
+  return {
+    did: e.did,
+    isOperator,
+    identityCid: `bafy-${e.did}`,
+    identitySeq: 1,
+    deviceKeys: [mint.key],
+  };
+}
+
+// `previous` is the predecessor BUNDLE, not a height: protocol 5 binds which of two rivals at that
+// height an epoch was built on, so a helper that only knew the number could not express the case.
+function at(minter, epochNumber, previous, members) {
+  return minter.provisionEpoch({
+    channelId: 'chan',
+    epochId: `chan_epoch_${epochNumber}`,
+    bundleRkey: `3kbundle${epochNumber}`,
+    epochNumber,
+    previousEpochId: previous === null ? null : previous.epochId,
+    previousMemberSetHash: previous === null ? null : previous.memberSetHash,
+    previousBundleCid: previous === null ? null : `bafy-${previous.epochId}`,
+    createdAt: NOW,
+    policy: defaultPolicy(),
+    members,
+  });
+}
+
 // Full marshalling path AND OS randomness (provision generates a fresh epoch key): provision an epoch
 // for a single member, seal a message, round-trip the sealed object back through JS, and open it.
 test('provision and message through the binding', () => {
   const alice = Engine.fromScalarWithPqRoot('did:plc:alice', scalar(1), pqRoot(1));
 
-  const member = {
-    did: alice.did,
-    ecdhPublic: alice.ecdhPublic(),
-    mlkemPublic: alice.mlkemPublic(),
-    isOperator: true,
-  };
-  const bundle = alice.provisionEpoch({
-    channelId: 'chan',
-    epochId: 'ep1',
-    epochNumber: 1,
-    previousEpochId: null,
-    createdAt: 1721800000000,
-    members: [member],
-  });
+  const bundle = at(alice, 1, null, [member(alice, true)]);
 
-  assert.equal(bundle.epochId, 'ep1');
+  assert.equal(bundle.epochId, 'chan_epoch_1');
   assert.equal(bundle.createdBy, alice.did);
   assert.ok(Buffer.isBuffer(bundle.signature), 'signature crosses as a Buffer');
-  assert.ok(alice.holdsEpoch('ep1'));
+  assert.equal(bundle.deviceWraps.length, 1);
+  assert.ok(alice.holdsEpoch('chan_epoch_1'));
 
-  const sealed = alice.sealMessage('ep1', 'devA', 0, Buffer.from('through napi'));
+  const sealed = alice.sealMessage('chan_epoch_1', 'devA', 0, Buffer.from('through napi'));
   assert.ok(Buffer.isBuffer(sealed.ciphertext));
   const opened = alice.openMessage(sealed);
   assert.equal(Buffer.from(opened).toString('utf8'), 'through napi');
+});
+
+// The device half of the lifecycle across N-API: the host stores one Base64 seed, hands it back on a
+// fresh engine, and the wrap addressed to that key id opens.
+test('a device key loaded from its stored seed opens the wrap', () => {
+  const alice = Engine.fromScalarWithPqRoot('did:plc:alice', scalar(11), pqRoot(11));
+  const bob = Engine.fromScalarWithPqRoot('did:plc:bob', scalar(12), pqRoot(12));
+  const mint = bob.mintDeviceKey('phone', BigInt(NOW));
+
+  const bundle = at(alice, 1, null, [
+    member(alice, true),
+    {
+      did: bob.did,
+      isOperator: false,
+      identityCid: 'bafy-bob',
+      identitySeq: 1,
+      deviceKeys: [mint.key],
+    },
+  ]);
+  verifyEpochBundle(bundle);
+
+  const next = Engine.fromScalarWithPqRoot('did:plc:bob', scalar(12), pqRoot(12));
+  assert.equal(next.holdsDeviceKey(mint.key.keyId), false);
+  next.loadDeviceKey(mint.key.keyId, mint.seed);
+  next.unwrapEpoch(bundle, '3kbundle1');
+  assert.ok(next.holdsEpoch('chan_epoch_1'));
+
+  // And a wrap read from the wrong record does not open: the rkey is bound and is not in the bundle.
+  const other = Engine.fromScalarWithPqRoot('did:plc:bob', scalar(12), pqRoot(12));
+  other.loadDeviceKey(mint.key.keyId, mint.seed);
+  assert.throws(() => other.unwrapEpoch(bundle, '3kwrongrkey'));
 });
 
 // The identity record round-trips through JS and verifies; the returned fingerprints match the engine.
@@ -76,16 +127,7 @@ test('identity record signs and verifies through the binding', () => {
 // signature covers only its hash.
 test('an epoch bundle verifies, and a swapped member set does not', () => {
   const alice = Engine.fromScalarWithPqRoot('did:plc:alice', scalar(5), pqRoot(5));
-  const bundle = alice.provisionEpoch({
-    channelId: 'chan',
-    epochId: 'ep1',
-    epochNumber: 1,
-    previousEpochId: null,
-    createdAt: 1721800000000,
-    members: [
-      { did: alice.did, ecdhPublic: alice.ecdhPublic(), mlkemPublic: alice.mlkemPublic(), isOperator: true },
-    ],
-  });
+  const bundle = at(alice, 1, null, [member(alice, true)]);
 
   verifyEpochBundle(bundle);
 
@@ -100,24 +142,8 @@ test('the transition rule crosses N-API and still refuses a self-promotion', () 
   const alice = Engine.fromScalarWithPqRoot('did:plc:alice', scalar(6), pqRoot(6));
   const bob = Engine.fromScalarWithPqRoot('did:plc:bob', scalar(7), pqRoot(7));
 
-  const member = (e, isOperator) => ({
-    did: e.did,
-    ecdhPublic: e.ecdhPublic(),
-    mlkemPublic: e.mlkemPublic(),
-    isOperator,
-  });
-  const at = (minter, epochNumber, previous, members) =>
-    minter.provisionEpoch({
-      channelId: 'chan',
-      epochId: `chan_epoch_${epochNumber}`,
-      epochNumber,
-      previousEpochId: previous === null ? null : `chan_epoch_${previous}`,
-      createdAt: 1721800000000,
-      members,
-    });
-
   const first = at(alice, 1, null, [member(alice, true)]);
-  const second = at(alice, 2, 1, [member(alice, true), member(bob, false)]);
+  const second = at(alice, 2, first, [member(alice, true), member(bob, false)]);
 
   verifyEpochGenesis(first, 'did:plc:alice');
   const delta = verifyEpochTransition(first, second, 'did:plc:alice');
@@ -126,7 +152,7 @@ test('the transition rule crosses N-API and still refuses a self-promotion', () 
 
   // Bob may mint the next height — he is named. He signs it himself, so it verifies as a bundle.
   // What refuses it is that he is an operator at a height where nobody made him one.
-  const bobs = at(bob, 2, 1, [member(alice, true), member(bob, true)]);
+  const bobs = at(bob, 2, first, [member(alice, true), member(bob, true)]);
   verifyEpochBundle(bobs);
   assert.throws(() => verifyEpochTransition(first, bobs, 'did:plc:alice'));
 });
@@ -138,24 +164,8 @@ test('the transition verifier does not take the previous epoch on trust', () => 
   const alice = Engine.fromScalarWithPqRoot('did:plc:alice', scalar(8), pqRoot(8));
   const mallory = Engine.fromScalarWithPqRoot('did:plc:mallory', scalar(9), pqRoot(9));
 
-  const member = (e, isOperator) => ({
-    did: e.did,
-    ecdhPublic: e.ecdhPublic(),
-    mlkemPublic: e.mlkemPublic(),
-    isOperator,
-  });
-  const at = (minter, epochNumber, previous, members) =>
-    minter.provisionEpoch({
-      channelId: 'chan',
-      epochId: `chan_epoch_${epochNumber}`,
-      epochNumber,
-      previousEpochId: previous === null ? null : `chan_epoch_${previous}`,
-      createdAt: 1721800000000,
-      members,
-    });
-
   const first = at(alice, 1, null, [member(alice, true)]);
-  const hers = at(mallory, 2, 1, [member(alice, true), member(mallory, false)]);
+  const hers = at(mallory, 2, first, [member(alice, true), member(mallory, false)]);
 
   first.memberSet.push({ did: 'did:plc:mallory', isOperator: false });
   assert.throws(() => verifyEpochTransition(first, hers, 'did:plc:alice'));
@@ -164,17 +174,8 @@ test('the transition verifier does not take the previous epoch on trust', () => 
 // Wrong key fails closed: a second identity cannot open Alice's epoch (it never held the key).
 test('a non-member cannot open a foreign epoch', () => {
   const alice = Engine.fromScalarWithPqRoot('did:plc:alice', scalar(3), pqRoot(3));
-  alice.provisionEpoch({
-    channelId: 'chan',
-    epochId: 'ep1',
-    epochNumber: 1,
-    previousEpochId: null,
-    createdAt: 1721800000000,
-    members: [
-      { did: alice.did, ecdhPublic: alice.ecdhPublic(), mlkemPublic: alice.mlkemPublic(), isOperator: true },
-    ],
-  });
-  const sealed = alice.sealMessage('ep1', 'devA', 0, Buffer.from('secret'));
+  at(alice, 1, null, [member(alice, true)]);
+  const sealed = alice.sealMessage('chan_epoch_1', 'devA', 0, Buffer.from('secret'));
 
   const mallory = Engine.fromScalarWithPqRoot('did:plc:mallory', scalar(9), pqRoot(9));
   assert.throws(() => mallory.openMessage(sealed));
