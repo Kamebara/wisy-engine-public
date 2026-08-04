@@ -1820,7 +1820,7 @@ dependencies = [
 
 [[package]]
 name = "wisy-node"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "napi",
  "napi-build",
@@ -1854,7 +1854,7 @@ dependencies = [
 
 [[package]]
 name = "wisy-wasm"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "getrandom 0.3.4",
  "getrandom 0.4.3",
