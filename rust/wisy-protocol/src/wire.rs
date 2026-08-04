@@ -167,10 +167,9 @@ pub struct WrappedKeyDigestEntry<'a> {
 
 /// One wrapped key paired with the **device** it is addressed to, for the protocol-5 digest.
 ///
-/// ⚠ All three recipient fields are covered, not only the key id. The key id alone identifies the key
-/// cryptographically — but `did` and `device_id` are what the coverage rule reads and what a client
-/// prints, so leaving them outside the digest would let a bundle be relabelled without breaking its
-/// own signature.
+/// ⚠ The DID is covered, not only the key id. The key id alone identifies the key cryptographically —
+/// but `did` is what the coverage rule reads with nothing fetched, so leaving it outside the digest
+/// would let a wrap be refiled under someone else without breaking the bundle's own signature.
 pub struct DeviceWrapDigestEntry<'a> {
     /// The recipient this wrap is addressed to.
     pub recipient: &'a DeviceRecipient<'a>,
@@ -191,7 +190,6 @@ pub fn device_wraps_digest(entries: &[DeviceWrapDigestEntry]) -> String {
         w = w
             .text(e.recipient.key_id)
             .text(e.recipient.did)
-            .text(e.recipient.device_id)
             .field(&e.wrapped.ephemeral_public)
             .field(&e.wrapped.iv)
             .field(&e.wrapped.encrypted_key)
@@ -831,7 +829,6 @@ mod tests {
         };
         let honest = DeviceRecipient {
             did: "did:plc:bob",
-            device_id: "laptop",
             key_id: "bob-laptop-key",
         };
         let base = device_wraps_digest(&[DeviceWrapDigestEntry {
@@ -865,12 +862,10 @@ mod tests {
         };
         let a = DeviceRecipient {
             did: "did:plc:bob",
-            device_id: "phone",
             key_id: "aaa",
         };
         let b = DeviceRecipient {
             did: "did:plc:bob",
-            device_id: "laptop",
             key_id: "zzz",
         };
         let one = [

@@ -26,9 +26,18 @@
 //! minting `N+1` never reads the key of `N`, and because being `notWrapped` leaves you unwrapped
 //! rather than removed. ⚡ **The party with the motive is the party with the standing.**
 //!
+//! **⚠⚠ A ratchet moves on what a reader established, never on what a bundle claimed.** The number the
+//! floor rises to is the most dangerous number in this module: it is the one value here that outlives
+//! the epoch carrying it, so a lie about it is permanent while a lie about anything else costs one
+//! transition. ⇒ the cited sequence is checked against the record it cites, and the floor can only be
+//! raised from a [`VerifiedCoverage`] — a value this module alone can build. Unguarded, a minter cites
+//! a real old CID, writes `u64::MAX` beside it, and every honest snapshot afterwards is stale for ever.
+//!
 //! **⚠ `unverifiable` is a state, never a refusal.** A reader that cannot resolve a cited CID has not
-//! found a fault; it has failed to look. [`ResolvedIdentity::Unverifiable`] carries that through the
-//! rule so that *cannot check* never quietly becomes *checked* — in either direction.
+//! found a fault; it has failed to look — and an offline client that refused every epoch would be
+//! useless, so this stays an acceptance. But [`ResolvedIdentity::Unverifiable`] is carried all the way
+//! into the **result**, because *cannot check* becoming *checked* needs no lie to happen: an `Ok(())`
+//! is enough. That is why success here is not `()`.
 
 use crate::member_set::MemberSetEntry;
 use std::collections::{BTreeMap, BTreeSet};
@@ -42,14 +51,17 @@ pub const NOT_WRAPPED_REASON: &str = "no-live-device";
 
 /// One wrap in an epoch bundle, addressed to a device key rather than to a person.
 ///
-/// ⓘ `device_id` is carried beside `key_id` although the key id alone identifies the key: it is what
-/// lets a client say *"your laptop was not covered"* instead of naming a hash at somebody.
+/// ⚡⚡ **There is deliberately no `device_id` here, and the DID stays.** A key id is a hash of a package
+/// that already names both, so each of them on the wire is a copy that can only ever *disagree* with
+/// what it copies. The DID earns its place anyway: the checks below read it with nothing fetched, and
+/// a wrap filed under Alice's snapshot while claiming to be Bob's is caught offline. A device id earns
+/// nothing — it was carried so a client could say *"your laptop was not covered"*, and a device that
+/// was not covered **has no wrap here to carry it**. ⇒ the label comes from the identity record, from
+/// the same reader that had to fetch it to know there was a laptop at all.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeviceRecipient<'a> {
     /// DID of the member who owns the addressed device.
     pub did: &'a str,
-    /// Stable per-device identifier.
-    pub device_id: &'a str,
     /// The addressed device key id.
     pub key_id: &'a str,
 }
@@ -105,6 +117,12 @@ pub enum ResolvedIdentity<'a> {
     /// The record was fetched, its signature and device set verified, and these are the key ids that
     /// were live at the epoch's own signed instant.
     Seen {
+        /// Content address of the record the reader actually fetched.
+        ///
+        /// ⚠ Carried so the rule can tell **which question was answered**. Reading the member's
+        /// *latest* record instead of the cited one is a different question, and citing an older
+        /// record is legitimate here — so the two can differ without anybody having lied.
+        identity_cid: &'a str,
         /// The `identitySeq` the resolved record actually carries.
         identity_seq: u64,
         /// The key ids live at the epoch's signed `created_at`, sorted.
@@ -156,6 +174,18 @@ pub enum CoverageRefusal {
     UnjustifiedNotWrapped {
         /// The member the minter claimed it could not reach.
         did: String,
+    },
+    /// A cited `identitySeq` is not the one the cited record carries.
+    ///
+    /// ⚡⚡ The ratchet's own forgery. Every other lie in this module costs one transition; this one is
+    /// permanent, because the floor it raises outlives the epoch that raised it.
+    SequenceIsNotTheRecords {
+        /// The member.
+        did: String,
+        /// The sequence the epoch writes down.
+        claimed: u64,
+        /// The sequence the record it cites actually carries.
+        actual: u64,
     },
     /// A cited `identitySeq` is below one an earlier epoch already cited for the same member.
     StaleIdentitySnapshot {
@@ -212,6 +242,14 @@ impl core::fmt::Display for CoverageRefusal {
                 f,
                 "{did} was written off as unreachable, and their own record has a live device"
             ),
+            CoverageRefusal::SequenceIsNotTheRecords {
+                did,
+                claimed,
+                actual,
+            } => write!(
+                f,
+                "this epoch puts {did}'s record at sequence {claimed}, and the record it cites is at {actual}"
+            ),
             CoverageRefusal::StaleIdentitySnapshot { did, floor, cited } => write!(
                 f,
                 "this epoch cites sequence {cited} for {did}, and the chain already reached {floor}"
@@ -234,6 +272,35 @@ impl core::fmt::Display for CoverageRefusal {
     }
 }
 
+/// What a reader **established** about an accepted epoch — as opposed to what the epoch said.
+///
+/// ⚡⚡ **This is why success is not `()`.** An `Ok(())` from a verifier that resolved nothing is
+/// indistinguishable from one that resolved everything, and the difference is the whole of D43. Only
+/// [`verify_device_coverage`] can build this value, and only this value can move a floor
+/// ([`raise_seq_floor`]) — so a caller cannot ratchet on a claim by mistake, because it never holds one
+/// in a shape the ratchet accepts.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VerifiedCoverage {
+    confirmed: BTreeMap<String, u64>,
+    unverified: Vec<String>,
+}
+
+impl VerifiedCoverage {
+    /// Members whose cited record the reader fetched and agreed with, and the sequence it carried.
+    pub fn confirmed(&self) -> &BTreeMap<String, u64> {
+        &self.confirmed
+    }
+
+    /// Members the reader could not resolve, sorted.
+    ///
+    /// ⚠ Nothing about these has been checked in **either** direction — the epoch was accepted on what
+    /// its own bytes prove, and the rest is outstanding. A caller that wants a stricter policy than
+    /// "accept and remember what is unsettled" enforces it here; the rule below will not choose for it.
+    pub fn unverified(&self) -> &[String] {
+        &self.unverified
+    }
+}
+
 /// Whether an epoch covered every device it was obliged to, and accounted honestly for the rest.
 ///
 /// `resolved` is what the *reader* found at each cited CID, keyed by DID; a member absent from it is
@@ -248,7 +315,7 @@ pub fn verify_device_coverage(
     view: &CoverageView,
     resolved: &BTreeMap<&str, ResolvedIdentity>,
     floor: &BTreeMap<String, u64>,
-) -> Result<(), CoverageRefusal> {
+) -> Result<VerifiedCoverage, CoverageRefusal> {
     // 1 · Each member is claimed about exactly once, in exactly one of the two lists.
     let mut claimed: BTreeMap<&str, (&str, u64)> = BTreeMap::new();
     let mut unaddressable: BTreeSet<&str> = BTreeSet::new();
@@ -351,12 +418,36 @@ pub fn verify_device_coverage(
     }
 
     // 5 · Last, and only for the members a reader actually resolved: does the record agree with what
-    // the minter said it saw? ⚠ `Unverifiable` skips the member entirely. Cannot check is not checked,
-    // and turning it into either verdict is the thing this design will not do.
-    for (did, (_, _)) in &claimed {
-        let Some(ResolvedIdentity::Seen { live_key_ids, .. }) = resolved.get(*did) else {
+    // the minter said it saw? ⚠ `Unverifiable` skips the member's checks — cannot check is not checked
+    // — but it is *named in the result* rather than skipped in silence.
+    let mut confirmed: BTreeMap<String, u64> = BTreeMap::new();
+    let mut unverified: Vec<String> = Vec::new();
+    for (did, (cid, seq)) in &claimed {
+        let Some(ResolvedIdentity::Seen {
+            identity_cid,
+            identity_seq,
+            live_key_ids,
+        }) = resolved.get(*did)
+        else {
+            unverified.push((*did).to_string());
             continue;
         };
+        // ⚠ A reader that fetched something other than the cited record answered a different question,
+        // and an answer to a different question is not an answer. It is not a refusal either: the
+        // minter is entitled to cite an older record, so a disagreement here accuses nobody.
+        if identity_cid != cid {
+            unverified.push((*did).to_string());
+            continue;
+        }
+        // ⚡⚡ The sequence is checked against the record that carries it, because the sequence is the
+        // one number here that outlives its epoch.
+        if identity_seq != seq {
+            return Err(CoverageRefusal::SequenceIsNotTheRecords {
+                did: (*did).to_string(),
+                claimed: *seq,
+                actual: *identity_seq,
+            });
+        }
         let live: BTreeSet<&str> = live_key_ids.iter().copied().collect();
 
         if unaddressable.contains(did) {
@@ -365,39 +456,43 @@ pub fn verify_device_coverage(
                     did: (*did).to_string(),
                 });
             }
-            continue;
-        }
-        // A wrap addressed to a key the record does not have live: revoked, expired, or never begun.
-        // ⓘ The converse — a live key the minter's snapshot omits — is *not* refused here. The minter
-        // read an older record, which D43 permits and the ratchet bounds; refusing it would be the
-        // freshness check that cannot exist.
-        for key_id in addressed.get(*did).into_iter().flatten() {
-            if !live.contains(key_id) {
-                return Err(CoverageRefusal::RevokedDeviceWrapped {
-                    did: (*did).to_string(),
-                    key_id: (*key_id).to_string(),
-                });
+        } else {
+            // A wrap addressed to a key the record does not have live: revoked, expired, or never
+            // begun. ⓘ The converse — a live key the minter's snapshot omits — is *not* refused here.
+            // The minter read an older record, which D43 permits and the ratchet bounds; refusing it
+            // would be the freshness check that cannot exist.
+            for key_id in addressed.get(*did).into_iter().flatten() {
+                if !live.contains(key_id) {
+                    return Err(CoverageRefusal::RevokedDeviceWrapped {
+                        did: (*did).to_string(),
+                        key_id: (*key_id).to_string(),
+                    });
+                }
             }
         }
+        confirmed.insert((*did).to_string(), *seq);
     }
 
-    Ok(())
+    Ok(VerifiedCoverage {
+        confirmed,
+        unverified,
+    })
 }
 
-/// Raise the chain's per-member sequence floor with what this epoch cited.
+/// Raise the chain's per-member sequence floor with what a reader confirmed.
 ///
 /// ⚡ Called for every accepted epoch as a chain is walked, oldest first. The floor is the *whole* of
 /// D43's protection against a stale snapshot: one epoch citing sequence `N` pins `N` for every epoch
 /// after it, and nothing can ever lower it again.
-pub fn raise_seq_floor(floor: &mut BTreeMap<String, u64>, view: &CoverageView) {
-    let cited = view
-        .snapshots
-        .iter()
-        .map(|s| (s.did, s.identity_seq))
-        .chain(view.not_wrapped.iter().map(|n| (n.did, n.identity_seq)));
-    for (did, seq) in cited {
-        let slot = floor.entry(did.to_string()).or_insert(seq);
-        *slot = (*slot).max(seq);
+///
+/// ⚠⚠ It takes a [`VerifiedCoverage`] and not a [`CoverageView`] on purpose. A floor raised from a
+/// claim is a claim nobody can ever withdraw — and the reader who could not check it is exactly the
+/// reader with no way to notice. ⇒ a reader that resolved nothing raises nothing, which is the honest
+/// outcome: it has learned nothing to ratchet on.
+pub fn raise_seq_floor(floor: &mut BTreeMap<String, u64>, verified: &VerifiedCoverage) {
+    for (did, seq) in &verified.confirmed {
+        let slot = floor.entry(did.clone()).or_insert(*seq);
+        *slot = (*slot).max(*seq);
     }
 }
 
@@ -444,22 +539,32 @@ mod tests {
     const ALICE_PHONE: &str = "alice-phone-key";
     const BOB_PHONE: &str = "bob-phone-key";
     const BOB_LAPTOP: &str = "bob-laptop-key";
+    const CID: &str = "bafy-whatever";
 
-    fn snapshot<'a>(did: &'a str, seq: u64, key_ids: &'a [&'a str]) -> DeviceSnapshot<'a> {
+    fn snapshot_at<'a>(
+        did: &'a str,
+        cid: &'a str,
+        seq: u64,
+        key_ids: &'a [&'a str],
+    ) -> DeviceSnapshot<'a> {
         DeviceSnapshot {
             did,
-            identity_cid: "bafy-whatever",
+            identity_cid: cid,
             identity_seq: seq,
             key_ids,
         }
     }
 
+    fn snapshot<'a>(did: &'a str, seq: u64, key_ids: &'a [&'a str]) -> DeviceSnapshot<'a> {
+        snapshot_at(did, CID, seq, key_ids)
+    }
+
     fn recipient<'a>(did: &'a str, key_id: &'a str) -> DeviceRecipient<'a> {
-        DeviceRecipient {
-            did,
-            device_id: "a-device",
-            key_id,
-        }
+        DeviceRecipient { did, key_id }
+    }
+
+    fn unverified_names(v: &VerifiedCoverage) -> Vec<&str> {
+        v.unverified().iter().map(String::as_str).collect()
     }
 
     /// The honest epoch every test below deviates from by exactly one thing.
@@ -476,11 +581,16 @@ mod tests {
         }
     }
 
-    fn seen<'a>(seq: u64, live: &'a [&'a str]) -> ResolvedIdentity<'a> {
+    fn seen_at<'a>(cid: &'a str, seq: u64, live: &'a [&'a str]) -> ResolvedIdentity<'a> {
         ResolvedIdentity::Seen {
+            identity_cid: cid,
             identity_seq: seq,
             live_key_ids: live,
         }
+    }
+
+    fn seen<'a>(seq: u64, live: &'a [&'a str]) -> ResolvedIdentity<'a> {
+        seen_at(CID, seq, live)
     }
 
     #[test]
@@ -502,10 +612,15 @@ mod tests {
             ("did:plc:alice", seen(3, &alice_keys)),
             ("did:plc:bob", seen(7, &bob_keys)),
         ]);
+        let update = verify_device_coverage(&view, &resolved, &BTreeMap::new()).unwrap();
         assert_eq!(
-            verify_device_coverage(&view, &resolved, &BTreeMap::new()),
-            Ok(())
+            update.confirmed(),
+            &BTreeMap::from([
+                ("did:plc:alice".to_string(), 3u64),
+                ("did:plc:bob".to_string(), 7u64),
+            ])
         );
+        assert!(update.unverified().is_empty());
     }
 
     #[test]
@@ -636,7 +751,7 @@ mod tests {
             snapshots: &snapshots,
             not_wrapped: &[NotWrapped {
                 did: "did:plc:bob",
-                identity_cid: "bafy-bob",
+                identity_cid: CID,
                 identity_seq: 7,
             }],
         };
@@ -646,10 +761,7 @@ mod tests {
             ("did:plc:alice", seen(3, &alice_keys)),
             ("did:plc:bob", seen(7, &empty)),
         ]);
-        assert_eq!(
-            verify_device_coverage(&view, &honest, &BTreeMap::new()),
-            Ok(())
-        );
+        assert!(verify_device_coverage(&view, &honest, &BTreeMap::new()).is_ok());
 
         let lying = BTreeMap::from([
             ("did:plc:alice", seen(3, &alice_keys)),
@@ -678,11 +790,11 @@ mod tests {
         ];
         let view = healthy(&members, &snapshots, &recipients);
 
-        // ⚠ Unresolved: no verdict about Bob at all. Cannot check is not checked.
-        assert_eq!(
-            verify_device_coverage(&view, &BTreeMap::new(), &BTreeMap::new()),
-            Ok(())
-        );
+        // ⚠ Unresolved: no verdict about Bob at all. Cannot check is not checked — and the epoch is
+        // accepted while saying so out loud, which is the whole difference between this and `Ok(())`.
+        let update = verify_device_coverage(&view, &BTreeMap::new(), &BTreeMap::new()).unwrap();
+        assert_eq!(unverified_names(&update), ["did:plc:alice", "did:plc:bob"]);
+        assert!(update.confirmed().is_empty());
 
         let empty: [&str; 0] = [];
         let resolved = BTreeMap::from([
@@ -715,10 +827,7 @@ mod tests {
 
         // At the floor exactly, it passes — the ratchet refuses going *down*, never standing still.
         let level = BTreeMap::from([("did:plc:bob".to_string(), 5u64)]);
-        assert_eq!(
-            verify_device_coverage(&view, &BTreeMap::new(), &level),
-            Ok(())
-        );
+        assert!(verify_device_coverage(&view, &BTreeMap::new(), &level).is_ok());
 
         let higher = BTreeMap::from([("did:plc:bob".to_string(), 6u64)]);
         assert_eq!(
@@ -736,25 +845,153 @@ mod tests {
         let members = members();
         let alice_keys = [ALICE_PHONE];
         let bob_keys = [BOB_PHONE];
+        let recipients = [
+            recipient("did:plc:alice", ALICE_PHONE),
+            recipient("did:plc:bob", BOB_PHONE),
+        ];
         let mut floor = BTreeMap::new();
 
         let high = [
             snapshot("did:plc:alice", 3, &alice_keys),
-            snapshot("did:plc:bob", 9, &bob_keys),
+            snapshot_at("did:plc:bob", "bafy-bob-9", 9, &bob_keys),
+        ];
+        let read_high = BTreeMap::from([
+            ("did:plc:alice", seen(3, &alice_keys)),
+            ("did:plc:bob", seen_at("bafy-bob-9", 9, &bob_keys)),
+        ]);
+        let update =
+            verify_device_coverage(&healthy(&members, &high, &recipients), &read_high, &floor)
+                .unwrap();
+        raise_seq_floor(&mut floor, &update);
+        assert_eq!(floor.get("did:plc:bob"), Some(&9));
+
+        // A confirmed reading of a *lower* sequence cannot pull it back down.
+        let low = [
+            snapshot("did:plc:alice", 3, &alice_keys),
+            snapshot_at("did:plc:bob", "bafy-bob-4", 4, &bob_keys),
+        ];
+        let read_low = BTreeMap::from([
+            ("did:plc:alice", seen(3, &alice_keys)),
+            ("did:plc:bob", seen_at("bafy-bob-4", 4, &bob_keys)),
+        ]);
+        let update = verify_device_coverage(
+            &healthy(&members, &low, &recipients),
+            &read_low,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        raise_seq_floor(&mut floor, &update);
+        assert_eq!(floor.get("did:plc:bob"), Some(&9));
+    }
+
+    #[test]
+    fn a_sequence_the_cited_record_does_not_carry_is_refused() {
+        // ⚡⚡ Ratchet poisoning. Cite a real record, write a sequence beside it that the record does
+        // not carry, and the floor rises somewhere the truth can never reach — every honest snapshot
+        // for that member afterwards is stale, for ever, and nobody can mint again.
+        let members = members();
+        let alice_keys = [ALICE_PHONE];
+        let bob_keys = [BOB_PHONE];
+        let recipients = [
+            recipient("did:plc:alice", ALICE_PHONE),
+            recipient("did:plc:bob", BOB_PHONE),
+        ];
+        let resolved = BTreeMap::from([
+            ("did:plc:alice", seen(3, &alice_keys)),
+            ("did:plc:bob", seen(7, &bob_keys)),
+        ]);
+
+        // The positive control: the same epoch citing the sequence the record really carries.
+        let honest = [
+            snapshot("did:plc:alice", 3, &alice_keys),
+            snapshot("did:plc:bob", 7, &bob_keys),
+        ];
+        assert!(verify_device_coverage(
+            &healthy(&members, &honest, &recipients),
+            &resolved,
+            &BTreeMap::new()
+        )
+        .is_ok());
+
+        let poisoned = [
+            snapshot("did:plc:alice", 3, &alice_keys),
+            snapshot("did:plc:bob", u64::MAX, &bob_keys),
+        ];
+        assert_eq!(
+            verify_device_coverage(
+                &healthy(&members, &poisoned, &recipients),
+                &resolved,
+                &BTreeMap::new()
+            ),
+            Err(CoverageRefusal::SequenceIsNotTheRecords {
+                did: "did:plc:bob".into(),
+                claimed: u64::MAX,
+                actual: 7,
+            })
+        );
+    }
+
+    #[test]
+    fn an_unresolved_claim_cannot_move_the_floor() {
+        // ⚠⚠ The other half of the same attack, and the more dangerous half: a reader that checked
+        // nothing must ratchet on nothing. Otherwise the number it could not check becomes the number
+        // it can never lower — and it is precisely the reader who did not look who cannot notice.
+        let members = members();
+        let alice_keys = [ALICE_PHONE];
+        let bob_keys = [BOB_PHONE];
+        let snapshots = [
+            snapshot("did:plc:alice", 3, &alice_keys),
+            snapshot("did:plc:bob", u64::MAX, &bob_keys),
         ];
         let recipients = [
             recipient("did:plc:alice", ALICE_PHONE),
             recipient("did:plc:bob", BOB_PHONE),
         ];
-        raise_seq_floor(&mut floor, &healthy(&members, &high, &recipients));
+        let view = healthy(&members, &snapshots, &recipients);
 
-        // A later epoch citing a *lower* sequence cannot lower it back.
-        let low = [
+        let mut floor = BTreeMap::new();
+        let update = verify_device_coverage(&view, &BTreeMap::new(), &floor).unwrap();
+        assert!(update.confirmed().is_empty());
+        raise_seq_floor(&mut floor, &update);
+        assert!(floor.is_empty());
+
+        // And in front of a reader who did look, the same epoch is refused outright.
+        let resolved = BTreeMap::from([
+            ("did:plc:alice", seen(3, &alice_keys)),
+            ("did:plc:bob", seen(7, &bob_keys)),
+        ]);
+        assert!(verify_device_coverage(&view, &resolved, &floor).is_err());
+    }
+
+    #[test]
+    fn a_reading_of_a_different_record_is_not_an_answer() {
+        // A reader holding the member's *latest* record has answered a different question than the one
+        // the epoch asked. ⚡ Citing an older record is legitimate, so this accuses nobody — it leaves
+        // the claim unsettled, and an unsettled claim moves no floor.
+        let members = members();
+        let alice_keys = [ALICE_PHONE];
+        let bob_old = [BOB_PHONE];
+        let bob_new = [BOB_PHONE, BOB_LAPTOP];
+        let snapshots = [
             snapshot("did:plc:alice", 3, &alice_keys),
-            snapshot("did:plc:bob", 4, &bob_keys),
+            snapshot_at("did:plc:bob", "bafy-bob-old", 4, &bob_old),
         ];
-        raise_seq_floor(&mut floor, &healthy(&members, &low, &recipients));
-        assert_eq!(floor.get("did:plc:bob"), Some(&9));
+        let recipients = [
+            recipient("did:plc:alice", ALICE_PHONE),
+            recipient("did:plc:bob", BOB_PHONE),
+        ];
+        let elsewhere = BTreeMap::from([
+            ("did:plc:alice", seen(3, &alice_keys)),
+            ("did:plc:bob", seen_at("bafy-bob-new", 12, &bob_new)),
+        ]);
+        let update = verify_device_coverage(
+            &healthy(&members, &snapshots, &recipients),
+            &elsewhere,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(unverified_names(&update), ["did:plc:bob"]);
+        assert!(!update.confirmed().contains_key("did:plc:bob"));
     }
 
     #[test]
@@ -770,24 +1007,25 @@ mod tests {
 
         let starving = [
             snapshot("did:plc:alice", 3, &alice_keys),
-            snapshot("did:plc:bob", 4, &bob_old),
+            snapshot_at("did:plc:bob", "bafy-bob-old", 4, &bob_old),
         ];
         let thin = [
             recipient("did:plc:alice", ALICE_PHONE),
             recipient("did:plc:bob", BOB_PHONE),
         ];
         let starved = healthy(&members, &starving, &thin);
+        let old_records = BTreeMap::from([
+            ("did:plc:alice", seen(3, &alice_keys)),
+            ("did:plc:bob", seen_at("bafy-bob-old", 4, &bob_old)),
+        ]);
         // ⚠ It is *accepted* — a stale snapshot is not a forgery, and refusing it would be the
         // freshness check that cannot exist.
-        assert_eq!(
-            verify_device_coverage(&starved, &BTreeMap::new(), &floor),
-            Ok(())
-        );
-        raise_seq_floor(&mut floor, &starved);
+        let update = verify_device_coverage(&starved, &old_records, &floor).unwrap();
+        raise_seq_floor(&mut floor, &update);
 
         let bobs_own = [
             snapshot("did:plc:alice", 3, &alice_keys),
-            snapshot("did:plc:bob", 12, &bob_new),
+            snapshot_at("did:plc:bob", "bafy-bob-new", 12, &bob_new),
         ];
         let full = [
             recipient("did:plc:alice", ALICE_PHONE),
@@ -795,15 +1033,18 @@ mod tests {
             recipient("did:plc:bob", BOB_LAPTOP),
         ];
         let escape = healthy(&members, &bobs_own, &full);
-        assert_eq!(
-            verify_device_coverage(&escape, &BTreeMap::new(), &floor),
-            Ok(())
-        );
-        raise_seq_floor(&mut floor, &escape);
+        let new_records = BTreeMap::from([
+            ("did:plc:alice", seen(3, &alice_keys)),
+            ("did:plc:bob", seen_at("bafy-bob-new", 12, &bob_new)),
+        ]);
+        let update = verify_device_coverage(&escape, &new_records, &floor).unwrap();
+        raise_seq_floor(&mut floor, &update);
 
-        // And now the old snapshot is dead for everybody, not only for Bob.
+        // And now the old snapshot is dead for everybody, not only for Bob. ⚠ For everybody who
+        // *looked*: the floor is a fact a reader learned, so a reader who resolved nothing carries no
+        // floor and is starved along with Bob until it does.
         assert_eq!(
-            verify_device_coverage(&starved, &BTreeMap::new(), &floor),
+            verify_device_coverage(&starved, &old_records, &floor),
             Err(CoverageRefusal::StaleIdentitySnapshot {
                 did: "did:plc:bob".into(),
                 floor: 12,
