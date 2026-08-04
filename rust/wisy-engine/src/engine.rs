@@ -868,7 +868,10 @@ fn device_refused(refusal: device::DeviceRefusal) -> EngineError {
         D::ImpossibleWindow(_) => "a device key expires no later than it begins",
         D::LifetimeTooLong { .. } => "a device key claims a longer life than the protocol allows",
         D::BackdatedWindow(_) => "a device key is valid from before it was made",
-        D::MalformedPublicKey(_) => "a device key carries a public key of the wrong length",
+        D::MalformedPublicKey(_) => "a device key carries a public key nobody can wrap to",
+        D::TooManyDeviceKeys { .. } => {
+            "this identity lists more device keys than the protocol allows"
+        }
         D::DuplicateKeyId(_) => "a device key is listed twice",
         D::RevokedBeforeIssued(_) => "a device key was revoked before it was made",
         _ => "a device key was refused",

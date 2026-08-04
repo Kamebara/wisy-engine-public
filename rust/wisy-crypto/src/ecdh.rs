@@ -61,6 +61,20 @@ impl EcdhKeyPair {
         out
     }
 
+    /// Whether `bytes` is a public point this key can actually agree with.
+    ///
+    /// ⚡ **Length is not validity.** A 65-byte string beginning `0x04` can still name a point that is
+    /// not on the curve, and the difference only surfaces at the moment somebody tries to agree with
+    /// it. That is far too late anywhere the agreement is *obligatory* — a published key nobody can
+    /// wrap to stops whoever is obliged to wrap, rather than costing its own owner anything.
+    pub fn validate_public(bytes: &[u8]) -> Result<()> {
+        if bytes.len() != PUBLIC_LEN {
+            return Err(CryptoError::InvalidInput);
+        }
+        PublicKey::from_sec1_bytes(bytes).map_err(|_| CryptoError::InvalidInput)?;
+        Ok(())
+    }
+
     /// ECDH against a peer's uncompressed SEC1 public point. Returns the 32-byte shared X coordinate,
     /// identical on both sides. Errors if `peer_public` is not a valid point.
     pub fn diffie_hellman(&self, peer_public: &[u8]) -> Result<Zeroizing<[u8; SCALAR_LEN]>> {

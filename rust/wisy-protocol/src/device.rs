@@ -10,7 +10,15 @@
 //!
 //! **What a package is.** A device key package is a public, identity-signed statement: *these two
 //! public keys belong to this device of mine, and only between these two instants.* It carries no
-//! secret and is safe to publish. The private halves live in [`DeviceKeyPair`] and never leave.
+//! secret and is safe to publish. The private halves live in [`DeviceKeyPair`].
+//!
+//! **⚠⚠ One secret leaves, and it is named.** [`DeviceKeyPair::generate_seed`] hands the host a
+//! 32-byte seed, because a device key that cannot be recomputed from the DNA has to be *stored* and
+//! only the host can store it — that is D45, and the guarantee it leaves standing is *the DNA cannot
+//! reach it* and *it expires*, not secrecy from the host. Everything else about this type is
+//! deliberately narrow: it agrees, it decapsulates, it publishes its public halves, and there is no
+//! second way to reach a private scalar. ⚡ **A boundary with two exits has no audit** — one of them
+//! is always the one nobody remembered.
 //!
 //! **Revocation is a positive statement, never an absence.** A revoked package stays in the identity
 //! record with `revoked_at` set. An entry that simply vanished would be indistinguishable from a
@@ -35,10 +43,13 @@ use crate::wire::{
     device_key_id, sign_device_key, verify_device_key, DeviceKeyHeader, DeviceListEntry,
 };
 use std::collections::BTreeSet;
-use wisy_crypto::ecdh::{EcdhKeyPair, PUBLIC_LEN as ECDH_PUBLIC_LEN};
+use wisy_crypto::ecdh::{
+    EcdhKeyPair, PUBLIC_LEN as ECDH_PUBLIC_LEN, SCALAR_LEN as ECDH_SCALAR_LEN,
+};
+use wisy_crypto::error::Result as CryptoResult;
 use wisy_crypto::kdf::hkdf_sha256;
 use wisy_crypto::mlkem::{
-    MlKemKeyPair, PUBLIC_LEN as MLKEM_PUBLIC_LEN, SEED_LEN as MLKEM_SEED_LEN,
+    self, MlKemKeyPair, SEED_LEN as MLKEM_SEED_LEN, SHARED_LEN as MLKEM_SHARED_LEN,
 };
 use wisy_crypto::sign::Ed25519KeyPair;
 use zeroize::Zeroizing;
@@ -69,6 +80,29 @@ pub const DEVICE_KEY_ERASURE_GRACE_MS: u64 = 7 * DAY_MS;
 
 /// Length of the seed a device key is reproduced from.
 pub const DEVICE_SEED_LEN: usize = 32;
+
+/// The most device key packages one identity record may list: **64**.
+///
+/// ⚠⚠ **This is a bound on somebody else's work, not on the owner's convenience.** Under D43 a minter
+/// is *obliged* to wrap to every live key of every member, so the length of this list is a cost a
+/// member imposes on the whole channel. Without a ceiling one member can make every future epoch
+/// arbitrarily expensive to mint, and the obligation is what turns that from rudeness into a stop.
+///
+/// ⚡ One number bounds both halves and needs no clock to check: no key may outlive
+/// [`DEVICE_KEY_LIFETIME_MS`], so a list of at most 64 can put at most 64 recipients on a minter at
+/// any one instant. A separate live-count rule would be a second dial saying the same thing.
+///
+/// **Why 64 is not tight.** Rotation at 21 days with a 37-day erasure horizon leaves a device roughly
+/// two or three current packages; four devices is a dozen. The headroom is for the eager, not for the
+/// hoarder — because the list is prunable, below.
+///
+/// ⚡ **A package may leave the list once it is past `not_after`.** From then on it can never be a
+/// recipient again and its `revoked_at` can never change any answer, so keeping it says nothing.
+/// ⓘ That is safe *only* because D43 pins each epoch to the `identityCid` its minter read: a wrap
+/// verified years later is checked against the snapshot of the day, never against today's list. The
+/// append-only rule is about revocation being a positive statement while it can still matter — not
+/// about a list that grows for ever.
+pub const MAX_DEVICE_KEYS: usize = 64;
 
 /// The private halves of one device key. Drawn from OS randomness and **never derived from the DNA**.
 ///
@@ -141,14 +175,31 @@ impl DeviceKeyPair {
         (Self::from_seed(&seed), seed)
     }
 
-    /// Borrow the ECDH key pair (epoch-key agreement).
-    pub fn ecdh(&self) -> &EcdhKeyPair {
-        &self.ecdh
+    /// The uncompressed SEC1 ECDH public point.
+    pub fn ecdh_public(&self) -> [u8; ECDH_PUBLIC_LEN] {
+        self.ecdh.public_raw()
     }
 
-    /// Borrow the ML-KEM key pair (epoch-key decapsulation).
-    pub fn mlkem(&self) -> &MlKemKeyPair {
-        &self.mlkem
+    /// The ML-KEM-768 encapsulation (public) key bytes.
+    pub fn mlkem_public(&self) -> Vec<u8> {
+        self.mlkem.public_bytes()
+    }
+
+    /// Agree with a wrap's ephemeral public point — the classical half of opening an epoch key.
+    ///
+    /// ⚡ The operation is exposed, the key pair is not. Handing out `&EcdhKeyPair` would hand out
+    /// [`EcdhKeyPair::scalar_bytes`] with it, and a device scalar that can be written down is a device
+    /// key that cannot die — which is the one thing this whole module exists to fix.
+    pub fn agree(&self, ephemeral_public: &[u8]) -> CryptoResult<Zeroizing<[u8; ECDH_SCALAR_LEN]>> {
+        self.ecdh.diffie_hellman(ephemeral_public)
+    }
+
+    /// Decapsulate a wrap's ML-KEM ciphertext — the post-quantum half.
+    pub fn decapsulate(
+        &self,
+        ciphertext: &[u8],
+    ) -> CryptoResult<Zeroizing<[u8; MLKEM_SHARED_LEN]>> {
+        self.mlkem.decapsulate(ciphertext)
     }
 
     /// Build and identity-sign the public package for this key.
@@ -319,8 +370,14 @@ pub enum DeviceRefusal {
     },
     /// The window opens before the package was minted, which would backdate the exposure it carries.
     BackdatedWindow(String),
-    /// A public key is not the length its algorithm produces.
+    /// A public key is not one anybody could wrap to — wrong length, or not a usable key.
     MalformedPublicKey(String),
+    /// The list is longer than [`MAX_DEVICE_KEYS`], which would make minting cost what its author
+    /// chose. ⚠ Names no key id, because the fault is the set and not a member of it.
+    TooManyDeviceKeys {
+        /// How many packages the list carries.
+        count: usize,
+    },
     /// The same key id appears twice in one set.
     DuplicateKeyId(String),
     /// The package claims to have been revoked before it existed.
@@ -352,11 +409,12 @@ impl core::fmt::Display for DeviceRefusal {
                 write!(f, "device key {id} is valid from before it was made")
             }
             DeviceRefusal::MalformedPublicKey(id) => {
-                write!(
-                    f,
-                    "device key {id} carries a public key of the wrong length"
-                )
+                write!(f, "device key {id} carries a public key nobody can wrap to")
             }
+            DeviceRefusal::TooManyDeviceKeys { count } => write!(
+                f,
+                "this identity lists {count} device keys, and the protocol allows {MAX_DEVICE_KEYS}"
+            ),
             DeviceRefusal::DuplicateKeyId(id) => write!(f, "device key {id} is listed twice"),
             DeviceRefusal::RevokedBeforeIssued(id) => {
                 write!(f, "device key {id} was revoked before it was made")
@@ -376,6 +434,12 @@ pub fn verify_device_set(
     did: &str,
     identity_signing_public: &[u8; 32],
 ) -> Result<(), DeviceRefusal> {
+    if packages.len() > MAX_DEVICE_KEYS {
+        return Err(DeviceRefusal::TooManyDeviceKeys {
+            count: packages.len(),
+        });
+    }
+
     let mut seen: BTreeSet<&str> = BTreeSet::new();
 
     for pkg in packages {
@@ -384,7 +448,15 @@ pub fn verify_device_set(
         if pkg.did != did {
             return Err(DeviceRefusal::WrongSubject(id));
         }
-        if pkg.ecdh_public.len() != ECDH_PUBLIC_LEN || pkg.mlkem_public.len() != MLKEM_PUBLIC_LEN {
+        // ⚡⚡ **Parsed, not measured.** The length check that used to stand alone here answered a
+        // different question from the one that matters: an off-curve point or a malformed
+        // encapsulation key is exactly the right length and fails only when somebody tries to *use*
+        // it. Under D43 the somebody is a minter with no choice — every live key must be wrapped to —
+        // so an unusable key published by one member is a channel that cannot mint. ⚠ The cost of
+        // refusing lands on its author, who signed it, and lands nowhere else.
+        if EcdhKeyPair::validate_public(&pkg.ecdh_public).is_err()
+            || mlkem::validate_public(&pkg.mlkem_public).is_err()
+        {
             return Err(DeviceRefusal::MalformedPublicKey(id));
         }
         if pkg.not_after <= pkg.not_before {
@@ -498,12 +570,12 @@ mod tests {
         let seed = [3u8; DEVICE_SEED_LEN];
         let a = DeviceKeyPair::from_seed(&seed);
         let b = DeviceKeyPair::from_seed(&seed);
-        assert_eq!(a.ecdh().public_raw(), b.ecdh().public_raw());
-        assert_eq!(a.mlkem().public_bytes(), b.mlkem().public_bytes());
+        assert_eq!(a.ecdh_public(), b.ecdh_public());
+        assert_eq!(a.mlkem_public(), b.mlkem_public());
 
         let other = DeviceKeyPair::from_seed(&[4u8; DEVICE_SEED_LEN]);
-        assert_ne!(a.ecdh().public_raw(), other.ecdh().public_raw());
-        assert_ne!(a.mlkem().public_bytes(), other.mlkem().public_bytes());
+        assert_ne!(a.ecdh_public(), other.ecdh_public());
+        assert_ne!(a.mlkem_public(), other.mlkem_public());
     }
 
     #[test]
@@ -514,7 +586,7 @@ mod tests {
             .unwrap()
             .ecdh_public_raw();
         let (device, _) = DeviceKeyPair::generate();
-        assert_ne!(device.ecdh().public_raw(), identity_ecdh);
+        assert_ne!(device.ecdh_public(), identity_ecdh);
     }
 
     #[test]
@@ -577,6 +649,54 @@ mod tests {
         assert_eq!(
             verify_device_set(one(&pkg), "did:plc:bbb", &identity().public_bytes()),
             Err(DeviceRefusal::WrongSubject(pkg.key_id))
+        );
+    }
+
+    #[test]
+    fn a_public_key_of_the_right_length_that_is_not_a_key_is_refused() {
+        // ⚡ The positive control is what makes this test say anything: the *same* package with its
+        // real point passes, so what is caught is unusability and not length. An off-curve point
+        // costs its author nothing at publication and costs the next minter the whole epoch, because
+        // under D43 wrapping to every live key is an obligation rather than an attempt.
+        let pkg = package("phone", T0);
+        assert!(verify_device_set(one(&pkg), "did:plc:aaa", &identity().public_bytes()).is_ok());
+
+        let mut off_curve = pkg.clone();
+        off_curve.ecdh_public[40] ^= 0xff;
+        assert_eq!(off_curve.ecdh_public.len(), ECDH_PUBLIC_LEN);
+        match verify_device_set(one(&off_curve), "did:plc:aaa", &identity().public_bytes()) {
+            Err(DeviceRefusal::MalformedPublicKey(_)) => {}
+            other => panic!("expected MalformedPublicKey for the point, got {other:?}"),
+        }
+
+        let mut bad_kem = pkg;
+        // FIPS 203's modulus check: an encapsulation key is `ByteEncode12(t̂) || ρ`, and every 12-bit
+        // coefficient must be below q = 3329. ⚠ The last 32 bytes are ρ and accept anything, so the
+        // corruption has to land in the coefficients — `0xff 0xff` decodes to 4095.
+        bad_kem.mlkem_public[0] = 0xff;
+        bad_kem.mlkem_public[1] = 0xff;
+        match verify_device_set(one(&bad_kem), "did:plc:aaa", &identity().public_bytes()) {
+            Err(DeviceRefusal::MalformedPublicKey(_)) => {}
+            other => panic!("expected MalformedPublicKey for the KEM key, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_list_longer_than_the_ceiling_is_refused_as_a_set() {
+        // ⚠⚠ The cost of a long list is paid by whoever has to wrap to it, not by its author, so the
+        // ceiling is checked before anything about the individual packages. At the ceiling exactly,
+        // the same list passes.
+        let mut list: Vec<DeviceKeyPackage> = (0..MAX_DEVICE_KEYS)
+            .map(|i| package(&format!("device-{i}"), T0 + i as u64))
+            .collect();
+        assert!(verify_device_set(&list, "did:plc:aaa", &identity().public_bytes()).is_ok());
+
+        list.push(package("one-too-many", T0));
+        assert_eq!(
+            verify_device_set(&list, "did:plc:aaa", &identity().public_bytes()),
+            Err(DeviceRefusal::TooManyDeviceKeys {
+                count: MAX_DEVICE_KEYS + 1
+            })
         );
     }
 

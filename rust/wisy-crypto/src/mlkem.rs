@@ -55,6 +55,21 @@ impl MlKemKeyPair {
     }
 }
 
+/// Whether `bytes` is an encapsulation key somebody can actually encapsulate to.
+///
+/// ⚡ The same argument as [`crate::ecdh::EcdhKeyPair::validate_public`]: 1184 bytes of anything has
+/// the right length, and only [`encapsulate`] finds out otherwise. Checking it where a key is
+/// *published* rather than where it is *used* is what keeps one member's bad key from being everybody
+/// else's failure.
+pub fn validate_public(bytes: &[u8]) -> Result<()> {
+    if bytes.len() != PUBLIC_LEN {
+        return Err(CryptoError::InvalidInput);
+    }
+    let key = Array::try_from(bytes).map_err(|_| CryptoError::InvalidInput)?;
+    EncapsulationKey::<MlKem768>::new(&key).map_err(|_| CryptoError::InvalidInput)?;
+    Ok(())
+}
+
 /// Encapsulate a fresh shared secret to a peer's published encapsulation key.
 /// Returns `(ciphertext, shared_secret)`; the peer recovers the same secret via
 /// [`MlKemKeyPair::decapsulate`]. Errors if `peer_public` is not a valid encapsulation key.
