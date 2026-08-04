@@ -120,7 +120,7 @@ test('the transition rule crosses N-API and still refuses a self-promotion', () 
   const second = at(alice, 2, 1, [member(alice, true), member(bob, false)]);
 
   verifyEpochGenesis(first, 'did:plc:alice');
-  const delta = verifyEpochTransition(first, second);
+  const delta = verifyEpochTransition(first, second, 'did:plc:alice');
   assert.deepEqual(delta.added, ['did:plc:bob']);
   assert.deepEqual(delta.removed, []);
 
@@ -128,7 +128,7 @@ test('the transition rule crosses N-API and still refuses a self-promotion', () 
   // What refuses it is that he is an operator at a height where nobody made him one.
   const bobs = at(bob, 2, 1, [member(alice, true), member(bob, true)]);
   verifyEpochBundle(bobs);
-  assert.throws(() => verifyEpochTransition(first, bobs));
+  assert.throws(() => verifyEpochTransition(first, bobs, 'did:plc:alice'));
 });
 
 // The transition verifier checks its own inputs, so a caller that forgets to verify the previous
@@ -158,7 +158,7 @@ test('the transition verifier does not take the previous epoch on trust', () => 
   const hers = at(mallory, 2, 1, [member(alice, true), member(mallory, false)]);
 
   first.memberSet.push({ did: 'did:plc:mallory', ecdhFp: 'forged', mlkemFp: '', isOperator: false });
-  assert.throws(() => verifyEpochTransition(first, hers));
+  assert.throws(() => verifyEpochTransition(first, hers, 'did:plc:alice'));
 });
 
 // Wrong key fails closed: a second identity cannot open Alice's epoch (it never held the key).

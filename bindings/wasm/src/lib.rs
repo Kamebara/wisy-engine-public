@@ -529,9 +529,10 @@ mod tests {
         let second = alice.provision_epoch(at(2, Some(1), both)).unwrap();
 
         verify_epoch_genesis(first.clone(), "did:plc:alice".into()).unwrap();
-        let delta: wisy_engine::EngineTransitionDelta =
-            serde_wasm_bindgen::from_value(verify_epoch_transition(first.clone(), second).unwrap())
-                .unwrap();
+        let delta: wisy_engine::EngineTransitionDelta = serde_wasm_bindgen::from_value(
+            verify_epoch_transition(first.clone(), second, "did:plc:alice".into()).unwrap(),
+        )
+        .unwrap();
         assert_eq!(delta.added, vec!["did:plc:bob".to_string()]);
         assert!(delta.removed.is_empty());
 
@@ -539,7 +540,7 @@ mod tests {
         // verifies. What refuses it is that he arrived at that height as an operator.
         let bobs = bob.provision_epoch(at(2, Some(1), promoted)).unwrap();
         verify_epoch_bundle(bobs.clone()).unwrap();
-        assert!(verify_epoch_transition(first, bobs).is_err());
+        assert!(verify_epoch_transition(first, bobs, "did:plc:alice".into()).is_err());
     }
 
     // The identity record round-trips through JS and verifies.
