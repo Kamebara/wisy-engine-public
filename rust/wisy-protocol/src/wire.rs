@@ -633,6 +633,122 @@ pub fn verify_device_key(
     )
 }
 
+// --- the History Vault's two transcripts (protocol 5, D34/D38) --------------
+
+/// Domain for an archive entry's identity signature.
+const ARCHIVE_ENTRY_DOMAIN: &str = "wisy|v5|archive-entry";
+/// Domain for the sealed body inside one.
+const ARCHIVE_BODY_DOMAIN: &str = "wisy|v5|archive-body";
+
+/// The sealed contents of one archive entry: **which epoch this is, and the root itself, as one
+/// plaintext**.
+///
+/// ⚡⚡ One payload rather than D38's separate `epochRefEnc` and `wrap`. Two ciphertexts would have to
+/// be checked against each other — the root of one entry beside the name of another is a thing a
+/// reader would then have to refuse — and there is no case for opening either alone: the root is what
+/// is wanted, and its epoch is how a restorer knows what they just got back. ⇒ **they cannot disagree,
+/// because they are one ciphertext.**
+///
+/// ⚠ Returned zeroizing: this transcript contains an epoch root in the clear, which is why it exists
+/// only between the caller and the AEAD.
+pub fn archive_body_transcript(
+    epoch: &crate::archive::ArchivedEpoch,
+    root: &[u8; 32],
+) -> Zeroizing<Vec<u8>> {
+    Zeroizing::new(
+        transcript(ARCHIVE_BODY_DOMAIN)
+            .text(&epoch.channel_id)
+            .text(&epoch.epoch_id)
+            .u64(epoch.epoch_number)
+            .field(root)
+            .into_bytes(),
+    )
+}
+
+/// Read back an archive body. [`CryptoError::InvalidEncoding`] on anything malformed, including a
+/// root that is not 32 bytes.
+pub fn read_archive_body(
+    bytes: &[u8],
+) -> Result<(crate::archive::ArchivedEpoch, Zeroizing<[u8; 32]>)> {
+    let mut r = Reader::new(bytes);
+    if r.text()? != ARCHIVE_BODY_DOMAIN {
+        return Err(CryptoError::InvalidEncoding);
+    }
+    let channel_id = r.text()?;
+    let epoch_id = r.text()?;
+    let epoch_number = r.u64()?;
+    let raw = r.field()?;
+    r.end()?;
+    let mut root = Zeroizing::new([0u8; 32]);
+    if raw.len() != root.len() {
+        return Err(CryptoError::InvalidEncoding);
+    }
+    root.copy_from_slice(raw);
+    Ok((
+        crate::archive::ArchivedEpoch {
+            channel_id,
+            epoch_id,
+            epoch_number,
+        },
+        root,
+    ))
+}
+
+/// The signed fields of one archive entry.
+///
+/// ⓘ The signing public key is deliberately not among them: it is the key the signature is *checked
+/// with*, so covering it would be a statement attesting to its own verifier. Whether that key is one
+/// of this account's own is [`crate::archive::restore_epoch`]'s check, and it is a different question.
+///
+/// ⓘ Neither is the record key. The rkey is an index derived from a secret ([`crate::archive`]), and
+/// the body already names the epoch it belongs to — so an entry moved to another rkey by a hostile
+/// host restores as exactly what it always was, and binding the name would only bind a thing that
+/// names itself.
+pub struct ArchiveEntryHeader<'a> {
+    /// Protocol version (see [`crate::PROTOCOL_VERSION`]).
+    pub protocol_version: u16,
+    /// The vault-addressed wrap of [`archive_body_transcript`].
+    pub wrap: &'a WrappedEpochKey,
+    /// When the entry was written (milliseconds since the Unix epoch).
+    pub archived_at: u64,
+}
+
+/// The canonical bytes an archive entry's signature covers.
+pub fn archive_entry_signing_transcript(h: &ArchiveEntryHeader) -> Vec<u8> {
+    transcript(ARCHIVE_ENTRY_DOMAIN)
+        .u64(h.protocol_version as u64)
+        .field(&h.wrap.ephemeral_public)
+        .field(&h.wrap.iv)
+        .field(&h.wrap.encrypted_key)
+        .opt_field(h.wrap.kem_ciphertext.as_deref())
+        .u64(h.archived_at)
+        .into_bytes()
+}
+
+/// Sign an archive entry with the **identity's** Ed25519 key.
+///
+/// ⚠⚠ **Not decoration, and the reason is sharper than "a write-only archive is write-into-able".**
+/// In the ordinary hosting model the PDS holds the *repository's* signing key, so it can insert a
+/// well-formed entry wrapped to a published vault public key. It does not hold the identity key, which
+/// comes from the DNA — so this signature is what keeps a restore from being an oracle that displays
+/// an attacker's chosen plaintext as your own history.
+pub fn sign_archive_entry(identity_signing: &Ed25519KeyPair, h: &ArchiveEntryHeader) -> [u8; 64] {
+    identity_signing.sign(&archive_entry_signing_transcript(h))
+}
+
+/// Verify an archive entry's signature against a claimed identity signing key.
+pub fn verify_archive_entry(
+    identity_signing_public: &[u8; 32],
+    h: &ArchiveEntryHeader,
+    signature: &[u8; 64],
+) -> Result<()> {
+    verify(
+        identity_signing_public,
+        &archive_entry_signing_transcript(h),
+        signature,
+    )
+}
+
 // --- encrypted channel reference (metadata privacy, B6b) --------------------
 
 /// The channel-identifying fields moved OFF a public epoch record into an encrypted blob, so listing a

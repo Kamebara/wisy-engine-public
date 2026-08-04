@@ -224,6 +224,46 @@ pub fn device_ecdh_scalar_info(counter: u32) -> Vec<u8> {
     format!("wisy|v5|device-ecdh-scalar|{counter}").into_bytes()
 }
 
+/// ML-KEM seed for the **vault** key, derived from the DNA's `vaultSeed` (D34, D36).
+pub fn vault_mlkem_seed_info() -> Vec<u8> {
+    b"wisy|v5|vault-mlkem-seed".to_vec()
+}
+
+/// P-256 scalar for the **vault** key, with the same rejection counter a device key uses.
+pub fn vault_ecdh_scalar_info(counter: u32) -> Vec<u8> {
+    format!("wisy|v5|vault-ecdh-scalar|{counter}").into_bytes()
+}
+
+/// The archive's **pointer** sub-key, derived from the `vaultSeed`.
+///
+/// ⚡⚡ Separated from the vault key pair on purpose: naming an archive entry and opening one are two
+/// capabilities, and HKDF already tells them apart. A working device holds this and the two public
+/// halves, which is enough to write and to find an entry and not enough to read one — whereas
+/// deriving a record key straight from the `vaultSeed` would put the seed itself into ordinary
+/// operation, which is the one thing [`crate::archive`] exists to avoid.
+pub fn archive_ref_key_info() -> Vec<u8> {
+    b"wisy|v5|archive-ref-key".to_vec()
+}
+
+/// One channel's opaque archive reference — the rkey prefix that makes deletion a prefix listing.
+///
+/// ⓘ The channel id is the **last** segment, so this label is injective in it and needs no pipe check:
+/// there is nothing after it for an injected separator to be confused with. ⚠ That is a property of
+/// this label's shape, not of channel ids, and it is the sentence phase 5's registry owes per label.
+pub fn archive_ref_info(channel_id: &str) -> Vec<u8> {
+    format!("wisy|v5|archive-ref|{channel_id}").into_bytes()
+}
+
+/// The wrap that seals one archived epoch to the vault key.
+///
+/// ⚡ No context segments, and that is not an omission. The sealed payload **names the epoch it is**
+/// and the entry's identity signature covers the whole of it, so there is nothing left for a context
+/// binding to disambiguate — see [`crate::archive::archive_epoch`]. What the label still does is what
+/// every label does: keep a wrap addressed to a device from ever being opened as an archive entry.
+pub fn archive_wrap_info() -> Vec<u8> {
+    b"wisy|v5|archive-wrap".to_vec()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -282,5 +322,20 @@ mod tests {
             "shadowcaster|v2|mlkem768-independent-seed"
         );
         assert_eq!(s(signing_seed_info()), "shadowcaster-signing-seed-v1");
+    }
+
+    #[test]
+    fn the_vault_labels_are_byte_exact_and_distinct_from_the_device_ones() {
+        // ⚡ The device key and the vault key are the same construction over different seeds; what makes
+        // them different *keys* is these four strings, so a copy-paste between them is not a typo but a
+        // key hierarchy collapsing. Phase 5's registry turns this into a KAT per label.
+        assert_eq!(s(vault_mlkem_seed_info()), "wisy|v5|vault-mlkem-seed");
+        assert_eq!(s(vault_ecdh_scalar_info(0)), "wisy|v5|vault-ecdh-scalar|0");
+        assert_eq!(s(archive_ref_key_info()), "wisy|v5|archive-ref-key");
+        assert_eq!(s(archive_ref_info("chan")), "wisy|v5|archive-ref|chan");
+        assert_eq!(s(archive_wrap_info()), "wisy|v5|archive-wrap");
+
+        assert_ne!(vault_mlkem_seed_info(), device_mlkem_seed_info());
+        assert_ne!(vault_ecdh_scalar_info(0), device_ecdh_scalar_info(0));
     }
 }

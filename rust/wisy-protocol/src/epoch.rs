@@ -56,6 +56,10 @@ pub struct WrappedEpochKey {
     /// AES-GCM nonce.
     pub iv: [u8; NONCE_LEN],
     /// AES-GCM `ciphertext || tag` of the raw epoch key (48 bytes).
+    ///
+    /// ⓘ Longer in the one place this type is reused for something other than a bare key: an archive
+    /// entry ([`crate::archive`]) seals the root **together with the name of the epoch it is**, so the
+    /// hybrid wrap shape is written once and every binding encodes it once.
     pub encrypted_key: Vec<u8>,
     /// ML-KEM ciphertext, present when the recipient has a published ML-KEM key (hybrid path).
     pub kem_ciphertext: Option<Vec<u8>>,

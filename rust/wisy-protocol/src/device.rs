@@ -47,10 +47,8 @@ use wisy_crypto::ecdh::{
     EcdhKeyPair, PUBLIC_LEN as ECDH_PUBLIC_LEN, SCALAR_LEN as ECDH_SCALAR_LEN,
 };
 use wisy_crypto::error::Result as CryptoResult;
-use wisy_crypto::kdf::hkdf_sha256;
-use wisy_crypto::mlkem::{
-    self, MlKemKeyPair, SEED_LEN as MLKEM_SEED_LEN, SHARED_LEN as MLKEM_SHARED_LEN,
-};
+use wisy_crypto::hybrid::hybrid_from_seed;
+use wisy_crypto::mlkem::{self, MlKemKeyPair, SHARED_LEN as MLKEM_SHARED_LEN};
 use wisy_crypto::sign::Ed25519KeyPair;
 use zeroize::Zeroizing;
 
@@ -79,7 +77,7 @@ pub const DEVICE_KEY_ROTATE_AFTER_MS: u64 = 21 * DAY_MS;
 pub const DEVICE_KEY_ERASURE_GRACE_MS: u64 = 7 * DAY_MS;
 
 /// Length of the seed a device key is reproduced from.
-pub const DEVICE_SEED_LEN: usize = 32;
+pub const DEVICE_SEED_LEN: usize = wisy_crypto::hybrid::SEED_LEN;
 
 /// The most device key packages one identity record may list: **64**.
 ///
@@ -136,37 +134,12 @@ impl DeviceKeyPair {
     ///
     /// ⚡ One stored value, two key pairs, both by HKDF with distinct labels — the same shape the DNA
     /// takes in protocol 5, so a host has one thing to keep safe per device instead of three. The
-    /// P-256 half retries with a counter in the label because a uniform 32-byte draw is not always a
-    /// valid scalar; the counter is in the transcript so the retry is deterministic rather than a
-    /// second source of randomness.
+    /// derivation itself is [`hybrid_from_seed`], shared with the vault key ([`crate::archive`]); the
+    /// two are different keys because the **labels** here are different ones, and for no other reason.
     pub fn from_seed(seed: &[u8; DEVICE_SEED_LEN]) -> Self {
-        let mlkem_seed = hkdf_sha256(
-            seed,
-            &[],
-            device_mlkem_seed_info().as_slice(),
-            MLKEM_SEED_LEN,
-        );
-        let mut counter: u32 = 0;
-        let ecdh = loop {
-            let candidate = hkdf_sha256(seed, &[], &device_ecdh_scalar_info(counter), 32);
-            let scalar: &[u8; 32] = candidate
-                .as_slice()
-                .try_into()
-                .expect("HKDF produced 32 bytes");
-            if let Ok(pair) = EcdhKeyPair::from_scalar(scalar) {
-                break pair;
-            }
-            counter = counter.wrapping_add(1);
-        };
-        Self {
-            ecdh,
-            mlkem: MlKemKeyPair::from_seed(
-                mlkem_seed
-                    .as_slice()
-                    .try_into()
-                    .expect("HKDF produced 64 bytes"),
-            ),
-        }
+        let (ecdh, mlkem) =
+            hybrid_from_seed(seed, &device_mlkem_seed_info(), device_ecdh_scalar_info);
+        Self { ecdh, mlkem }
     }
 
     /// Mint a fresh device key and hand back the seed that reproduces it.

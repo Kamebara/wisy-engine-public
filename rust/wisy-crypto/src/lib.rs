@@ -34,3 +34,6 @@ pub mod sign;
 
 /// ML-KEM (FIPS 203) key encapsulation for the post-quantum hybrid.
 pub mod mlkem;
+
+/// Deriving a P-256 + ML-KEM pair from one stored seed.
+pub mod hybrid;
