@@ -12,6 +12,7 @@
 #![deny(missing_docs)]
 
 pub mod admission;
+pub mod coverage;
 pub mod device;
 pub mod epoch;
 pub mod identity;

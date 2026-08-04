@@ -1,0 +1,859 @@
+//! D43: who an epoch had to be wrapped for, and what a minter must say about anyone it skipped.
+//!
+//! ⚡⚡ **Coverage is per key, never per member.** Once the recipient is a device key
+//! ([`crate::device`]), "Bob got a wrap" stops being a fact — Bob's phone got one and Bob's laptop did
+//! not, and Bob reads the channel on one device and sees `NO KEY` on the other. A per-member boolean
+//! cannot express that, so the rule below is written over key ids and the member set only supplies the
+//! population.
+//!
+//! **The two lists, and why an omission has to be signed.** A minter states what it read
+//! ([`DeviceSnapshot`]) and states, separately, anyone it could not address ([`NotWrapped`]). An
+//! omission that speaks for itself is indistinguishable from a minter that simply did not look, and
+//! *"I did not see it"* is not a fact anybody can check. ⚠⚠ **There is exactly one reason to be in the
+//! `notWrapped` list and it is not modelled as a field** — a member with no live device key at all.
+//! There is deliberately no `unreachable`: a minter whose fetch failed has no CID to cite, so it
+//! *cannot build the entry* and stalls instead of writing down a claim about somebody else's server.
+//! That is how *"an unanswered PDS is not a cryptographic fact"* becomes the shape of the record
+//! rather than a rule to remember.
+//!
+//! **⚠⚠ Nothing here is a freshness check, and there is no such thing.** A cited `identityCid` fixes
+//! *the authoritative snapshot for this transition* and proves nothing whatever about a newer record
+//! existing — no artefact can prove the absence of a later one. What [`verify_device_coverage`]
+//! enforces instead is a **ratchet**: a cited `identitySeq` may never go below what an earlier epoch
+//! already cited, so the floor only rises and it propagates down the chain
+//! ([`raise_seq_floor`]). ⇒ a member starved by a stale snapshot escapes **alone**: publish the
+//! new sequence and mint the next epoch yourself, citing your own current CID. That works because
+//! minting `N+1` never reads the key of `N`, and because being `notWrapped` leaves you unwrapped
+//! rather than removed. ⚡ **The party with the motive is the party with the standing.**
+//!
+//! **⚠ `unverifiable` is a state, never a refusal.** A reader that cannot resolve a cited CID has not
+//! found a fault; it has failed to look. [`ResolvedIdentity::Unverifiable`] carries that through the
+//! rule so that *cannot check* never quietly becomes *checked* — in either direction.
+
+use crate::member_set::MemberSetEntry;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// The single reason a member may be absent from an epoch's wrap list, as it appears on the wire.
+///
+/// ⚡ A constant rather than a field. A `reason` field with one legal value is a field that invites a
+/// second one, and the second one is always `unreachable` — the claim this whole design refuses to let
+/// a minter make about somebody else's server.
+pub const NOT_WRAPPED_REASON: &str = "no-live-device";
+
+/// One wrap in an epoch bundle, addressed to a device key rather than to a person.
+///
+/// ⓘ `device_id` is carried beside `key_id` although the key id alone identifies the key: it is what
+/// lets a client say *"your laptop was not covered"* instead of naming a hash at somebody.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeviceRecipient<'a> {
+    /// DID of the member who owns the addressed device.
+    pub did: &'a str,
+    /// Stable per-device identifier.
+    pub device_id: &'a str,
+    /// The addressed device key id.
+    pub key_id: &'a str,
+}
+
+/// What a minter says it read about one member's devices, and where it read it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeviceSnapshot<'a> {
+    /// The member this is about.
+    pub did: &'a str,
+    /// Content address of the identity record the minter used. ⚠ Authority for *this* transition, and
+    /// never evidence that no newer record exists.
+    pub identity_cid: &'a str,
+    /// The `identitySeq` that record carried.
+    pub identity_seq: u64,
+    /// The live key ids the minter saw in it, and therefore the ones it is obliged to wrap for.
+    pub key_ids: &'a [&'a str],
+}
+
+/// A member the minter could not address at all, and the CID that says so.
+///
+/// ⚡ No `reason` field — see [`NOT_WRAPPED_REASON`]. The entry can only be built by somebody who
+/// actually read a record, which is the whole of its evidential value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NotWrapped<'a> {
+    /// The member who received nothing.
+    pub did: &'a str,
+    /// Content address of the identity record that had no live key in it.
+    pub identity_cid: &'a str,
+    /// The `identitySeq` that record carried.
+    pub identity_seq: u64,
+}
+
+/// The parts of a signed epoch bundle this rule reads. All of it is covered by the bundle signature,
+/// so a caller verifies the bundle first and asks these questions of it second.
+pub struct CoverageView<'a> {
+    /// The signed member-set snapshot.
+    pub members: &'a [MemberSetEntry],
+    /// Every wrap the bundle carries.
+    pub recipients: &'a [DeviceRecipient<'a>],
+    /// What the minter says it read, per member.
+    pub snapshots: &'a [DeviceSnapshot<'a>],
+    /// Who it could not address, per member.
+    pub not_wrapped: &'a [NotWrapped<'a>],
+}
+
+/// What a reader found when it went to the cited CID itself.
+///
+/// ⚡ The minter's claim and the reader's finding are **two different things**, and collapsing them is
+/// how a bundle gets to grade its own homework. [`DeviceSnapshot::key_ids`] is what the minter says was
+/// live; this is what the reader verified.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResolvedIdentity<'a> {
+    /// The record was fetched, its signature and device set verified, and these are the key ids that
+    /// were live at the epoch's own signed instant.
+    Seen {
+        /// The `identitySeq` the resolved record actually carries.
+        identity_seq: u64,
+        /// The key ids live at the epoch's signed `created_at`, sorted.
+        live_key_ids: &'a [&'a str],
+    },
+    /// The CID could not be resolved. ⚠ **Not a fault and not a pass** — every check that needs this
+    /// member is skipped, and the caller is told which ones by getting no verdict about them.
+    Unverifiable,
+}
+
+/// Why an epoch's device coverage is not admissible.
+///
+/// Every variant names a person and, where it can, a device — a refusal a client can only render as
+/// "something is wrong" is a refusal nobody can act on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CoverageRefusal {
+    /// A wrap is addressed to a device the epoch's own snapshot for that member does not list, or to a
+    /// DID the member set does not name.
+    RecipientDeviceNotNamed {
+        /// The member the wrap claims to be for.
+        did: String,
+        /// The key id it addresses.
+        key_id: String,
+    },
+    /// A key the minter itself listed as live has no wrap.
+    DeviceNotWrappedFor {
+        /// The member who is short a device.
+        did: String,
+        /// The key id nothing was addressed to.
+        key_id: String,
+    },
+    /// The same device key is wrapped for twice.
+    DuplicateDeviceRecipient {
+        /// The member.
+        did: String,
+        /// The key id addressed more than once.
+        key_id: String,
+    },
+    /// A wrap is addressed to a key that was not live at the epoch's signed instant — revoked,
+    /// expired, or not yet begun.
+    RevokedDeviceWrapped {
+        /// The member.
+        did: String,
+        /// The key id that should not have been a recipient.
+        key_id: String,
+    },
+    /// A member was declared unaddressable while their own record had a live key.
+    UnjustifiedNotWrapped {
+        /// The member the minter claimed it could not reach.
+        did: String,
+    },
+    /// A cited `identitySeq` is below one an earlier epoch already cited for the same member.
+    StaleIdentitySnapshot {
+        /// The member.
+        did: String,
+        /// The floor already established by the chain.
+        floor: u64,
+        /// The sequence this epoch cites.
+        cited: u64,
+    },
+    /// A member is neither covered by a snapshot nor accounted for as unaddressable.
+    IncompleteDeviceCoverage {
+        /// The member nobody said anything about.
+        did: String,
+    },
+    /// A member appears in both lists, or twice in one of them.
+    ContradictoryDeviceClaim {
+        /// The member claimed about twice.
+        did: String,
+    },
+    /// The epoch makes a device claim about somebody its own member set does not name.
+    ClaimAboutANonMember {
+        /// The stranger the epoch has an opinion about.
+        did: String,
+    },
+    /// The bundle's signing key is not the one `createdBy`'s own identity record publishes.
+    MinterKeyIsNotTheirs {
+        /// The DID the bundle claims minted it.
+        did: String,
+    },
+}
+
+impl core::fmt::Display for CoverageRefusal {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            CoverageRefusal::RecipientDeviceNotNamed { did, key_id } => write!(
+                f,
+                "a key is wrapped to {key_id}, which this epoch never says belongs to {did}"
+            ),
+            CoverageRefusal::DeviceNotWrappedFor { did, key_id } => {
+                write!(
+                    f,
+                    "{did}'s device {key_id} was listed as live and got no key"
+                )
+            }
+            CoverageRefusal::DuplicateDeviceRecipient { did, key_id } => {
+                write!(f, "{did}'s device {key_id} is wrapped for more than once")
+            }
+            CoverageRefusal::RevokedDeviceWrapped { did, key_id } => write!(
+                f,
+                "{did}'s device {key_id} was not live when this epoch was made"
+            ),
+            CoverageRefusal::UnjustifiedNotWrapped { did } => write!(
+                f,
+                "{did} was written off as unreachable, and their own record has a live device"
+            ),
+            CoverageRefusal::StaleIdentitySnapshot { did, floor, cited } => write!(
+                f,
+                "this epoch cites sequence {cited} for {did}, and the chain already reached {floor}"
+            ),
+            CoverageRefusal::IncompleteDeviceCoverage { did } => {
+                write!(f, "this epoch says nothing at all about {did}")
+            }
+            CoverageRefusal::ContradictoryDeviceClaim { did } => {
+                write!(f, "this epoch makes two different claims about {did}")
+            }
+            CoverageRefusal::ClaimAboutANonMember { did } => write!(
+                f,
+                "this epoch describes {did}'s devices, and does not name them as a member"
+            ),
+            CoverageRefusal::MinterKeyIsNotTheirs { did } => write!(
+                f,
+                "this epoch says {did} minted it, and it is not signed with {did}'s key"
+            ),
+        }
+    }
+}
+
+/// Whether an epoch covered every device it was obliged to, and accounted honestly for the rest.
+///
+/// `resolved` is what the *reader* found at each cited CID, keyed by DID; a member absent from it is
+/// treated as [`ResolvedIdentity::Unverifiable`]. `floor` is the highest `identitySeq` the chain has
+/// already cited per member — see [`raise_seq_floor`], and note that an empty floor is correct for the
+/// genesis epoch and wrong for anything else.
+///
+/// The order below is deliberate: everything checkable from the bundle alone runs before anything that
+/// needs the network, so a client offline on a train still refuses a malformed epoch rather than
+/// deferring the whole verdict.
+pub fn verify_device_coverage(
+    view: &CoverageView,
+    resolved: &BTreeMap<&str, ResolvedIdentity>,
+    floor: &BTreeMap<String, u64>,
+) -> Result<(), CoverageRefusal> {
+    // 1 · Each member is claimed about exactly once, in exactly one of the two lists.
+    let mut claimed: BTreeMap<&str, (&str, u64)> = BTreeMap::new();
+    let mut unaddressable: BTreeSet<&str> = BTreeSet::new();
+    for s in view.snapshots {
+        if claimed
+            .insert(s.did, (s.identity_cid, s.identity_seq))
+            .is_some()
+        {
+            return Err(CoverageRefusal::ContradictoryDeviceClaim {
+                did: s.did.to_string(),
+            });
+        }
+    }
+    for n in view.not_wrapped {
+        if claimed
+            .insert(n.did, (n.identity_cid, n.identity_seq))
+            .is_some()
+        {
+            return Err(CoverageRefusal::ContradictoryDeviceClaim {
+                did: n.did.to_string(),
+            });
+        }
+        unaddressable.insert(n.did);
+    }
+
+    let members: BTreeSet<&str> = view.members.iter().map(|m| m.did.as_str()).collect();
+    for did in &members {
+        if !claimed.contains_key(did) {
+            return Err(CoverageRefusal::IncompleteDeviceCoverage {
+                did: (*did).to_string(),
+            });
+        }
+    }
+    // ⚡ And nobody outside the member set may be claimed about either. A snapshot for a stranger is
+    // the passenger attack wearing this phase's clothes: it would make their key ids "named", and the
+    // recipient check below reads exactly that.
+    for did in claimed.keys() {
+        if !members.contains(did) {
+            return Err(CoverageRefusal::ClaimAboutANonMember {
+                did: (*did).to_string(),
+            });
+        }
+    }
+
+    // 2 · Every wrap is addressed to a key this epoch itself says belongs to that member, once.
+    let listed: BTreeMap<&str, BTreeSet<&str>> = view
+        .snapshots
+        .iter()
+        .map(|s| (s.did, s.key_ids.iter().copied().collect()))
+        .collect();
+    let mut addressed: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for r in view.recipients {
+        if !listed.get(r.did).is_some_and(|ids| ids.contains(r.key_id)) {
+            return Err(CoverageRefusal::RecipientDeviceNotNamed {
+                did: r.did.to_string(),
+                key_id: r.key_id.to_string(),
+            });
+        }
+        if !addressed.entry(r.did).or_default().insert(r.key_id) {
+            return Err(CoverageRefusal::DuplicateDeviceRecipient {
+                did: r.did.to_string(),
+                key_id: r.key_id.to_string(),
+            });
+        }
+    }
+
+    // 3 · And every key it listed got one. ⚠⚠ This is the obligation, and it is per key id: a member
+    // with two devices and one wrap fails here, which a per-member boolean would call a success.
+    for s in view.snapshots {
+        for key_id in s.key_ids {
+            if !addressed.get(s.did).is_some_and(|a| a.contains(key_id)) {
+                return Err(CoverageRefusal::DeviceNotWrappedFor {
+                    did: s.did.to_string(),
+                    key_id: (*key_id).to_string(),
+                });
+            }
+        }
+    }
+    // A member written off as unaddressable cannot also have been addressed.
+    for did in &unaddressable {
+        if addressed.contains_key(did) {
+            return Err(CoverageRefusal::ContradictoryDeviceClaim {
+                did: (*did).to_string(),
+            });
+        }
+    }
+
+    // 4 · The ratchet. ⚠ A floor with no entry for a member is not a low floor, it is no floor — the
+    // first epoch to cite somebody establishes theirs.
+    for (did, (_, seq)) in &claimed {
+        if let Some(established) = floor.get(*did) {
+            if seq < established {
+                return Err(CoverageRefusal::StaleIdentitySnapshot {
+                    did: (*did).to_string(),
+                    floor: *established,
+                    cited: *seq,
+                });
+            }
+        }
+    }
+
+    // 5 · Last, and only for the members a reader actually resolved: does the record agree with what
+    // the minter said it saw? ⚠ `Unverifiable` skips the member entirely. Cannot check is not checked,
+    // and turning it into either verdict is the thing this design will not do.
+    for (did, (_, _)) in &claimed {
+        let Some(ResolvedIdentity::Seen { live_key_ids, .. }) = resolved.get(*did) else {
+            continue;
+        };
+        let live: BTreeSet<&str> = live_key_ids.iter().copied().collect();
+
+        if unaddressable.contains(did) {
+            if !live.is_empty() {
+                return Err(CoverageRefusal::UnjustifiedNotWrapped {
+                    did: (*did).to_string(),
+                });
+            }
+            continue;
+        }
+        // A wrap addressed to a key the record does not have live: revoked, expired, or never begun.
+        // ⓘ The converse — a live key the minter's snapshot omits — is *not* refused here. The minter
+        // read an older record, which D43 permits and the ratchet bounds; refusing it would be the
+        // freshness check that cannot exist.
+        for key_id in addressed.get(*did).into_iter().flatten() {
+            if !live.contains(key_id) {
+                return Err(CoverageRefusal::RevokedDeviceWrapped {
+                    did: (*did).to_string(),
+                    key_id: (*key_id).to_string(),
+                });
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Raise the chain's per-member sequence floor with what this epoch cited.
+///
+/// ⚡ Called for every accepted epoch as a chain is walked, oldest first. The floor is the *whole* of
+/// D43's protection against a stale snapshot: one epoch citing sequence `N` pins `N` for every epoch
+/// after it, and nothing can ever lower it again.
+pub fn raise_seq_floor(floor: &mut BTreeMap<String, u64>, view: &CoverageView) {
+    let cited = view
+        .snapshots
+        .iter()
+        .map(|s| (s.did, s.identity_seq))
+        .chain(view.not_wrapped.iter().map(|n| (n.did, n.identity_seq)));
+    for (did, seq) in cited {
+        let slot = floor.entry(did.to_string()).or_insert(seq);
+        *slot = (*slot).max(seq);
+    }
+}
+
+/// The minter's own DID, proven to be the one whose signing key made the bundle.
+///
+/// ⚡⚡ **The engine has to answer this, because the alternative is four clients answering it.** The
+/// chain proves the minter was a member and the signature proves *somebody holding this key* produced
+/// the bytes — and until those two are joined, an ex-member with any valid signing key mints epochs
+/// that every acceptance check passes. The join is cheap: a member's identity record carries their DID
+/// and their signing key **inside one signature**, so whoever resolved the record for the coverage
+/// check above already holds both.
+pub fn verify_minter_key(
+    created_by: &str,
+    bundle_signing_public: &[u8; 32],
+    minters_record_did: &str,
+    minters_record_signing_public: &[u8; 32],
+) -> Result<(), CoverageRefusal> {
+    if created_by == minters_record_did && bundle_signing_public == minters_record_signing_public {
+        return Ok(());
+    }
+    Err(CoverageRefusal::MinterKeyIsNotTheirs {
+        did: created_by.to_string(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::member_set::Role;
+
+    fn member(did: &str) -> MemberSetEntry {
+        MemberSetEntry {
+            did: did.to_string(),
+            ecdh_fp: format!("{did}-ecdh"),
+            mlkem_fp: String::new(),
+            role: Role::Member,
+        }
+    }
+
+    fn members() -> Vec<MemberSetEntry> {
+        vec![member("did:plc:alice"), member("did:plc:bob")]
+    }
+
+    const ALICE_PHONE: &str = "alice-phone-key";
+    const BOB_PHONE: &str = "bob-phone-key";
+    const BOB_LAPTOP: &str = "bob-laptop-key";
+
+    fn snapshot<'a>(did: &'a str, seq: u64, key_ids: &'a [&'a str]) -> DeviceSnapshot<'a> {
+        DeviceSnapshot {
+            did,
+            identity_cid: "bafy-whatever",
+            identity_seq: seq,
+            key_ids,
+        }
+    }
+
+    fn recipient<'a>(did: &'a str, key_id: &'a str) -> DeviceRecipient<'a> {
+        DeviceRecipient {
+            did,
+            device_id: "a-device",
+            key_id,
+        }
+    }
+
+    /// The honest epoch every test below deviates from by exactly one thing.
+    fn healthy<'a>(
+        members: &'a [MemberSetEntry],
+        snapshots: &'a [DeviceSnapshot<'a>],
+        recipients: &'a [DeviceRecipient<'a>],
+    ) -> CoverageView<'a> {
+        CoverageView {
+            members,
+            recipients,
+            snapshots,
+            not_wrapped: &[],
+        }
+    }
+
+    fn seen<'a>(seq: u64, live: &'a [&'a str]) -> ResolvedIdentity<'a> {
+        ResolvedIdentity::Seen {
+            identity_seq: seq,
+            live_key_ids: live,
+        }
+    }
+
+    #[test]
+    fn a_fully_covered_epoch_is_accepted() {
+        let members = members();
+        let alice_keys = [ALICE_PHONE];
+        let bob_keys = [BOB_PHONE, BOB_LAPTOP];
+        let snapshots = [
+            snapshot("did:plc:alice", 3, &alice_keys),
+            snapshot("did:plc:bob", 7, &bob_keys),
+        ];
+        let recipients = [
+            recipient("did:plc:alice", ALICE_PHONE),
+            recipient("did:plc:bob", BOB_PHONE),
+            recipient("did:plc:bob", BOB_LAPTOP),
+        ];
+        let view = healthy(&members, &snapshots, &recipients);
+        let resolved = BTreeMap::from([
+            ("did:plc:alice", seen(3, &alice_keys)),
+            ("did:plc:bob", seen(7, &bob_keys)),
+        ]);
+        assert_eq!(
+            verify_device_coverage(&view, &resolved, &BTreeMap::new()),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn one_device_of_two_is_not_coverage() {
+        // ⚡⚡ The test the whole module exists for: a per-member boolean calls this a success, and Bob
+        // reads the channel on his phone while his laptop shows nothing for ever.
+        let members = members();
+        let alice_keys = [ALICE_PHONE];
+        let bob_keys = [BOB_PHONE, BOB_LAPTOP];
+        let snapshots = [
+            snapshot("did:plc:alice", 3, &alice_keys),
+            snapshot("did:plc:bob", 7, &bob_keys),
+        ];
+        let recipients = [
+            recipient("did:plc:alice", ALICE_PHONE),
+            recipient("did:plc:bob", BOB_PHONE),
+        ];
+        let view = healthy(&members, &snapshots, &recipients);
+        assert_eq!(
+            verify_device_coverage(&view, &BTreeMap::new(), &BTreeMap::new()),
+            Err(CoverageRefusal::DeviceNotWrappedFor {
+                did: "did:plc:bob".into(),
+                key_id: BOB_LAPTOP.into(),
+            })
+        );
+    }
+
+    #[test]
+    fn a_wrap_to_a_device_the_epoch_never_named_is_refused() {
+        let members = members();
+        let alice_keys = [ALICE_PHONE];
+        let bob_keys = [BOB_PHONE];
+        let snapshots = [
+            snapshot("did:plc:alice", 3, &alice_keys),
+            snapshot("did:plc:bob", 7, &bob_keys),
+        ];
+        let recipients = [
+            recipient("did:plc:alice", ALICE_PHONE),
+            recipient("did:plc:bob", BOB_PHONE),
+            recipient("did:plc:bob", "a-key-nobody-published"),
+        ];
+        let view = healthy(&members, &snapshots, &recipients);
+        assert_eq!(
+            verify_device_coverage(&view, &BTreeMap::new(), &BTreeMap::new()),
+            Err(CoverageRefusal::RecipientDeviceNotNamed {
+                did: "did:plc:bob".into(),
+                key_id: "a-key-nobody-published".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn a_snapshot_for_a_stranger_cannot_smuggle_a_recipient_in() {
+        // The passenger attack in this phase's clothes: name a non-member in the snapshot list and
+        // their key ids become "listed", which is exactly what the recipient check reads.
+        let members = members();
+        let alice_keys = [ALICE_PHONE];
+        let bob_keys = [BOB_PHONE];
+        let mallory_keys = ["mallory-key"];
+        let snapshots = [
+            snapshot("did:plc:alice", 3, &alice_keys),
+            snapshot("did:plc:bob", 7, &bob_keys),
+            snapshot("did:plc:mallory", 1, &mallory_keys),
+        ];
+        let recipients = [
+            recipient("did:plc:alice", ALICE_PHONE),
+            recipient("did:plc:bob", BOB_PHONE),
+            recipient("did:plc:mallory", "mallory-key"),
+        ];
+        let view = healthy(&members, &snapshots, &recipients);
+        assert_eq!(
+            verify_device_coverage(&view, &BTreeMap::new(), &BTreeMap::new()),
+            Err(CoverageRefusal::ClaimAboutANonMember {
+                did: "did:plc:mallory".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn saying_nothing_about_a_member_is_refused() {
+        let members = members();
+        let alice_keys = [ALICE_PHONE];
+        let snapshots = [snapshot("did:plc:alice", 3, &alice_keys)];
+        let recipients = [recipient("did:plc:alice", ALICE_PHONE)];
+        let view = healthy(&members, &snapshots, &recipients);
+        assert_eq!(
+            verify_device_coverage(&view, &BTreeMap::new(), &BTreeMap::new()),
+            Err(CoverageRefusal::IncompleteDeviceCoverage {
+                did: "did:plc:bob".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn the_same_device_twice_is_refused() {
+        let members = members();
+        let alice_keys = [ALICE_PHONE];
+        let bob_keys = [BOB_PHONE];
+        let snapshots = [
+            snapshot("did:plc:alice", 3, &alice_keys),
+            snapshot("did:plc:bob", 7, &bob_keys),
+        ];
+        let recipients = [
+            recipient("did:plc:alice", ALICE_PHONE),
+            recipient("did:plc:bob", BOB_PHONE),
+            recipient("did:plc:bob", BOB_PHONE),
+        ];
+        let view = healthy(&members, &snapshots, &recipients);
+        assert_eq!(
+            verify_device_coverage(&view, &BTreeMap::new(), &BTreeMap::new()),
+            Err(CoverageRefusal::DuplicateDeviceRecipient {
+                did: "did:plc:bob".into(),
+                key_id: BOB_PHONE.into(),
+            })
+        );
+    }
+
+    #[test]
+    fn writing_a_member_off_while_they_have_a_live_key_is_refused() {
+        let members = members();
+        let alice_keys = [ALICE_PHONE];
+        let bob_keys = [BOB_PHONE];
+        let snapshots = [snapshot("did:plc:alice", 3, &alice_keys)];
+        let recipients = [recipient("did:plc:alice", ALICE_PHONE)];
+        let view = CoverageView {
+            members: &members,
+            recipients: &recipients,
+            snapshots: &snapshots,
+            not_wrapped: &[NotWrapped {
+                did: "did:plc:bob",
+                identity_cid: "bafy-bob",
+                identity_seq: 7,
+            }],
+        };
+        // The positive control is the same epoch against a Bob who really has no live key: it passes.
+        let empty: [&str; 0] = [];
+        let honest = BTreeMap::from([
+            ("did:plc:alice", seen(3, &alice_keys)),
+            ("did:plc:bob", seen(7, &empty)),
+        ]);
+        assert_eq!(
+            verify_device_coverage(&view, &honest, &BTreeMap::new()),
+            Ok(())
+        );
+
+        let lying = BTreeMap::from([
+            ("did:plc:alice", seen(3, &alice_keys)),
+            ("did:plc:bob", seen(7, &bob_keys)),
+        ]);
+        assert_eq!(
+            verify_device_coverage(&view, &lying, &BTreeMap::new()),
+            Err(CoverageRefusal::UnjustifiedNotWrapped {
+                did: "did:plc:bob".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn a_wrap_to_a_revoked_key_is_refused_but_only_by_a_reader_who_looked() {
+        let members = members();
+        let alice_keys = [ALICE_PHONE];
+        let bob_keys = [BOB_PHONE];
+        let snapshots = [
+            snapshot("did:plc:alice", 3, &alice_keys),
+            snapshot("did:plc:bob", 7, &bob_keys),
+        ];
+        let recipients = [
+            recipient("did:plc:alice", ALICE_PHONE),
+            recipient("did:plc:bob", BOB_PHONE),
+        ];
+        let view = healthy(&members, &snapshots, &recipients);
+
+        // ⚠ Unresolved: no verdict about Bob at all. Cannot check is not checked.
+        assert_eq!(
+            verify_device_coverage(&view, &BTreeMap::new(), &BTreeMap::new()),
+            Ok(())
+        );
+
+        let empty: [&str; 0] = [];
+        let resolved = BTreeMap::from([
+            ("did:plc:alice", seen(3, &alice_keys)),
+            ("did:plc:bob", seen(7, &empty)),
+        ]);
+        assert_eq!(
+            verify_device_coverage(&view, &resolved, &BTreeMap::new()),
+            Err(CoverageRefusal::RevokedDeviceWrapped {
+                did: "did:plc:bob".into(),
+                key_id: BOB_PHONE.into(),
+            })
+        );
+    }
+
+    #[test]
+    fn an_older_snapshot_than_the_chain_already_cited_is_refused() {
+        let members = members();
+        let alice_keys = [ALICE_PHONE];
+        let bob_keys = [BOB_PHONE];
+        let snapshots = [
+            snapshot("did:plc:alice", 3, &alice_keys),
+            snapshot("did:plc:bob", 5, &bob_keys),
+        ];
+        let recipients = [
+            recipient("did:plc:alice", ALICE_PHONE),
+            recipient("did:plc:bob", BOB_PHONE),
+        ];
+        let view = healthy(&members, &snapshots, &recipients);
+
+        // At the floor exactly, it passes — the ratchet refuses going *down*, never standing still.
+        let level = BTreeMap::from([("did:plc:bob".to_string(), 5u64)]);
+        assert_eq!(
+            verify_device_coverage(&view, &BTreeMap::new(), &level),
+            Ok(())
+        );
+
+        let higher = BTreeMap::from([("did:plc:bob".to_string(), 6u64)]);
+        assert_eq!(
+            verify_device_coverage(&view, &BTreeMap::new(), &higher),
+            Err(CoverageRefusal::StaleIdentitySnapshot {
+                did: "did:plc:bob".into(),
+                floor: 6,
+                cited: 5,
+            })
+        );
+    }
+
+    #[test]
+    fn the_floor_only_rises_and_propagates() {
+        let members = members();
+        let alice_keys = [ALICE_PHONE];
+        let bob_keys = [BOB_PHONE];
+        let mut floor = BTreeMap::new();
+
+        let high = [
+            snapshot("did:plc:alice", 3, &alice_keys),
+            snapshot("did:plc:bob", 9, &bob_keys),
+        ];
+        let recipients = [
+            recipient("did:plc:alice", ALICE_PHONE),
+            recipient("did:plc:bob", BOB_PHONE),
+        ];
+        raise_seq_floor(&mut floor, &healthy(&members, &high, &recipients));
+
+        // A later epoch citing a *lower* sequence cannot lower it back.
+        let low = [
+            snapshot("did:plc:alice", 3, &alice_keys),
+            snapshot("did:plc:bob", 4, &bob_keys),
+        ];
+        raise_seq_floor(&mut floor, &healthy(&members, &low, &recipients));
+        assert_eq!(floor.get("did:plc:bob"), Some(&9));
+    }
+
+    #[test]
+    fn a_starved_member_escapes_by_minting_the_next_epoch_themselves() {
+        // ⚡ D43's whole answer to starvation, as a test. Bob's new devices are ignored by a minter
+        // citing an old snapshot; Bob then mints, cites his own current record, and from that height
+        // on the floor is his — every later epoch that tried the old snapshot is refused.
+        let members = members();
+        let alice_keys = [ALICE_PHONE];
+        let bob_old = [BOB_PHONE];
+        let bob_new = [BOB_PHONE, BOB_LAPTOP];
+        let mut floor = BTreeMap::new();
+
+        let starving = [
+            snapshot("did:plc:alice", 3, &alice_keys),
+            snapshot("did:plc:bob", 4, &bob_old),
+        ];
+        let thin = [
+            recipient("did:plc:alice", ALICE_PHONE),
+            recipient("did:plc:bob", BOB_PHONE),
+        ];
+        let starved = healthy(&members, &starving, &thin);
+        // ⚠ It is *accepted* — a stale snapshot is not a forgery, and refusing it would be the
+        // freshness check that cannot exist.
+        assert_eq!(
+            verify_device_coverage(&starved, &BTreeMap::new(), &floor),
+            Ok(())
+        );
+        raise_seq_floor(&mut floor, &starved);
+
+        let bobs_own = [
+            snapshot("did:plc:alice", 3, &alice_keys),
+            snapshot("did:plc:bob", 12, &bob_new),
+        ];
+        let full = [
+            recipient("did:plc:alice", ALICE_PHONE),
+            recipient("did:plc:bob", BOB_PHONE),
+            recipient("did:plc:bob", BOB_LAPTOP),
+        ];
+        let escape = healthy(&members, &bobs_own, &full);
+        assert_eq!(
+            verify_device_coverage(&escape, &BTreeMap::new(), &floor),
+            Ok(())
+        );
+        raise_seq_floor(&mut floor, &escape);
+
+        // And now the old snapshot is dead for everybody, not only for Bob.
+        assert_eq!(
+            verify_device_coverage(&starved, &BTreeMap::new(), &floor),
+            Err(CoverageRefusal::StaleIdentitySnapshot {
+                did: "did:plc:bob".into(),
+                floor: 12,
+                cited: 4,
+            })
+        );
+    }
+
+    #[test]
+    fn a_member_cannot_be_in_both_lists() {
+        let members = members();
+        let alice_keys = [ALICE_PHONE];
+        let bob_keys = [BOB_PHONE];
+        let snapshots = [
+            snapshot("did:plc:alice", 3, &alice_keys),
+            snapshot("did:plc:bob", 7, &bob_keys),
+        ];
+        let recipients = [
+            recipient("did:plc:alice", ALICE_PHONE),
+            recipient("did:plc:bob", BOB_PHONE),
+        ];
+        let view = CoverageView {
+            members: &members,
+            recipients: &recipients,
+            snapshots: &snapshots,
+            not_wrapped: &[NotWrapped {
+                did: "did:plc:bob",
+                identity_cid: "bafy-bob",
+                identity_seq: 7,
+            }],
+        };
+        assert_eq!(
+            verify_device_coverage(&view, &BTreeMap::new(), &BTreeMap::new()),
+            Err(CoverageRefusal::ContradictoryDeviceClaim {
+                did: "did:plc:bob".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn the_minters_key_must_be_the_minters_own() {
+        let mine = [1u8; 32];
+        let stranger = [2u8; 32];
+        assert_eq!(
+            verify_minter_key("did:plc:alice", &mine, "did:plc:alice", &mine),
+            Ok(())
+        );
+        // Right person, wrong key — an ex-member with any valid signing key would otherwise mint.
+        assert!(verify_minter_key("did:plc:alice", &stranger, "did:plc:alice", &mine).is_err());
+        // Right key, wrong name.
+        assert!(verify_minter_key("did:plc:alice", &mine, "did:plc:bob", &mine).is_err());
+    }
+}
