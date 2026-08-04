@@ -27,9 +27,17 @@
 //! they were written — an activity signal, not an identity one.
 //!
 //! **The lifecycle is client code, deliberately.** At the epoch boundary the walk already computes:
-//! admit `N+1` → archive `N` → **verify the entry reads back** → then erase `N`. ⚡ Only that order
-//! fails safe; erase-then-archive loses the epoch on a crash. It is outside the protocol so that the
-//! loud failure stays where somebody can see it.
+//! admit `N+1` → archive `N` → **fetch the entry back from the PDS** → verify → restore →
+//! **compare `channelId`, `epochId`, `epochNumber` and the root against the ones still in hand** →
+//! and only then erase `N`. ⚡ Only that order fails safe; erase-then-archive loses the epoch on a
+//! crash. ⚠⚠ And *"it opened"* is not the check — an entry that opens says the wrap is well formed,
+//! never that it is the epoch about to be erased. It is outside the protocol so that the loud failure
+//! stays where somebody can see it.
+//!
+//! ⚠⚠ **What is restored is a key, not a conversation.** The Vault gives back an epoch root; the
+//! messages it opens are ciphertext that has to still exist and still be reachable. ⇒ the sanctioned
+//! sentence is *the History Vault restores access to available encrypted history*, and never
+//! *a backup of all your history*.
 //!
 //! ⚠ **No new cryptographic primitive.** The wrap is [`hybrid_wrapping_key`] over the same ECDH +
 //! ML-KEM path an epoch wrap uses. A new label and a new recipient, and nothing else.
@@ -334,6 +342,13 @@ pub fn archive_epoch(
 /// `accepted_signing_keys` are the identity keys the caller has established as this account's own —
 /// its current key and any earlier one in its rotation chain.
 ///
+/// ⚠⚠ **That list is a precondition this crate cannot supply, and it is the Vault's one external
+/// dependency.** The `vaultSeed` opens an old entry; it says nothing about whether the key that
+/// signed it was ever this account's, so a restore is exactly as trustworthy as the rotation chain
+/// behind it. ⇒ **the host owes it a source** — the verified identity records, not a cache that
+/// happens to be warm — and owes a person an answer for the day it cannot be loaded, which is the
+/// empty case immediately below.
+///
 /// ⓘ **An empty list is named, and it is honest about what naming it buys.** A membership test against
 /// nothing already refuses, so this changes no verdict — what it changes is the *answer*: `InvalidInput`
 /// says the caller could not load its own rotation chain, where `BadSignature` would have said this
@@ -355,6 +370,13 @@ pub fn restore_epoch(
     accepted_signing_keys: &[[u8; 32]],
     vault: &Vault,
 ) -> Result<RestoredEpoch> {
+    // ⚠⚠ **This equality must become membership of a set the day a protocol 6 exists, and the rule is
+    // permanent: a protocol-5 archive entry stays restorable for ever.** Everywhere else in this
+    // system a version bump is refused on purpose — a live chain read under two sets of rules is two
+    // answers to one question. ⚡⚡ **An archive entry is in no chain.** It is opened by one account,
+    // yields one root, and is compared with nothing, so the argument that makes the break clean does
+    // not reach it — and the thing it would refuse is the one thing the module exists to return. The
+    // wire does not need to change today; the *decoder* may never be dropped.
     if entry.protocol_version != crate::PROTOCOL_VERSION {
         return Err(CryptoError::InvalidInput);
     }
