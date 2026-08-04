@@ -77,6 +77,38 @@ pub fn epoch_wrap_info_v4(ctx: &EpochWrapCtxV4) -> Vec<u8> {
     .into_bytes()
 }
 
+/// Context passed to [`epoch_wrap_info_v5`] — the wrap is addressed to a **device key**, not a person.
+pub struct EpochWrapCtxV5<'a> {
+    /// Opaque, unique record rkey of the signed bundle.
+    pub bundle_rkey: &'a str,
+    /// Monotonic epoch number.
+    pub epoch_number: u64,
+    /// The addressed device key id.
+    pub key_id: &'a str,
+    /// DID of the provisioner who produced the wrap.
+    pub created_by: &'a str,
+}
+
+/// Member epoch-key wrap, v5 — bound to the recipient **device key**.
+///
+/// ⚡⚡ **The key id is the only recipient field here, and that is not an omission.** A device key id is
+/// a hash of a package that already names the DID and the device
+/// ([`crate::wire::device_key_id`]), so naming either of them again binds nothing the key id does not
+/// already bind — and every extra field is one more thing the two sides can encode differently. ⚠ They
+/// are still in the *bundle*, where a reader needs them to say whose laptop was missed; they are simply
+/// not in the HKDF context, where they would only be a second chance to disagree.
+///
+/// ⚡ There is no `suite` marker either. Every device key carries both halves and both are validated at
+/// publication ([`crate::device::verify_device_set`]), so a device wrap is **always** hybrid — the
+/// optionality that v3 and v4 encode was a property of the old identity recipient, never of the wrap.
+pub fn epoch_wrap_info_v5(ctx: &EpochWrapCtxV5) -> Vec<u8> {
+    format!(
+        "wisy|v5|epoch-wrap|{}|{}|{}|{}",
+        ctx.bundle_rkey, ctx.epoch_number, ctx.key_id, ctx.created_by,
+    )
+    .into_bytes()
+}
+
 /// Epoch-key wrap addressed to a channel's join-policy gate (question-gate pseudo-member).
 pub fn gate_wrap_info(channel_id: &str, epoch_id: &str) -> Vec<u8> {
     format!("shadowcaster|v3|gate-wrap|{channel_id}|{epoch_id}").into_bytes()

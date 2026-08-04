@@ -49,6 +49,13 @@ pub struct EpochView<'a> {
     pub previous_epoch_id: Option<&'a str>,
     /// DID of whoever minted it.
     pub created_by: &'a str,
+    /// The signed instant it was minted at (milliseconds since the Unix epoch).
+    ///
+    /// ⚠⚠ **This is the instant a device-liveness verdict is relative to** (D43), which is what turns
+    /// it from a display field into a checked one: a minter who can choose it can make a recipient
+    /// `pending` or `expired` and leave them out while looking honest. The chain check below bounds it
+    /// downwards; bounding it upwards is the reader's, who is the only party here with a clock.
+    pub created_at: u64,
     /// The signed member-set snapshot.
     pub member_set: &'a [MemberSetEntry],
 }
@@ -94,6 +101,13 @@ pub enum Refusal {
     GenesisNotByTheCreator,
     /// The genesis epoch does not name its own creator as a member.
     CreatorNotInGenesis,
+    /// The epoch claims to have been minted before the one it follows.
+    MintedBeforeItsPredecessor {
+        /// The predecessor's signed instant.
+        predecessor: u64,
+        /// The instant this epoch claims.
+        claimed: u64,
+    },
     /// A DID appears more than once in a member set.
     DuplicateMember(String),
     /// A continuing member's role changed across the transition.
@@ -130,6 +144,13 @@ impl core::fmt::Display for Refusal {
             Refusal::CreatorNotInGenesis => {
                 write!(f, "the first epoch does not name its own creator")
             }
+            Refusal::MintedBeforeItsPredecessor {
+                predecessor,
+                claimed,
+            } => write!(
+                f,
+                "it is dated {claimed}, before the epoch it follows at {predecessor}"
+            ),
             Refusal::DuplicateMember(did) => write!(f, "{did} is named twice in one member set"),
             Refusal::RoleChanged(did) => write!(f, "{did}'s role changed in a mint"),
             Refusal::NewcomerIsOperator(did) => write!(f, "{did} arrived as an operator"),
@@ -171,6 +192,17 @@ pub fn verify_epoch_transition(
     // hash of that bundle, which no record carries; it is D31's, and a protocol version with it.
     if next.previous_epoch_id != Some(previous.epoch_id) {
         return Err(Refusal::DoesNotFollowThePredecessor);
+    }
+
+    // ⚠⚠ Time only moves one way along a chain. Under D43 the signed instant decides which device keys
+    // were live, so backdating an epoch is how a minter excludes a recipient whose key had not begun
+    // yet — and calls the exclusion honest. ⓘ Equal instants pass: two epochs minted inside one
+    // millisecond is a clock's resolution, not a claim.
+    if next.created_at < previous.created_at {
+        return Err(Refusal::MintedBeforeItsPredecessor {
+            predecessor: previous.created_at,
+            claimed: next.created_at,
+        });
     }
 
     let before = indexed(previous.member_set)?;
@@ -304,8 +336,33 @@ mod tests {
             epoch_number: number,
             previous_epoch_id: previous,
             created_by,
+            // Every epoch a millisecond after the one before it, so a test that cares about time says
+            // so by overriding this and no other test has to think about it.
+            created_at: 1_721_800_000_000 + number,
             member_set: members,
         }
+    }
+
+    #[test]
+    fn an_epoch_dated_before_the_one_it_follows_is_refused() {
+        let members = [entry("did:plc:aaa", Role::Operator)];
+        let previous = view(1, None, "did:plc:aaa", &members);
+        let mut next = view(2, Some("chan_epoch_1"), "did:plc:aaa", &members);
+        // The positive control is the same pair untouched, which every other test here relies on.
+        assert!(verify_epoch_transition(&previous, &next).is_ok());
+
+        next.created_at = previous.created_at - 1;
+        assert_eq!(
+            verify_epoch_transition(&previous, &next),
+            Err(Refusal::MintedBeforeItsPredecessor {
+                predecessor: previous.created_at,
+                claimed: previous.created_at - 1,
+            })
+        );
+
+        // ⓘ Equal is fine: two epochs inside one millisecond is a clock's resolution, not a claim.
+        next.created_at = previous.created_at;
+        assert!(verify_epoch_transition(&previous, &next).is_ok());
     }
 
     #[test]

@@ -807,6 +807,7 @@ fn view<'a>(bundle: &'a EngineBundle, entries: &'a [MemberSetEntry]) -> EpochVie
         epoch_number: bundle.epoch_number,
         previous_epoch_id: bundle.previous_epoch_id.as_deref(),
         created_by: &bundle.created_by,
+        created_at: bundle.created_at,
         member_set: entries,
     }
 }

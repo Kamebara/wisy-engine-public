@@ -24,6 +24,7 @@
 //! with the namespace decision — do not change it piecemeal. See `crate::info` and
 //! `Plans/opensource-split-and-rust-engine.md`.
 
+use crate::coverage::{DeviceRecipient, DeviceSnapshot, NotWrapped, NOT_WRAPPED_REASON};
 use crate::epoch::WrappedEpochKey;
 use crate::identity::Fingerprints;
 use crate::info::epoch_ref_info;
@@ -36,6 +37,11 @@ use zeroize::Zeroizing;
 
 const BUNDLE_DOMAIN: &str = "shadowcaster|v4|epoch-bundle";
 const WRAPPED_KEYS_DOMAIN: &str = "shadowcaster|v4|wrapped-keys";
+// Already `wisy|v5|`: there is no v4 form of either transcript to stay compatible with, so writing
+// them under the old token would mean renaming a label that never shipped.
+const DEVICE_BUNDLE_DOMAIN: &str = "wisy|v5|epoch-bundle";
+const DEVICE_WRAPS_DOMAIN: &str = "wisy|v5|device-wraps";
+const DEVICE_CLAIMS_DOMAIN: &str = "wisy|v5|device-claims";
 const IDENTITY_DOMAIN: &str = "shadowcaster|v4|identity";
 const EPOCH_REF_DOMAIN: &str = "shadowcaster|v4|epoch-ref";
 
@@ -159,6 +165,76 @@ pub struct WrappedKeyDigestEntry<'a> {
     pub wrapped: &'a WrappedEpochKey,
 }
 
+/// One wrapped key paired with the **device** it is addressed to, for the protocol-5 digest.
+///
+/// ⚠ All three recipient fields are covered, not only the key id. The key id alone identifies the key
+/// cryptographically — but `did` and `device_id` are what the coverage rule reads and what a client
+/// prints, so leaving them outside the digest would let a bundle be relabelled without breaking its
+/// own signature.
+pub struct DeviceWrapDigestEntry<'a> {
+    /// The recipient this wrap is addressed to.
+    pub recipient: &'a DeviceRecipient<'a>,
+    /// The wrapped epoch key produced for that device.
+    pub wrapped: &'a WrappedEpochKey,
+}
+
+/// Base64 SHA-256 over the canonical, key-id-sorted device wrap list.
+///
+/// ⚡ Sorted by **key id**, which is globally unique, so there is always a total order — the v4 digest
+/// sorts by DID and a person with two devices would otherwise have two entries with equal keys.
+pub fn device_wraps_digest(entries: &[DeviceWrapDigestEntry]) -> String {
+    let mut sorted: Vec<&DeviceWrapDigestEntry> = entries.iter().collect();
+    sorted.sort_by(|a, b| a.recipient.key_id.cmp(b.recipient.key_id));
+
+    let mut w = transcript(DEVICE_WRAPS_DOMAIN).u64(sorted.len() as u64);
+    for e in sorted {
+        w = w
+            .text(e.recipient.key_id)
+            .text(e.recipient.did)
+            .text(e.recipient.device_id)
+            .field(&e.wrapped.ephemeral_public)
+            .field(&e.wrapped.iv)
+            .field(&e.wrapped.encrypted_key)
+            .opt_field(e.wrapped.kem_ciphertext.as_deref());
+    }
+    sha256_b64(&w.into_bytes())
+}
+
+/// Base64 SHA-256 over what the minter says it read about every member's devices, and about anyone it
+/// could not address at all.
+///
+/// ⚡⚡ **This is the digest that makes an omission a statement.** Without it the two lists ride beside
+/// the signature instead of under it, and a minter could deny having claimed anything — which is the
+/// same failure as an absence speaking for itself, one level up. ⓘ [`NOT_WRAPPED_REASON`] is written
+/// into the bytes although no type here can vary it: the wire has to *say* why, so that a reader in
+/// another language is refusing the same thing rather than trusting our struct definition.
+pub fn device_claims_digest(snapshots: &[DeviceSnapshot], not_wrapped: &[NotWrapped]) -> String {
+    let mut seen: Vec<&DeviceSnapshot> = snapshots.iter().collect();
+    seen.sort_by(|a, b| a.did.cmp(b.did));
+    let mut missed: Vec<&NotWrapped> = not_wrapped.iter().collect();
+    missed.sort_by(|a, b| a.did.cmp(b.did));
+
+    let mut w = transcript(DEVICE_CLAIMS_DOMAIN).u64(seen.len() as u64);
+    for s in seen {
+        let mut ids: Vec<&str> = s.key_ids.to_vec();
+        ids.sort_unstable();
+        w = w.text(s.did).text(s.identity_cid).u64(s.identity_seq);
+        w = w.u64(ids.len() as u64);
+        for id in ids {
+            w = w.text(id);
+        }
+    }
+    w = w.u64(missed.len() as u64);
+    for n in missed {
+        w = w
+            .text(n.did)
+            .text(n.identity_cid)
+            .u64(n.identity_seq)
+            .text(NOT_WRAPPED_REASON);
+    }
+    sha256_b64(&w.into_bytes())
+}
+
 /// Base64 SHA-256 over the canonical, DID-sorted wrapped-key list. This digest is signed as part of
 /// the bundle, binding the exact set of per-member wraps to the signature. Sorting by DID makes it
 /// independent of the order the wraps were produced in.
@@ -222,6 +298,83 @@ pub fn bundle_signing_transcript(h: &BundleHeader) -> Vec<u8> {
 /// Sign an epoch-bundle header with the provisioner's Ed25519 key.
 pub fn sign_bundle(signing: &Ed25519KeyPair, header: &BundleHeader) -> [u8; 64] {
     signing.sign(&bundle_signing_transcript(header))
+}
+
+/// The signed header of a **protocol-5** epoch bundle, whose recipients are device keys.
+///
+/// ⚡ A separate type rather than optional fields on [`BundleHeader`], because protocol 5 is a clean
+/// break with no dual read: a v5 bundle signs two digests a v4 bundle has no notion of, and a v4 bundle
+/// signs a wrapped-keys digest that v5 cannot produce. ⓘ [`BundleHeader`] and its transcript go away in
+/// phase 5, when `PROTOCOL_VERSION` flips and 4 is refused the way 3 already is — until then both exist
+/// so the engine keeps building while the pieces land one at a time.
+pub struct DeviceBundleHeader<'a> {
+    /// Protocol version (see [`crate::PROTOCOL_VERSION`]).
+    pub protocol_version: u16,
+    /// Channel identifier.
+    pub channel_id: &'a str,
+    /// Epoch identifier.
+    pub epoch_id: &'a str,
+    /// Monotonic epoch number.
+    pub epoch_number: u64,
+    /// Previous epoch's identifier, or `None` for the genesis epoch.
+    pub previous_epoch_id: Option<&'a str>,
+    /// DID of the provisioner who produced and signed the bundle.
+    pub created_by: &'a str,
+    /// Creation timestamp (milliseconds since the Unix epoch).
+    ///
+    /// ⚠⚠ **This is the instant every device-liveness verdict is relative to**, and it is signed for
+    /// exactly that reason. A verifier that judged liveness at *its own* now would give a different
+    /// answer on every re-read of the same chain; one that let the reader choose would let a minter
+    /// choose too, and a minter who picks the instant can make a recipient `pending` or `expired` and
+    /// exclude them while looking honest. ⓘ The engine bounds it by refusing a `createdAt` below the
+    /// predecessor's; bounding it against the wall clock is the reader's, because the reader is the
+    /// only party in this system that has one.
+    pub created_at: u64,
+    /// Base64 SHA-256 of the member-set snapshot (see [`crate::member_set`]).
+    pub member_set_hash: &'a str,
+    /// Base64 SHA-256 of the device wrap list (see [`device_wraps_digest`]).
+    pub device_wraps_digest: &'a str,
+    /// Base64 SHA-256 of the minter's device claims (see [`device_claims_digest`]).
+    pub device_claims_digest: &'a str,
+}
+
+/// The canonical bytes a protocol-5 epoch-bundle signature covers.
+pub fn device_bundle_signing_transcript(h: &DeviceBundleHeader) -> Vec<u8> {
+    transcript(DEVICE_BUNDLE_DOMAIN)
+        .u64(h.protocol_version as u64)
+        .text(h.channel_id)
+        .text(h.epoch_id)
+        .u64(h.epoch_number)
+        .opt_text(h.previous_epoch_id)
+        .text(h.created_by)
+        .u64(h.created_at)
+        .text(h.member_set_hash)
+        .text(h.device_wraps_digest)
+        .text(h.device_claims_digest)
+        .into_bytes()
+}
+
+/// Sign a protocol-5 epoch-bundle header with the provisioner's Ed25519 key.
+pub fn sign_device_bundle(signing: &Ed25519KeyPair, header: &DeviceBundleHeader) -> [u8; 64] {
+    signing.sign(&device_bundle_signing_transcript(header))
+}
+
+/// Verify a protocol-5 epoch-bundle signature against the claimed signing public key.
+///
+/// ⚠ This proves the bytes are intact and that whoever holds the key made them. Whether that key is
+/// `createdBy`'s own is [`crate::coverage::verify_minter_key`], and whether `createdBy` was entitled to
+/// mint at all is [`crate::transition::verify_epoch_transition`]. All three, or none of them means
+/// anything.
+pub fn verify_device_bundle(
+    signing_public: &[u8; 32],
+    header: &DeviceBundleHeader,
+    signature: &[u8; 64],
+) -> Result<()> {
+    verify(
+        signing_public,
+        &device_bundle_signing_transcript(header),
+        signature,
+    )
 }
 
 /// Verify an epoch-bundle signature against the claimed signing public key. A trust layer still has
@@ -666,6 +819,180 @@ mod tests {
             verify_identity(&signer.public_bytes(), &swapped, &sig).err(),
             Some(CryptoError::BadSignature)
         );
+    }
+
+    #[test]
+    fn the_device_wrap_digest_covers_the_owner_as_well_as_the_key() {
+        let wrapped = WrappedEpochKey {
+            ephemeral_public: [3u8; 65],
+            iv: [4u8; NONCE_LEN],
+            encrypted_key: vec![5u8; 48],
+            kem_ciphertext: Some(vec![6u8; 1088]),
+        };
+        let honest = DeviceRecipient {
+            did: "did:plc:bob",
+            device_id: "laptop",
+            key_id: "bob-laptop-key",
+        };
+        let base = device_wraps_digest(&[DeviceWrapDigestEntry {
+            recipient: &honest,
+            wrapped: &wrapped,
+        }]);
+
+        // ⚡ The key id is unchanged and the wrap bytes are unchanged, and the digest still moves:
+        // relabelling whose device this is has to break the signature, because the coverage rule reads
+        // exactly that field.
+        let relabelled = DeviceRecipient {
+            did: "did:plc:mallory",
+            ..honest
+        };
+        assert_ne!(
+            base,
+            device_wraps_digest(&[DeviceWrapDigestEntry {
+                recipient: &relabelled,
+                wrapped: &wrapped,
+            }])
+        );
+    }
+
+    #[test]
+    fn the_device_wrap_digest_is_order_independent() {
+        let wrapped = WrappedEpochKey {
+            ephemeral_public: [1u8; 65],
+            iv: [2u8; NONCE_LEN],
+            encrypted_key: vec![7u8; 48],
+            kem_ciphertext: None,
+        };
+        let a = DeviceRecipient {
+            did: "did:plc:bob",
+            device_id: "phone",
+            key_id: "aaa",
+        };
+        let b = DeviceRecipient {
+            did: "did:plc:bob",
+            device_id: "laptop",
+            key_id: "zzz",
+        };
+        let one = [
+            DeviceWrapDigestEntry {
+                recipient: &a,
+                wrapped: &wrapped,
+            },
+            DeviceWrapDigestEntry {
+                recipient: &b,
+                wrapped: &wrapped,
+            },
+        ];
+        let other = [
+            DeviceWrapDigestEntry {
+                recipient: &b,
+                wrapped: &wrapped,
+            },
+            DeviceWrapDigestEntry {
+                recipient: &a,
+                wrapped: &wrapped,
+            },
+        ];
+        assert_eq!(device_wraps_digest(&one), device_wraps_digest(&other));
+    }
+
+    #[test]
+    fn an_omission_is_signed_and_cannot_be_denied_later() {
+        // ⚡⚡ The whole reason `notWrapped` has a digest: the claim has to be under the signature, or
+        // a minter can say afterwards that it never made one.
+        let keys = ["bob-phone-key"];
+        let snapshots = [DeviceSnapshot {
+            did: "did:plc:bob",
+            identity_cid: "bafy-bob",
+            identity_seq: 7,
+            key_ids: &keys,
+        }];
+        let covered = device_claims_digest(&snapshots, &[]);
+
+        let missed = [NotWrapped {
+            did: "did:plc:carol",
+            identity_cid: "bafy-carol",
+            identity_seq: 2,
+        }];
+        assert_ne!(covered, device_claims_digest(&snapshots, &missed));
+
+        // And the same claim about a different record is a different claim.
+        let elsewhere = [NotWrapped {
+            identity_cid: "bafy-carol-older",
+            ..missed[0]
+        }];
+        assert_ne!(
+            device_claims_digest(&snapshots, &missed),
+            device_claims_digest(&snapshots, &elsewhere)
+        );
+    }
+
+    #[test]
+    fn the_claims_digest_ignores_the_order_of_both_lists() {
+        let bob_keys = ["zzz", "aaa"];
+        let bob_keys_other = ["aaa", "zzz"];
+        let one = [
+            DeviceSnapshot {
+                did: "did:plc:bob",
+                identity_cid: "bafy-bob",
+                identity_seq: 7,
+                key_ids: &bob_keys,
+            },
+            DeviceSnapshot {
+                did: "did:plc:alice",
+                identity_cid: "bafy-alice",
+                identity_seq: 3,
+                key_ids: &[],
+            },
+        ];
+        let other = [
+            DeviceSnapshot {
+                did: "did:plc:alice",
+                identity_cid: "bafy-alice",
+                identity_seq: 3,
+                key_ids: &[],
+            },
+            DeviceSnapshot {
+                did: "did:plc:bob",
+                identity_cid: "bafy-bob",
+                identity_seq: 7,
+                key_ids: &bob_keys_other,
+            },
+        ];
+        assert_eq!(
+            device_claims_digest(&one, &[]),
+            device_claims_digest(&other, &[])
+        );
+    }
+
+    #[test]
+    fn a_protocol_five_bundle_signs_both_digests_and_its_own_instant() {
+        let signing = Ed25519KeyPair::from_seed(&[8u8; 32]);
+        let header = DeviceBundleHeader {
+            protocol_version: 5,
+            channel_id: "chan",
+            epoch_id: "chan_epoch_4",
+            epoch_number: 4,
+            previous_epoch_id: Some("chan_epoch_3"),
+            created_by: "did:plc:alice",
+            created_at: 1_721_800_000_000,
+            member_set_hash: "member-hash",
+            device_wraps_digest: "wrap-digest",
+            device_claims_digest: "claim-digest",
+        };
+        let signature = sign_device_bundle(&signing, &header);
+        assert!(verify_device_bundle(&signing.public_bytes(), &header, &signature).is_ok());
+
+        // ⚠ The instant is signed because every liveness verdict is relative to it — moving it by one
+        // millisecond has to invalidate the bundle, not silently re-date every device in it.
+        let mut later = header;
+        later.created_at += 1;
+        assert!(verify_device_bundle(&signing.public_bytes(), &later, &signature).is_err());
+
+        let mut denied = later;
+        denied.created_at -= 1;
+        denied.device_claims_digest = "no-claims-here";
+        assert!(verify_device_bundle(&signing.public_bytes(), &denied, &signature).is_err());
     }
 
     #[test]
