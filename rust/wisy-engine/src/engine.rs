@@ -25,9 +25,7 @@ use wisy_protocol::epoch::{
 use wisy_protocol::identity::{
     fingerprints_from_public, Fingerprints, Identity, CRYPTO_IDENTITY_VERSION, CRYPTO_SUITE,
 };
-use wisy_protocol::member_set::{
-    compute_member_set, member_set_hash, MemberDescriptor, MemberSetEntry, Role,
-};
+use wisy_protocol::member_set::{compute_member_set, member_set_hash, MemberSetEntry, Role};
 use wisy_protocol::message::{open_v2, seal_v2, RatchetPos};
 use wisy_protocol::policy::Policy;
 use wisy_protocol::refs::derive_channel_tag;
@@ -290,13 +288,11 @@ impl Engine {
         let epoch_key = generate_epoch_key();
         let created_by = self.did.clone();
 
-        let descriptors: Vec<MemberDescriptor> = params
+        let descriptors: Vec<MemberSetEntry> = params
             .members
             .iter()
-            .map(|m| MemberDescriptor {
+            .map(|m| MemberSetEntry {
                 did: m.did.clone(),
-                ecdh_public: m.ecdh_public.clone(),
-                mlkem_public: m.mlkem_public.clone(),
                 role: role_of(m.is_operator),
             })
             .collect();
@@ -698,16 +694,7 @@ pub fn verify_epoch_bundle(bundle: &EngineBundle) -> Result<()> {
     )?;
     let signature = to_array::<64>(&bundle.signature, "bundle signature must be 64 bytes")?;
 
-    let entries: Vec<MemberSetEntry> = bundle
-        .member_set
-        .iter()
-        .map(|e| MemberSetEntry {
-            did: e.did.clone(),
-            ecdh_fp: e.ecdh_fp.clone(),
-            mlkem_fp: e.mlkem_fp.clone(),
-            role: role_of(e.is_operator),
-        })
-        .collect();
+    let entries = entries_of(bundle);
     if member_set_hash(&entries) != bundle.member_set_hash {
         return Err(EngineError::Invalid(
             "member set does not hash to the signed memberSetHash",
@@ -840,8 +827,6 @@ fn entries_of(bundle: &EngineBundle) -> Vec<MemberSetEntry> {
         .iter()
         .map(|e| MemberSetEntry {
             did: e.did.clone(),
-            ecdh_fp: e.ecdh_fp.clone(),
-            mlkem_fp: e.mlkem_fp.clone(),
             role: role_of(e.is_operator),
         })
         .collect()
@@ -964,8 +949,6 @@ fn role_of(is_operator: bool) -> Role {
 fn member_set_entry(e: MemberSetEntry) -> EngineMemberSetEntry {
     EngineMemberSetEntry {
         did: e.did,
-        ecdh_fp: e.ecdh_fp,
-        mlkem_fp: e.mlkem_fp,
         is_operator: matches!(e.role, Role::Operator),
     }
 }
@@ -1720,8 +1703,6 @@ mod tests {
         // untouched and still Alice's, so nothing but checking the predecessor catches this.
         first.member_set.push(EngineMemberSetEntry {
             did: "did:plc:mallory".into(),
-            ecdh_fp: "forged".into(),
-            mlkem_fp: String::new(),
             is_operator: false,
         });
 
@@ -1741,8 +1722,6 @@ mod tests {
 
         first.member_set.push(EngineMemberSetEntry {
             did: "did:plc:mallory".into(),
-            ecdh_fp: "forged".into(),
-            mlkem_fp: String::new(),
             is_operator: true,
         });
 

@@ -74,15 +74,15 @@ pub struct EngineWrappedKey {
 }
 
 /// One entry of the deterministic member-set snapshot.
+///
+/// ⚡⚡ **A DID and a role, and nothing about keys.** The fingerprints this used to carry were the
+/// recipient authority, and D33/D43 moved that to the epoch's own `deviceSnapshot` — see
+/// [`wisy_protocol::member_set`] for why leaving them would be worse than dropping them.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EngineMemberSetEntry {
     /// The member's DID.
     pub did: String,
-    /// Base64 SHA-256 fingerprint of the ECDH public point.
-    pub ecdh_fp: String,
-    /// Base64 SHA-256 fingerprint of the ML-KEM public key, or empty if none.
-    pub mlkem_fp: String,
     /// Whether the member is a channel operator.
     pub is_operator: bool,
 }

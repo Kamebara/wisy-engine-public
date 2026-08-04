@@ -58,13 +58,16 @@ Increment 2 — identity keygen + the compositions and AEAD:
   ML-KEM root seed (ML-KEM keyed on the root, ECDH + Ed25519 on the scalar), driven through the
   reference's own `deriveAuxSecrets` + `deriveMlkemSeedFromRoot`. Pins the sole engine constructor
   (`Identity::from_scalar_with_pq_root`) end to end.
-- **Member set** — sorted snapshot + hash over real member public keys (mixed roles, a keyless member).
 - **AES-256-GCM** — `ciphertext‖tag` for fixed key / nonce / AAD / plaintext. Rust (`aes-gcm`) vs WebCrypto.
 
 `protocol5.json` — engine-defined:
 
 - **channel-tag** — including a channel id containing `|`, which the old separator form had to refuse
   and the framed form simply carries.
+- **Member set** — the sorted snapshot and its hash. ⓘ It arrived here for a second reason on top of the
+  framing: an entry stopped carrying the member's identity key fingerprints, because D33/D43 moved the
+  recipient authority to the epoch's own `deviceSnapshot`. That is a different *shape*, not a different
+  value, so the reference client cannot express it at all.
 - **Message ratchet** — chain keys at positions 0–2 and a full `seal_v2` ciphertext. Both derive from
   the `msg-chain` label, which takes three segments.
 

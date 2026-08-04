@@ -1,13 +1,32 @@
-//! The deterministic, signed member-set snapshot — the epoch recipient authority.
+//! The deterministic, signed member-set snapshot — who was in the channel, and in what role.
 //!
-//! Every client must compute the SAME bytes for the same membership, so the epoch wrap set can be
-//! anchored to a signed hash rather than a mutable registry. Entries are sorted by DID and each binds
-//! the member's ECDH and ML-KEM fingerprints plus role; the canonical join is hashed with SHA-256.
+//! Every client must compute the SAME bytes for the same membership, so a transition can be judged
+//! against a signed hash rather than a mutable registry. Entries are sorted by DID and the canonical
+//! form is hashed with SHA-256.
 //!
-//! Ported from `computeMemberSet` in the reference client. DIDs are ASCII, so Rust's byte-wise sort
-//! matches the reference's JavaScript string sort exactly.
+//! ⚡⚡ **An entry is a DID and a role, and nothing about keys.** Until protocol 5 it also bound the
+//! member's identity ECDH and ML-KEM fingerprints, and that was load-bearing for exactly one reason:
+//! the wrap recipient *was* the identity key, so pinning the fingerprint into the signed set is what
+//! stopped a minter from wrapping to a key of its own choosing and calling it Bob's. D33 moved the
+//! recipient to a device key and D43 moved the authority with it — a member's keys are now stated by
+//! the epoch's own `deviceSnapshot`, as `(did, identityCid, identitySeq, keyIds)` under the same
+//! signature. ⇒ the fingerprints here answer no question any verifier still asks, and an ML-KEM
+//! fingerprint that is now always empty is worse than absent: a permanently blank field in a canonical
+//! form is a field two implementations can disagree about the encoding of.
+//!
+//! ⓘ The canonical form is a [`crate::framing`] transcript rather than a pipe-joined string, for the
+//! reason D39.1 gives about labels: a separator works by being remembered, and a length prefix does not
+//! have to be. Nothing could carry a `|` here — DIDs and Base64 have none — which is precisely the kind
+//! of quiet assumption the break is the moment to stop making.
 
+use crate::framing::transcript;
 use wisy_crypto::hash::sha256_b64;
+
+/// The domain the member-set hash is taken over.
+///
+/// ⬜ Already `wisy|v5|`, and it joins [`crate::info::LABELS`] with the other signing-transcript
+/// domains — same class of thing, and since D39.1 the same encoder.
+const MEMBER_SET_DOMAIN: &str = "wisy|v5|member-set";
 
 /// A member's role within a channel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19,7 +38,11 @@ pub enum Role {
 }
 
 impl Role {
-    fn as_str(self) -> &'static str {
+    /// The canonical wire token for this role.
+    ///
+    /// ⚡ On the type that owns it, like every other wire token in this crate ([`crate::policy`]): a
+    /// token written in two places is a token two people can change one of.
+    pub fn as_wire(self) -> &'static str {
         match self {
             Role::Operator => "operator",
             Role::Member => "member",
@@ -27,48 +50,23 @@ impl Role {
     }
 }
 
-/// A member as seen when building the set — with the raw public keys the fingerprints hash over.
-#[derive(Clone)]
-pub struct MemberDescriptor {
-    /// The member's DID.
-    pub did: String,
-    /// Raw uncompressed SEC1 ECDH public point (65 bytes).
-    pub ecdh_public: Vec<u8>,
-    /// Raw ML-KEM-768 public key bytes, if the member has published one.
-    pub mlkem_public: Option<Vec<u8>>,
-    /// The member's role.
-    pub role: Role,
-}
-
 /// One entry of the deterministic member-set snapshot.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MemberSetEntry {
     /// The member's DID.
     pub did: String,
-    /// Base64 SHA-256 fingerprint of the ECDH public point.
-    pub ecdh_fp: String,
-    /// Base64 SHA-256 fingerprint of the ML-KEM public key, or empty if none.
-    pub mlkem_fp: String,
     /// The member's role.
     pub role: Role,
 }
 
-/// Build the sorted member-set snapshot and its Base64 SHA-256 hash.
-pub fn compute_member_set(members: &[MemberDescriptor]) -> (Vec<MemberSetEntry>, String) {
-    let mut entries: Vec<MemberSetEntry> = members
-        .iter()
-        .map(|m| MemberSetEntry {
-            did: m.did.clone(),
-            ecdh_fp: sha256_b64(&m.ecdh_public),
-            mlkem_fp: match &m.mlkem_public {
-                Some(pk) => sha256_b64(pk),
-                None => String::new(),
-            },
-            role: m.role,
-        })
-        .collect();
+/// Canonicalise a membership into the sorted snapshot and its Base64 SHA-256 hash.
+///
+/// ⓘ This is the **minter's** entry point and it sorts; [`member_set_hash`] is the verifier's and does
+/// not. Two functions rather than one because that difference is the check: a list that arrives out of
+/// order is refused, not quietly repaired.
+pub fn compute_member_set(members: &[MemberSetEntry]) -> (Vec<MemberSetEntry>, String) {
+    let mut entries = members.to_vec();
     entries.sort_by(|a, b| a.did.cmp(&b.did));
-
     let hash = member_set_hash(&entries);
     (entries, hash)
 }
@@ -83,53 +81,68 @@ pub fn compute_member_set(members: &[MemberDescriptor]) -> (Vec<MemberSetEntry>,
 /// list that arrives out of order produces a different hash and is refused rather than quietly
 /// repaired.
 pub fn member_set_hash(entries: &[MemberSetEntry]) -> String {
-    let canonical = entries
-        .iter()
-        .map(|e| format!("{}|{}|{}|{}", e.did, e.ecdh_fp, e.mlkem_fp, e.role.as_str()))
-        .collect::<Vec<_>>()
-        .join("\n");
-    sha256_b64(canonical.as_bytes())
+    let mut w = transcript(MEMBER_SET_DOMAIN).u64(entries.len() as u64);
+    for e in entries {
+        w = w.text(&e.did).text(e.role.as_wire());
+    }
+    sha256_b64(&w.into_bytes())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn member(did: &str, ecdh_byte: u8) -> MemberDescriptor {
-        MemberDescriptor {
+    fn member(did: &str) -> MemberSetEntry {
+        MemberSetEntry {
             did: did.to_string(),
-            ecdh_public: vec![ecdh_byte; 65],
-            mlkem_public: None,
             role: Role::Member,
         }
     }
 
     #[test]
-    fn empty_set_hashes_empty_string() {
-        // Canonical form of an empty set is "", so the hash is SHA-256("") in Base64.
-        let (entries, hash) = compute_member_set(&[]);
-        assert!(entries.is_empty());
-        assert_eq!(hash, "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=");
-    }
-
-    #[test]
     fn ordering_is_deterministic_regardless_of_input_order() {
-        let forward = compute_member_set(&[member("did:plc:aaa", 1), member("did:plc:bbb", 2)]);
-        let reversed = compute_member_set(&[member("did:plc:bbb", 2), member("did:plc:aaa", 1)]);
+        let forward = compute_member_set(&[member("did:plc:aaa"), member("did:plc:bbb")]);
+        let reversed = compute_member_set(&[member("did:plc:bbb"), member("did:plc:aaa")]);
         assert_eq!(forward.1, reversed.1);
         assert_eq!(forward.0[0].did, "did:plc:aaa");
     }
 
     #[test]
-    fn role_and_mlkem_change_the_hash() {
-        let base = compute_member_set(&[member("did:plc:aaa", 1)]).1;
+    fn an_empty_set_is_a_stated_case_and_not_an_empty_string() {
+        // ⓘ It used to hash the empty string, i.e. SHA-256("") — a value anybody can produce without
+        // knowing what it is about. Under the transcript an empty set says *this domain, zero members*.
+        let (entries, hash) = compute_member_set(&[]);
+        assert!(entries.is_empty());
+        assert_ne!(hash, sha256_b64(b""));
+        assert_eq!(hash, member_set_hash(&[]));
+    }
 
-        let mut operator = member("did:plc:aaa", 1);
-        operator.role = Role::Operator;
+    #[test]
+    fn the_role_changes_the_hash() {
+        let base = compute_member_set(&[member("did:plc:aaa")]).1;
+        let operator = MemberSetEntry {
+            did: "did:plc:aaa".into(),
+            role: Role::Operator,
+        };
         assert_ne!(compute_member_set(&[operator]).1, base);
+    }
 
-        let mut with_kem = member("did:plc:aaa", 1);
-        with_kem.mlkem_public = Some(vec![9u8; 1184]);
-        assert_ne!(compute_member_set(&[with_kem]).1, base);
+    #[test]
+    fn a_did_cannot_borrow_its_neighbours_bytes() {
+        // ⚡⚡ The property the framing buys, stated over the thing it protects. Under the old
+        // pipe-joined form these two sets differed only in where a boundary was drawn; both wrote the
+        // same characters in the same order, and the hash could not tell them apart if a DID were ever
+        // able to contain the separator. It cannot — which is why this was an assumption rather than a
+        // check, and why the break is the moment to make it neither.
+        let split = compute_member_set(&[member("did:plc:aaa"), member("did:plc:bbb")]).1;
+        let joined = compute_member_set(&[member("did:plc:aaadid:plc:bbb")]).1;
+        assert_ne!(split, joined);
+    }
+
+    #[test]
+    fn the_verifier_does_not_repair_an_unsorted_list() {
+        let sorted = compute_member_set(&[member("did:plc:aaa"), member("did:plc:bbb")]).1;
+        let arrived = [member("did:plc:bbb"), member("did:plc:aaa")];
+        assert_ne!(member_set_hash(&arrived), sorted);
     }
 }

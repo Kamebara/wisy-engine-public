@@ -22,6 +22,19 @@
       "tag": "LVg3Dhrxw09WPLPVy7efLQ"
     }
   ],
+  "memberSet": {
+    "members": [
+      { "did": "did:plc:bbb", "role": "member" },
+      { "did": "did:plc:aaa", "role": "operator" },
+      { "did": "did:plc:ccc", "role": "member" }
+    ],
+    "entries": [
+      { "did": "did:plc:aaa", "role": "operator" },
+      { "did": "did:plc:bbb", "role": "member" },
+      { "did": "did:plc:ccc", "role": "member" }
+    ],
+    "hash": "KWnR0h2je1RsaDdBXcqNLD7AWxkcXCHZKYlW6DOMXkA="
+  },
   "ratchetChain": [
     {
       "rawEpochKeyHex": "0808080808080808080808080808080808080808080808080808080808080808",

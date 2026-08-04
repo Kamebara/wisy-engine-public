@@ -2,10 +2,13 @@
 //
 // WHAT THIS FILE NO LONGER EMITS, and why it is a boundary rather than a gap: protocol 5 frames a
 // parameterised HKDF label as a length-prefixed transcript instead of `head|seg|seg`, so channel-tag
-// and the whole message ratchet derive different bytes. The reference client is frozen and will never
-// produce them, so pretending this generator still owns them would make `vectors.json` claim an
-// agreement that no longer exists. They moved to `protocol5.json`, which the ENGINE defines — and which
-// therefore proves nothing about a second implementation until wasm, node and uniffi consume it.
+// and the whole message ratchet derive different bytes — and it dropped the identity key fingerprints
+// from a member-set entry, which is a different shape rather than a different value. The reference
+// client is frozen and will never produce any of them, so pretending this generator still owns them
+// would make `vectors.json` claim an agreement that no longer exists. They moved to `protocol5.json`,
+// which the ENGINE defines — and which is vouched for by `reference.mts`, an implementation sharing no
+// code with the engine. ⚠⚠ NOT by wasm/node/uniffi: those three call the same Rust core, so they cover
+// the binding layer and can say nothing about whether a second author reading the spec gets these bytes.
 //
 // Emits `vectors.json` by running the ACTUAL reference client crypto (the WEB engine modules under
 // `WEB/src/engine/*`) on fixed inputs. Every engine binding must reproduce these outputs byte-for-byte,
@@ -18,14 +21,14 @@
 //   1. deterministic, keypair-free surface (no npm deps): Crockford base32, the three opaque
 //      references (channel-tag / channel-ref / invitee-ref), and the v2 independent ML-KEM seed.
 //   2. identity keygen + compositions: ML-KEM-768 (@noble) and Ed25519 (tweetnacl) public keys from a
-//      seed, the identity fingerprints + Shadow Seal, the member set, AES-256-GCM, and the v2 message
-//      ratchet. These drive the reference through the `@engine/*` alias so the outputs are the
-//      reference's own — a divergence cannot hide in a re-implementation here.
+//      seed, the identity fingerprints + Shadow Seal, and AES-256-GCM. These drive the reference
+//      through the `@engine/*` alias so the outputs are the reference's own — a divergence cannot hide
+//      in a re-implementation here.
 //
 // ECDH note: the reference never derives a P-256 point from a scalar (it keeps the WebCrypto-generated
 // JWK), so there is no reference output for scalar->point. OpenSSL (Node's `crypto.createECDH`) is used
-// as an INDEPENDENT standard oracle for that one operation — and its points seed the fingerprint /
-// member-set tuples so every input point is a real, on-curve P-256 point.
+// as an INDEPENDENT standard oracle for that one operation — and its points seed the fingerprint
+// tuples so every input point is a real, on-curve P-256 point.
 //
 // Reproduce (Node >= 22; needs WEB/node_modules for @noble/tweetnacl and the @engine alias hook):
 //   node --experimental-strip-types \
@@ -43,9 +46,7 @@ import {
   deriveChannelRef,
   deriveInviteeRef,
   deriveMlkemSeedFromRoot,
-  computeMemberSet,
 } from '@engine/cryptoPrimitives';
-import type { MemberDescriptor } from '@engine/cryptoPrimitives';
 import { EngineCryptoCore } from '@engine/cryptoCore';
 
 const subtle = webcrypto.subtle;
@@ -198,7 +199,7 @@ async function aesGcmSeal(key: Uint8Array, nonce: Uint8Array, aad: Uint8Array, p
   return new Uint8Array(ct);
 }
 
-// --- build the identity / member-set tuples from real keygen + real points -------------------------
+// --- build the identity tuples from real keygen + real points --------------------------------------
 
 const keygenResults = await Promise.all(keygenSeeds.map((s) => referenceKeygen(s.mlkem, s.sign)));
 const points = ecdhScalars.map((s) => ecdhPoint(s));
@@ -236,19 +237,10 @@ const identityV2 = await Promise.all(
   identityV2Cases.map((c) => referenceIdentityV2(c.scalar, c.pqRoot, c.did)),
 );
 
-// Member set: mixed roles, one member without an ML-KEM key, unsorted input to exercise the DID sort.
-const memberInputs: Array<{ did: string; pointIdx: number; mlkem: string | null; role: 'operator' | 'member' }> = [
-  { did: 'did:plc:charlie', pointIdx: 2, mlkem: keygenResults[2].mlkemPublicB64, role: 'member' },
-  { did: 'did:plc:alice', pointIdx: 0, mlkem: keygenResults[0].mlkemPublicB64, role: 'operator' },
-  { did: 'did:plc:bob', pointIdx: 1, mlkem: null, role: 'member' },
-];
-const memberDescriptors: MemberDescriptor[] = memberInputs.map((m) => ({
-  did: m.did,
-  publicKey: points[m.pointIdx].jwk,
-  mlkemPublicKey: m.mlkem ?? undefined,
-  role: m.role,
-}));
-const { memberSet, memberSetHash } = await computeMemberSet(memberDescriptors);
+// ⚠ The member set is NOT generated here any more. Protocol 5 dropped the identity key fingerprints
+// from an entry (D33/D43 moved the recipient authority to the epoch's deviceSnapshot) and made the
+// canonical form a framed transcript, so this client cannot produce the current bytes at all — not a
+// different value, a different shape. ⇒ `protocol5.json`, vouched for by `reference.mts`.
 
 // ============================================================================
 
@@ -287,14 +279,6 @@ const vectors = {
   })),
   identityFingerprints,
   identityV2,
-  memberSet: {
-    members: memberInputs.map((m) => ({
-      did: m.did, ecdhRawHex: hex(points[m.pointIdx].raw),
-      mlkemPublicHex: m.mlkem ? hex(b64ToBytes(m.mlkem)) : null, role: m.role,
-    })),
-    entries: memberSet.map((e) => ({ did: e.did, ecdhFp: e.ecdhFp, mlkemFp: e.mlkemFp, role: e.role })),
-    hash: memberSetHash,
-  },
   aeadGcm: await Promise.all(
     gcmCases.map(async (c) => ({
       keyHex: hex(c.key), nonceHex: hex(c.nonce), aadHex: hex(c.aad), plaintextHex: hex(c.pt),

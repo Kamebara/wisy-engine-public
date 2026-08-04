@@ -29,7 +29,7 @@ use wisy_crypto::mlkem::MlKemKeyPair;
 use wisy_crypto::sign::Ed25519KeyPair;
 use wisy_protocol::identity::{fingerprints_from_public, shadow_seal, Identity};
 use wisy_protocol::info::mlkem_independent_seed_info;
-use wisy_protocol::member_set::{compute_member_set, MemberDescriptor, Role};
+use wisy_protocol::member_set::{compute_member_set, MemberSetEntry, Role};
 use wisy_protocol::message::{advance_chain_key, derive_chain_root, seal_v2, RatchetPos};
 use wisy_protocol::refs::{derive_channel_ref, derive_channel_tag, derive_invitee_ref};
 
@@ -56,8 +56,6 @@ struct Vectors {
     identity_fingerprints: Vec<IdentityVec>,
     #[serde(rename = "identityV2")]
     identity_v2: Vec<IdentityV2Vec>,
-    #[serde(rename = "memberSet")]
-    member_set: MemberSetVec,
     #[serde(rename = "aeadGcm")]
     aead_gcm: Vec<AeadVec>,
 }
@@ -67,6 +65,8 @@ struct Vectors {
 struct Protocol5 {
     #[serde(rename = "channelTag")]
     channel_tag: Vec<ChannelTagVec>,
+    #[serde(rename = "memberSet")]
+    member_set: MemberSetVec,
     #[serde(rename = "ratchetChain")]
     ratchet_chain: Vec<RatchetChainVec>,
     #[serde(rename = "ratchetSeal")]
@@ -183,28 +183,15 @@ struct IdentityV2Vec {
 
 #[derive(Deserialize)]
 struct MemberSetVec {
-    members: Vec<MemberInputVec>,
+    members: Vec<MemberEntryVec>,
+    /// The same members, in the canonical DID order.
     entries: Vec<MemberEntryVec>,
     hash: String,
 }
 
 #[derive(Deserialize)]
-struct MemberInputVec {
-    did: String,
-    #[serde(rename = "ecdhRawHex")]
-    ecdh_raw_hex: String,
-    #[serde(rename = "mlkemPublicHex")]
-    mlkem_public_hex: Option<String>,
-    role: String,
-}
-
-#[derive(Deserialize)]
 struct MemberEntryVec {
     did: String,
-    #[serde(rename = "ecdhFp")]
-    ecdh_fp: String,
-    #[serde(rename = "mlkemFp")]
-    mlkem_fp: String,
     role: String,
 }
 
@@ -484,17 +471,21 @@ fn identity_v2_from_independent_seed_matches_reference() {
     }
 }
 
+/// ⚠⚠ This vector crossed the provenance boundary in protocol 5, and the reason is the reason the two
+/// files exist. A member-set entry stopped binding the member's identity key fingerprints — D33 moved
+/// the wrap recipient to a device key and D43 moved the authority with it — and the canonical form
+/// became a framed transcript rather than a pipe-joined string. Both changes move the hash, and the
+/// frozen WEB client will never produce the new one. ⇒ it left `vectors.json` for `protocol5.json`, and
+/// what vouches for it is `reference.mts`, not this test.
 #[test]
-fn member_set_matches_reference() {
-    let v = vectors();
-    let members: Vec<MemberDescriptor> = v
+fn member_set_matches_the_pinned_bytes() {
+    let v = protocol5();
+    let members: Vec<MemberSetEntry> = v
         .member_set
         .members
         .iter()
-        .map(|m| MemberDescriptor {
+        .map(|m| MemberSetEntry {
             did: m.did.clone(),
-            ecdh_public: from_hex(&m.ecdh_raw_hex),
-            mlkem_public: m.mlkem_public_hex.as_deref().map(from_hex),
             role: role_of(&m.role),
         })
         .collect();
@@ -504,12 +495,6 @@ fn member_set_matches_reference() {
     assert_eq!(entries.len(), v.member_set.entries.len());
     for (got, want) in entries.iter().zip(&v.member_set.entries) {
         assert_eq!(got.did, want.did, "entry did (order)");
-        assert_eq!(got.ecdh_fp, want.ecdh_fp, "entry ecdh fp for {}", want.did);
-        assert_eq!(
-            got.mlkem_fp, want.mlkem_fp,
-            "entry mlkem fp for {}",
-            want.did
-        );
         assert_eq!(role_str(got.role), want.role, "entry role for {}", want.did);
     }
 }

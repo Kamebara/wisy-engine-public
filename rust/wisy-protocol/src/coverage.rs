@@ -526,8 +526,6 @@ mod tests {
     fn member(did: &str) -> MemberSetEntry {
         MemberSetEntry {
             did: did.to_string(),
-            ecdh_fp: format!("{did}-ecdh"),
-            mlkem_fp: String::new(),
             role: Role::Member,
         }
     }

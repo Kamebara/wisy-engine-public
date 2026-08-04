@@ -157,7 +157,7 @@ test('the transition verifier does not take the previous epoch on trust', () => 
   const first = at(alice, 1, null, [member(alice, true)]);
   const hers = at(mallory, 2, 1, [member(alice, true), member(mallory, false)]);
 
-  first.memberSet.push({ did: 'did:plc:mallory', ecdhFp: 'forged', mlkemFp: '', isOperator: false });
+  first.memberSet.push({ did: 'did:plc:mallory', isOperator: false });
   assert.throws(() => verifyEpochTransition(first, hers, 'did:plc:alice'));
 });
 

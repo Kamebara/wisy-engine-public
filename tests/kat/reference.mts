@@ -34,6 +34,7 @@ const fromHex = (h: string): Uint8Array =>
   new Uint8Array((h.match(/../g) ?? []).map((b) => parseInt(b, 16)));
 const toHex = (b: Uint8Array): string => [...b].map((x) => x.toString(16).padStart(2, '0')).join('');
 const b64url = (b: Uint8Array): string => Buffer.from(b).toString('base64url');
+const b64 = (b: Uint8Array): string => Buffer.from(b).toString('base64');
 
 function concat(...parts: Uint8Array[]): Uint8Array {
   const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
@@ -56,6 +57,12 @@ function field(bytes: Uint8Array): Uint8Array {
 }
 const text = (s: string): Uint8Array => field(utf8(s));
 
+function u64(n: number | bigint): Uint8Array {
+  const out = new Uint8Array(8);
+  new DataView(out.buffer).setBigUint64(0, BigInt(n), true);
+  return out;
+}
+
 // --- the labels, written from the registry --------------------------------------------------------
 //
 // A label with no inputs is its head verbatim; a label with inputs is `text(head)` then one framed
@@ -74,6 +81,15 @@ const msgNextInfo = () => fixed('shadowcaster|v2|msgnext');
 // The v2 ratchet AAD is not a label: it is bound by AES-GCM, not read as fields by a KDF.
 const ratchetAad = (epochId: string, senderDid: string, deviceId: string, pos: number) =>
   utf8(`sc|v2|${epochId}|${senderDid}|${deviceId}|${pos}`);
+
+// The member-set snapshot is not a label either — it is a signing transcript, hashed rather than fed to
+// a KDF — but it is built with the same encoder: the domain, the count, then a did and a role per entry.
+const memberSetTranscript = (entries: { did: string; role: string }[]): Uint8Array =>
+  concat(
+    text('wisy|v5|member-set'),
+    u64(entries.length),
+    ...entries.flatMap((e) => [text(e.did), text(e.role)]),
+  );
 
 // --- the primitives -------------------------------------------------------------------------------
 
@@ -102,9 +118,18 @@ const deriveChainRoot = (rawEpochKey: Uint8Array, epochId: string, senderDid: st
 const advanceChainKey = (chainKey: Uint8Array) => hkdf(chainKey, EMPTY, msgNextInfo(), 32);
 const messageKeyFromChain = (chainKey: Uint8Array) => hkdf(chainKey, EMPTY, msgKeyInfo(), 32);
 
+// ⓘ Sorted here, because this is the minter's side. A verifier hashes what arrived, so an unsorted list
+// is refused rather than repaired — a distinction this file can only honour by not hiding it in a helper.
+async function memberSetHash(members: { did: string; role: string }[]) {
+  const sorted = [...members].sort((a, b) => (a.did < b.did ? -1 : a.did > b.did ? 1 : 0));
+  return b64(new Uint8Array(await subtle.digest('SHA-256', memberSetTranscript(sorted))));
+}
+
 // --- the comparison ---------------------------------------------------------------------------------
 
 type ChannelTagVec = { epochKeyHex: string; channelId: string; tag: string };
+type MemberEntryVec = { did: string; role: string };
+type MemberSetVec = { members: MemberEntryVec[]; entries: MemberEntryVec[]; hash: string };
 type RatchetChainVec = {
   rawEpochKeyHex: string; epochId: string; senderDid: string; deviceId: string; chainKeysHex: string[];
 };
@@ -114,7 +139,8 @@ type RatchetSealVec = RatchetChainVec & {
 
 const here = dirname(fileURLToPath(import.meta.url));
 const vectors = JSON.parse(readFileSync(join(here, 'protocol5.json'), 'utf8')) as {
-  channelTag: ChannelTagVec[]; ratchetChain: RatchetChainVec[]; ratchetSeal: RatchetSealVec[];
+  channelTag: ChannelTagVec[]; memberSet: MemberSetVec;
+  ratchetChain: RatchetChainVec[]; ratchetSeal: RatchetSealVec[];
 };
 
 let checked = 0;
@@ -129,6 +155,12 @@ for (const c of vectors.channelTag) {
   expect(`channelTag ${JSON.stringify(c.channelId)}`,
     await deriveChannelTag(fromHex(c.epochKeyHex), c.channelId), c.tag);
 }
+
+expect('memberSet hash', await memberSetHash(vectors.memberSet.members), vectors.memberSet.hash);
+expect('memberSet canonical order',
+  [...vectors.memberSet.members].sort((a, b) => (a.did < b.did ? -1 : a.did > b.did ? 1 : 0))
+    .map((e) => `${e.did}/${e.role}`).join(','),
+  vectors.memberSet.entries.map((e) => `${e.did}/${e.role}`).join(','));
 
 for (const c of vectors.ratchetChain) {
   let chain = await deriveChainRoot(fromHex(c.rawEpochKeyHex), c.epochId, c.senderDid, c.deviceId);
