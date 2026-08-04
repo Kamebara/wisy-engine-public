@@ -20,6 +20,7 @@ pub mod message;
 pub mod refs;
 pub mod sealing;
 pub mod self_index;
+pub mod transition;
 pub mod wire;
 pub mod wrap;
 

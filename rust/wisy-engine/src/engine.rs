@@ -31,6 +31,7 @@ use wisy_protocol::message::{open_v2, seal_v2, RatchetPos};
 use wisy_protocol::refs::derive_channel_tag;
 use wisy_protocol::sealing;
 use wisy_protocol::self_index;
+use wisy_protocol::transition::{self, EpochView, Refusal, TransitionDelta};
 use wisy_protocol::wire::{
     self, BundleHeader, EpochRef, EpochRefEnvelope, IdentityHeader, RotationHeader,
     WrappedKeyDigestEntry,
@@ -42,7 +43,7 @@ use crate::types::{
     EngineBundle, EngineEncryptedRef, EngineEpochRef, EngineFingerprints, EngineGateEnvelope,
     EngineIdentityRecord, EngineMemberSetEntry, EnginePassphraseEnvelope, EngineProvisionParams,
     EngineQuestionGate, EngineRotationProof, EngineSealedField, EngineSealedMessage,
-    EngineShadowSeal, EngineUnwrapParams, EngineWrappedKey,
+    EngineShadowSeal, EngineTransitionDelta, EngineUnwrapParams, EngineWrappedKey,
 };
 
 /// A session identity plus the epoch keys it currently holds.
@@ -681,7 +682,112 @@ pub fn verify_epoch_bundle(bundle: &EngineBundle) -> Result<()> {
         member_set_hash: &bundle.member_set_hash,
         wrapped_keys_digest: &bundle.wrapped_keys_digest,
     };
-    Ok(wire::verify_bundle(&signing, &header, &signature)?)
+    wire::verify_bundle(&signing, &header, &signature)?;
+
+    // ⚡⚡ **And the two lists must be the same list.** Everything above proves the bundle is intact —
+    // and intact is exactly what a bundle wrapping a key for somebody its own member set never
+    // mentions would be, because the signature covers the two digests and both of them would be
+    // correct. Every roster in the system is drawn from the member set, so a passenger admitted this
+    // way reads the channel while appearing in no list of who can.
+    let recipients: Vec<&str> = bundle
+        .wrapped_keys
+        .iter()
+        .map(|w| w.member_did.as_str())
+        .collect();
+    transition::verify_recipients(&recipients, &entries).map_err(refused)?;
+    Ok(())
+}
+
+/// Whether `next` is the chain's height after `previous`, and what it changed.
+///
+/// ⚡ **The other half of [`verify_epoch_bundle`], and neither is the other.** That one proves a
+/// bundle is intact and self-consistent; a stranger can produce one of those for a channel they have
+/// never been in, because an ECDH wrap is addressed to a *published* public key. This one says
+/// whether the chain accepts it: the right height, a minter the previous signed set names, and roles
+/// nobody restated on the way through.
+///
+/// Both bundles must have passed [`verify_epoch_bundle`] first — this reads their member sets, and a
+/// member set nobody checked is a list its own author chose.
+///
+/// ⚠ It is not an identity check. That the signing key belongs to `createdBy` is the identity
+/// record's job and is out of band by design.
+pub fn verify_epoch_transition(
+    previous: &EngineBundle,
+    next: &EngineBundle,
+) -> Result<EngineTransitionDelta> {
+    let before = entries_of(previous);
+    let after = entries_of(next);
+    let delta = transition::verify_epoch_transition(&view(previous, &before), &view(next, &after))
+        .map_err(refused)?;
+    Ok(delta_of(delta))
+}
+
+/// Whether a channel's first epoch is one a chain may start from: minted by the channel's creator,
+/// and naming them.
+///
+/// A channel's identifier is the rkey of a record in its creator's own repository, so who the creator
+/// is cannot be moved by an index. That anchor is the whole of the genesis rule.
+pub fn verify_epoch_genesis(first: &EngineBundle, creator_did: &str) -> Result<()> {
+    let entries = entries_of(first);
+    transition::verify_epoch_genesis(&view(first, &entries), creator_did).map_err(refused)
+}
+
+fn view<'a>(bundle: &'a EngineBundle, entries: &'a [MemberSetEntry]) -> EpochView<'a> {
+    EpochView {
+        channel_id: &bundle.channel_id,
+        epoch_id: &bundle.epoch_id,
+        epoch_number: bundle.epoch_number,
+        previous_epoch_id: bundle.previous_epoch_id.as_deref(),
+        created_by: &bundle.created_by,
+        member_set: entries,
+    }
+}
+
+fn entries_of(bundle: &EngineBundle) -> Vec<MemberSetEntry> {
+    bundle
+        .member_set
+        .iter()
+        .map(|e| MemberSetEntry {
+            did: e.did.clone(),
+            ecdh_fp: e.ecdh_fp.clone(),
+            mlkem_fp: e.mlkem_fp.clone(),
+            role: role_of(e.is_operator),
+        })
+        .collect()
+}
+
+fn delta_of(delta: TransitionDelta) -> EngineTransitionDelta {
+    EngineTransitionDelta {
+        added: delta.added,
+        removed: delta.removed,
+    }
+}
+
+/// A refusal as an engine error.
+///
+/// ⓘ The DID inside a refusal is dropped here on purpose: [`EngineError`] carries `&'static str` by
+/// design, so nothing it returns can be a channel for data. The message names *what* was wrong, and a
+/// caller that needs *who* has both member sets in hand already.
+fn refused(refusal: Refusal) -> EngineError {
+    EngineError::Invalid(match refusal {
+        Refusal::NotThisChannel => "the two epochs are not about the same channel",
+        Refusal::NotTheNextNumber { .. } => "it is not the next epoch number",
+        Refusal::DoesNotFollowThePredecessor => "it does not name the epoch before it",
+        Refusal::MinterNotNamed => "it was minted by somebody the previous epoch did not name",
+        Refusal::GenesisNotByTheCreator => {
+            "the first epoch was not minted by the channel's creator"
+        }
+        Refusal::CreatorNotInGenesis => "the first epoch does not name its own creator",
+        Refusal::DuplicateMember(_) => "a member set names somebody twice",
+        Refusal::RoleChanged(_) => "a member's role changed in a mint",
+        Refusal::NewcomerIsOperator(_) => "a newcomer arrived as an operator",
+        Refusal::RecipientNotNamed(_) => {
+            "a key is wrapped for somebody the member set does not name"
+        }
+        Refusal::MemberNotWrappedFor(_) => "a named member has no wrapped key",
+        Refusal::DuplicateRecipient(_) => "somebody is wrapped for more than once",
+        _ => "the epoch was refused",
+    })
 }
 
 fn role_of(is_operator: bool) -> Role {
@@ -783,6 +889,7 @@ fn from_engine_env(env: &EnginePassphraseEnvelope) -> admission::PassphraseEnvel
 mod tests {
     use super::*;
     use crate::types::EngineMember;
+    use wisy_crypto::sign::Ed25519KeyPair;
 
     fn scalar(seed: u8) -> [u8; 32] {
         let mut s = [0u8; 32];
@@ -1199,6 +1306,180 @@ mod tests {
         assert_eq!(
             verify_epoch_bundle(&bundle).err(),
             Some(EngineError::UnsupportedVersion(3))
+        );
+    }
+
+    #[test]
+    fn a_key_wrapped_for_somebody_the_member_set_does_not_name_is_refused() {
+        // The one case none of the tests above can produce with `provision_epoch`, because it builds
+        // both lists from one argument. A minter who wants a passenger has to sign a header whose
+        // member-set hash covers two people and whose wrap digest covers three — so it is built by
+        // hand here, and every other check in `verify_epoch_bundle` passes on it.
+        let base = signed_bundle();
+        let signer = Ed25519KeyPair::from_seed(&[42u8; 32]);
+
+        let mut wrapped_keys = base.wrapped_keys.clone();
+        wrapped_keys.push(EngineWrappedKey {
+            member_did: "did:plc:mallory".into(),
+            ephemeral_public: vec![7u8; 65],
+            iv: vec![7u8; NONCE_LEN],
+            encrypted_key: vec![7u8; 48],
+            kem_ciphertext: None,
+        });
+
+        let converted: Vec<(String, WrappedEpochKey)> = wrapped_keys
+            .iter()
+            .map(|w| to_wrapped_epoch_key(w.clone()).map(|c| (w.member_did.clone(), c)))
+            .collect::<Result<_>>()
+            .unwrap();
+        let digest = wire::wrapped_keys_digest(
+            &converted
+                .iter()
+                .map(|(did, w)| WrappedKeyDigestEntry {
+                    member_did: did,
+                    wrapped: w,
+                })
+                .collect::<Vec<_>>(),
+        );
+
+        let header = BundleHeader {
+            protocol_version: base.protocol_version,
+            channel_id: &base.channel_id,
+            epoch_id: &base.epoch_id,
+            epoch_number: base.epoch_number,
+            previous_epoch_id: base.previous_epoch_id.as_deref(),
+            created_by: &base.created_by,
+            created_at: base.created_at,
+            member_set_hash: &base.member_set_hash,
+            wrapped_keys_digest: &digest,
+        };
+        let signature = wire::sign_bundle(&signer, &header).to_vec();
+
+        let forged = EngineBundle {
+            wrapped_keys,
+            wrapped_keys_digest: digest,
+            signature,
+            signing_public_key: signer.public_bytes().to_vec(),
+            ..base
+        };
+
+        assert_eq!(
+            verify_epoch_bundle(&forged).err(),
+            Some(EngineError::Invalid(
+                "a key is wrapped for somebody the member set does not name"
+            ))
+        );
+    }
+
+    // --- verify_epoch_transition --------------------------------------------
+    //
+    // Every bundle in this section is intact: each one passes `verify_epoch_bundle` before the
+    // transition is asked about, which is the point. A stranger's epoch is not malformed — it is
+    // perfectly well-formed and simply not this chain's next height.
+
+    fn provision_at(
+        minter: &mut Engine,
+        number: u64,
+        previous: Option<u64>,
+        members: Vec<EngineMember>,
+    ) -> EngineBundle {
+        minter
+            .provision_epoch(EngineProvisionParams {
+                channel_id: "chan".into(),
+                epoch_id: format!("chan_epoch_{number}"),
+                epoch_number: number,
+                previous_epoch_id: previous.map(|n| format!("chan_epoch_{n}")),
+                created_at: 1_721_800_000_000,
+                members,
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn a_real_chain_of_two_epochs_is_accepted_and_names_the_newcomer() {
+        let mut alice = engine("did:plc:alice", 1);
+        let bob = engine("did:plc:bob", 2);
+
+        let alone = vec![member_of(&alice, true)];
+        let both = vec![member_of(&alice, true), member_of(&bob, false)];
+
+        let first = provision_at(&mut alice, 1, None, alone);
+        let second = provision_at(&mut alice, 2, Some(1), both);
+        verify_epoch_bundle(&first).unwrap();
+        verify_epoch_bundle(&second).unwrap();
+
+        verify_epoch_genesis(&first, "did:plc:alice").unwrap();
+        let delta = verify_epoch_transition(&first, &second).unwrap();
+        assert_eq!(delta.added, vec!["did:plc:bob".to_string()]);
+        assert!(delta.removed.is_empty());
+    }
+
+    #[test]
+    fn a_stranger_mints_a_valid_bundle_that_is_not_this_chains_next_height() {
+        let mut alice = engine("did:plc:alice", 1);
+        let mut mallory = engine("did:plc:mallory", 9);
+
+        let alone = vec![member_of(&alice, true)];
+        let with_her = vec![member_of(&alice, true), member_of(&mallory, false)];
+
+        let first = provision_at(&mut alice, 1, None, alone);
+        let hers = provision_at(&mut mallory, 2, Some(1), with_her);
+
+        // Intact, and that is exactly the problem the transition rule exists for.
+        verify_epoch_bundle(&hers).unwrap();
+        assert_eq!(
+            verify_epoch_transition(&first, &hers).err(),
+            Some(EngineError::Invalid(
+                "it was minted by somebody the previous epoch did not name"
+            ))
+        );
+    }
+
+    #[test]
+    fn a_member_cannot_promote_themselves_in_the_epoch_they_mint() {
+        let mut alice = engine("did:plc:alice", 1);
+        let mut bob = engine("did:plc:bob", 2);
+
+        let before = vec![member_of(&alice, true), member_of(&bob, false)];
+        let promoted = vec![member_of(&alice, true), member_of(&bob, true)];
+
+        let first = provision_at(&mut alice, 1, None, before);
+        let bobs = provision_at(&mut bob, 2, Some(1), promoted);
+
+        verify_epoch_bundle(&bobs).unwrap();
+        assert_eq!(
+            verify_epoch_transition(&first, &bobs).err(),
+            Some(EngineError::Invalid("a member's role changed in a mint"))
+        );
+    }
+
+    #[test]
+    fn a_departure_is_reported_rather_than_refused() {
+        let mut alice = engine("did:plc:alice", 1);
+        let bob = engine("did:plc:bob", 2);
+
+        let both = vec![member_of(&alice, true), member_of(&bob, false)];
+        let alone = vec![member_of(&alice, true)];
+
+        let first = provision_at(&mut alice, 1, None, both);
+        let second = provision_at(&mut alice, 2, Some(1), alone);
+
+        let delta = verify_epoch_transition(&first, &second).unwrap();
+        assert_eq!(delta.removed, vec!["did:plc:bob".to_string()]);
+    }
+
+    #[test]
+    fn a_first_epoch_somebody_else_minted_is_not_a_genesis() {
+        let mut mallory = engine("did:plc:mallory", 9);
+        let hers = vec![member_of(&mallory, true)];
+        let first = provision_at(&mut mallory, 1, None, hers);
+
+        verify_epoch_bundle(&first).unwrap();
+        assert_eq!(
+            verify_epoch_genesis(&first, "did:plc:alice").err(),
+            Some(EngineError::Invalid(
+                "the first epoch was not minted by the channel's creator"
+            ))
         );
     }
 }

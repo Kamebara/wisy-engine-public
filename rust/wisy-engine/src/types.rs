@@ -87,6 +87,20 @@ pub struct EngineMemberSetEntry {
     pub is_operator: bool,
 }
 
+/// What one accepted epoch transition changed, from the previous signed member set to the new one.
+///
+/// ⚠ `removed` is **reported, never validated**: this layer cannot tell a member whose own
+/// repository confirms they left from one whose server was unreachable for a second, and the caller
+/// is the only party that can have read the difference.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineTransitionDelta {
+    /// DIDs the new epoch names that the previous one did not, DID-sorted.
+    pub added: Vec<String>,
+    /// DIDs the previous epoch named that the new one does not, DID-sorted.
+    pub removed: Vec<String>,
+}
+
 /// Inputs to provision a new epoch. The provisioner is always the engine's own identity.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

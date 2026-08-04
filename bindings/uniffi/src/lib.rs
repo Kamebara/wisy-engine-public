@@ -373,6 +373,34 @@ pub fn verify_epoch_bundle(bundle_json: String) -> Result<(), WisyError> {
     Ok(())
 }
 
+/// Whether `next` is the chain's height after `previous`, and what it changed. Both arguments are
+/// `EngineBundle` JSON; returns an `EngineTransitionDelta` (`{ added, removed }`, both DID-sorted).
+/// Fails when it is not the next height, when the minter is not named by the previous signed member
+/// set, or when a role was restated on the way through.
+///
+/// Both bundles must have passed `verify_epoch_bundle` first: this reads their member sets, and a
+/// member set nobody checked is a list its own author chose.
+///
+/// ⚠ `removed` is reported, never validated — this layer cannot tell a departure from an outage.
+#[uniffi::export]
+pub fn verify_epoch_transition(
+    previous_json: String,
+    next_json: String,
+) -> Result<String, WisyError> {
+    let previous: engine::EngineBundle = parse(&previous_json)?;
+    let next: engine::EngineBundle = parse(&next_json)?;
+    dump(&engine::verify_epoch_transition(&previous, &next)?)
+}
+
+/// Whether a channel's first epoch is one a chain may start from: minted by the channel's creator,
+/// and naming them. `first_json` is an `EngineBundle`; fails otherwise.
+#[uniffi::export]
+pub fn verify_epoch_genesis(first_json: String, creator_did: String) -> Result<(), WisyError> {
+    let first: engine::EngineBundle = parse(&first_json)?;
+    engine::verify_epoch_genesis(&first, &creator_did)?;
+    Ok(())
+}
+
 /// Seal one display field of a channel record (name, description, tags, note) under the
 /// channelId-derived key. Returns an `EngineSealedField` (JSON) to store on the record.
 ///

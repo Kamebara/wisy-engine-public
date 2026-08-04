@@ -331,6 +331,30 @@ pub fn verify_epoch_bundle(bundle: JsValue) -> Result<(), JsError> {
     Ok(())
 }
 
+/// Whether `next` is the chain's height after `previous`, and what it changed — `{ added, removed }`,
+/// both DID-sorted. Throws when it is not the next height, when the minter is not named by the
+/// previous signed member set, or when a role was restated on the way through.
+///
+/// Both bundles must have passed `verifyEpochBundle` first: this reads their member sets, and a
+/// member set nobody checked is a list its own author chose.
+///
+/// ⚠ `removed` is reported, never validated — this layer cannot tell a departure from an outage.
+#[wasm_bindgen(js_name = verifyEpochTransition)]
+pub fn verify_epoch_transition(previous: JsValue, next: JsValue) -> Result<JsValue, JsError> {
+    let previous: EngineBundle = from_js(previous)?;
+    let next: EngineBundle = from_js(next)?;
+    to_js(&engine::verify_epoch_transition(&previous, &next)?)
+}
+
+/// Whether a channel's first epoch is one a chain may start from: minted by the channel's creator,
+/// and naming them. Throws otherwise.
+#[wasm_bindgen(js_name = verifyEpochGenesis)]
+pub fn verify_epoch_genesis(first: JsValue, creator_did: String) -> Result<(), JsError> {
+    let first: EngineBundle = from_js(first)?;
+    engine::verify_epoch_genesis(&first, &creator_did)?;
+    Ok(())
+}
+
 /// Seal one display field of a channel record (name, description, tags, note) under the
 /// channelId-derived key — the `{ iv, ciphertext }` to store on the record.
 ///
