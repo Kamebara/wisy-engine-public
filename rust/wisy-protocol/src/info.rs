@@ -123,6 +123,21 @@ pub fn signing_seed_info() -> Vec<u8> {
     b"shadowcaster-signing-seed-v1".to_vec()
 }
 
+/// ML-KEM seed for a **device** key, derived from that device's stored seed.
+///
+/// ⚠ Already `wisy|v5|`, unlike the labels above: device keys arrive with protocol 5, so there is no
+/// v4 form of this derivation to stay byte-compatible with. The rest of the file is renamed in one
+/// move with the KAT re-pin (D39 item 10).
+pub fn device_mlkem_seed_info() -> Vec<u8> {
+    b"wisy|v5|device-mlkem-seed".to_vec()
+}
+
+/// P-256 scalar for a **device** key. The counter is in the label so that the retry a rejected draw
+/// forces is deterministic, rather than a second, unrecorded source of randomness.
+pub fn device_ecdh_scalar_info(counter: u32) -> Vec<u8> {
+    format!("wisy|v5|device-ecdh-scalar|{counter}").into_bytes()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -17,6 +17,7 @@ use wisy_crypto::aead::NONCE_LEN;
 use wisy_crypto::encoding::{b64, b64_decode};
 use wisy_crypto::sign::verify;
 use wisy_protocol::admission;
+use wisy_protocol::device::{self, DeviceKeyPackage, DeviceKeyPair};
 use wisy_protocol::epoch::{
     generate_epoch_key, unwrap_epoch_key, wrap_epoch_key, WrapContext, WrappedEpochKey,
     EPOCH_KEY_LEN,
@@ -33,17 +34,18 @@ use wisy_protocol::sealing;
 use wisy_protocol::self_index;
 use wisy_protocol::transition::{self, EpochView, Refusal, TransitionDelta};
 use wisy_protocol::wire::{
-    self, BundleHeader, EpochRef, EpochRefEnvelope, IdentityHeader, RotationHeader,
-    WrappedKeyDigestEntry,
+    self, BundleHeader, DeviceListEntry, EpochRef, EpochRefEnvelope, IdentityHeader,
+    RotationHeader, WrappedKeyDigestEntry,
 };
 use wisy_protocol::PROTOCOL_VERSION;
 
 use crate::error::{EngineError, Result};
 use crate::types::{
-    EngineBundle, EngineEncryptedRef, EngineEpochRef, EngineFingerprints, EngineGateEnvelope,
-    EngineIdentityRecord, EngineMemberSetEntry, EnginePassphraseEnvelope, EngineProvisionParams,
-    EngineQuestionGate, EngineRotationProof, EngineSealedField, EngineSealedMessage,
-    EngineShadowSeal, EngineTransitionDelta, EngineUnwrapParams, EngineWrappedKey,
+    EngineBundle, EngineDeviceKey, EngineDeviceKeyMint, EngineDeviceList, EngineEncryptedRef,
+    EngineEpochRef, EngineFingerprints, EngineGateEnvelope, EngineIdentityRecord,
+    EngineMemberSetEntry, EnginePassphraseEnvelope, EngineProvisionParams, EngineQuestionGate,
+    EngineRotationProof, EngineSealedField, EngineSealedMessage, EngineShadowSeal,
+    EngineTransitionDelta, EngineUnwrapParams, EngineWrappedKey,
 };
 
 /// A session identity plus the epoch keys it currently holds.
@@ -116,14 +118,34 @@ impl Engine {
 
     // --- signed identity record --------------------------------------------
 
+    /// Mint a device key for this identity: the seed the host must store, and the signed package it
+    /// publishes.
+    ///
+    /// ⚠⚠ **The seed is the one secret that leaves the engine, and it has to.** See
+    /// [`EngineDeviceKeyMint`]. `created_at` is milliseconds since the Unix epoch, and the validity
+    /// window is the protocol's rather than the caller's.
+    pub fn mint_device_key(&self, device_id: &str, created_at: u64) -> EngineDeviceKeyMint {
+        let (pair, seed) = DeviceKeyPair::generate();
+        let package = pair.package(self.identity.signing(), &self.did, device_id, created_at);
+        EngineDeviceKeyMint {
+            seed: b64(seed.as_slice()),
+            key: to_engine_device_key(&package),
+        }
+    }
+
     /// Build and sign this identity's public crypto-identity record (a fresh, un-rotated identity).
     /// `created_at` is an ISO-8601 string; `handle` is display-only and never a trust input.
+    ///
+    /// `identity_seq` must be higher than the one on the record this replaces — a verifier reading an
+    /// epoch that cites an older copy uses it to refuse a stale snapshot (D43), and it only ever
+    /// climbs.
     pub fn sign_identity_record(
         &self,
         created_at: &str,
         handle: Option<&str>,
+        devices: EngineDeviceList,
     ) -> EngineIdentityRecord {
-        self.build_identity_record(created_at, handle, None, None)
+        self.build_identity_record(created_at, handle, None, None, devices)
     }
 
     /// Build and sign a rotated identity record that continues from a previous identity. `rotation` is
@@ -134,8 +156,15 @@ impl Engine {
         handle: Option<&str>,
         rotated_at: &str,
         rotation: EngineRotationProof,
+        devices: EngineDeviceList,
     ) -> EngineIdentityRecord {
-        self.build_identity_record(created_at, handle, Some(rotated_at), Some(rotation))
+        self.build_identity_record(
+            created_at,
+            handle,
+            Some(rotated_at),
+            Some(rotation),
+            devices,
+        )
     }
 
     /// As the PREVIOUS identity, attest to a successor identity fingerprint: sign the rotation proof so
@@ -193,6 +222,7 @@ impl Engine {
         handle: Option<&str>,
         rotated_at: Option<&str>,
         rotation: Option<EngineRotationProof>,
+        devices: EngineDeviceList,
     ) -> EngineIdentityRecord {
         let fp = self.identity.fingerprints(&self.did);
         let ecdh = self.identity.ecdh_public_raw();
@@ -204,6 +234,14 @@ impl Engine {
             prev_signing_public_key: &r.prev_signing_public_key,
             proof: &r.proof,
         });
+        let listed: Vec<DeviceListEntry> = devices
+            .keys
+            .iter()
+            .map(|d| DeviceListEntry {
+                key_id: &d.key_id,
+                revoked_at: d.revoked_at,
+            })
+            .collect();
         let header = IdentityHeader {
             did: &self.did,
             handle,
@@ -216,8 +254,11 @@ impl Engine {
             created_at,
             rotated_at,
             rotation: rotation_header,
+            identity_seq: devices.identity_seq,
+            device_keys: &listed,
         };
         let signature = wire::sign_identity(self.identity.signing(), &header).to_vec();
+        drop(listed);
 
         EngineIdentityRecord {
             did: self.did.clone(),
@@ -231,6 +272,8 @@ impl Engine {
             created_at: created_at.to_string(),
             rotated_at: rotated_at.map(str::to_string),
             rotation,
+            identity_seq: devices.identity_seq,
+            device_keys: devices.keys,
             signature,
         }
     }
@@ -577,6 +620,14 @@ pub fn verify_identity_record(record: &EngineIdentityRecord) -> Result<EngineFin
         prev_signing_public_key: &r.prev_signing_public_key,
         proof: &r.proof,
     });
+    let listed: Vec<DeviceListEntry> = record
+        .device_keys
+        .iter()
+        .map(|d| DeviceListEntry {
+            key_id: &d.key_id,
+            revoked_at: d.revoked_at,
+        })
+        .collect();
     let header = IdentityHeader {
         did: &record.did,
         handle: record.handle.as_deref(),
@@ -589,8 +640,17 @@ pub fn verify_identity_record(record: &EngineIdentityRecord) -> Result<EngineFin
         created_at: &record.created_at,
         rotated_at: record.rotated_at.as_deref(),
         rotation: rotation_header,
+        identity_seq: record.identity_seq,
+        device_keys: &listed,
     };
     wire::verify_identity(&signing, &header, &signature)?;
+
+    // ⚡ The record signature says *this is my device list*. It does not say the packages in it are
+    // well-formed, and a caller that stopped here would be trusting a signed list of anything. Each
+    // package is checked against its own contents and its own identity signature, and a set that fails
+    // takes the record down with it — a device list nobody could use is not a detail of a valid record.
+    let packages = to_device_packages(&record.device_keys)?;
+    device::verify_device_set(&packages, &record.did, &signing).map_err(device_refused)?;
 
     // If it continues a previous identity, the PREVIOUS key must have signed this identity's fingerprint.
     if let Some(r) = &record.rotation {
@@ -798,6 +858,58 @@ fn refused(refusal: Refusal) -> EngineError {
     })
 }
 
+/// A device refusal as an engine error. The key id is dropped for the same reason a DID is above.
+fn device_refused(refusal: device::DeviceRefusal) -> EngineError {
+    use device::DeviceRefusal as D;
+    EngineError::Invalid(match refusal {
+        D::NotSignedByTheIdentity(_) => "a device key is not signed by this identity",
+        D::KeyIdIsNotItsContents { .. } => "a device key does not match its own id",
+        D::WrongSubject(_) => "a device key belongs to a different account",
+        D::ImpossibleWindow(_) => "a device key expires no later than it begins",
+        D::LifetimeTooLong { .. } => "a device key claims a longer life than the protocol allows",
+        D::BackdatedWindow(_) => "a device key is valid from before it was made",
+        D::MalformedPublicKey(_) => "a device key carries a public key of the wrong length",
+        D::DuplicateKeyId(_) => "a device key is listed twice",
+        D::RevokedBeforeIssued(_) => "a device key was revoked before it was made",
+        _ => "a device key was refused",
+    })
+}
+
+/// Rebuild the protocol-layer packages from the record's own device list.
+fn to_device_packages(keys: &[EngineDeviceKey]) -> Result<Vec<DeviceKeyPackage>> {
+    keys.iter()
+        .map(|d| {
+            Ok(DeviceKeyPackage {
+                key_id: d.key_id.clone(),
+                did: d.did.clone(),
+                device_id: d.device_id.clone(),
+                ecdh_public: to_array::<65>(&d.ecdh_public, "device ecdh public must be 65 bytes")?,
+                mlkem_public: d.mlkem_public.clone(),
+                not_before: d.not_before,
+                not_after: d.not_after,
+                created_at: d.created_at,
+                revoked_at: d.revoked_at,
+                signature: to_array::<64>(&d.signature, "device signature must be 64 bytes")?,
+            })
+        })
+        .collect()
+}
+
+fn to_engine_device_key(pkg: &DeviceKeyPackage) -> EngineDeviceKey {
+    EngineDeviceKey {
+        key_id: pkg.key_id.clone(),
+        did: pkg.did.clone(),
+        device_id: pkg.device_id.clone(),
+        ecdh_public: pkg.ecdh_public.to_vec(),
+        mlkem_public: pkg.mlkem_public.clone(),
+        not_before: pkg.not_before,
+        not_after: pkg.not_after,
+        created_at: pkg.created_at,
+        revoked_at: pkg.revoked_at,
+        signature: pkg.signature.to_vec(),
+    }
+}
+
 fn role_of(is_operator: bool) -> Role {
     if is_operator {
         Role::Operator
@@ -909,6 +1021,10 @@ mod tests {
 
     fn engine(did: &str, seed: u8) -> Engine {
         Engine::from_scalar_with_pq_root(did, &scalar(seed), &[seed; 16]).unwrap()
+    }
+
+    fn devices(identity_seq: u64, keys: Vec<EngineDeviceKey>) -> EngineDeviceList {
+        EngineDeviceList { identity_seq, keys }
     }
 
     fn member_of(e: &Engine, operator: bool) -> EngineMember {
@@ -1082,8 +1198,11 @@ mod tests {
     #[test]
     fn identity_record_sign_and_verify() {
         let alice = engine("did:plc:alice", 1);
-        let record =
-            alice.sign_identity_record("2026-07-25T00:00:00.000Z", Some("alice.wisy.network"));
+        let record = alice.sign_identity_record(
+            "2026-07-25T00:00:00.000Z",
+            Some("alice.wisy.network"),
+            devices(1, vec![]),
+        );
         assert_eq!(
             verify_identity_record(&record).unwrap(),
             alice.fingerprints()
@@ -1091,9 +1210,68 @@ mod tests {
     }
 
     #[test]
+    fn a_minted_device_key_travels_in_the_identity_record_and_verifies_with_it() {
+        let alice = engine("did:plc:alice", 1);
+        let mint = alice.mint_device_key("phone", 1_721_800_000_000);
+        assert!(!mint.seed.is_empty());
+        assert_eq!(mint.key.did, "did:plc:alice");
+
+        let record = alice.sign_identity_record(
+            "2026-07-25T00:00:00.000Z",
+            None,
+            devices(3, vec![mint.key]),
+        );
+        assert_eq!(record.identity_seq, 3);
+        assert!(verify_identity_record(&record).is_ok());
+    }
+
+    #[test]
+    fn a_device_key_from_another_account_is_refused_by_the_record() {
+        // ⚡ The record signature alone would pass this: Alice really did sign a list saying so. What
+        // refuses it is that the package inside carries Bob's identity signature and Bob's DID.
+        let alice = engine("did:plc:alice", 1);
+        let bob = engine("did:plc:bob", 2);
+        let borrowed = bob.mint_device_key("phone", 1_721_800_000_000).key;
+
+        let record = alice.sign_identity_record(
+            "2026-07-25T00:00:00.000Z",
+            None,
+            devices(1, vec![borrowed]),
+        );
+        assert_eq!(
+            verify_identity_record(&record).err(),
+            Some(EngineError::Invalid(
+                "a device key belongs to a different account"
+            ))
+        );
+    }
+
+    #[test]
+    fn quietly_dropping_a_device_from_the_list_breaks_the_record_signature() {
+        // Revocation is a positive statement, so the record signs the list itself. Removing a line
+        // from a published record leaves every package's own signature intact and the record's broken.
+        let alice = engine("did:plc:alice", 1);
+        let phone = alice.mint_device_key("phone", 1_721_800_000_000).key;
+        let laptop = alice.mint_device_key("laptop", 1_721_800_000_000).key;
+        let mut record = alice.sign_identity_record(
+            "2026-07-25T00:00:00.000Z",
+            None,
+            devices(1, vec![phone.clone(), laptop]),
+        );
+        assert!(verify_identity_record(&record).is_ok());
+
+        record.device_keys.retain(|d| d.key_id == phone.key_id);
+        assert_eq!(
+            verify_identity_record(&record).err(),
+            Some(EngineError::Crypto("bad signature"))
+        );
+    }
+
+    #[test]
     fn identity_record_lying_about_a_fingerprint_is_rejected() {
         let alice = engine("did:plc:alice", 1);
-        let mut record = alice.sign_identity_record("2026-07-25T00:00:00.000Z", None);
+        let mut record =
+            alice.sign_identity_record("2026-07-25T00:00:00.000Z", None, devices(1, vec![]));
         // Claim a signing fingerprint the keys don't produce (as a key-swap attacker would).
         record.fingerprints.signing = "forged-fingerprint".into();
         assert_eq!(
@@ -1107,7 +1285,8 @@ mod tests {
     #[test]
     fn identity_record_tampered_key_breaks_the_signature() {
         let alice = engine("did:plc:alice", 1);
-        let mut record = alice.sign_identity_record("2026-07-25T00:00:00.000Z", None);
+        let mut record =
+            alice.sign_identity_record("2026-07-25T00:00:00.000Z", None, devices(1, vec![]));
         // Flip a signing-public byte AND update its fingerprint so the consistency check passes but the
         // signature (over the original key) no longer verifies.
         record.signing_public[0] ^= 0xff;
@@ -1136,6 +1315,7 @@ mod tests {
             Some("alice.wisy.network"),
             rotated_at,
             proof,
+            devices(2, vec![]),
         );
         assert_eq!(verify_identity_record(&record).unwrap(), new.fingerprints());
     }
@@ -1151,8 +1331,13 @@ mod tests {
         let impostor = engine("did:plc:eve", 9);
         proof.prev_signing_public_key = b64(&impostor.identity.signing_public());
 
-        let record =
-            new.sign_rotated_identity_record("2026-07-25T01:00:00.000Z", None, rotated_at, proof);
+        let record = new.sign_rotated_identity_record(
+            "2026-07-25T01:00:00.000Z",
+            None,
+            rotated_at,
+            proof,
+            devices(2, vec![]),
+        );
         assert_eq!(
             verify_identity_record(&record).err(),
             Some(EngineError::Crypto("bad signature"))

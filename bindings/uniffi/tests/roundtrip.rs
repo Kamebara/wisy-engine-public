@@ -70,10 +70,19 @@ fn identity_record_signs_and_verifies() {
         Engine::from_scalar_with_pq_root("did:plc:alice".to_string(), scalar(2), pq_root(2))
             .unwrap();
 
+    // The device key crosses the boundary as JSON and comes back inside the record it was listed in.
+    let mint_json = alice
+        .mint_device_key("phone".to_string(), 1_721_800_000_000)
+        .unwrap();
+    let mint: serde_json::Value = serde_json::from_str(&mint_json).unwrap();
+    assert!(mint["seed"].as_str().is_some_and(|s| !s.is_empty()));
+    let devices_json = serde_json::json!({ "identitySeq": 1, "keys": [mint["key"].clone()] });
+
     let record_json = alice
         .sign_identity_record(
             "2026-07-25T00:00:00.000Z".to_string(),
             Some("alice".to_string()),
+            devices_json.to_string(),
         )
         .unwrap();
     let verified_json = verify_identity_record(record_json).unwrap();

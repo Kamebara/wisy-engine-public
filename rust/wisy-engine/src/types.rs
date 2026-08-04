@@ -312,7 +312,74 @@ pub struct EngineIdentityRecord {
     pub rotated_at: Option<String>,
     /// Continuity block, present only on a rotated record.
     pub rotation: Option<EngineRotationProof>,
+    /// Monotonic counter over this identity's successive records (D43).
+    pub identity_seq: u64,
+    /// This identity's device keys — the recipients an epoch key is wrapped to from protocol 5 on.
+    pub device_keys: Vec<EngineDeviceKey>,
     /// Ed25519 signature over the record header (64 bytes).
     #[serde(with = "serde_bytes")]
     pub signature: Vec<u8>,
+}
+
+/// One device key package as it travels across the binding boundary.
+///
+/// ⚡ Public halves only. The private halves are reproduced inside the engine from the device seed the
+/// host stores, and nothing here carries a secret.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineDeviceKey {
+    /// Base64 SHA-256 of the package's own signed contents.
+    pub key_id: String,
+    /// DID of the identity this device belongs to.
+    pub did: String,
+    /// Stable per-device identifier, the same across that device's successive keys.
+    pub device_id: String,
+    /// Raw uncompressed SEC1 ECDH public point (65 bytes).
+    #[serde(with = "serde_bytes")]
+    pub ecdh_public: Vec<u8>,
+    /// Raw ML-KEM-768 public key bytes.
+    #[serde(with = "serde_bytes")]
+    pub mlkem_public: Vec<u8>,
+    /// Start of the validity window (milliseconds since the Unix epoch).
+    pub not_before: u64,
+    /// End of the validity window (milliseconds since the Unix epoch).
+    pub not_after: u64,
+    /// When the package was minted (milliseconds since the Unix epoch).
+    pub created_at: u64,
+    /// When the owner revoked it, if they have.
+    pub revoked_at: Option<u64>,
+    /// Identity Ed25519 signature over the package's signed fields (64 bytes).
+    #[serde(with = "serde_bytes")]
+    pub signature: Vec<u8>,
+}
+
+/// An identity's device situation at the moment it signs a record: which keys, and which revision.
+///
+/// ⚡ One value rather than two arguments, because `identitySeq` without the list it counts is
+/// meaningless — a sequence number that can be bumped without the list changing, or the list changed
+/// without bumping it, is exactly the pair of mistakes D43's monotonicity rule then has to survive.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineDeviceList {
+    /// Monotonic counter over this identity's successive records. It only ever climbs.
+    pub identity_seq: u64,
+    /// The device key packages this identity currently claims.
+    pub keys: Vec<EngineDeviceKey>,
+}
+
+/// A freshly minted device key: the seed the host must store, and the package it publishes.
+///
+/// ⚠⚠ **`seed` is the only secret this engine ever hands out, and it has to.** An identity is
+/// re-derived from the DNA every session; a device key cannot be, because being unreachable from the
+/// backup is the whole point of it. So the host stores this one value — a keychain entry, an
+/// origin-private store, a file the CLI owns — and hands it back as `deviceSeed` next session. What
+/// the guarantee rests on is not that the host cannot see it, but that **the DNA cannot reach it** and
+/// that **it expires**.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineDeviceKeyMint {
+    /// Base64 device seed. Store it secretly; it is not recoverable from the DNA backup.
+    pub seed: String,
+    /// The public, identity-signed package to publish in the identity record.
+    pub key: EngineDeviceKey,
 }

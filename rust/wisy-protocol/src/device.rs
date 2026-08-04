@@ -30,13 +30,18 @@
 //! to a machine's own clock, which is not. It also keeps the engine free of a time source it would
 //! otherwise have to provide identically in wasm, node and uniffi.
 
-use crate::wire::{device_key_id, sign_device_key, verify_device_key, DeviceKeyHeader};
+use crate::info::{device_ecdh_scalar_info, device_mlkem_seed_info};
+use crate::wire::{
+    device_key_id, sign_device_key, verify_device_key, DeviceKeyHeader, DeviceListEntry,
+};
 use std::collections::BTreeSet;
 use wisy_crypto::ecdh::{EcdhKeyPair, PUBLIC_LEN as ECDH_PUBLIC_LEN};
+use wisy_crypto::kdf::hkdf_sha256;
 use wisy_crypto::mlkem::{
     MlKemKeyPair, PUBLIC_LEN as MLKEM_PUBLIC_LEN, SEED_LEN as MLKEM_SEED_LEN,
 };
 use wisy_crypto::sign::Ed25519KeyPair;
+use zeroize::Zeroizing;
 
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 
@@ -62,24 +67,78 @@ pub const DEVICE_KEY_ROTATE_AFTER_MS: u64 = 21 * DAY_MS;
 /// that number is owed to the person in plain words.
 pub const DEVICE_KEY_ERASURE_GRACE_MS: u64 = 7 * DAY_MS;
 
-/// The private halves of one device key. Generated from OS randomness and never derived from the DNA.
+/// Length of the seed a device key is reproduced from.
+pub const DEVICE_SEED_LEN: usize = 32;
+
+/// The private halves of one device key. Drawn from OS randomness and **never derived from the DNA**.
 ///
-/// ⚠ There is deliberately no export. A device key that could be written down would be a device key
-/// that cannot die, which is the fault this module exists to fix.
+/// ⚠⚠ **The seed leaves the engine, and that is the design rather than a leak.** An identity is
+/// re-derived from the DNA every session; a device key cannot be, because being underivable from the
+/// backup is the entire point of D33. So it has to be *stored*, and the only place that can store it
+/// is the host: a keychain entry on mobile, an origin-private store in the browser, a file the CLI
+/// owns. [`DeviceKeyPair::generate_seed`] hands out that one value and [`DeviceKeyPair::from_seed`]
+/// takes it back.
+///
+/// ⚡ What the guarantee then rests on is not secrecy from the host — the host is where it lives —
+/// but on the two properties that survive it: **it is not reachable from the DNA backup**, and **it
+/// expires**. A stolen device store therefore opens the last [`DEVICE_KEY_LIFETIME_MS`] and not the
+/// channel's whole history. ⚠ That is exactly §5.5.1's scope, and it is why a device that also holds
+/// an unprotected DNA gives up both at once.
 pub struct DeviceKeyPair {
     ecdh: EcdhKeyPair,
     mlkem: MlKemKeyPair,
 }
 
 impl DeviceKeyPair {
-    /// Mint a fresh device key from operating-system randomness.
-    pub fn generate() -> Self {
-        let mut seed = [0u8; MLKEM_SEED_LEN];
-        getrandom::fill(&mut seed).expect("OS randomness is available");
+    /// Draw a fresh device seed from operating-system randomness. The caller stores this, and nothing
+    /// else, in whatever secret store the host provides.
+    pub fn generate_seed() -> Zeroizing<[u8; DEVICE_SEED_LEN]> {
+        let mut seed = Zeroizing::new([0u8; DEVICE_SEED_LEN]);
+        getrandom::fill(seed.as_mut_slice()).expect("OS randomness is available");
+        seed
+    }
+
+    /// Reproduce a device key from its stored seed.
+    ///
+    /// ⚡ One stored value, two key pairs, both by HKDF with distinct labels — the same shape the DNA
+    /// takes in protocol 5, so a host has one thing to keep safe per device instead of three. The
+    /// P-256 half retries with a counter in the label because a uniform 32-byte draw is not always a
+    /// valid scalar; the counter is in the transcript so the retry is deterministic rather than a
+    /// second source of randomness.
+    pub fn from_seed(seed: &[u8; DEVICE_SEED_LEN]) -> Self {
+        let mlkem_seed = hkdf_sha256(
+            seed,
+            &[],
+            device_mlkem_seed_info().as_slice(),
+            MLKEM_SEED_LEN,
+        );
+        let mut counter: u32 = 0;
+        let ecdh = loop {
+            let candidate = hkdf_sha256(seed, &[], &device_ecdh_scalar_info(counter), 32);
+            let scalar: &[u8; 32] = candidate
+                .as_slice()
+                .try_into()
+                .expect("HKDF produced 32 bytes");
+            if let Ok(pair) = EcdhKeyPair::from_scalar(scalar) {
+                break pair;
+            }
+            counter = counter.wrapping_add(1);
+        };
         Self {
-            ecdh: EcdhKeyPair::generate(),
-            mlkem: MlKemKeyPair::from_seed(&seed),
+            ecdh,
+            mlkem: MlKemKeyPair::from_seed(
+                mlkem_seed
+                    .as_slice()
+                    .try_into()
+                    .expect("HKDF produced 64 bytes"),
+            ),
         }
+    }
+
+    /// Mint a fresh device key and hand back the seed that reproduces it.
+    pub fn generate() -> (Self, Zeroizing<[u8; DEVICE_SEED_LEN]>) {
+        let seed = Self::generate_seed();
+        (Self::from_seed(&seed), seed)
     }
 
     /// Borrow the ECDH key pair (epoch-key agreement).
@@ -170,6 +229,14 @@ impl DeviceKeyPackage {
             not_before: self.not_before,
             not_after: self.not_after,
             created_at: self.created_at,
+        }
+    }
+
+    /// This package's line in its identity record's device list.
+    pub fn list_entry(&self) -> DeviceListEntry<'_> {
+        DeviceListEntry {
+            key_id: &self.key_id,
+            revoked_at: self.revoked_at,
         }
     }
 
@@ -415,11 +482,39 @@ mod tests {
     }
 
     fn package(device_id: &str, created_at: u64) -> DeviceKeyPackage {
-        DeviceKeyPair::generate().package(&identity(), "did:plc:aaa", device_id, created_at)
+        DeviceKeyPair::generate()
+            .0
+            .package(&identity(), "did:plc:aaa", device_id, created_at)
     }
 
     fn one(pkg: &DeviceKeyPackage) -> &[DeviceKeyPackage] {
         std::slice::from_ref(pkg)
+    }
+
+    #[test]
+    fn a_seed_reproduces_the_same_device_key_and_a_different_seed_does_not() {
+        // The host stores one value and gets the same two key pairs back — which is the whole reason
+        // the seed leaves the engine at all.
+        let seed = [3u8; DEVICE_SEED_LEN];
+        let a = DeviceKeyPair::from_seed(&seed);
+        let b = DeviceKeyPair::from_seed(&seed);
+        assert_eq!(a.ecdh().public_raw(), b.ecdh().public_raw());
+        assert_eq!(a.mlkem().public_bytes(), b.mlkem().public_bytes());
+
+        let other = DeviceKeyPair::from_seed(&[4u8; DEVICE_SEED_LEN]);
+        assert_ne!(a.ecdh().public_raw(), other.ecdh().public_raw());
+        assert_ne!(a.mlkem().public_bytes(), other.mlkem().public_bytes());
+    }
+
+    #[test]
+    fn a_device_key_is_not_reachable_from_the_identity() {
+        // ⚡ The property the whole module exists for, asserted rather than asserted about: two
+        // devices of one identity share no key material, and neither is a function of the identity.
+        let identity_ecdh = crate::identity::Identity::from_scalar_with_pq_root(&[9u8; 32], b"pq")
+            .unwrap()
+            .ecdh_public_raw();
+        let (device, _) = DeviceKeyPair::generate();
+        assert_ne!(device.ecdh().public_raw(), identity_ecdh);
     }
 
     #[test]

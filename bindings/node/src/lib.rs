@@ -89,18 +89,41 @@ impl NodeEngine {
 
     // --- signed identity record --------------------------------------------
 
+    /// Mint a device key: `{ seed, key }`.
+    ///
+    /// ⚠⚠ `seed` is the one secret this engine hands out and the host must store it secretly — a
+    /// device key is deliberately not reachable from the DNA backup, so nothing else can reproduce it.
+    #[napi(js_name = "mintDeviceKey")]
+    pub fn mint_device_key(
+        &self,
+        env: Env,
+        device_id: String,
+        created_at: BigInt,
+    ) -> Result<JsUnknown> {
+        env.to_js_value(
+            &self
+                .inner
+                .mint_device_key(&device_id, created_at.get_u64().1),
+        )
+    }
+
     /// Build and sign this identity's public crypto-identity record (fresh, un-rotated).
+    ///
+    /// `devices` is `{ identitySeq, keys }` — the packages from `mintDeviceKey`, and a counter that
+    /// only ever climbs: an epoch that cites an older copy of this record is refused against it (D43).
     #[napi(js_name = "signIdentityRecord")]
     pub fn sign_identity_record(
         &self,
         env: Env,
         created_at: String,
         handle: Option<String>,
+        devices: JsUnknown,
     ) -> Result<JsUnknown> {
+        let devices: engine::EngineDeviceList = env.from_js_value(devices)?;
         env.to_js_value(
             &self
                 .inner
-                .sign_identity_record(&created_at, handle.as_deref()),
+                .sign_identity_record(&created_at, handle.as_deref(), devices),
         )
     }
 
@@ -114,13 +137,16 @@ impl NodeEngine {
         handle: Option<String>,
         rotated_at: String,
         rotation: JsUnknown,
+        devices: JsUnknown,
     ) -> Result<JsUnknown> {
         let rotation: engine::EngineRotationProof = env.from_js_value(rotation)?;
+        let devices: engine::EngineDeviceList = env.from_js_value(devices)?;
         env.to_js_value(&self.inner.sign_rotated_identity_record(
             &created_at,
             handle.as_deref(),
             &rotated_at,
             rotation,
+            devices,
         ))
     }
 

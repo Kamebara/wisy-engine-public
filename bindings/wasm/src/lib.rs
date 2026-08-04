@@ -15,9 +15,9 @@
 use wasm_bindgen::prelude::*;
 
 use wisy_engine::{
-    self as engine, EngineBundle, EngineEncryptedRef, EngineEpochRef, EngineGateEnvelope,
-    EngineIdentityRecord, EnginePassphraseEnvelope, EngineProvisionParams, EngineRotationProof,
-    EngineSealedField, EngineSealedMessage, EngineUnwrapParams,
+    self as engine, EngineBundle, EngineDeviceList, EngineEncryptedRef, EngineEpochRef,
+    EngineGateEnvelope, EngineIdentityRecord, EnginePassphraseEnvelope, EngineProvisionParams,
+    EngineRotationProof, EngineSealedField, EngineSealedMessage, EngineUnwrapParams,
 };
 
 fn to_js<T: serde::Serialize>(value: &T) -> Result<JsValue, JsError> {
@@ -91,17 +91,31 @@ impl WasmEngine {
 
     // --- signed identity record --------------------------------------------
 
+    /// Mint a device key: `{ seed, key }`.
+    ///
+    /// ⚠⚠ `seed` is the one secret this engine hands out and the host must store it secretly — a
+    /// device key is deliberately not reachable from the DNA backup, so nothing else can reproduce it.
+    #[wasm_bindgen(js_name = mintDeviceKey)]
+    pub fn mint_device_key(&self, device_id: String, created_at: f64) -> Result<JsValue, JsError> {
+        to_js(&self.inner.mint_device_key(&device_id, created_at as u64))
+    }
+
     /// Build and sign this identity's public crypto-identity record (fresh, un-rotated).
+    ///
+    /// `devices` is `{ identitySeq, keys }` — the packages from `mintDeviceKey`, and a counter that
+    /// only ever climbs: an epoch that cites an older copy of this record is refused against it (D43).
     #[wasm_bindgen(js_name = signIdentityRecord)]
     pub fn sign_identity_record(
         &self,
         created_at: String,
         handle: Option<String>,
+        devices: JsValue,
     ) -> Result<JsValue, JsError> {
+        let devices: EngineDeviceList = from_js(devices)?;
         to_js(
             &self
                 .inner
-                .sign_identity_record(&created_at, handle.as_deref()),
+                .sign_identity_record(&created_at, handle.as_deref(), devices),
         )
     }
 
@@ -114,13 +128,16 @@ impl WasmEngine {
         handle: Option<String>,
         rotated_at: String,
         rotation: JsValue,
+        devices: JsValue,
     ) -> Result<JsValue, JsError> {
         let rotation: EngineRotationProof = from_js(rotation)?;
+        let devices: EngineDeviceList = from_js(devices)?;
         to_js(&self.inner.sign_rotated_identity_record(
             &created_at,
             handle.as_deref(),
             &rotated_at,
             rotation,
+            devices,
         ))
     }
 
@@ -520,8 +537,24 @@ mod tests {
         let alice =
             WasmEngine::from_scalar_with_pq_root("did:plc:alice".into(), &scalar(2), &[2u8; 16])
                 .unwrap();
+        // A minted device key crosses into JS and comes back inside the record that lists it.
+        let minted = alice
+            .mint_device_key("phone".into(), 1_721_800_000_000.0)
+            .unwrap();
+        let mint: wisy_engine::EngineDeviceKeyMint =
+            serde_wasm_bindgen::from_value(minted).unwrap();
+        assert!(!mint.seed.is_empty());
+        let devices = to_js(&EngineDeviceList {
+            identity_seq: 1,
+            keys: vec![mint.key],
+        })
+        .unwrap();
         let record = alice
-            .sign_identity_record("2026-07-25T00:00:00.000Z".into(), Some("alice".into()))
+            .sign_identity_record(
+                "2026-07-25T00:00:00.000Z".into(),
+                Some("alice".into()),
+                devices,
+            )
             .unwrap();
         let fingerprints = verify_identity_record(record).unwrap();
         // The returned fingerprints match the engine's own.

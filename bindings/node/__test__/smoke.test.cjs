@@ -59,7 +59,14 @@ test('provision and message through the binding', () => {
 // The identity record round-trips through JS and verifies; the returned fingerprints match the engine.
 test('identity record signs and verifies through the binding', () => {
   const alice = Engine.fromScalarWithPqRoot('did:plc:alice', scalar(2), pqRoot(2));
-  const record = alice.signIdentityRecord('2026-07-25T00:00:00.000Z', 'alice');
+  // A minted device key crosses into JS and comes back inside the record that lists it. The seed is
+  // the one secret the engine hands out, and it is the host's job to store it.
+  const mint = alice.mintDeviceKey('phone', 1721800000000n);
+  assert.ok(typeof mint.seed === 'string' && mint.seed.length > 0);
+  const record = alice.signIdentityRecord('2026-07-25T00:00:00.000Z', 'alice', {
+    identitySeq: 1,
+    keys: [mint.key],
+  });
   const fingerprints = verifyIdentityRecord(record);
   assert.deepEqual(fingerprints, alice.fingerprints());
 });

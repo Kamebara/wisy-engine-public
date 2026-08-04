@@ -121,17 +121,32 @@ impl Engine {
 
     // --- signed identity record --------------------------------------------
 
+    /// Mint a device key: `{ seed, key }` (JSON).
+    ///
+    /// ⚠⚠ `seed` is the one secret this engine hands out and the host must store it secretly — on
+    /// this platform that means the keychain. A device key is deliberately not reachable from the DNA
+    /// backup, so nothing else can reproduce it.
+    pub fn mint_device_key(&self, device_id: String, created_at: u64) -> Result<String, WisyError> {
+        dump(&self.inner.lock().mint_device_key(&device_id, created_at))
+    }
+
     /// Build and sign this identity's public crypto-identity record, fresh and un-rotated (JSON).
+    ///
+    /// `devices_json` is `{ identitySeq, keys }` — the packages from `mint_device_key`, and a counter
+    /// that only ever climbs: an epoch that cites an older copy of this record is refused against it
+    /// (D43).
     pub fn sign_identity_record(
         &self,
         created_at: String,
         handle: Option<String>,
+        devices_json: String,
     ) -> Result<String, WisyError> {
+        let devices: engine::EngineDeviceList = parse(&devices_json)?;
         dump(
             &self
                 .inner
                 .lock()
-                .sign_identity_record(&created_at, handle.as_deref()),
+                .sign_identity_record(&created_at, handle.as_deref(), devices),
         )
     }
 
@@ -143,13 +158,16 @@ impl Engine {
         handle: Option<String>,
         rotated_at: String,
         rotation_json: String,
+        devices_json: String,
     ) -> Result<String, WisyError> {
         let rotation: engine::EngineRotationProof = parse(&rotation_json)?;
+        let devices: engine::EngineDeviceList = parse(&devices_json)?;
         dump(&self.inner.lock().sign_rotated_identity_record(
             &created_at,
             handle.as_deref(),
             &rotated_at,
             rotation,
+            devices,
         ))
     }
 

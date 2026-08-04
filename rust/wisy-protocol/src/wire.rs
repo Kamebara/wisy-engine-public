@@ -82,6 +82,12 @@ impl Writer {
             None => self.flag(false),
         }
     }
+    fn opt_u64(self, n: Option<u64>) -> Self {
+        match n {
+            Some(v) => self.flag(true).u64(v),
+            None => self.flag(false),
+        }
+    }
     fn into_bytes(self) -> Vec<u8> {
         self.buf
     }
@@ -269,6 +275,28 @@ pub struct IdentityHeader<'a> {
     pub rotated_at: Option<&'a str>,
     /// Continuity block, present only on a rotated record.
     pub rotation: Option<RotationHeader<'a>>,
+    /// Monotonic counter over this identity's successive records (D43).
+    ///
+    /// ⚡ It is not a version of the *schema* — it is a version of *this account's device situation*,
+    /// and it exists so that an epoch which cites a record can be compared with one that cites an
+    /// older copy of it. See [`crate::device`] and D43.
+    pub identity_seq: u64,
+    /// This identity's device list: which keys are its own, and which of them it has revoked.
+    pub device_keys: &'a [DeviceListEntry<'a>],
+}
+
+/// One line of an identity record's device list.
+///
+/// ⚡⚡ **The package body is not repeated here, and it does not need to be.** A key id is a hash of
+/// the package's own signed bytes, so naming the id binds the body; what the record adds — and what
+/// nothing else can say — is *which ids are mine* and *which of them I have revoked*. That is why
+/// `revoked_at` is outside the package signature and inside this one: revoking is a later act, and a
+/// package cannot sign a statement made after it was written.
+pub struct DeviceListEntry<'a> {
+    /// The device key's id.
+    pub key_id: &'a str,
+    /// When the owner revoked it, if they have.
+    pub revoked_at: Option<u64>,
 }
 
 /// The canonical bytes an identity-record signature covers.
@@ -295,6 +323,14 @@ pub fn identity_signing_transcript(h: &IdentityHeader) -> Vec<u8> {
             .text(r.proof),
         None => w.flag(false),
     };
+    // Sorted by key id, so two clients holding the same device list sign the same bytes whatever
+    // order they assembled it in — the same reason the wrapped-keys digest sorts by DID.
+    let mut devices: Vec<&DeviceListEntry> = h.device_keys.iter().collect();
+    devices.sort_by(|a, b| a.key_id.cmp(b.key_id));
+    w = w.u64(h.identity_seq).u64(devices.len() as u64);
+    for d in devices {
+        w = w.text(d.key_id).opt_u64(d.revoked_at);
+    }
     w.into_bytes()
 }
 
@@ -609,6 +645,8 @@ mod tests {
             created_at: "2026-07-24T00:00:00.000Z",
             rotated_at: rotation.as_ref().map(|_| "2026-07-24T01:00:00.000Z"),
             rotation,
+            identity_seq: 1,
+            device_keys: &[],
         }
     }
 
@@ -627,6 +665,94 @@ mod tests {
         assert_eq!(
             verify_identity(&signer.public_bytes(), &swapped, &sig).err(),
             Some(CryptoError::BadSignature)
+        );
+    }
+
+    #[test]
+    fn the_device_list_and_the_sequence_are_signed() {
+        let signer = Ed25519KeyPair::from_seed(&[11u8; 32]);
+        let fp = fingerprints();
+        let listed = [
+            DeviceListEntry {
+                key_id: "key-b",
+                revoked_at: None,
+            },
+            DeviceListEntry {
+                key_id: "key-a",
+                revoked_at: Some(7),
+            },
+        ];
+        let mut header = identity(&fp, None);
+        header.device_keys = &listed;
+        header.identity_seq = 4;
+        let sig = sign_identity(&signer, &header);
+        assert!(verify_identity(&signer.public_bytes(), &header, &sig).is_ok());
+
+        // Dropping a revoked device from the list is the attack the record signature exists to catch:
+        // the package itself is untouched and its own signature still verifies.
+        let kept = [DeviceListEntry {
+            key_id: "key-b",
+            revoked_at: None,
+        }];
+        let mut without = identity(&fp, None);
+        without.device_keys = &kept;
+        without.identity_seq = 4;
+        assert!(verify_identity(&signer.public_bytes(), &without, &sig).is_err());
+
+        // Un-revoking one is caught too, and so is winding the sequence back.
+        let unrevoked = [
+            DeviceListEntry {
+                key_id: "key-b",
+                revoked_at: None,
+            },
+            DeviceListEntry {
+                key_id: "key-a",
+                revoked_at: None,
+            },
+        ];
+        let mut live_again = identity(&fp, None);
+        live_again.device_keys = &unrevoked;
+        live_again.identity_seq = 4;
+        assert!(verify_identity(&signer.public_bytes(), &live_again, &sig).is_err());
+
+        let mut wound_back = identity(&fp, None);
+        wound_back.device_keys = &listed;
+        wound_back.identity_seq = 3;
+        assert!(verify_identity(&signer.public_bytes(), &wound_back, &sig).is_err());
+    }
+
+    #[test]
+    fn the_device_list_signs_the_same_bytes_in_any_order() {
+        let fp = fingerprints();
+        let a = DeviceListEntry {
+            key_id: "key-a",
+            revoked_at: Some(7),
+        };
+        let b = DeviceListEntry {
+            key_id: "key-b",
+            revoked_at: None,
+        };
+        let one = [
+            DeviceListEntry { ..a },
+            DeviceListEntry {
+                key_id: b.key_id,
+                revoked_at: b.revoked_at,
+            },
+        ];
+        let other = [
+            DeviceListEntry {
+                key_id: b.key_id,
+                revoked_at: b.revoked_at,
+            },
+            DeviceListEntry { ..a },
+        ];
+        let mut first = identity(&fp, None);
+        first.device_keys = &one;
+        let mut second = identity(&fp, None);
+        second.device_keys = &other;
+        assert_eq!(
+            identity_signing_transcript(&first),
+            identity_signing_transcript(&second)
         );
     }
 
