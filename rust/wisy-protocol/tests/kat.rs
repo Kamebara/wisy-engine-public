@@ -4,12 +4,13 @@
 //! generated from the reference client (the WEB engine, `WEB/src/engine/*`) — see
 //! `tests/kat/generate.mts`.
 //!
-//! **`protocol5.json` — engine-defined.** ⚠⚠ Protocol 5's length-prefixed labels moved the bytes of
-//! every derivation with an interpolated segment, and the reference client is frozen: it will never
-//! produce these values, so no second implementation vouches for them. What this half pins is that the
-//! bytes do not move again. ⇒ **a re-pinned vector proves agreement with nobody until a second
-//! implementation consumes it** — which is what makes the per-label KAT in wasm, node and uniffi the
-//! part that still owes something, rather than a formality.
+//! **`protocol5.json` — re-pinned from the engine, and checked by an independent oracle.** ⚠⚠ Protocol
+//! 5's length-prefixed labels moved the bytes of every derivation with an interpolated segment, and the
+//! frozen reference client will never produce them. What *this* file asserts is therefore only that the
+//! bytes have not changed. ⚡⚡ **The evidence that they are reproducible is `tests/kat/reference.mts`**
+//! — a second implementation of the framing that shares no code with the engine, and runs as its own CI
+//! job. ⚠⚠ *"wasm, node and uniffi all pass"* is **not** that evidence: all three call this same Rust
+//! core, so they prove the binding layer and never the bytes.
 //! The pure primitives are already checked against public standard KATs; this pins the reference's
 //! specific COMPOSITIONS (domain-bound HKDF info strings, base64url ref encoding, Crockford base32,
 //! the identity fingerprint layout, the member-set canonicalization, the message ratchet) AND the two

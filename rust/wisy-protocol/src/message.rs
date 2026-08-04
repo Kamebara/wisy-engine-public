@@ -12,11 +12,16 @@
 //! Ported from `messageRatchet.ts` + `encryptMessage`/`decryptMessage` in the reference client:
 //!
 //! ```text
-//! chainKey0     = HKDF(rawEpochKey, "shadowcaster|v2|msgchain|<epochId>|<sdid>|<dev>")
-//! msgKey[i]     = HKDF(chainKey[i], "shadowcaster|v2|msgkey")   -> AES-256-GCM key
-//! chainKey[i+1] = HKDF(chainKey[i], "shadowcaster|v2|msgnext")
+//! chainKey0     = HKDF(rawEpochKey, msg-chain(epochId, senderDid, deviceId))
+//! msgKey[i]     = HKDF(chainKey[i], msg-key)    -> AES-256-GCM key
+//! chainKey[i+1] = HKDF(chainKey[i], msg-next)
 //! AAD           = utf8("sc|v2|<epochId>|<sdid>|<dev>|<pos>")
 //! ```
+//!
+//! ⚠ The three labels are registry rows ([`crate::info`]), not strings written here — and since
+//! protocol 5 the parameterised one is a **length-prefixed transcript**, not `head|seg|seg`. ⓘ The AAD
+//! above is still a pipe-joined string: it is not a label, it is bound by AES-GCM rather than
+//! separating fields for a KDF, and its coordinates are the same ones the chain already derives from.
 
 use crate::info::{message_chain_info, message_key_info, message_next_info};
 use wisy_crypto::aead::{self, KEY_LEN, NONCE_LEN};

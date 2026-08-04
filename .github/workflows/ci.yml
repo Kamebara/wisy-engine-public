@@ -33,6 +33,24 @@ jobs:
       - name: Test
         run: cargo test --all-features
 
+  reference:
+    # ⚠⚠ The only job that can fail for a reason the other four cannot see. wasm, node and uniffi all
+    # call the same Rust core, so they prove the binding layer and never the bytes; this one is a
+    # second, independent implementation of the protocol-5 label framing, written from the spec and
+    # sharing no code with the engine. A vector re-pinned from the engine is worth nothing without it.
+    name: independent reference oracle
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Reproduce the protocol-5 vectors without the engine
+        run: node --experimental-strip-types tests/kat/reference.mts
+
   wasm:
     name: wasm binding
     runs-on: ubuntu-latest

@@ -99,8 +99,11 @@ const fn token(name: &'static str, allowed: &'static [&'static str]) -> InputSpe
 }
 
 /// One interpolated segment's value, at a call site.
+///
+/// ⓘ Crate-private, like [`Label::render`]: the registry publishes *what the labels are*, and the
+/// accessors below are how they are derived. See [`Label::render`] for why the two are separated.
 #[derive(Clone, Copy, Debug)]
-pub enum Seg<'a> {
+pub(crate) enum Seg<'a> {
     /// A [`Kind::Text`] value.
     Text(&'a str),
     /// A [`Kind::U64`] value.
@@ -133,7 +136,14 @@ impl Label {
     /// [`Kind::Enum`] — in registered token. All three are statements about the *caller*, not about a
     /// person's input: nothing a peer or a server can send reaches this function, so a mismatch is a
     /// build-time fault and returning a `Result` would only give it somewhere to be ignored.
-    pub fn render(&self, segs: &[Seg]) -> Vec<u8> {
+    ///
+    /// ⚡ **Crate-private for exactly that reason, and the two halves of this module divide there.**
+    /// *A build-time fault* is only true of callers this crate compiles; a `pub fn` that panics hands
+    /// an outside caller a runtime abort on an argument it was never in a position to check, and then
+    /// the sentence above is false. ⇒ [`LABELS`] and its rows stay public — they are the published
+    /// spec a fifth binding is written from — and **rendering is this crate's**, reached through the
+    /// named accessors below.
+    pub(crate) fn render(&self, segs: &[Seg]) -> Vec<u8> {
         assert_eq!(
             segs.len(),
             self.inputs.len(),

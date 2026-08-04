@@ -14,15 +14,24 @@ vectors here describe v4 and later only — there is no backward-compatibility s
   `.gitattributes` pins this tree to LF so the bytes never shift.
 - `generate.mts` — the generator. It runs the actual reference functions on fixed inputs and writes
   `vectors.json`, so the vectors are the reference client's real output, not a re-derivation.
-- `protocol5.json` — the derivations protocol 5 redefines, **defined by the engine**.
+- `protocol5.json` — the derivations protocol 5 redefines, **re-pinned from the engine**.
+- `reference.mts` — an **independent** reference implementation of the protocol-5 label framing, which
+  is what makes `protocol5.json` mean anything. It imports nothing from the engine (`node:crypto`
+  only), writes its own framing and labels from the specification in `wisy-protocol/src/{framing,
+  info}.rs`, recomputes every vector and exits non-zero on the first disagreement. It runs in CI as its
+  own job.
 
-⚠⚠ **The two files make different claims, and the difference is the point.** `vectors.json` says *this
-engine and an independently written client agree*, which is a fact about two implementations.
-`protocol5.json` can only say *these bytes are frozen*: protocol 5 length-prefixes every parameterised
-HKDF label, so channel-tag and the message ratchet moved, and the reference client is frozen and will
-never produce the new values. ⇒ **a re-pinned vector proves agreement with nobody until a second
-implementation consumes it.** That is what the per-label KAT in wasm, node and uniffi is for, and why
-it is outstanding work rather than a formality.
+⚠⚠ **The two vector files make different claims, and the difference is the point.** `vectors.json` says
+*this engine and an independently written client agree*, which is a fact about two implementations.
+`protocol5.json` was re-pinned from the engine — protocol 5 length-prefixes every parameterised HKDF
+label, so channel-tag and the message ratchet moved, and the frozen reference client will never produce
+the new values. ⇒ on its own it could only say *these bytes have not changed since somebody wrote them
+down*, which is a claim about nobody.
+
+⚠⚠ **And "wasm, node and uniffi all pass" is not the missing evidence.** All three call the same Rust
+core: they prove the binding layer and the ABI, never that a second author reading the spec arrives at
+the same bytes. `reference.mts` is the one thing in this repository that can, and it is why the
+re-pinned half is checked rather than merely stored.
 
 The Rust engine asserts these in `rust/wisy-protocol/tests/kat.rs` (embedded with `include_str!`, so
 editing a vector recompiles the test). It runs as part of `cargo test`.
