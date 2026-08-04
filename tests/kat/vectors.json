@@ -1,5 +1,5 @@
 {
-  "note": "Cross-client KAT vectors (protocol v4). Generated from the WEB engine reference (WEB/src/engine/*) by tests/kat/generate.mts. Byte fields are lowercase hex. Every engine binding must reproduce these byte-for-byte. Do not hand-edit; regenerate with the command in generate.mts.",
+  "note": "Cross-client KAT vectors. Generated from the WEB engine reference (WEB/src/engine/*) by tests/kat/generate.mts. Byte fields are lowercase hex. Every engine binding must reproduce these byte-for-byte. Do not hand-edit; regenerate with the command in generate.mts. Derivations that protocol 5 redefines have moved to protocol5.json, which the reference cannot generate.",
   "base32Crockford": [
     {
       "bytesHex": "",
@@ -63,23 +63,6 @@
       "channelId": "🔒-secret",
       "inviteeDid": "did:web:example.com",
       "ref": "in032ZQSw9RCnSlIKrfdWA"
-    }
-  ],
-  "channelTag": [
-    {
-      "epochKeyHex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
-      "channelId": "chan",
-      "tag": "l8ihB_DVrogmYBqkFPasuQ"
-    },
-    {
-      "epochKeyHex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "channelId": "space-1/room-2",
-      "tag": "Yu0SX-GlnqQXA9KiO6KFRw"
-    },
-    {
-      "epochKeyHex": "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
-      "channelId": "ge.shadowcaster.wsync.channel/3labc",
-      "tag": "epEufinjj_oNFiPu0tyOAg"
     }
   ],
   "mlkemSeedFromRoot": [
@@ -273,52 +256,6 @@
       "aadHex": "6865616465727c6d657461",
       "plaintextHex": "74686520717569636b2062726f776e20666f78",
       "ciphertextHex": "1ce06e46023f1d18636e0aaa3959ccaba5e24e7696d3dcdd85424f98bd785748d498ed"
-    }
-  ],
-  "ratchetChain": [
-    {
-      "rawEpochKeyHex": "0808080808080808080808080808080808080808080808080808080808080808",
-      "epochId": "ep-1",
-      "senderDid": "did:plc:bob",
-      "deviceId": "dev1",
-      "chainKeysHex": [
-        "04c82edbb54d428f8a0b0e0d45fa306abd3de499983fd9f6ef905d590ed399aa",
-        "505344daf373cdf466251f8fd908d31f692f29fb4692b03803e0cf97a61d0361",
-        "b7ca3f242d2a390321c3668b1246b5ae460372ab979429823cb95f1059b7c6db"
-      ]
-    },
-    {
-      "rawEpochKeyHex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
-      "epochId": "ge.shadowcaster.epoch/abc",
-      "senderDid": "did:plc:alice",
-      "deviceId": "dev-2",
-      "chainKeysHex": [
-        "0d35ea8f437852dcb71d9044f06c404ea005968a693d6e96c6930371385d43f9",
-        "0f034b53f6c9b80668ccf38594c4d820f8c0c6ccbb68adb3f9802f5322e46a28",
-        "16def317dc4379d604961b0be034ed89a582561ced945c2107b176b254481703"
-      ]
-    }
-  ],
-  "ratchetSeal": [
-    {
-      "rawEpochKeyHex": "0808080808080808080808080808080808080808080808080808080808080808",
-      "epochId": "ep-1",
-      "senderDid": "did:plc:bob",
-      "deviceId": "dev1",
-      "pos": 0,
-      "nonceHex": "000102030405060708090a0b",
-      "plaintextHex": "6669727374",
-      "ciphertextHex": "bc7c6fc993c4ee22ec856e914914287d5f97f1512e"
-    },
-    {
-      "rawEpochKeyHex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
-      "epochId": "ge.shadowcaster.epoch/abc",
-      "senderDid": "did:plc:alice",
-      "deviceId": "dev-2",
-      "pos": 5,
-      "nonceHex": "aaaaaaaaaaaaaaaaaaaaaaaa",
-      "plaintextHex": "736563726574206d657373616765",
-      "ciphertextHex": "734322bbbf977260297bc1be5b73e7dfb0e7473b4829d07d693d899e1ce6"
     }
   ]
 }

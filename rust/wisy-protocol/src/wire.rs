@@ -5,7 +5,8 @@
 //! wrapped-keys digest that anchors those signatures, and the encrypted channel-reference blob.
 //!
 //! **Canonical encoding (v4).** Unlike the v3 reference client — which signs over `JSON.stringify`
-//! output — v4 signs over a deterministic, length-prefixed byte transcript defined HERE. A serializer
+//! output — v4 signs over a deterministic, length-prefixed byte transcript ([`crate::framing`], which
+//! since protocol 5 also frames the parameterised HKDF labels). A serializer
 //! can reorder keys, format numbers, or escape strings differently across languages; a length-prefixed
 //! transcript cannot. Every logical input maps to exactly one byte string, so cross-client parity holds
 //! *by construction* and is provable with self-contained round-trip tests — no captured reference
@@ -26,6 +27,7 @@
 
 use crate::coverage::{DeviceRecipient, DeviceSnapshot, NotWrapped, NOT_WRAPPED_REASON};
 use crate::epoch::WrappedEpochKey;
+use crate::framing::{transcript, Reader, Writer};
 use crate::identity::Fingerprints;
 use crate::info::epoch_ref_info;
 use crate::policy::Policy;
@@ -45,116 +47,6 @@ const DEVICE_WRAPS_DOMAIN: &str = "wisy|v5|device-wraps";
 const DEVICE_CLAIMS_DOMAIN: &str = "wisy|v5|device-claims";
 const IDENTITY_DOMAIN: &str = "shadowcaster|v4|identity";
 const EPOCH_REF_DOMAIN: &str = "shadowcaster|v4|epoch-ref";
-
-// --- canonical transcript encoder / decoder ---------------------------------
-
-/// A deterministic, length-prefixed byte transcript. The same logical inputs always encode to the
-/// same bytes across languages — no serializer, no key-order or number-formatting ambiguity. Framing:
-///   - a byte field  → u32 little-endian length ‖ raw bytes
-///   - text          → its UTF-8 bytes as a byte field
-///   - a u64         → 8 bytes little-endian (fixed width, never decimal-formatted)
-///   - an optional   → one tag byte (0 = absent, 1 = present) then the value if present
-#[derive(Default)]
-struct Writer {
-    buf: Vec<u8>,
-}
-
-impl Writer {
-    fn field(mut self, bytes: &[u8]) -> Self {
-        self.buf
-            .extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-        self.buf.extend_from_slice(bytes);
-        self
-    }
-    fn text(self, s: &str) -> Self {
-        self.field(s.as_bytes())
-    }
-    fn u64(mut self, n: u64) -> Self {
-        self.buf.extend_from_slice(&n.to_le_bytes());
-        self
-    }
-    fn flag(mut self, present: bool) -> Self {
-        self.buf.push(present as u8);
-        self
-    }
-    fn opt_text(self, s: Option<&str>) -> Self {
-        match s {
-            Some(v) => self.flag(true).text(v),
-            None => self.flag(false),
-        }
-    }
-    fn opt_field(self, b: Option<&[u8]>) -> Self {
-        match b {
-            Some(v) => self.flag(true).field(v),
-            None => self.flag(false),
-        }
-    }
-    fn opt_u64(self, n: Option<u64>) -> Self {
-        match n {
-            Some(v) => self.flag(true).u64(v),
-            None => self.flag(false),
-        }
-    }
-    fn into_bytes(self) -> Vec<u8> {
-        self.buf
-    }
-}
-
-/// Start a transcript bound to a domain string (prevents a signature from one context being replayed
-/// in another).
-fn transcript(domain: &str) -> Writer {
-    Writer::default().text(domain)
-}
-
-/// Reads back a [`Writer`] transcript. Every malformed/truncated input is a [`CryptoError::InvalidEncoding`].
-struct Reader<'a> {
-    buf: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> Reader<'a> {
-    fn new(buf: &'a [u8]) -> Self {
-        Self { buf, pos: 0 }
-    }
-    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
-        let end = self
-            .pos
-            .checked_add(n)
-            .ok_or(CryptoError::InvalidEncoding)?;
-        if end > self.buf.len() {
-            return Err(CryptoError::InvalidEncoding);
-        }
-        let out = &self.buf[self.pos..end];
-        self.pos = end;
-        Ok(out)
-    }
-    fn field(&mut self) -> Result<&'a [u8]> {
-        let len = u32::from_le_bytes(self.take(4)?.try_into().expect("4 bytes")) as usize;
-        self.take(len)
-    }
-    fn text(&mut self) -> Result<String> {
-        String::from_utf8(self.field()?.to_vec()).map_err(|_| CryptoError::InvalidEncoding)
-    }
-    fn u64(&mut self) -> Result<u64> {
-        Ok(u64::from_le_bytes(
-            self.take(8)?.try_into().expect("8 bytes"),
-        ))
-    }
-    fn opt_text(&mut self) -> Result<Option<String>> {
-        match self.take(1)?[0] {
-            0 => Ok(None),
-            1 => Ok(Some(self.text()?)),
-            _ => Err(CryptoError::InvalidEncoding),
-        }
-    }
-    fn end(&self) -> Result<()> {
-        if self.pos == self.buf.len() {
-            Ok(())
-        } else {
-            Err(CryptoError::InvalidEncoding)
-        }
-    }
-}
 
 // --- wrapped-keys digest ----------------------------------------------------
 
@@ -823,22 +715,6 @@ pub fn decrypt_epoch_ref(epoch_key: &[u8; 32], env: &EpochRefEnvelope) -> Result
 mod tests {
     use super::*;
     use crate::policy::{Authority, Gate, Join};
-
-    #[test]
-    fn transcript_framing_is_byte_exact() {
-        // domain "ab" -> [len=2 LE][a b], then u64(1) -> 8 bytes LE.
-        let bytes = transcript("ab").u64(1).into_bytes();
-        assert_eq!(bytes, [2, 0, 0, 0, 97, 98, 1, 0, 0, 0, 0, 0, 0, 0]);
-    }
-
-    #[test]
-    fn optional_absent_and_present_differ() {
-        let absent = transcript("d").opt_text(None).into_bytes();
-        let present = transcript("d").opt_text(Some("")).into_bytes();
-        assert_eq!(absent, [1, 0, 0, 0, b'd', 0]);
-        // present: tag 1, then an empty length-prefixed field (len 0).
-        assert_eq!(present, [1, 0, 0, 0, b'd', 1, 0, 0, 0, 0]);
-    }
 
     fn wrapped(member_byte: u8, kem: Option<Vec<u8>>) -> WrappedEpochKey {
         WrappedEpochKey {

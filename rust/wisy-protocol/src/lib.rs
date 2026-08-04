@@ -16,6 +16,7 @@ pub mod archive;
 pub mod coverage;
 pub mod device;
 pub mod epoch;
+mod framing;
 pub mod identity;
 pub mod info;
 pub mod member_set;

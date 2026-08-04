@@ -65,7 +65,7 @@ pub struct WrappedEpochKey {
     pub kem_ciphertext: Option<Vec<u8>>,
 }
 
-fn wrap_info(ctx: &WrapContext, hybrid: bool) -> Result<Vec<u8>> {
+fn wrap_info(ctx: &WrapContext, hybrid: bool) -> Vec<u8> {
     epoch_wrap_info_v3(&EpochWrapCtx {
         channel_id: ctx.channel_id,
         epoch_id: ctx.epoch_id,
@@ -96,7 +96,7 @@ pub fn wrap_epoch_key(
     };
 
     let hybrid = kem_shared.is_some();
-    let info = wrap_info(ctx, hybrid)?;
+    let info = wrap_info(ctx, hybrid);
     let kem_ref = kem_shared.as_ref().map(|z| z.as_slice());
     let wrapping_key = hybrid_wrapping_key(ecdh_shared.as_slice(), kem_ref, &info);
 
@@ -128,7 +128,7 @@ pub fn unwrap_epoch_key(
     };
 
     let hybrid = kem_shared.is_some();
-    let info = wrap_info(ctx, hybrid)?;
+    let info = wrap_info(ctx, hybrid);
     let kem_ref = kem_shared.as_ref().map(|z| z.as_slice());
     let wrapping_key = hybrid_wrapping_key(ecdh_shared.as_slice(), kem_ref, &info);
 
@@ -155,7 +155,7 @@ pub struct DeviceWrapContext<'a> {
     pub created_by: &'a str,
 }
 
-fn device_wrap_info(ctx: &DeviceWrapContext) -> Result<Vec<u8>> {
+fn device_wrap_info(ctx: &DeviceWrapContext) -> Vec<u8> {
     epoch_wrap_info_v5(&EpochWrapCtxV5 {
         bundle_rkey: ctx.bundle_rkey,
         epoch_number: ctx.epoch_number,
@@ -180,7 +180,7 @@ pub fn wrap_epoch_key_for_device(
     let ecdh_shared = ephemeral.diffie_hellman(device_ecdh_public)?;
     let (kem_ciphertext, kem_shared) = mlkem::encapsulate(device_mlkem_public)?;
 
-    let info = device_wrap_info(ctx)?;
+    let info = device_wrap_info(ctx);
     let wrapping_key =
         hybrid_wrapping_key(ecdh_shared.as_slice(), Some(kem_shared.as_slice()), &info);
 
@@ -214,7 +214,7 @@ pub fn unwrap_epoch_key_for_device(
     let ecdh_shared = me.agree(&wrapped.ephemeral_public)?;
     let kem_shared = me.decapsulate(kem_ciphertext)?;
 
-    let info = device_wrap_info(ctx)?;
+    let info = device_wrap_info(ctx);
     let wrapping_key =
         hybrid_wrapping_key(ecdh_shared.as_slice(), Some(kem_shared.as_slice()), &info);
 
@@ -450,50 +450,44 @@ mod tests {
     }
 
     #[test]
-    fn genesis_is_a_stated_case_and_a_silent_empty_segment_is_unproducible() {
+    fn genesis_is_a_stated_case_and_an_empty_predecessor_is_a_different_one() {
         let root = [7u8; EPOCH_KEY_LEN];
-        // Genesis may cite no predecessor, and nothing else may.
+        // Genesis may cite no predecessor, and nothing else may. This is the rule about *heights*, and
+        // no encoding can supply a statement that was not made.
         assert!(epoch_key_commitment(&root, &commit_ctx(1, None)).is_ok());
         assert_eq!(
             epoch_key_commitment(&root, &commit_ctx(2, None)).err(),
             Some(CryptoError::InvalidInput)
         );
-        // ⚠ And an *empty* CID is the genesis case written by somebody who is not genesis — refused
-        // at every height, including genesis, so there is exactly one way to say it.
-        assert_eq!(
-            epoch_key_commitment(&root, &commit_ctx(1, Some(""))).err(),
-            Some(CryptoError::InvalidInput)
-        );
-        assert_eq!(
-            epoch_key_commitment(&root, &commit_ctx(9, Some(""))).err(),
-            Some(CryptoError::InvalidInput)
+
+        // ⚠ An *empty* CID used to be refused as well, and only ever because it rendered exactly like
+        // an absent one. Since the label became a length-prefixed transcript the two are different
+        // bytes by construction, so the refusal has lost its reason — what it was protecting is now a
+        // property rather than a check.
+        assert_ne!(
+            epoch_key_commitment(&root, &commit_ctx(1, None)).unwrap(),
+            epoch_key_commitment(&root, &commit_ctx(1, Some(""))).unwrap()
         );
     }
 
     #[test]
-    fn a_separator_inside_a_segment_is_refused_rather_than_shifting_the_label() {
-        // ⚡ One input carrying the separator is one input impersonating two: without this,
-        // `channel_id = "a|1|bafy-x"` at height 1 collides with an honest label somewhere else.
+    fn a_separator_inside_a_segment_can_no_longer_shift_the_label() {
+        // ⚡⚡ This was a refusal: `channel_id = "chan|4|bafy-three"` at height 1 rendered the same
+        // string as an honest channel `chan` at height 4, so one input was impersonating three. The
+        // framing makes the two different bytes, so nothing is refused and nothing collides.
         let root = [7u8; EPOCH_KEY_LEN];
-        let mut piped = commit_ctx(4, Some("bafy-three"));
+        let honest = epoch_key_commitment(&root, &commit_ctx(4, Some("bafy-three"))).unwrap();
+
+        let mut piped = commit_ctx(1, Some("bafy-three"));
         piped.channel_id = "chan|4|bafy-three";
-        assert_eq!(
-            epoch_key_commitment(&root, &piped).err(),
-            Some(CryptoError::InvalidInput)
-        );
+        assert_ne!(honest, epoch_key_commitment(&root, &piped).unwrap());
 
         let mut piped_cid = commit_ctx(4, Some("bafy|three"));
         piped_cid.member_set_hash = "hash-of-the-members";
-        assert_eq!(
-            epoch_key_commitment(&root, &piped_cid).err(),
-            Some(CryptoError::InvalidInput)
-        );
+        assert_ne!(honest, epoch_key_commitment(&root, &piped_cid).unwrap());
 
         let mut piped_hash = commit_ctx(4, Some("bafy-three"));
         piped_hash.member_set_hash = "hash|of|the|members";
-        assert_eq!(
-            epoch_key_commitment(&root, &piped_hash).err(),
-            Some(CryptoError::InvalidInput)
-        );
+        assert_ne!(honest, epoch_key_commitment(&root, &piped_hash).unwrap());
     }
 }

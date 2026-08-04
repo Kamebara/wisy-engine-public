@@ -45,9 +45,9 @@ pub fn derive_chain_root(
     epoch_id: &str,
     sender_did: &str,
     device_id: &str,
-) -> Result<Zeroizing<[u8; KEY_LEN]>> {
-    let info = message_chain_info(epoch_id, sender_did, device_id)?;
-    Ok(hkdf32(raw_epoch_key, &info))
+) -> Zeroizing<[u8; KEY_LEN]> {
+    let info = message_chain_info(epoch_id, sender_did, device_id);
+    hkdf32(raw_epoch_key, &info)
 }
 
 /// One ratchet step: `chainKey[i]` -> `chainKey[i+1]`.
@@ -72,7 +72,7 @@ pub fn message_key_at(
     if pos > MAX_CHAIN_POSITION {
         return Err(CryptoError::InvalidInput);
     }
-    let mut chain_key = derive_chain_root(raw_epoch_key, epoch_id, sender_did, device_id)?;
+    let mut chain_key = derive_chain_root(raw_epoch_key, epoch_id, sender_did, device_id);
     for _ in 0..pos {
         chain_key = advance_chain_key(&chain_key);
     }
@@ -186,7 +186,7 @@ mod tests {
     fn message_key_at_matches_manual_chain() {
         let root = [3u8; KEY_LEN];
         let k0 = message_key_at(&root, "ep", "did:a", "dev", 0).unwrap();
-        let chain0 = derive_chain_root(&root, "ep", "did:a", "dev").unwrap();
+        let chain0 = derive_chain_root(&root, "ep", "did:a", "dev");
         assert_eq!(*k0, *message_key_from_chain(&chain0));
 
         let k1 = message_key_at(&root, "ep", "did:a", "dev", 1).unwrap();

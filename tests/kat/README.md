@@ -5,15 +5,24 @@ byte-for-byte, which is how we guarantee that web, mobile, CLI, and backend all 
 protocol.
 
 These replace the old cross-client conformance tests. The protocol starts clean at version 4, so the
-vectors here describe v4 only — there is no backward-compatibility surface to cover.
+vectors here describe v4 and later only — there is no backward-compatibility surface to cover.
 
 ## What's here
 
-- `vectors.json` — the committed vectors, generated from the **reference client**
-  (`WEB/src/engine/cryptoPrimitives.ts`, WebCrypto only). Byte fields are lowercase hex. Do not
-  hand-edit — regenerate (below). `.gitattributes` pins this tree to LF so the bytes never shift.
+- `vectors.json` — generated from the **reference client** (`WEB/src/engine/cryptoPrimitives.ts`,
+  WebCrypto only). Byte fields are lowercase hex. Do not hand-edit — regenerate (below).
+  `.gitattributes` pins this tree to LF so the bytes never shift.
 - `generate.mts` — the generator. It runs the actual reference functions on fixed inputs and writes
   `vectors.json`, so the vectors are the reference client's real output, not a re-derivation.
+- `protocol5.json` — the derivations protocol 5 redefines, **defined by the engine**.
+
+⚠⚠ **The two files make different claims, and the difference is the point.** `vectors.json` says *this
+engine and an independently written client agree*, which is a fact about two implementations.
+`protocol5.json` can only say *these bytes are frozen*: protocol 5 length-prefixes every parameterised
+HKDF label, so channel-tag and the message ratchet moved, and the reference client is frozen and will
+never produce the new values. ⇒ **a re-pinned vector proves agreement with nobody until a second
+implementation consumes it.** That is what the per-label KAT in wasm, node and uniffi is for, and why
+it is outstanding work rather than a formality.
 
 The Rust engine asserts these in `rust/wisy-protocol/tests/kat.rs` (embedded with `include_str!`, so
 editing a vector recompiles the test). It runs as part of `cargo test`.
@@ -23,8 +32,9 @@ editing a vector recompiles the test). It runs as part of `cargo test`.
 Increment 1 — the deterministic, keypair-free surface (no npm deps):
 
 - **Crockford base32** (the Shadow-Seal readable encoding).
-- **channel-ref / invitee-ref / channel-tag** — the three opaque, domain-bound references (HKDF
-  composition + base64url encoding).
+- **channel-ref / invitee-ref** — two of the three opaque, domain-bound references (HKDF composition +
+  base64url encoding). The third, **channel-tag**, takes an interpolated segment and so moved to
+  `protocol5.json`.
 - **ML-KEM independent seed (v2)** — `HKDF(rootSeed, "", "…|v2|mlkem768-independent-seed")[0..64]`.
 
 Increment 2 — identity keygen + the compositions and AEAD:
@@ -41,7 +51,13 @@ Increment 2 — identity keygen + the compositions and AEAD:
   (`Identity::from_scalar_with_pq_root`) end to end.
 - **Member set** — sorted snapshot + hash over real member public keys (mixed roles, a keyless member).
 - **AES-256-GCM** — `ciphertext‖tag` for fixed key / nonce / AAD / plaintext. Rust (`aes-gcm`) vs WebCrypto.
-- **Message ratchet (v2)** — chain keys at positions 0–2 and a full `seal_v2` ciphertext.
+
+`protocol5.json` — engine-defined:
+
+- **channel-tag** — including a channel id containing `|`, which the old separator form had to refuse
+  and the framed form simply carries.
+- **Message ratchet** — chain keys at positions 0–2 and a full `seal_v2` ciphertext. Both derive from
+  the `msg-chain` label, which takes three segments.
 
 ## Regenerate
 

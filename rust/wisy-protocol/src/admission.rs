@@ -142,7 +142,7 @@ pub fn wrap_epoch_for_gate(
 ) -> Result<GateEnvelope> {
     let ephemeral = EcdhKeyPair::generate();
     let ecdh_shared = ephemeral.diffie_hellman(gate_public)?;
-    let info = gate_wrap_info(channel_id, epoch_id)?;
+    let info = gate_wrap_info(channel_id, epoch_id);
     let wrapping_key = hybrid_wrapping_key(ecdh_shared.as_slice(), None, &info);
 
     let mut iv = [0u8; NONCE_LEN];
@@ -165,7 +165,7 @@ pub fn unwrap_epoch_with_gate(
     epoch_id: &str,
 ) -> Result<Zeroizing<[u8; EPOCH_KEY_LEN]>> {
     let ecdh_shared = gate.diffie_hellman(&env.ephemeral_public)?;
-    let info = gate_wrap_info(channel_id, epoch_id)?;
+    let info = gate_wrap_info(channel_id, epoch_id);
     let wrapping_key = hybrid_wrapping_key(ecdh_shared.as_slice(), None, &info);
     let raw = aead::open(&wrapping_key, &env.iv, &env.ciphertext, &[])?;
     into_epoch_key(&raw)

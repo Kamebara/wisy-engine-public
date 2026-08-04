@@ -1,4 +1,11 @@
-// Known-Answer Test vector generator — cross-client parity (protocol v4).
+// Known-Answer Test vector generator — cross-client parity.
+//
+// WHAT THIS FILE NO LONGER EMITS, and why it is a boundary rather than a gap: protocol 5 frames a
+// parameterised HKDF label as a length-prefixed transcript instead of `head|seg|seg`, so channel-tag
+// and the whole message ratchet derive different bytes. The reference client is frozen and will never
+// produce them, so pretending this generator still owns them would make `vectors.json` claim an
+// agreement that no longer exists. They moved to `protocol5.json`, which the ENGINE defines — and which
+// therefore proves nothing about a second implementation until wasm, node and uniffi consume it.
 //
 // Emits `vectors.json` by running the ACTUAL reference client crypto (the WEB engine modules under
 // `WEB/src/engine/*`) on fixed inputs. Every engine binding must reproduce these outputs byte-for-byte,
@@ -33,7 +40,6 @@ import { dirname, join } from 'node:path';
 import { createECDH, webcrypto } from 'node:crypto';
 import {
   base32Crockford,
-  deriveChannelTag,
   deriveChannelRef,
   deriveInviteeRef,
   deriveMlkemSeedFromRoot,
@@ -41,7 +47,6 @@ import {
 } from '@engine/cryptoPrimitives';
 import type { MemberDescriptor } from '@engine/cryptoPrimitives';
 import { EngineCryptoCore } from '@engine/cryptoCore';
-import { deriveChainRoot, advanceChainKey, messageKeyFromChain, ratchetAad } from '@engine/messageRatchet';
 
 const subtle = webcrypto.subtle;
 
@@ -74,12 +79,6 @@ const inviteePairs: Array<[string, string]> = [
   ['chan', 'did:plc:alice'],
   ['space-1', 'did:plc:bob2345'],
   ['🔒-secret', 'did:web:example.com'],
-];
-
-const channelTagInputs: Array<[Uint8Array, string]> = [
-  [range(32, (i) => i + 1), 'chan'],
-  [range(32, () => 0xaa), 'space-1/room-2'],
-  [fromHex('00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff'), 'ge.shadowcaster.wsync.channel/3labc'],
 ];
 
 const rootSeeds: Uint8Array[] = [
@@ -193,12 +192,6 @@ const gcmCases: Array<{ key: Uint8Array; nonce: Uint8Array; aad: Uint8Array; pt:
   { key: range(32, () => 0x7f), nonce: range(12, () => 0x03), aad: utf8('header|meta'), pt: utf8('the quick brown fox') },
 ];
 
-// Fixed message-ratchet coordinates.
-const ratchetCases: Array<{ root: Uint8Array; epochId: string; senderDid: string; deviceId: string; pos: number; pt: Uint8Array; nonce: Uint8Array }> = [
-  { root: range(32, () => 0x08), epochId: 'ep-1', senderDid: 'did:plc:bob', deviceId: 'dev1', pos: 0, pt: utf8('first'), nonce: range(12, (i) => i) },
-  { root: range(32, (i) => i + 1), epochId: 'ge.shadowcaster.epoch/abc', senderDid: 'did:plc:alice', deviceId: 'dev-2', pos: 5, pt: utf8('secret message'), nonce: range(12, () => 0xaa) },
-];
-
 async function aesGcmSeal(key: Uint8Array, nonce: Uint8Array, aad: Uint8Array, pt: Uint8Array): Promise<Uint8Array> {
   const k = await subtle.importKey('raw', key, { name: 'AES-GCM', length: 256 }, false, ['encrypt']);
   const ct = await subtle.encrypt({ name: 'AES-GCM', iv: nonce, additionalData: aad }, k, pt);
@@ -257,39 +250,14 @@ const memberDescriptors: MemberDescriptor[] = memberInputs.map((m) => ({
 }));
 const { memberSet, memberSetHash } = await computeMemberSet(memberDescriptors);
 
-// Ratchet chain keys (pos 0..2) + a full v2 seal per case.
-const ratchetChain = await Promise.all(
-  ratchetCases.map(async (c) => {
-    let chain = await deriveChainRoot(c.root, c.epochId, c.senderDid, c.deviceId);
-    const chainKeysHex: string[] = [hex(new Uint8Array(chain))];
-    for (let i = 0; i < 2; i++) {
-      chain = await advanceChainKey(chain);
-      chainKeysHex.push(hex(new Uint8Array(chain)));
-    }
-    return { rawEpochKeyHex: hex(c.root), epochId: c.epochId, senderDid: c.senderDid, deviceId: c.deviceId, chainKeysHex };
-  }),
-);
-const ratchetSeal = await Promise.all(
-  ratchetCases.map(async (c) => {
-    let chain = await deriveChainRoot(c.root, c.epochId, c.senderDid, c.deviceId);
-    for (let i = 0; i < c.pos; i++) chain = await advanceChainKey(chain);
-    const key = await messageKeyFromChain(chain);
-    const aad = ratchetAad(c.epochId, c.senderDid, c.deviceId, c.pos);
-    const ct = new Uint8Array(await subtle.encrypt({ name: 'AES-GCM', iv: c.nonce, additionalData: aad }, key, c.pt));
-    return {
-      rawEpochKeyHex: hex(c.root), epochId: c.epochId, senderDid: c.senderDid, deviceId: c.deviceId,
-      pos: c.pos, nonceHex: hex(c.nonce), plaintextHex: hex(c.pt), ciphertextHex: hex(ct),
-    };
-  }),
-);
-
 // ============================================================================
 
 const vectors = {
   note:
-    'Cross-client KAT vectors (protocol v4). Generated from the WEB engine reference (WEB/src/engine/*) ' +
+    'Cross-client KAT vectors. Generated from the WEB engine reference (WEB/src/engine/*) ' +
     'by tests/kat/generate.mts. Byte fields are lowercase hex. Every engine binding must reproduce these ' +
-    'byte-for-byte. Do not hand-edit; regenerate with the command in generate.mts.',
+    'byte-for-byte. Do not hand-edit; regenerate with the command in generate.mts. Derivations that ' +
+    'protocol 5 redefines have moved to protocol5.json, which the reference cannot generate.',
 
   // increment 1
   base32Crockford: base32Inputs.map((bytes) => ({ bytesHex: hex(bytes), out: base32Crockford(bytes) })),
@@ -299,11 +267,6 @@ const vectors = {
   inviteeRef: await Promise.all(
     inviteePairs.map(async ([channelId, inviteeDid]) => ({
       channelId, inviteeDid, ref: await deriveInviteeRef(channelId, inviteeDid),
-    })),
-  ),
-  channelTag: await Promise.all(
-    channelTagInputs.map(async ([epochKey, channelId]) => ({
-      epochKeyHex: hex(epochKey), channelId, tag: await deriveChannelTag(epochKey, channelId),
     })),
   ),
   mlkemSeedFromRoot: await Promise.all(
@@ -338,8 +301,6 @@ const vectors = {
       ciphertextHex: hex(await aesGcmSeal(c.key, c.nonce, c.aad, c.pt)),
     })),
   ),
-  ratchetChain,
-  ratchetSeal,
 };
 
 const outPath = join(dirname(fileURLToPath(import.meta.url)), 'vectors.json');

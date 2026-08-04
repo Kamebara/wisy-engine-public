@@ -1,0 +1,71 @@
+{
+  "note": "Protocol-5 KAT vectors for the derivations whose bytes the label framing moved. These are ENGINE-DEFINED and cannot be regenerated from the frozen WEB reference client, which will never produce them - see README.md. Byte fields are lowercase hex. Every binding must reproduce these byte-for-byte.",
+  "channelTag": [
+    {
+      "epochKeyHex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+      "channelId": "chan",
+      "tag": "ihJtkrttGyvHT4C7E2imaA"
+    },
+    {
+      "epochKeyHex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "channelId": "space-1/room-2",
+      "tag": "6RkL1gfPh8ZyMQXo6-AqeA"
+    },
+    {
+      "epochKeyHex": "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+      "channelId": "ge.shadowcaster.wsync.channel/3labc",
+      "tag": "JuwDdmFrBVk9MzQfKuey5w"
+    },
+    {
+      "epochKeyHex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+      "channelId": "chan|other",
+      "tag": "LVg3Dhrxw09WPLPVy7efLQ"
+    }
+  ],
+  "ratchetChain": [
+    {
+      "rawEpochKeyHex": "0808080808080808080808080808080808080808080808080808080808080808",
+      "epochId": "ep-1",
+      "senderDid": "did:plc:bob",
+      "deviceId": "dev1",
+      "chainKeysHex": [
+        "c86c4cb76997ed145910cee428e23ecbc973e5376b5e487c4cc4392b0cbc8b00",
+        "5cebec5e9632e6ca9f3b1128ce8b6adb4a84997987d96f9aa07de9c482faf59d",
+        "babb5613bfbb63fdede09c9fc07d1059de159788cf894180bba78a454968b2da"
+      ]
+    },
+    {
+      "rawEpochKeyHex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+      "epochId": "ge.shadowcaster.epoch/abc",
+      "senderDid": "did:plc:alice",
+      "deviceId": "dev-2",
+      "chainKeysHex": [
+        "ed03446290762aaf24e9d76f43856de02031b8ab0910033e3da9d6510a7e9aef",
+        "bc0dbff07d7a2e4c1f3870fe484f3d4a00ae5f5a5fa0475503079940933cc121",
+        "c546aed42010c1f7b0adff2f58427ba4e96d08d040d83c51879007c238578628"
+      ]
+    }
+  ],
+  "ratchetSeal": [
+    {
+      "rawEpochKeyHex": "0808080808080808080808080808080808080808080808080808080808080808",
+      "epochId": "ep-1",
+      "senderDid": "did:plc:bob",
+      "deviceId": "dev1",
+      "pos": 0,
+      "nonceHex": "000102030405060708090a0b",
+      "plaintextHex": "6669727374",
+      "ciphertextHex": "e384a0c9cfbe3d0e6028044a418f1fbbd563b64f73"
+    },
+    {
+      "rawEpochKeyHex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+      "epochId": "ge.shadowcaster.epoch/abc",
+      "senderDid": "did:plc:alice",
+      "deviceId": "dev-2",
+      "pos": 5,
+      "nonceHex": "aaaaaaaaaaaaaaaaaaaaaaaa",
+      "plaintextHex": "736563726574206d657373616765",
+      "ciphertextHex": "4153d38bfa924e94328671ae73945859a4382b12bb701fc62652b56e70e9"
+    }
+  ]
+}

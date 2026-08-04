@@ -1,7 +1,15 @@
-//! Cross-client Known-Answer Tests (protocol v4).
+//! Known-Answer Tests: two files, and the difference between them matters.
 //!
-//! Asserts the Rust engine reproduces, byte-for-byte, the vectors generated from the reference client
-//! (the WEB engine, `WEB/src/engine/*`) — see `tests/kat/vectors.json` and `tests/kat/generate.mts`.
+//! **`vectors.json` — cross-client.** Asserts the Rust engine reproduces, byte-for-byte, the vectors
+//! generated from the reference client (the WEB engine, `WEB/src/engine/*`) — see
+//! `tests/kat/generate.mts`.
+//!
+//! **`protocol5.json` — engine-defined.** ⚠⚠ Protocol 5's length-prefixed labels moved the bytes of
+//! every derivation with an interpolated segment, and the reference client is frozen: it will never
+//! produce these values, so no second implementation vouches for them. What this half pins is that the
+//! bytes do not move again. ⇒ **a re-pinned vector proves agreement with nobody until a second
+//! implementation consumes it** — which is what makes the per-label KAT in wasm, node and uniffi the
+//! part that still owes something, rather than a formality.
 //! The pure primitives are already checked against public standard KATs; this pins the reference's
 //! specific COMPOSITIONS (domain-bound HKDF info strings, base64url ref encoding, Crockford base32,
 //! the identity fingerprint layout, the member-set canonicalization, the message ratchet) AND the two
@@ -25,6 +33,7 @@ use wisy_protocol::message::{advance_chain_key, derive_chain_root, seal_v2, Ratc
 use wisy_protocol::refs::{derive_channel_ref, derive_channel_tag, derive_invitee_ref};
 
 const VECTORS_JSON: &str = include_str!("../../../tests/kat/vectors.json");
+const PROTOCOL5_JSON: &str = include_str!("../../../tests/kat/protocol5.json");
 
 #[derive(Deserialize)]
 struct Vectors {
@@ -34,8 +43,6 @@ struct Vectors {
     channel_ref: Vec<ChannelRefVec>,
     #[serde(rename = "inviteeRef")]
     invitee_ref: Vec<InviteeRefVec>,
-    #[serde(rename = "channelTag")]
-    channel_tag: Vec<ChannelTagVec>,
     #[serde(rename = "mlkemSeedFromRoot")]
     mlkem_seed_from_root: Vec<MlkemSeedVec>,
     #[serde(rename = "ecdhPointFromScalar")]
@@ -52,6 +59,13 @@ struct Vectors {
     member_set: MemberSetVec,
     #[serde(rename = "aeadGcm")]
     aead_gcm: Vec<AeadVec>,
+}
+
+/// The engine-defined half: the derivations protocol 5's label framing moved.
+#[derive(Deserialize)]
+struct Protocol5 {
+    #[serde(rename = "channelTag")]
+    channel_tag: Vec<ChannelTagVec>,
     #[serde(rename = "ratchetChain")]
     ratchet_chain: Vec<RatchetChainVec>,
     #[serde(rename = "ratchetSeal")]
@@ -272,6 +286,10 @@ fn vectors() -> Vectors {
     serde_json::from_str(VECTORS_JSON).expect("vectors.json parses")
 }
 
+fn protocol5() -> Protocol5 {
+    serde_json::from_str(PROTOCOL5_JSON).expect("protocol5.json parses")
+}
+
 // --- increment 1: deterministic, keypair-free ------------------------------------------------------
 
 #[test]
@@ -318,12 +336,12 @@ fn invitee_ref_matches_reference() {
 }
 
 #[test]
-fn channel_tag_matches_reference() {
-    let v = vectors();
+fn channel_tag_is_pinned() {
+    let v = protocol5();
     assert!(!v.channel_tag.is_empty());
     for c in &v.channel_tag {
         assert_eq!(
-            derive_channel_tag(&from_hex(&c.epoch_key_hex), &c.channel_id).unwrap(),
+            derive_channel_tag(&from_hex(&c.epoch_key_hex), &c.channel_id),
             c.tag,
             "channelTag of {:?}",
             c.channel_id,
@@ -516,12 +534,12 @@ fn aead_gcm_matches_webcrypto() {
 }
 
 #[test]
-fn ratchet_chain_keys_match_reference() {
-    let v = vectors();
+fn ratchet_chain_keys_are_pinned() {
+    let v = protocol5();
     assert!(!v.ratchet_chain.is_empty());
     for c in &v.ratchet_chain {
         let raw = from_hex(&c.raw_epoch_key_hex);
-        let mut chain = derive_chain_root(&raw, &c.epoch_id, &c.sender_did, &c.device_id).unwrap();
+        let mut chain = derive_chain_root(&raw, &c.epoch_id, &c.sender_did, &c.device_id);
         for (i, want) in c.chain_keys_hex.iter().enumerate() {
             assert_eq!(
                 chain.as_slice(),
@@ -535,8 +553,8 @@ fn ratchet_chain_keys_match_reference() {
 }
 
 #[test]
-fn ratchet_seal_matches_reference() {
-    let v = vectors();
+fn ratchet_seal_is_pinned() {
+    let v = protocol5();
     assert!(!v.ratchet_seal.is_empty());
     for c in &v.ratchet_seal {
         let coord = RatchetPos {
