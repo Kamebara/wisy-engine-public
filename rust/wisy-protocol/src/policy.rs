@@ -23,13 +23,20 @@
 //! accepted an unknown-higher version would be applying version-1 rules to a channel that asked for
 //! something else, which is the approximation this field exists to make impossible.
 //!
-//! **⚡⚡ A policy field is changed under the authority that field grants.** A rule and the power to
-//! rewrite it are one power, exercised at two different times: a `mayAdmit` a minter can widen next
-//! height is a `mayAdmit` that delays somebody by one epoch. ⇒ [`Policy::admission_rules_differ`]
-//! names the fields governed by `mayAdmit`, and `mayMint` governs the rest by governing the mint
-//! itself. ⓘ D42 said *"a policy may be changed only by whoever the previous policy authorises"* and
-//! also *"a policy change **is** a mint, so no new authorisation rule is written anywhere"* — the
-//! second sentence is what made the first one only about `mayMint`.
+//! **⚡⚡ Minting an epoch and rewriting the channel's rules are different authorities** (D42.3, the
+//! owner's ruling). [`Policy::may_change_policy`] governs **every** field here, and it governs itself
+//! the same way the policy does: the change is authorised by the **predecessor's** value, so a policy
+//! can no more widen its own governance than it can authorise its own admission.
+//!
+//! ⇒ **`mayMint: any-member` is safe to use for liveness**, which is the whole point. Without the
+//! split, a member permitted to mint could write `mayMint: creator` and an unreachable `rulesVersion`
+//! into an otherwise ordinary rotation — no key leaks and the channel is dead, which is exactly the
+//! graveyard D31's self-admission exists to prevent.
+//!
+//! ⓘ D42 said *"a policy may be changed only by whoever the previous policy authorises"* and also
+//! *"a policy change **is** a mint, so no new authorisation rule is written anywhere"*. The second
+//! sentence is what made the first one mean `mayMint`, and it is the one that was wrong: **a policy
+//! change is carried by a mint, which is not the same as being authorised by one.**
 //!
 //! **⚡⚡ Of the four `join` values, exactly one is a verifier rule.** `closed` refuses an addition, and
 //! that is checkable from two member sets. `open`, `invite` and `gated` differ only in *how the epoch
@@ -111,6 +118,22 @@ pub struct Policy {
     pub may_mint: Authority,
     /// Who may mint an epoch that adds somebody.
     pub may_admit: Authority,
+    /// Who may rewrite this policy — **any** field of it, including this one.
+    ///
+    /// ⚡⚡ **Operating a channel and governing it are different authorities** (D42.3). A channel that
+    /// wants `mayMint: any-member` for liveness is not a channel that wants every member to be a
+    /// constitutional convention, and without this field it is: `mayMint: creator` plus an
+    /// unreachable `rulesVersion`, written into an ordinary rotation, ends the chain for everybody.
+    ///
+    /// ⚡ **It governs itself without recursing**, because the authorising value is the
+    /// **predecessor's** — the same shape as the policy as a whole. A creator delegates by writing
+    /// `operators` or `any-member` here, and the delegation takes effect from the next height, under
+    /// the rules that authorised it.
+    ///
+    /// ⓘ The default is [`Authority::Creator`]: a channel's creator is the authority for genesis and
+    /// the initial rules, and for nothing else. If they vanish, members keep minting, self-admission
+    /// keeps working, and only the rules stop moving.
+    pub may_change_policy: Authority,
     /// Whether a newcomer may mint their **own** admission.
     ///
     /// ⚡⚡ **The one field here that loosens a refusal rather than tightening one**, which is why D42
@@ -126,6 +149,11 @@ impl Policy {
     /// verifier that had no policy field to read it from, and the point of writing it out is that an
     /// unstated rule is still a rule, enforced by whoever last remembered it. A protocol-4 bundle is
     /// read under this policy and behaves exactly as it did before D42.
+    ///
+    /// ⓘ [`Policy::may_change_policy`] is the one field with nothing to state: protocol 4's rules
+    /// could not be changed **at all**, having nowhere to be written. `Creator` is both the closest
+    /// expressible thing and unobservable here — every protocol-4 bundle carries this identical
+    /// policy, so a change never occurs for it to govern.
     pub const fn unrestricted() -> Self {
         Self {
             rules_version: RULES_VERSION_FLOOR,
@@ -133,36 +161,9 @@ impl Policy {
             gate: None,
             may_mint: Authority::AnyMember,
             may_admit: Authority::AnyMember,
+            may_change_policy: Authority::Creator,
             self_admit: false,
         }
-    }
-
-    /// Whether `next` states different **admission** rules from these — the fields a channel's
-    /// [`Policy::may_admit`] governs.
-    ///
-    /// ⚡⚡ `join`, `gate`, `self_admit` and `may_admit` itself are four statements about *who arrives
-    /// and how*, and the authority over a rule is the authority the rule grants: whoever may decide
-    /// who arrives may decide who decides. Without this, `mayAdmit` narrower than `mayMint` costs an
-    /// attacker one epoch — mint an unchanged member set with a widened policy, then use it.
-    ///
-    /// ⓘ [`Policy::rules_version`] and [`Policy::may_mint`] are deliberately not here: both are
-    /// governed by `mayMint`, which a minter has already satisfied by minting at all.
-    ///
-    /// ⚠ Written as a destructuring pattern rather than a chain of field accesses, so a field added
-    /// to [`Policy`] **fails to compile** here instead of quietly landing on the ungoverned side.
-    pub fn admission_rules_differ(&self, next: &Policy) -> bool {
-        let Policy {
-            rules_version: _,
-            join,
-            gate,
-            may_mint: _,
-            may_admit,
-            self_admit,
-        } = self;
-        *join != next.join
-            || *gate != next.gate
-            || *may_admit != next.may_admit
-            || *self_admit != next.self_admit
     }
 }
 
@@ -237,11 +238,16 @@ mod tests {
     }
 
     #[test]
-    fn the_admission_group_is_the_four_fields_may_admit_governs() {
+    fn every_field_counts_as_a_policy_change() {
+        // ⚡ `mayChangePolicy` governs the **whole** policy, so the comparison is plain equality and a
+        // field added later is covered the day it is added — no classification to keep in step, which
+        // is the shape of guard a derived per-field rule would have needed.
         let base = Policy::unrestricted();
-        assert!(!base.admission_rules_differ(&Policy::unrestricted()));
-
         for changed in [
+            Policy {
+                rules_version: RULES_VERSION_CEILING + 6,
+                ..Policy::unrestricted()
+            },
             Policy {
                 join: Join::Closed,
                 ..Policy::unrestricted()
@@ -251,7 +257,15 @@ mod tests {
                 ..Policy::unrestricted()
             },
             Policy {
+                may_mint: Authority::Operators,
+                ..Policy::unrestricted()
+            },
+            Policy {
                 may_admit: Authority::Creator,
+                ..Policy::unrestricted()
+            },
+            Policy {
+                may_change_policy: Authority::AnyMember,
                 ..Policy::unrestricted()
             },
             Policy {
@@ -259,22 +273,9 @@ mod tests {
                 ..Policy::unrestricted()
             },
         ] {
-            assert!(base.admission_rules_differ(&changed));
+            assert_ne!(base, changed);
         }
-
-        // ⓘ The two `mayMint` governs are outside the group — a minter has already satisfied it.
-        for outside in [
-            Policy {
-                rules_version: RULES_VERSION_CEILING + 6,
-                ..Policy::unrestricted()
-            },
-            Policy {
-                may_mint: Authority::Creator,
-                ..Policy::unrestricted()
-            },
-        ] {
-            assert!(!base.admission_rules_differ(&outside));
-        }
+        assert_eq!(base, Policy::unrestricted());
     }
 
     #[test]
@@ -285,5 +286,9 @@ mod tests {
         assert_ne!(p.join, Join::Closed);
         assert_eq!(p.may_mint, Authority::AnyMember);
         assert_eq!(p.may_admit, Authority::AnyMember);
+        // ⓘ Unobservable for protocol 4 — every bundle carries this same policy, so there is never a
+        // change for it to govern. It is `Creator` because that is what "these rules cannot be
+        // changed" is closest to, and because it is the default a new channel is created with.
+        assert_eq!(p.may_change_policy, Authority::Creator);
     }
 }

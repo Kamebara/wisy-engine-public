@@ -390,6 +390,7 @@ fn policy_transcript(w: Writer, p: &Policy) -> Writer {
         .opt_text(p.gate.as_ref().and_then(|g| g.public_key()))
         .text(p.may_mint.as_wire())
         .text(p.may_admit.as_wire())
+        .text(p.may_change_policy.as_wire())
         .flag(p.self_admit)
 }
 
@@ -1086,6 +1087,10 @@ mod tests {
         narrowed.may_mint = Authority::Operators;
         let mut narrowed_admit = base.clone();
         narrowed_admit.may_admit = Authority::Creator;
+        // ⚠⚠ The governance field above all: an unsigned `mayChangePolicy` is an editable answer to
+        // *who may edit this*, which would make every other field here signed in name only.
+        let mut delegated = base.clone();
+        delegated.may_change_policy = Authority::AnyMember;
         let mut opened = base.clone();
         opened.self_admit = true;
         let mut gated = base.clone();
@@ -1104,6 +1109,7 @@ mod tests {
             closed,
             narrowed,
             narrowed_admit,
+            delegated,
             opened,
             gated,
             keyed.clone(),

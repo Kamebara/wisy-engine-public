@@ -18,10 +18,10 @@
 //! - **Rules.** The channel's own [`crate::policy::Policy`], as the **predecessor** signed it (D42):
 //!   who may mint, who may admit, whether the channel is closed, whether a newcomer may admit
 //!   themselves, and which arithmetic a verifier must implement to answer any of it at all.
-//! - **The rules about the rules.** ⚡⚡ *A rule and the power to rewrite it are one power.* A minter
-//!   who may widen `mayAdmit` at this height may admit anybody at the next one, so the restriction
-//!   would only ever have cost them an epoch. ⇒ the admission group is changed under `mayAdmit`, and
-//!   a newcomer admitting themselves changes nothing at all.
+//! - **The rules about the rules.** ⚡⚡ *Operating a channel and governing it are different
+//!   authorities* (D42.3). Every field of the policy is rewritten under the predecessor's
+//!   `mayChangePolicy`, and a newcomer admitting themselves rewrites nothing at all. ⇒ `mayMint:
+//!   any-member` is safe to use for liveness without handing every member the constitution.
 //! - **Entitlement.** The minter is named by the previous signed member set — or is a newcomer the
 //!   previous policy lets admit themselves, and nobody else. ⚠ Whether the signing key belongs to
 //!   that DID is [`crate::coverage::verify_minter_key`]'s.
@@ -159,8 +159,7 @@ pub enum Refusal {
     },
     /// The minter is a member, and the previous policy does not let them mint.
     NotPermittedToMint(String),
-    /// The epoch rewrites the channel's admission rules, and the previous policy does not let its
-    /// minter decide who arrives.
+    /// The epoch rewrites the channel's rules, and the previous policy does not let its minter do so.
     NotPermittedToChangeTheRules(String),
     /// The minter is a member, and the previous policy does not let them admit anybody.
     NotPermittedToAdmit(String),
@@ -383,13 +382,17 @@ pub fn verify_epoch_transition(
             if !policy.may_mint.permits(next.created_by, role, creator_did) {
                 return Err(Refusal::NotPermittedToMint(next.created_by.to_string()));
             }
-            // ⚡⚡ **A rule and the power to rewrite it are one power, exercised at two times.**
-            // Without this a narrowed `mayAdmit` costs an attacker one epoch: mint an unchanged
-            // member set carrying a widened policy, then admit under it at the next height, both
-            // transitions verifying perfectly. ⇒ the admission group is governed by the authority it
-            // grants, and `mayMint` governs the rest by governing the mint.
-            if policy.admission_rules_differ(next.policy)
-                && !policy.may_admit.permits(next.created_by, role, creator_did)
+            // ⚡⚡ **Operating a channel and governing it are different authorities** (D42.3). A mint
+            // *carries* a policy change, which is not the same as authorising one: without this,
+            // `mayMint: any-member` hands every member the constitution, and one of them can write
+            // `mayMint: creator` with an unreachable `rulesVersion` into an ordinary rotation and end
+            // the chain for everybody — no key leaked and the channel dead. ⇒ every field, one
+            // authority, and it is the **predecessor's**, which is how it governs itself without
+            // recursing.
+            if next.policy != policy
+                && !policy
+                    .may_change_policy
+                    .permits(next.created_by, role, creator_did)
             {
                 return Err(Refusal::NotPermittedToChangeTheRules(
                     next.created_by.to_string(),
@@ -409,10 +412,10 @@ pub fn verify_epoch_transition(
             if policy.join == Join::Closed {
                 return Err(Refusal::ChannelIsClosed);
             }
-            // ⚡ Whole-policy equality, not the admission group: every authority in it is a predicate
-            // over a set this minter is not in, so for them **none of it has a value** — the same
-            // sentence that made `selfAdmit` this branch's rule rather than an exception to the other
-            // one. A newcomer arrives under the rules that admitted them.
+            // ⚡ Unconditional, and not a second reading of `mayChangePolicy`: every authority in a
+            // policy is a predicate over a set this minter is not in, so for them **none of it has a
+            // value** — the same sentence that made `selfAdmit` this branch's rule rather than an
+            // exception to the others. A newcomer arrives under the rules that admitted them.
             if next.policy != policy {
                 return Err(Refusal::NotPermittedToChangeTheRules(
                     next.created_by.to_string(),
@@ -683,70 +686,118 @@ mod tests {
     }
 
     #[test]
-    fn widening_the_rules_is_admitting_a_height_early() {
-        // ⚠⚠ Two-step case: `mayMint: any-member` with `mayAdmit: creator` means Bob may not add
-        // Charlie — but Bob may mint an unchanged member set carrying a widened policy, and add
-        // Charlie under it at the next height. Both transitions verify, and `mayAdmit` has cost him
-        // one epoch. ⇒ the widening itself is what has to be refused.
-        let mut narrow = open();
-        narrow.may_admit = Authority::Creator;
+    fn minting_a_channel_is_not_governing_it() {
+        // ⚠⚠ `mayMint: any-member` is what keeps a channel alive without its creator, and under one
+        // authority it also hands every member the constitution: Bob mints an ordinary rotation that
+        // changes no members and writes `mayMint: creator` with an unreachable `rulesVersion`. No key
+        // leaks and the chain is over — the graveyard self-admission exists to prevent.
         let members = [
             entry(CREATOR, Role::Operator),
             entry("did:plc:bbb", Role::Member),
         ];
-        let previous = view(1, None, CREATOR, &members, &narrow);
+        let policy = open();
+        let previous = view(1, None, CREATOR, &members, &policy);
 
-        // The positive control: Bob may still mint, exactly as `mayMint` says. Carrying the rules
-        // forward unchanged is the ordinary case and it is untouched.
+        // The positive control: Bob may still mint, exactly as `mayMint` says.
         assert!(step(
             &previous,
-            &view(2, Some("chan_epoch_1"), "did:plc:bbb", &members, &narrow)
+            &view(2, Some("chan_epoch_1"), "did:plc:bbb", &members, &policy)
         )
         .is_ok());
 
-        let mut widened = open();
-        widened.may_admit = Authority::AnyMember;
+        let mut kill = open();
+        kill.may_mint = Authority::Creator;
+        kill.rules_version = u16::MAX;
         assert_eq!(
             step(
                 &previous,
-                &view(2, Some("chan_epoch_1"), "did:plc:bbb", &members, &widened)
+                &view(2, Some("chan_epoch_1"), "did:plc:bbb", &members, &kill)
             ),
             Err(Refusal::NotPermittedToChangeTheRules("did:plc:bbb".into()))
         );
-        // The creator may — `mayAdmit` names them, and the authority over the rule is the authority
-        // the rule grants.
+        // ⓘ And the creator may, because `mayChangePolicy` defaults to naming them. Whether that is
+        // wise is theirs; whether it is authorised is this rule's.
         assert!(step(
             &previous,
-            &view(2, Some("chan_epoch_1"), CREATOR, &members, &widened)
+            &view(2, Some("chan_epoch_1"), CREATOR, &members, &kill)
         )
         .is_ok());
     }
 
     #[test]
-    fn what_may_mint_governs_is_not_what_may_admit_governs() {
-        // ⓘ The other half of the split: an ordinary member may change the fields `mayMint` governs,
-        // because minting at all is the authority those fields sit behind.
-        let mut narrow = open();
-        narrow.may_admit = Authority::Creator;
+    fn a_delegated_governance_takes_effect_from_the_next_height() {
+        // ⚡ `mayChangePolicy` governs **itself**, and does it without recursing because the value
+        // consulted is the predecessor's. So a delegation is authorised by whoever held the authority
+        // *before* it — exactly the rule the policy as a whole already follows.
         let members = [
             entry(CREATOR, Role::Operator),
             entry("did:plc:bbb", Role::Member),
         ];
-        let previous = view(1, None, CREATOR, &members, &narrow);
 
-        let mut narrowed_mint = narrow.clone();
-        narrowed_mint.may_mint = Authority::Operators;
+        // Bob cannot hand himself the rules.
+        let mut grab = open();
+        grab.may_change_policy = Authority::AnyMember;
+        assert_eq!(
+            step(
+                &view(1, None, CREATOR, &members, &open()),
+                &view(2, Some("chan_epoch_1"), "did:plc:bbb", &members, &grab)
+            ),
+            Err(Refusal::NotPermittedToChangeTheRules("did:plc:bbb".into()))
+        );
+
+        // The creator delegates; from the height *after* it, Bob governs.
+        let delegated = view(1, None, CREATOR, &members, &grab);
+        let mut opened_up = grab.clone();
+        opened_up.join = Join::Closed;
+        assert!(step(
+            &delegated,
+            &view(2, Some("chan_epoch_1"), "did:plc:bbb", &members, &opened_up)
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn a_channel_outlives_its_creator() {
+        // ⚡⚡ The point of the split, stated as the behaviour it buys. With the creator gone, members
+        // keep minting under `mayMint`, a newcomer still admits themselves under `selfAdmit`, and the
+        // only thing that stops is the rules moving.
+        let mut policy = open();
+        policy.self_admit = true;
+        let members = [entry("did:plc:bbb", Role::Member)];
+        let with_newcomer = [
+            entry("did:plc:bbb", Role::Member),
+            entry("did:plc:zzz", Role::Member),
+        ];
+        // ⓘ The creator is not in this member set at all — they are gone, not merely quiet.
+        let previous = view(1, None, "did:plc:bbb", &members, &policy);
+
+        assert!(step(
+            &previous,
+            &view(2, Some("chan_epoch_1"), "did:plc:bbb", &members, &policy)
+        )
+        .is_ok());
         assert!(step(
             &previous,
             &view(
                 2,
                 Some("chan_epoch_1"),
-                "did:plc:bbb",
-                &members,
-                &narrowed_mint
+                "did:plc:zzz",
+                &with_newcomer,
+                &policy
             )
         )
         .is_ok());
+
+        // And the rules are frozen, which is the price and is the creator's own earlier choice.
+        let mut changed = policy.clone();
+        changed.join = Join::Closed;
+        assert_eq!(
+            step(
+                &previous,
+                &view(2, Some("chan_epoch_1"), "did:plc:bbb", &members, &changed)
+            ),
+            Err(Refusal::NotPermittedToChangeTheRules("did:plc:bbb".into()))
+        );
     }
 
     #[test]
