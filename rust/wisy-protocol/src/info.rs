@@ -109,6 +109,60 @@ pub fn epoch_wrap_info_v5(ctx: &EpochWrapCtxV5) -> Vec<u8> {
     .into_bytes()
 }
 
+/// Context passed to [`epoch_key_commit_info`] (manifest item 11).
+pub struct EpochKeyCommitCtx<'a> {
+    /// Channel identifier. Stops a commitment being valid in another channel.
+    pub channel_id: &'a str,
+    /// Monotonic epoch number. `1` is the genesis epoch, and the only height that may cite no
+    /// predecessor bundle.
+    pub epoch_number: u64,
+    /// Content address of the bundle this epoch follows; `None` **only** at genesis.
+    ///
+    /// ⚠⚠ **This is what closes the contested height.** Without it two rival records at height `N`
+    /// commit over identical inputs, and *"a number is not an identifier"* would defeat the very check
+    /// that was added to enforce it.
+    pub previous_bundle_cid: Option<&'a str>,
+    /// The epoch's own signed member-set hash.
+    pub member_set_hash: &'a str,
+}
+
+/// Commitment to an epoch's root key, bound to the place it belongs to (manifest item 11, D44).
+///
+/// ⚡⚡ **Publishing a commitment to a secret is safe here only because an epoch root is 32 CSPRNG
+/// bytes** (`crate::epoch::generate_epoch_key`) — the commitment is a KDF output over a
+/// full-entropy input, so it is not a guessing target. ⚠⚠ That makes *"a root must never be derived
+/// from anything a person types"* a load-bearing property of the whole protocol rather than a
+/// stylistic preference. A join code **wraps** a root today (`crate::admission`); it must never
+/// produce one.
+///
+/// **Two things are unproducible rather than merely wrong**, because a label is where a bad segment
+/// would be written and so a label is where it has to be refused:
+///
+/// - **An empty predecessor segment at a non-genesis height.** Genesis is a *stated* case, never a
+///   silent empty string — so `None` is legal exactly at epoch 1, and `Some("")` is legal nowhere.
+/// - **A `|` inside any interpolated segment.** The separator is what makes four inputs four inputs;
+///   one of them containing the separator is one input impersonating two. ⓘ No CID, DID, rkey or
+///   Base64 hash can contain a pipe, which is exactly why an assumption that quiet is worth turning
+///   into a refusal.
+pub fn epoch_key_commit_info(ctx: &EpochKeyCommitCtx) -> wisy_crypto::error::Result<Vec<u8>> {
+    let previous = match (ctx.previous_bundle_cid, ctx.epoch_number) {
+        (None, 1) => "",
+        (None, _) => return Err(wisy_crypto::error::CryptoError::InvalidInput),
+        (Some(""), _) => return Err(wisy_crypto::error::CryptoError::InvalidInput),
+        (Some(cid), _) => cid,
+    };
+    for segment in [ctx.channel_id, previous, ctx.member_set_hash] {
+        if segment.contains('|') {
+            return Err(wisy_crypto::error::CryptoError::InvalidInput);
+        }
+    }
+    Ok(format!(
+        "wisy|v5|epoch-key-commit|{}|{}|{}|{}",
+        ctx.channel_id, ctx.epoch_number, previous, ctx.member_set_hash,
+    )
+    .into_bytes())
+}
+
 /// Epoch-key wrap addressed to a channel's join-policy gate (question-gate pseudo-member).
 pub fn gate_wrap_info(channel_id: &str, epoch_id: &str) -> Vec<u8> {
     format!("shadowcaster|v3|gate-wrap|{channel_id}|{epoch_id}").into_bytes()

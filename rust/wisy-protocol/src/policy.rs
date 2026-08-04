@@ -118,7 +118,46 @@ impl Policy {
     }
 }
 
+impl Join {
+    /// The token this value is written as, in a signing transcript and on a record.
+    pub fn as_wire(&self) -> &'static str {
+        match self {
+            Join::Open => "open",
+            Join::Invite => "invite",
+            Join::Gated => "gated",
+            Join::Closed => "closed",
+        }
+    }
+}
+
+impl Gate {
+    /// The token this gate's *kind* is written as.
+    pub fn kind_as_wire(&self) -> &'static str {
+        match self {
+            Gate::EpochCode => "epoch-code",
+            Gate::Question { .. } => "question",
+        }
+    }
+
+    /// This gate's public key, for the kinds that have one.
+    pub fn public_key(&self) -> Option<&str> {
+        match self {
+            Gate::EpochCode => None,
+            Gate::Question { public_key } => Some(public_key),
+        }
+    }
+}
+
 impl Authority {
+    /// The token this value is written as, in a signing transcript and on a record.
+    pub fn as_wire(&self) -> &'static str {
+        match self {
+            Authority::AnyMember => "any-member",
+            Authority::Operators => "operators",
+            Authority::Creator => "creator",
+        }
+    }
+
     /// Whether a member holding `role` in the previous epoch satisfies this authority.
     ///
     /// ⓘ `did`/`creator_did` are compared as strings because a DID *is* the identity here — there is

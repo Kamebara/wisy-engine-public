@@ -12,11 +12,15 @@
 
 use crate::device::DeviceKeyPair;
 use crate::identity::Identity;
-use crate::info::{epoch_wrap_info_v3, epoch_wrap_info_v5, EpochWrapCtx, EpochWrapCtxV5};
+use crate::info::{
+    epoch_key_commit_info, epoch_wrap_info_v3, epoch_wrap_info_v5, EpochKeyCommitCtx, EpochWrapCtx,
+    EpochWrapCtxV5,
+};
 use crate::wrap::hybrid_wrapping_key;
 use wisy_crypto::aead::{self, NONCE_LEN};
 use wisy_crypto::ecdh::EcdhKeyPair;
 use wisy_crypto::error::{CryptoError, Result};
+use wisy_crypto::kdf::hkdf_sha256;
 use wisy_crypto::mlkem;
 use zeroize::Zeroizing;
 
@@ -219,6 +223,29 @@ pub fn unwrap_epoch_key_for_device(
     Ok(out)
 }
 
+/// The epoch's public commitment to its own root key (manifest item 11, D44).
+///
+/// ⚡⚡ **This is what makes a re-share checkable, and it cannot be added after the break.** Without it
+/// the only test available to a recipient is *"do messages exist under this tag"* — vacuous for an
+/// epoch nobody wrote in, and a re-sharer who hands over the wrong root would be discovered by nobody.
+/// With it the security of D44 is one line: **the delivered root must open the epoch it claims to
+/// be.** ⇒ the recipient trusts the sender for nothing.
+///
+/// ⓘ It also makes the ordinary unwrap self-checking, at no cost: a key that decrypts and then does
+/// not commit is a key for a different epoch.
+///
+/// See [`epoch_key_commit_info`] for what is bound and what is refused outright.
+pub fn epoch_key_commitment(
+    root: &[u8; EPOCH_KEY_LEN],
+    ctx: &EpochKeyCommitCtx,
+) -> Result<[u8; 32]> {
+    let info = epoch_key_commit_info(ctx)?;
+    let out = hkdf_sha256(root, &[], &info, 32);
+    let mut commitment = [0u8; 32];
+    commitment.copy_from_slice(&out);
+    Ok(commitment)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -370,6 +397,99 @@ mod tests {
         assert_eq!(
             unwrap_epoch_key(&bob, &wrapped, &wrong).err(),
             Some(CryptoError::Decryption)
+        );
+    }
+
+    fn commit_ctx<'a>(number: u64, previous: Option<&'a str>) -> EpochKeyCommitCtx<'a> {
+        EpochKeyCommitCtx {
+            channel_id: "chan",
+            epoch_number: number,
+            previous_bundle_cid: previous,
+            member_set_hash: "hash-of-the-members",
+        }
+    }
+
+    #[test]
+    fn a_commitment_moves_with_every_input_it_binds() {
+        let root = [7u8; EPOCH_KEY_LEN];
+        let base = epoch_key_commitment(&root, &commit_ctx(4, Some("bafy-three"))).unwrap();
+        assert_eq!(
+            base,
+            epoch_key_commitment(&root, &commit_ctx(4, Some("bafy-three"))).unwrap()
+        );
+
+        // ⚡⚡ The contested height: two rivals at the same number, same channel, same member set —
+        // and only the predecessor they were built on differs.
+        assert_ne!(
+            base,
+            epoch_key_commitment(&root, &commit_ctx(4, Some("bafy-the-other-three"))).unwrap()
+        );
+        assert_ne!(
+            base,
+            epoch_key_commitment(&root, &commit_ctx(5, Some("bafy-three"))).unwrap()
+        );
+
+        let mut elsewhere = commit_ctx(4, Some("bafy-three"));
+        elsewhere.channel_id = "another-channel";
+        assert_ne!(base, epoch_key_commitment(&root, &elsewhere).unwrap());
+
+        let mut other_members = commit_ctx(4, Some("bafy-three"));
+        other_members.member_set_hash = "hash-of-somebody-else";
+        assert_ne!(base, epoch_key_commitment(&root, &other_members).unwrap());
+
+        // And a different root, which is the thing it is a commitment to.
+        assert_ne!(
+            base,
+            epoch_key_commitment(&[8u8; EPOCH_KEY_LEN], &commit_ctx(4, Some("bafy-three")))
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn genesis_is_a_stated_case_and_a_silent_empty_segment_is_unproducible() {
+        let root = [7u8; EPOCH_KEY_LEN];
+        // Genesis may cite no predecessor, and nothing else may.
+        assert!(epoch_key_commitment(&root, &commit_ctx(1, None)).is_ok());
+        assert_eq!(
+            epoch_key_commitment(&root, &commit_ctx(2, None)).err(),
+            Some(CryptoError::InvalidInput)
+        );
+        // ⚠ And an *empty* CID is the genesis case written by somebody who is not genesis — refused
+        // at every height, including genesis, so there is exactly one way to say it.
+        assert_eq!(
+            epoch_key_commitment(&root, &commit_ctx(1, Some(""))).err(),
+            Some(CryptoError::InvalidInput)
+        );
+        assert_eq!(
+            epoch_key_commitment(&root, &commit_ctx(9, Some(""))).err(),
+            Some(CryptoError::InvalidInput)
+        );
+    }
+
+    #[test]
+    fn a_separator_inside_a_segment_is_refused_rather_than_shifting_the_label() {
+        // ⚡ One input carrying the separator is one input impersonating two: without this,
+        // `channel_id = "a|1|bafy-x"` at height 1 collides with an honest label somewhere else.
+        let root = [7u8; EPOCH_KEY_LEN];
+        let mut piped = commit_ctx(4, Some("bafy-three"));
+        piped.channel_id = "chan|4|bafy-three";
+        assert_eq!(
+            epoch_key_commitment(&root, &piped).err(),
+            Some(CryptoError::InvalidInput)
+        );
+
+        let mut piped_cid = commit_ctx(4, Some("bafy|three"));
+        piped_cid.member_set_hash = "hash-of-the-members";
+        assert_eq!(
+            epoch_key_commitment(&root, &piped_cid).err(),
+            Some(CryptoError::InvalidInput)
+        );
+
+        let mut piped_hash = commit_ctx(4, Some("bafy-three"));
+        piped_hash.member_set_hash = "hash|of|the|members";
+        assert_eq!(
+            epoch_key_commitment(&root, &piped_hash).err(),
+            Some(CryptoError::InvalidInput)
         );
     }
 }

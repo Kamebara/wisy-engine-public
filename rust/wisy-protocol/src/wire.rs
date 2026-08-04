@@ -28,6 +28,7 @@ use crate::coverage::{DeviceRecipient, DeviceSnapshot, NotWrapped, NOT_WRAPPED_R
 use crate::epoch::WrappedEpochKey;
 use crate::identity::Fingerprints;
 use crate::info::epoch_ref_info;
+use crate::policy::Policy;
 use wisy_crypto::aead::{self, NONCE_LEN};
 use wisy_crypto::error::{CryptoError, Result};
 use wisy_crypto::hash::sha256_b64;
@@ -330,6 +331,23 @@ pub struct DeviceBundleHeader<'a> {
     pub created_at: u64,
     /// Base64 SHA-256 of the member-set snapshot (see [`crate::member_set`]).
     pub member_set_hash: &'a str,
+    /// The **predecessor's** member-set hash, or `None` for the genesis epoch.
+    ///
+    /// ⚡⚡ Not the same statement as [`Self::previous_epoch_id`], which is only the channel and the
+    /// height. This one names which of two rivals at that height the successor was built on, and it
+    /// is the half of the pair a verifier can check offline against a predecessor already in hand.
+    pub previous_member_set_hash: Option<&'a str>,
+    /// Content address of the predecessor bundle, or `None` for the genesis epoch.
+    ///
+    /// ⚠ The engine **carries** this and cannot check it: computing a record's CID is the host's, and
+    /// this crate has no IPLD. A caller that fetched the predecessor at a known CID must compare. What
+    /// the engine does do is bind it — into the signature here, and into
+    /// [`crate::epoch::epoch_key_commitment`], where a wrong one produces a commitment nothing opens.
+    pub previous_bundle_cid: Option<&'a str>,
+    /// Base64 commitment to this epoch's root key (see [`crate::epoch::epoch_key_commitment`]).
+    pub epoch_key_commitment: &'a str,
+    /// The channel's rules as this epoch states them (D42).
+    pub policy: &'a Policy,
     /// Base64 SHA-256 of the device wrap list (see [`device_wraps_digest`]).
     pub device_wraps_digest: &'a str,
     /// Base64 SHA-256 of the minter's device claims (see [`device_claims_digest`]).
@@ -337,8 +355,12 @@ pub struct DeviceBundleHeader<'a> {
 }
 
 /// The canonical bytes a protocol-5 epoch-bundle signature covers.
+///
+/// ⓘ The policy is written **inline** rather than as a digest. The two digests above exist because
+/// their lists are large and variable; a policy is six small fixed fields, so a digest would add an
+/// indirection with nothing behind it — and one more place two implementations can hash differently.
 pub fn device_bundle_signing_transcript(h: &DeviceBundleHeader) -> Vec<u8> {
-    transcript(DEVICE_BUNDLE_DOMAIN)
+    let w = transcript(DEVICE_BUNDLE_DOMAIN)
         .u64(h.protocol_version as u64)
         .text(h.channel_id)
         .text(h.epoch_id)
@@ -347,9 +369,28 @@ pub fn device_bundle_signing_transcript(h: &DeviceBundleHeader) -> Vec<u8> {
         .text(h.created_by)
         .u64(h.created_at)
         .text(h.member_set_hash)
+        .opt_text(h.previous_member_set_hash)
+        .opt_text(h.previous_bundle_cid)
+        .text(h.epoch_key_commitment);
+    policy_transcript(w, h.policy)
         .text(h.device_wraps_digest)
         .text(h.device_claims_digest)
         .into_bytes()
+}
+
+/// The policy's six fields, in the order D42 lists them.
+///
+/// ⚡ Each token comes from the type that owns it ([`Join::as_wire`], [`Authority::as_wire`],
+/// [`Gate::kind_as_wire`]) rather than a literal here: a wire token written in two places is a wire
+/// token two people can change one of.
+fn policy_transcript(w: Writer, p: &Policy) -> Writer {
+    w.u64(p.rules_version as u64)
+        .text(p.join.as_wire())
+        .opt_text(p.gate.as_ref().map(|g| g.kind_as_wire()))
+        .opt_text(p.gate.as_ref().and_then(|g| g.public_key()))
+        .text(p.may_mint.as_wire())
+        .text(p.may_admit.as_wire())
+        .flag(p.self_admit)
 }
 
 /// Sign a protocol-5 epoch-bundle header with the provisioner's Ed25519 key.
@@ -664,6 +705,7 @@ pub fn decrypt_epoch_ref(epoch_key: &[u8; 32], env: &EpochRefEnvelope) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::policy::{Authority, Gate, Join};
 
     #[test]
     fn transcript_framing_is_byte_exact() {
@@ -960,10 +1002,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_protocol_five_bundle_signs_both_digests_and_its_own_instant() {
-        let signing = Ed25519KeyPair::from_seed(&[8u8; 32]);
-        let header = DeviceBundleHeader {
+    fn device_bundle(policy: &Policy) -> DeviceBundleHeader<'_> {
+        DeviceBundleHeader {
             protocol_version: 5,
             channel_id: "chan",
             epoch_id: "chan_epoch_4",
@@ -972,9 +1012,20 @@ mod tests {
             created_by: "did:plc:alice",
             created_at: 1_721_800_000_000,
             member_set_hash: "member-hash",
+            previous_member_set_hash: Some("member-hash-of-3"),
+            previous_bundle_cid: Some("bafy-three"),
+            epoch_key_commitment: "commit-to-the-root",
+            policy,
             device_wraps_digest: "wrap-digest",
             device_claims_digest: "claim-digest",
-        };
+        }
+    }
+
+    #[test]
+    fn a_protocol_five_bundle_signs_both_digests_and_its_own_instant() {
+        let signing = Ed25519KeyPair::from_seed(&[8u8; 32]);
+        let policy = Policy::unrestricted();
+        let header = device_bundle(&policy);
         let signature = sign_device_bundle(&signing, &header);
         assert!(verify_device_bundle(&signing.public_bytes(), &header, &signature).is_ok());
 
@@ -988,6 +1039,90 @@ mod tests {
         denied.created_at -= 1;
         denied.device_claims_digest = "no-claims-here";
         assert!(verify_device_bundle(&signing.public_bytes(), &denied, &signature).is_err());
+    }
+
+    #[test]
+    fn everything_phase_three_added_to_the_bundle_is_under_the_signature() {
+        let signing = Ed25519KeyPair::from_seed(&[8u8; 32]);
+        let policy = Policy::unrestricted();
+        let header = device_bundle(&policy);
+        let signature = sign_device_bundle(&signing, &header);
+        let public = signing.public_bytes();
+
+        // Which predecessor it was built on, by member set and by record.
+        let mut forked = device_bundle(&policy);
+        forked.previous_member_set_hash = Some("member-hash-of-the-other-3");
+        assert!(verify_device_bundle(&public, &forked, &signature).is_err());
+
+        let mut elsewhere = device_bundle(&policy);
+        elsewhere.previous_bundle_cid = Some("bafy-the-other-three");
+        assert!(verify_device_bundle(&public, &elsewhere, &signature).is_err());
+
+        // ⚡ And "states none" is a different statement from "states this one" — the transcript tags
+        // an absent optional, so a genesis claim cannot be forged out of a non-genesis signature.
+        let mut genesis_claim = device_bundle(&policy);
+        genesis_claim.previous_bundle_cid = None;
+        assert!(verify_device_bundle(&public, &genesis_claim, &signature).is_err());
+
+        let mut relabelled_root = device_bundle(&policy);
+        relabelled_root.epoch_key_commitment = "commit-to-a-different-root";
+        assert!(verify_device_bundle(&public, &relabelled_root, &signature).is_err());
+    }
+
+    #[test]
+    fn every_field_of_the_policy_is_signed() {
+        // ⚡⚡ A policy that could be edited under the signature is a policy the record's host writes,
+        // and D42's whole argument is that the chain is what makes a policy trustworthy.
+        let signing = Ed25519KeyPair::from_seed(&[8u8; 32]);
+        let public = signing.public_bytes();
+        let base = Policy::unrestricted();
+        let signature = sign_device_bundle(&signing, &device_bundle(&base));
+
+        let mut versioned = base.clone();
+        versioned.rules_version = 2;
+        let mut closed = base.clone();
+        closed.join = Join::Closed;
+        let mut narrowed = base.clone();
+        narrowed.may_mint = Authority::Operators;
+        let mut narrowed_admit = base.clone();
+        narrowed_admit.may_admit = Authority::Creator;
+        let mut opened = base.clone();
+        opened.self_admit = true;
+        let mut gated = base.clone();
+        gated.gate = Some(Gate::EpochCode);
+        let mut keyed = base.clone();
+        keyed.gate = Some(Gate::Question {
+            public_key: "a-gate-key".into(),
+        });
+        let mut other_key = base.clone();
+        other_key.gate = Some(Gate::Question {
+            public_key: "a-different-gate-key".into(),
+        });
+
+        for edited in [
+            versioned,
+            closed,
+            narrowed,
+            narrowed_admit,
+            opened,
+            gated,
+            keyed.clone(),
+            other_key,
+        ] {
+            assert!(
+                verify_device_bundle(&public, &device_bundle(&edited), &signature).is_err(),
+                "an edited policy verified against the original signature"
+            );
+        }
+
+        // ⓘ And the two gate kinds are distinguishable from each other, not merely from "no gate":
+        // a `question` gate whose key is stripped must not read as an `epoch-code` gate.
+        let keyed_signature = sign_device_bundle(&signing, &device_bundle(&keyed));
+        let mut stripped = base.clone();
+        stripped.gate = Some(Gate::EpochCode);
+        assert!(
+            verify_device_bundle(&public, &device_bundle(&stripped), &keyed_signature).is_err()
+        );
     }
 
     #[test]
