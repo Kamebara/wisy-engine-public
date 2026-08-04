@@ -325,6 +325,85 @@ pub fn rotation_proof_payload(did: &str, new_identity_fp: &str, rotated_at: &str
     format!("sc|identity-rotation|v1|{did}|{new_identity_fp}|{rotated_at}").into_bytes()
 }
 
+// --- signed device key package (protocol 5, D33/D37) ------------------------
+
+/// Domain for a device key package's own signature.
+///
+/// ⚠ **Already `wisy|v5|`, unlike the four domains above.** Device keys arrive with protocol 5, so
+/// there is no v4 form of this transcript to stay byte-compatible with; writing it as `shadowcaster|v4|`
+/// today would mean renaming a label that never shipped. The rest of the file is renamed in one move
+/// with the KAT re-pin (D39 item 10).
+const DEVICE_KEY_DOMAIN: &str = "wisy|v5|device-key";
+/// Domain for the derivation of a key id from a package's own contents.
+const DEVICE_KEY_ID_DOMAIN: &str = "wisy|v5|device-key-id";
+
+/// The signed fields of one device key package. The `key_id` is deliberately **not** here: it is a
+/// function of these bytes (see [`device_key_id`]), so signing it would be signing a hash of the
+/// signature's own input.
+pub struct DeviceKeyHeader<'a> {
+    /// DID of the identity this device belongs to.
+    pub did: &'a str,
+    /// Stable, opaque per-device identifier — the same across that device's successive keys.
+    pub device_id: &'a str,
+    /// Raw uncompressed SEC1 ECDH public point (65 bytes).
+    pub ecdh_public: &'a [u8; 65],
+    /// Raw ML-KEM-768 public key bytes.
+    pub mlkem_public: &'a [u8],
+    /// Start of the validity window (milliseconds since the Unix epoch).
+    pub not_before: u64,
+    /// End of the validity window (milliseconds since the Unix epoch).
+    pub not_after: u64,
+    /// When the package was minted (milliseconds since the Unix epoch).
+    pub created_at: u64,
+}
+
+/// The canonical bytes a device key package's signature covers.
+pub fn device_key_signing_transcript(h: &DeviceKeyHeader) -> Vec<u8> {
+    transcript(DEVICE_KEY_DOMAIN)
+        .text(h.did)
+        .text(h.device_id)
+        .field(h.ecdh_public)
+        .field(h.mlkem_public)
+        .u64(h.not_before)
+        .u64(h.not_after)
+        .u64(h.created_at)
+        .into_bytes()
+}
+
+/// The key id for a package: Base64 SHA-256 over its own signed contents.
+///
+/// ⚡⚡ **Derived rather than drawn, so a key id names exactly one key.** A random id could be reused
+/// across two different key pairs by whoever issues it, and every check that says *"the wrap addressed
+/// to this key id"* would then be a check about a name instead of about a key. Deriving it means a
+/// package cannot be rewritten while keeping its id, and any party can recompute it from public bytes.
+pub fn device_key_id(h: &DeviceKeyHeader) -> String {
+    let mut w = transcript(DEVICE_KEY_ID_DOMAIN);
+    w = w.field(&device_key_signing_transcript(h));
+    sha256_b64(&w.into_bytes())
+}
+
+/// Sign a device key package with the **identity's** Ed25519 key.
+///
+/// ⚡ The device key itself never signs anything — it is an agreement key. This is what the identity
+/// key is for under D33: it authorises devices and verifies history, and it no longer opens history.
+pub fn sign_device_key(identity_signing: &Ed25519KeyPair, header: &DeviceKeyHeader) -> [u8; 64] {
+    identity_signing.sign(&device_key_signing_transcript(header))
+}
+
+/// Verify a device key package's signature against the identity's signing public key. Whether that
+/// identity key belongs to `did` is the identity record's job, exactly as for a bundle.
+pub fn verify_device_key(
+    identity_signing_public: &[u8; 32],
+    header: &DeviceKeyHeader,
+    signature: &[u8; 64],
+) -> Result<()> {
+    verify(
+        identity_signing_public,
+        &device_key_signing_transcript(header),
+        signature,
+    )
+}
+
 // --- encrypted channel reference (metadata privacy, B6b) --------------------
 
 /// The channel-identifying fields moved OFF a public epoch record into an encrypted blob, so listing a
