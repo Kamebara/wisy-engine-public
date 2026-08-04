@@ -345,9 +345,15 @@ pub fn archive_epoch(
 /// ⚠⚠ **That list is a precondition this crate cannot supply, and it is the Vault's one external
 /// dependency.** The `vaultSeed` opens an old entry; it says nothing about whether the key that
 /// signed it was ever this account's, so a restore is exactly as trustworthy as the rotation chain
-/// behind it. ⇒ **the host owes it a source** — the verified identity records, not a cache that
-/// happens to be warm — and owes a person an answer for the day it cannot be loaded, which is the
-/// empty case immediately below.
+/// behind it. ⇒ **the host owes it a source**, and owes a person an answer for the day it cannot be
+/// established, which is the empty case immediately below.
+///
+/// ⚡⚡ **Live or cached is not the distinction; re-verified or not is.** A stored identity record is
+/// as good as a fetched one **when its signatures and rotation proofs are checked again on use** —
+/// what a cache must never be is *believed because it was stored*. ⓘ Requiring the network here would
+/// forbid an offline restore, which is a case the Vault exists for: the day somebody needs their own
+/// past back is not reliably a day their PDS answers. Same shape as [`crate::coverage`]'s
+/// `ResolvedIdentity` — **evidence is what is kept; a verdict is what is recomputed.**
 ///
 /// ⓘ **An empty list is named, and it is honest about what naming it buys.** A membership test against
 /// nothing already refuses, so this changes no verdict — what it changes is the *answer*: `InvalidInput`
