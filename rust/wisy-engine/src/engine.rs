@@ -869,6 +869,23 @@ fn refused(refusal: Refusal) -> EngineError {
             "the first epoch was not minted by the channel's creator"
         }
         Refusal::CreatorNotInGenesis => "the first epoch does not name its own creator",
+        Refusal::MintedBeforeItsPredecessor { .. } => "it is dated before the epoch it follows",
+        Refusal::BuiltOnADifferentPredecessor { .. } => {
+            "it was built on a different member set from the epoch before it"
+        }
+        Refusal::RulesVersionUnsupported { .. } => {
+            "it is judged by a rules version this build does not implement"
+        }
+        Refusal::RulesVersionWentBackwards { .. } => "it moves the channel's rules backwards",
+        Refusal::NotPermittedToMint(_) => "its minter is not allowed to mint in this channel",
+        Refusal::NotPermittedToChangeTheRules(_) => {
+            "its minter is not allowed to change this channel's rules"
+        }
+        Refusal::NotPermittedToAdmit(_) => "its minter is not allowed to admit anybody here",
+        Refusal::ChannelIsClosed => "the channel is closed and this epoch adds someone",
+        Refusal::SelfAdmissionIsNotJustThemselves(_) => {
+            "a newcomer's own admission changed something besides admitting them"
+        }
         Refusal::DuplicateMember(_) => "a member set names somebody twice",
         Refusal::RoleChanged(_) => "a member's role changed in a mint",
         Refusal::NewcomerIsOperator(_) => "a newcomer arrived as an operator",

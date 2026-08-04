@@ -14,9 +14,22 @@
 //!
 //! **⚡ What `rulesVersion` is for.** Not a feature flag — it is how *"I cannot check this"* becomes
 //! expressible. A verifier that does not implement the named arithmetic **refuses** the epoch instead
-//! of approximating it. Per-channel with an engine floor, the shape of a minimum TLS version: a channel
-//! carries its own arithmetic forward on its own chain, and the floor is what stops that becoming a
-//! downgrade surface.
+//! of approximating it. Per-channel, the shape of a minimum TLS version: a channel carries its own
+//! arithmetic forward on its own chain, and the supported range is what stops that becoming a downgrade
+//! surface.
+//!
+//! ⚠⚠ **A floor without a ceiling is a floor that lets everything through.** *"I do not implement the
+//! named arithmetic"* is as true above the range as below it, so both ends refuse — an engine that
+//! accepted an unknown-higher version would be applying version-1 rules to a channel that asked for
+//! something else, which is the approximation this field exists to make impossible.
+//!
+//! **⚡⚡ A policy field is changed under the authority that field grants.** A rule and the power to
+//! rewrite it are one power, exercised at two different times: a `mayAdmit` a minter can widen next
+//! height is a `mayAdmit` that delays somebody by one epoch. ⇒ [`Policy::admission_rules_differ`]
+//! names the fields governed by `mayAdmit`, and `mayMint` governs the rest by governing the mint
+//! itself. ⓘ D42 said *"a policy may be changed only by whoever the previous policy authorises"* and
+//! also *"a policy change **is** a mint, so no new authorisation rule is written anywhere"* — the
+//! second sentence is what made the first one only about `mayMint`.
 //!
 //! **⚡⚡ Of the four `join` values, exactly one is a verifier rule.** `closed` refuses an addition, and
 //! that is checkable from two member sets. `open`, `invite` and `gated` differ only in *how the epoch
@@ -26,6 +39,13 @@
 /// The lowest `rulesVersion` this build implements. Below it, an epoch is refused outright rather
 /// than approximated — the channel would be asking for arithmetic this engine no longer has.
 pub const RULES_VERSION_FLOOR: u16 = 1;
+
+/// The highest `rulesVersion` this build implements. Above it the channel is asking for arithmetic
+/// this engine does not have **yet**, which is the same answer as not having it any more.
+///
+/// ⓘ Equal to the floor today, and that is the honest state of a protocol with one version: the pair
+/// is a *range*, and a range whose ends coincide is not a special case.
+pub const RULES_VERSION_CEILING: u16 = 1;
 
 /// Who may be added to a channel, and how the key reaches them.
 ///
@@ -116,6 +136,34 @@ impl Policy {
             self_admit: false,
         }
     }
+
+    /// Whether `next` states different **admission** rules from these — the fields a channel's
+    /// [`Policy::may_admit`] governs.
+    ///
+    /// ⚡⚡ `join`, `gate`, `self_admit` and `may_admit` itself are four statements about *who arrives
+    /// and how*, and the authority over a rule is the authority the rule grants: whoever may decide
+    /// who arrives may decide who decides. Without this, `mayAdmit` narrower than `mayMint` costs an
+    /// attacker one epoch — mint an unchanged member set with a widened policy, then use it.
+    ///
+    /// ⓘ [`Policy::rules_version`] and [`Policy::may_mint`] are deliberately not here: both are
+    /// governed by `mayMint`, which a minter has already satisfied by minting at all.
+    ///
+    /// ⚠ Written as a destructuring pattern rather than a chain of field accesses, so a field added
+    /// to [`Policy`] **fails to compile** here instead of quietly landing on the ungoverned side.
+    pub fn admission_rules_differ(&self, next: &Policy) -> bool {
+        let Policy {
+            rules_version: _,
+            join,
+            gate,
+            may_mint: _,
+            may_admit,
+            self_admit,
+        } = self;
+        *join != next.join
+            || *gate != next.gate
+            || *may_admit != next.may_admit
+            || *self_admit != next.self_admit
+    }
 }
 
 impl Join {
@@ -186,6 +234,47 @@ mod tests {
         // grants, and an operator set can grow while a creator cannot.
         assert!(!Authority::Creator.permits("did:plc:bob", Role::Operator, creator));
         assert!(Authority::Creator.permits(creator, Role::Member, creator));
+    }
+
+    #[test]
+    fn the_admission_group_is_the_four_fields_may_admit_governs() {
+        let base = Policy::unrestricted();
+        assert!(!base.admission_rules_differ(&Policy::unrestricted()));
+
+        for changed in [
+            Policy {
+                join: Join::Closed,
+                ..Policy::unrestricted()
+            },
+            Policy {
+                gate: Some(Gate::EpochCode),
+                ..Policy::unrestricted()
+            },
+            Policy {
+                may_admit: Authority::Creator,
+                ..Policy::unrestricted()
+            },
+            Policy {
+                self_admit: true,
+                ..Policy::unrestricted()
+            },
+        ] {
+            assert!(base.admission_rules_differ(&changed));
+        }
+
+        // ⓘ The two `mayMint` governs are outside the group — a minter has already satisfied it.
+        for outside in [
+            Policy {
+                rules_version: RULES_VERSION_CEILING + 6,
+                ..Policy::unrestricted()
+            },
+            Policy {
+                may_mint: Authority::Creator,
+                ..Policy::unrestricted()
+            },
+        ] {
+            assert!(!base.admission_rules_differ(&outside));
+        }
     }
 
     #[test]

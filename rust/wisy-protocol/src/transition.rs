@@ -18,6 +18,10 @@
 //! - **Rules.** The channel's own [`crate::policy::Policy`], as the **predecessor** signed it (D42):
 //!   who may mint, who may admit, whether the channel is closed, whether a newcomer may admit
 //!   themselves, and which arithmetic a verifier must implement to answer any of it at all.
+//! - **The rules about the rules.** ⚡⚡ *A rule and the power to rewrite it are one power.* A minter
+//!   who may widen `mayAdmit` at this height may admit anybody at the next one, so the restriction
+//!   would only ever have cost them an epoch. ⇒ the admission group is changed under `mayAdmit`, and
+//!   a newcomer admitting themselves changes nothing at all.
 //! - **Entitlement.** The minter is named by the previous signed member set — or is a newcomer the
 //!   previous policy lets admit themselves, and nobody else. ⚠ Whether the signing key belongs to
 //!   that DID is [`crate::coverage::verify_minter_key`]'s.
@@ -38,7 +42,7 @@
 //! that can read.
 
 use crate::member_set::{MemberSetEntry, Role};
-use crate::policy::{Join, Policy, RULES_VERSION_FLOOR};
+use crate::policy::{Join, Policy, RULES_VERSION_CEILING, RULES_VERSION_FLOOR};
 use std::collections::BTreeMap;
 
 /// The parts of a signed epoch bundle the acceptance rule reads. Everything here is already covered
@@ -137,11 +141,13 @@ pub enum Refusal {
         /// The member-set hash of the predecessor it is being checked against.
         held: String,
     },
-    /// The epoch asks for admission arithmetic older than this build implements.
-    RulesVersionBelowFloor {
-        /// The lowest version this build still has.
+    /// The rules being applied name arithmetic outside the range this build implements.
+    RulesVersionUnsupported {
+        /// The lowest version this build has.
         floor: u16,
-        /// The version the epoch names.
+        /// The highest version this build has.
+        ceiling: u16,
+        /// The version the policy names.
         claimed: u16,
     },
     /// The epoch moves the channel's rules **backwards**, which is a downgrade.
@@ -153,6 +159,9 @@ pub enum Refusal {
     },
     /// The minter is a member, and the previous policy does not let them mint.
     NotPermittedToMint(String),
+    /// The epoch rewrites the channel's admission rules, and the previous policy does not let its
+    /// minter decide who arrives.
+    NotPermittedToChangeTheRules(String),
     /// The minter is a member, and the previous policy does not let them admit anybody.
     NotPermittedToAdmit(String),
     /// The channel is closed and this epoch adds somebody.
@@ -206,9 +215,13 @@ impl core::fmt::Display for Refusal {
                 f,
                 "it was built on member set {cited}, and the epoch before it has {held}"
             ),
-            Refusal::RulesVersionBelowFloor { floor, claimed } => write!(
+            Refusal::RulesVersionUnsupported {
+                floor,
+                ceiling,
+                claimed,
+            } => write!(
                 f,
-                "it asks for rules version {claimed}, and this build implements {floor} at the oldest"
+                "it is judged by rules version {claimed}, and this build implements {floor} to {ceiling}"
             ),
             Refusal::RulesVersionWentBackwards { previous, claimed } => write!(
                 f,
@@ -216,6 +229,9 @@ impl core::fmt::Display for Refusal {
             ),
             Refusal::NotPermittedToMint(did) => {
                 write!(f, "{did} is not allowed to mint in this channel")
+            }
+            Refusal::NotPermittedToChangeTheRules(did) => {
+                write!(f, "{did} is not allowed to change this channel's rules")
             }
             Refusal::NotPermittedToAdmit(did) => {
                 write!(f, "{did} is not allowed to admit anybody to this channel")
@@ -306,15 +322,22 @@ pub fn verify_epoch_transition(
     // The rules this transition is judged by, and they are the *previous* epoch's (D42).
     let policy = previous.policy;
 
-    // ⚠ Before anything the rules govern: a version this build cannot apply is refused, never
-    // approximated. And it may not go backwards — a channel talked down to older arithmetic is a
-    // channel talked out of whatever the newer arithmetic added.
-    if next.policy.rules_version < RULES_VERSION_FLOOR {
-        return Err(Refusal::RulesVersionBelowFloor {
+    // ⚠⚠ **The version checked here is the predecessor's, for the same reason the policy is.** The
+    // arithmetic this transition is judged by is the arithmetic of the rules being applied, so it is
+    // `previous` that must be inside the range this build implements. ⇒ a channel that adopts version
+    // 7 is refused **at the height version 7 governs**, not at the height that announces it: the
+    // announcing epoch is perfectly valid under the rules that did govern it, and stopping there
+    // would be refusing an epoch for what the *next* one says.
+    if !(RULES_VERSION_FLOOR..=RULES_VERSION_CEILING).contains(&policy.rules_version) {
+        return Err(Refusal::RulesVersionUnsupported {
             floor: RULES_VERSION_FLOOR,
-            claimed: next.policy.rules_version,
+            ceiling: RULES_VERSION_CEILING,
+            claimed: policy.rules_version,
         });
     }
+    // ⚠ And it may not go backwards. Not subsumed by the range: inside it every version is one this
+    // build fully implements, so moving from 2 to 1 is a channel being talked out of exactly whatever
+    // version 2 added — a downgrade of checks this verifier *has*.
     if next.policy.rules_version < policy.rules_version {
         return Err(Refusal::RulesVersionWentBackwards {
             previous: policy.rules_version,
@@ -360,6 +383,18 @@ pub fn verify_epoch_transition(
             if !policy.may_mint.permits(next.created_by, role, creator_did) {
                 return Err(Refusal::NotPermittedToMint(next.created_by.to_string()));
             }
+            // ⚡⚡ **A rule and the power to rewrite it are one power, exercised at two times.**
+            // Without this a narrowed `mayAdmit` costs an attacker one epoch: mint an unchanged
+            // member set carrying a widened policy, then admit under it at the next height, both
+            // transitions verifying perfectly. ⇒ the admission group is governed by the authority it
+            // grants, and `mayMint` governs the rest by governing the mint.
+            if policy.admission_rules_differ(next.policy)
+                && !policy.may_admit.permits(next.created_by, role, creator_did)
+            {
+                return Err(Refusal::NotPermittedToChangeTheRules(
+                    next.created_by.to_string(),
+                ));
+            }
             if !added.is_empty() {
                 if policy.join == Join::Closed {
                     return Err(Refusal::ChannelIsClosed);
@@ -373,6 +408,15 @@ pub fn verify_epoch_transition(
         None => {
             if policy.join == Join::Closed {
                 return Err(Refusal::ChannelIsClosed);
+            }
+            // ⚡ Whole-policy equality, not the admission group: every authority in it is a predicate
+            // over a set this minter is not in, so for them **none of it has a value** — the same
+            // sentence that made `selfAdmit` this branch's rule rather than an exception to the other
+            // one. A newcomer arrives under the rules that admitted them.
+            if next.policy != policy {
+                return Err(Refusal::NotPermittedToChangeTheRules(
+                    next.created_by.to_string(),
+                ));
             }
             // ⚠⚠ **A self-admission adds exactly its own minter and does nothing else.** An empty
             // `added` means a stranger minted something that is not an admission at all, and a
@@ -406,10 +450,13 @@ pub fn verify_epoch_transition(
 pub fn verify_epoch_genesis(first: &EpochView, creator_did: &str) -> Result<(), Refusal> {
     // ⚡ The genesis policy has no predecessor to be authorised by and nothing to be compared with —
     // it is the creator's, anchored in the same rkey the channel is. The one question left is whether
-    // this build implements the arithmetic it names.
-    if first.policy.rules_version < RULES_VERSION_FLOOR {
-        return Err(Refusal::RulesVersionBelowFloor {
+    // this build implements the arithmetic it names. ⓘ Here that is the record's *own* version rather
+    // than a predecessor's, and for the same reason: at genesis the policy governing the check and the
+    // policy being checked are one policy.
+    if !(RULES_VERSION_FLOOR..=RULES_VERSION_CEILING).contains(&first.policy.rules_version) {
+        return Err(Refusal::RulesVersionUnsupported {
             floor: RULES_VERSION_FLOOR,
+            ceiling: RULES_VERSION_CEILING,
             claimed: first.policy.rules_version,
         });
     }
@@ -582,42 +629,156 @@ mod tests {
 
     #[test]
     fn arithmetic_this_build_does_not_have_is_refused_rather_than_approximated() {
-        let mut policy = open();
-        policy.rules_version = 4;
+        // ⚡⚡ The version checked is the **predecessor's**, because that is the policy being applied.
         let members = [entry(CREATOR, Role::Operator)];
+        let policy = open();
         let previous = view(1, None, CREATOR, &members, &policy);
 
-        let same = view(2, Some("chan_epoch_1"), CREATOR, &members, &policy);
-        assert!(step(&previous, &same).is_ok());
+        // Both ends of the range refuse. ⓘ Below and above are the same statement — *this build does
+        // not implement the arithmetic this channel is judged by* — which is why one refusal names
+        // both ends rather than a floor pretending to be the only edge.
+        for out_of_range in [RULES_VERSION_FLOOR - 1, RULES_VERSION_CEILING + 1] {
+            let mut unknown = open();
+            unknown.rules_version = out_of_range;
+            let stranded = view(1, None, CREATOR, &members, &unknown);
+            assert_eq!(
+                step(
+                    &stranded,
+                    &view(2, Some("chan_epoch_1"), CREATOR, &members, &unknown)
+                ),
+                Err(Refusal::RulesVersionUnsupported {
+                    floor: RULES_VERSION_FLOOR,
+                    ceiling: RULES_VERSION_CEILING,
+                    claimed: out_of_range,
+                })
+            );
+        }
 
-        // Forward is a channel adopting new arithmetic on its own chain.
-        let mut ahead_policy = open();
-        ahead_policy.rules_version = 5;
-        let ahead = view(2, Some("chan_epoch_1"), CREATOR, &members, &ahead_policy);
-        assert!(step(&previous, &ahead).is_ok());
+        // ⚡ A channel *announcing* a version this build does not have is accepted at the height that
+        // announces it: that height was governed by rules this build does implement, and refusing it
+        // would be refusing an epoch for what the next one says. The stop happens one height later,
+        // which is the case above.
+        let mut ahead = open();
+        ahead.rules_version = RULES_VERSION_CEILING + 1;
+        assert!(step(
+            &previous,
+            &view(2, Some("chan_epoch_1"), CREATOR, &members, &ahead)
+        )
+        .is_ok());
 
-        // Backward is a downgrade: whatever version 4 added, version 3 does not check.
-        let mut back_policy = open();
-        back_policy.rules_version = 3;
-        let back = view(2, Some("chan_epoch_1"), CREATOR, &members, &back_policy);
+        // Backwards is a downgrade of checks this verifier *has*, so it is refused before the range
+        // is consulted about the successor at all.
+        let mut back = open();
+        back.rules_version = RULES_VERSION_FLOOR - 1;
         assert_eq!(
-            step(&previous, &back),
+            step(
+                &previous,
+                &view(2, Some("chan_epoch_1"), CREATOR, &members, &back)
+            ),
             Err(Refusal::RulesVersionWentBackwards {
-                previous: 4,
-                claimed: 3,
+                previous: RULES_VERSION_FLOOR,
+                claimed: RULES_VERSION_FLOOR - 1,
             })
         );
+    }
 
-        // And below the engine's own floor nothing is applied at all.
-        let mut ancient_policy = open();
-        ancient_policy.rules_version = 0;
-        let ancient = view(2, Some("chan_epoch_1"), CREATOR, &members, &ancient_policy);
+    #[test]
+    fn widening_the_rules_is_admitting_a_height_early() {
+        // ⚠⚠ Two-step case: `mayMint: any-member` with `mayAdmit: creator` means Bob may not add
+        // Charlie — but Bob may mint an unchanged member set carrying a widened policy, and add
+        // Charlie under it at the next height. Both transitions verify, and `mayAdmit` has cost him
+        // one epoch. ⇒ the widening itself is what has to be refused.
+        let mut narrow = open();
+        narrow.may_admit = Authority::Creator;
+        let members = [
+            entry(CREATOR, Role::Operator),
+            entry("did:plc:bbb", Role::Member),
+        ];
+        let previous = view(1, None, CREATOR, &members, &narrow);
+
+        // The positive control: Bob may still mint, exactly as `mayMint` says. Carrying the rules
+        // forward unchanged is the ordinary case and it is untouched.
+        assert!(step(
+            &previous,
+            &view(2, Some("chan_epoch_1"), "did:plc:bbb", &members, &narrow)
+        )
+        .is_ok());
+
+        let mut widened = open();
+        widened.may_admit = Authority::AnyMember;
         assert_eq!(
-            step(&previous, &ancient),
-            Err(Refusal::RulesVersionBelowFloor {
-                floor: RULES_VERSION_FLOOR,
-                claimed: 0,
-            })
+            step(
+                &previous,
+                &view(2, Some("chan_epoch_1"), "did:plc:bbb", &members, &widened)
+            ),
+            Err(Refusal::NotPermittedToChangeTheRules("did:plc:bbb".into()))
+        );
+        // The creator may — `mayAdmit` names them, and the authority over the rule is the authority
+        // the rule grants.
+        assert!(step(
+            &previous,
+            &view(2, Some("chan_epoch_1"), CREATOR, &members, &widened)
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn what_may_mint_governs_is_not_what_may_admit_governs() {
+        // ⓘ The other half of the split: an ordinary member may change the fields `mayMint` governs,
+        // because minting at all is the authority those fields sit behind.
+        let mut narrow = open();
+        narrow.may_admit = Authority::Creator;
+        let members = [
+            entry(CREATOR, Role::Operator),
+            entry("did:plc:bbb", Role::Member),
+        ];
+        let previous = view(1, None, CREATOR, &members, &narrow);
+
+        let mut narrowed_mint = narrow.clone();
+        narrowed_mint.may_mint = Authority::Operators;
+        assert!(step(
+            &previous,
+            &view(
+                2,
+                Some("chan_epoch_1"),
+                "did:plc:bbb",
+                &members,
+                &narrowed_mint
+            )
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn a_newcomer_arrives_under_the_rules_that_admitted_them() {
+        // ⚡ For somebody the previous set does not name, no authority in the policy has a value —
+        // the same sentence that made `selfAdmit` this branch's rule. So they change none of it.
+        let mut allowed = open();
+        allowed.self_admit = true;
+        let before = [entry(CREATOR, Role::Operator)];
+        let with_them = [
+            entry(CREATOR, Role::Operator),
+            entry("did:plc:zzz", Role::Member),
+        ];
+        let previous = view(1, None, CREATOR, &before, &allowed);
+
+        // ⓘ And the field changed here is one *outside* the admission group — a member could have
+        // changed it freely. Whole-policy equality is the point: the stranger is refused by the fact
+        // that they are a stranger, not by which dial they touched.
+        let mut rewritten = allowed.clone();
+        rewritten.may_mint = Authority::Operators;
+        assert_eq!(
+            step(
+                &previous,
+                &view(
+                    2,
+                    Some("chan_epoch_1"),
+                    "did:plc:zzz",
+                    &with_them,
+                    &rewritten
+                )
+            ),
+            Err(Refusal::NotPermittedToChangeTheRules("did:plc:zzz".into()))
         );
     }
 
@@ -1063,23 +1224,27 @@ mod tests {
     }
 
     #[test]
-    fn a_genesis_policy_is_checked_against_the_floor_and_nothing_else() {
+    fn a_genesis_policy_is_checked_against_the_range_and_nothing_else() {
         // ⚡ There is nothing for a genesis policy to be *compared* to — it is the creator's, anchored
         // in an rkey in their own repository, so the only question a verifier can ask is whether this
-        // build implements the arithmetic it names.
-        let mut ancient = open();
-        ancient.rules_version = 0;
+        // build implements the arithmetic it names. ⓘ And here that is the record's own version: at
+        // genesis the policy governing the check and the policy being checked are one policy.
         let members = [entry("did:plc:aaa", Role::Operator)];
-        assert_eq!(
-            verify_epoch_genesis(
-                &view(1, None, "did:plc:aaa", &members, &ancient),
-                "did:plc:aaa"
-            ),
-            Err(Refusal::RulesVersionBelowFloor {
-                floor: RULES_VERSION_FLOOR,
-                claimed: 0,
-            })
-        );
+        for out_of_range in [RULES_VERSION_FLOOR - 1, RULES_VERSION_CEILING + 1] {
+            let mut unknown = open();
+            unknown.rules_version = out_of_range;
+            assert_eq!(
+                verify_epoch_genesis(
+                    &view(1, None, "did:plc:aaa", &members, &unknown),
+                    "did:plc:aaa"
+                ),
+                Err(Refusal::RulesVersionUnsupported {
+                    floor: RULES_VERSION_FLOOR,
+                    ceiling: RULES_VERSION_CEILING,
+                    claimed: out_of_range,
+                })
+            );
+        }
     }
 
     #[test]
