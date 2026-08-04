@@ -706,8 +706,11 @@ pub fn verify_epoch_bundle(bundle: &EngineBundle) -> Result<()> {
 /// whether the chain accepts it: the right height, a minter the previous signed set names, and roles
 /// nobody restated on the way through.
 ///
-/// Both bundles must have passed [`verify_epoch_bundle`] first — this reads their member sets, and a
-/// member set nobody checked is a list its own author chose.
+/// ⚡⚡ **It verifies both bundles itself, and that is the point.** This reads two member sets, and a
+/// member set nobody checked is a list its own author chose — so an earlier draft asked the caller to
+/// verify first. A rule whose safety depends on four callers each remembering a second call is the
+/// same divergence this function exists to end, one indirection further along. The cost is one extra
+/// signature check per step of a sweep, which is nothing beside the fetch that produced the record.
 ///
 /// ⚠ It is not an identity check. That the signing key belongs to `createdBy` is the identity
 /// record's job and is out of band by design.
@@ -715,6 +718,8 @@ pub fn verify_epoch_transition(
     previous: &EngineBundle,
     next: &EngineBundle,
 ) -> Result<EngineTransitionDelta> {
+    verify_epoch_bundle(previous)?;
+    verify_epoch_bundle(next)?;
     let before = entries_of(previous);
     let after = entries_of(next);
     let delta = transition::verify_epoch_transition(&view(previous, &before), &view(next, &after))
@@ -727,7 +732,10 @@ pub fn verify_epoch_transition(
 ///
 /// A channel's identifier is the rkey of a record in its creator's own repository, so who the creator
 /// is cannot be moved by an index. That anchor is the whole of the genesis rule.
+///
+/// Verifies the bundle itself first, for the reason given on [`verify_epoch_transition`].
 pub fn verify_epoch_genesis(first: &EngineBundle, creator_did: &str) -> Result<()> {
+    verify_epoch_bundle(first)?;
     let entries = entries_of(first);
     transition::verify_epoch_genesis(&view(first, &entries), creator_did).map_err(refused)
 }
@@ -1466,6 +1474,56 @@ mod tests {
 
         let delta = verify_epoch_transition(&first, &second).unwrap();
         assert_eq!(delta.removed, vec!["did:plc:bob".to_string()]);
+    }
+
+    #[test]
+    fn the_previous_epoch_is_verified_here_and_not_taken_on_trust() {
+        let mut alice = engine("did:plc:alice", 1);
+        let mut mallory = engine("did:plc:mallory", 9);
+
+        let alone = vec![member_of(&alice, true)];
+        let with_her = vec![member_of(&alice, true), member_of(&mallory, false)];
+
+        let mut first = provision_at(&mut alice, 1, None, alone);
+        let hers = provision_at(&mut mallory, 2, Some(1), with_her);
+
+        // The attack the caller-verifies-first contract left open: write yourself into the *previous*
+        // epoch's member set and you are somebody it named. The hash and the signature over it are
+        // untouched and still Alice's, so nothing but checking the predecessor catches this.
+        first.member_set.push(EngineMemberSetEntry {
+            did: "did:plc:mallory".into(),
+            ecdh_fp: "forged".into(),
+            mlkem_fp: String::new(),
+            is_operator: false,
+        });
+
+        assert_eq!(
+            verify_epoch_transition(&first, &hers).err(),
+            Some(EngineError::Invalid(
+                "member set does not hash to the signed memberSetHash"
+            ))
+        );
+    }
+
+    #[test]
+    fn a_forged_genesis_member_set_is_refused_without_a_separate_call() {
+        let mut alice = engine("did:plc:alice", 1);
+        let alone = vec![member_of(&alice, true)];
+        let mut first = provision_at(&mut alice, 1, None, alone);
+
+        first.member_set.push(EngineMemberSetEntry {
+            did: "did:plc:mallory".into(),
+            ecdh_fp: "forged".into(),
+            mlkem_fp: String::new(),
+            is_operator: true,
+        });
+
+        assert_eq!(
+            verify_epoch_genesis(&first, "did:plc:alice").err(),
+            Some(EngineError::Invalid(
+                "member set does not hash to the signed memberSetHash"
+            ))
+        );
     }
 
     #[test]

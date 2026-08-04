@@ -11,7 +11,10 @@
 //! **Three things are checked and a fourth is deliberately not.**
 //!
 //! - **Height.** The next epoch follows the previous one by number *and* names it, in the same
-//!   channel. A record claiming a predecessor it does not follow is not a link in this chain.
+//!   channel. A record claiming a predecessor it does not follow is not a link in this chain. ⚠ An
+//!   epoch id is the channel and the number, so this is a consistency check and **not** a fork
+//!   discriminator: two rival bundles at one height name the same predecessor and both pass. Choosing
+//!   between them is the caller's, on the rule in `docs/DESIGN_REVIEW.md`.
 //! - **Entitlement.** The minter is named by the previous signed member set. ⚠ Whether the signing
 //!   key belongs to that DID is the identity record's job and out of band by design.
 //! - **Roles.** A continuing member keeps the role the previous set gave them, and a newcomer arrives
@@ -160,9 +163,12 @@ pub fn verify_epoch_transition(
             claimed: next.epoch_number,
         });
     }
-    // Both halves, because they can disagree: the number says where it sits and the identifier says
-    // what it was built on, and a fork at one height is exactly the case where only the second is
-    // capable of telling two candidates apart.
+    // ⚠⚠ **This does not pick a side in a fork, and an earlier comment here claimed it did.** An
+    // epoch identifier is derived from the channel and the height and nothing else, so two competing
+    // bundles at one height carry the *same* id and name the same predecessor. What this catches is a
+    // record that contradicts itself — no predecessor named, or one belonging to another channel or
+    // another height. Binding a successor to the particular bundle it was built on needs a signed
+    // hash of that bundle, which no record carries; it is D31's, and a protocol version with it.
     if next.previous_epoch_id != Some(previous.epoch_id) {
         return Err(Refusal::DoesNotFollowThePredecessor);
     }

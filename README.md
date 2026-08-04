@@ -46,6 +46,16 @@ bindings/
   node/            Node binding
 tests/
   kat/             Known-Answer Test vectors
+tools/
+  probe-acceptance-rule.mjs   read-only: what the acceptance rule would refuse on a live network
+```
+
+A rule that refuses is a rule that can lock somebody out of a channel they are in, so a tightening is
+measured against real repositories before it ships rather than after:
+
+```
+node tools/probe-acceptance-rule.mjs                              # defaults to the wisy network
+WISY_PDS_URL=https://your.pds node tools/probe-acceptance-rule.mjs
 ```
 
 ## Status

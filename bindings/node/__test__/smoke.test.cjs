@@ -9,6 +9,8 @@ const {
   Engine,
   verifyIdentityRecord,
   verifyEpochBundle,
+  verifyEpochTransition,
+  verifyEpochGenesis,
   deriveChannelRef,
   sealChannelField,
   openChannelField,
@@ -82,6 +84,74 @@ test('an epoch bundle verifies, and a swapped member set does not', () => {
 
   bundle.memberSet[0].did = 'did:plc:mallory';
   assert.throws(() => verifyEpochBundle(bundle));
+});
+
+// The acceptance rule across N-API: a real chain is accepted and the delta names the newcomer, and a
+// member who mints himself an operator badge is refused. The delta is what a caller acts on next, so
+// it crossing back as camelCase JS with the right names is as much the test as the refusal is.
+test('the transition rule crosses N-API and still refuses a self-promotion', () => {
+  const alice = Engine.fromScalarWithPqRoot('did:plc:alice', scalar(6), pqRoot(6));
+  const bob = Engine.fromScalarWithPqRoot('did:plc:bob', scalar(7), pqRoot(7));
+
+  const member = (e, isOperator) => ({
+    did: e.did,
+    ecdhPublic: e.ecdhPublic(),
+    mlkemPublic: e.mlkemPublic(),
+    isOperator,
+  });
+  const at = (minter, epochNumber, previous, members) =>
+    minter.provisionEpoch({
+      channelId: 'chan',
+      epochId: `chan_epoch_${epochNumber}`,
+      epochNumber,
+      previousEpochId: previous === null ? null : `chan_epoch_${previous}`,
+      createdAt: 1721800000000,
+      members,
+    });
+
+  const first = at(alice, 1, null, [member(alice, true)]);
+  const second = at(alice, 2, 1, [member(alice, true), member(bob, false)]);
+
+  verifyEpochGenesis(first, 'did:plc:alice');
+  const delta = verifyEpochTransition(first, second);
+  assert.deepEqual(delta.added, ['did:plc:bob']);
+  assert.deepEqual(delta.removed, []);
+
+  // Bob may mint the next height — he is named. He signs it himself, so it verifies as a bundle.
+  // What refuses it is that he is an operator at a height where nobody made him one.
+  const bobs = at(bob, 2, 1, [member(alice, true), member(bob, true)]);
+  verifyEpochBundle(bobs);
+  assert.throws(() => verifyEpochTransition(first, bobs));
+});
+
+// The transition verifier checks its own inputs, so a caller that forgets to verify the previous
+// epoch is not the thing standing between a forged member set and an accepted chain. Writing yourself
+// into the PREVIOUS set is how a stranger becomes somebody it named.
+test('the transition verifier does not take the previous epoch on trust', () => {
+  const alice = Engine.fromScalarWithPqRoot('did:plc:alice', scalar(8), pqRoot(8));
+  const mallory = Engine.fromScalarWithPqRoot('did:plc:mallory', scalar(9), pqRoot(9));
+
+  const member = (e, isOperator) => ({
+    did: e.did,
+    ecdhPublic: e.ecdhPublic(),
+    mlkemPublic: e.mlkemPublic(),
+    isOperator,
+  });
+  const at = (minter, epochNumber, previous, members) =>
+    minter.provisionEpoch({
+      channelId: 'chan',
+      epochId: `chan_epoch_${epochNumber}`,
+      epochNumber,
+      previousEpochId: previous === null ? null : `chan_epoch_${previous}`,
+      createdAt: 1721800000000,
+      members,
+    });
+
+  const first = at(alice, 1, null, [member(alice, true)]);
+  const hers = at(mallory, 2, 1, [member(alice, true), member(mallory, false)]);
+
+  first.memberSet.push({ did: 'did:plc:mallory', ecdhFp: 'forged', mlkemFp: '', isOperator: false });
+  assert.throws(() => verifyEpochTransition(first, hers));
 });
 
 // Wrong key fails closed: a second identity cannot open Alice's epoch (it never held the key).

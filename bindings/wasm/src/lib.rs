@@ -461,6 +461,59 @@ mod tests {
         assert!(verify_epoch_bundle(serde_wasm_bindgen::to_value(&edited).unwrap()).is_err());
     }
 
+    // The acceptance rule through the marshalling: a real two-epoch chain is accepted and the delta
+    // comes back as JS with the newcomer named, and a member who wrote themselves in as an operator
+    // on the JS side is refused. The second is the whole reason this crossing is tested — the delta
+    // is the value a client acts on, and `added` arriving empty would look like an ordinary quiet
+    // epoch rather than a failure.
+    #[wasm_bindgen_test]
+    fn the_transition_rule_crosses_into_js_and_still_refuses_a_self_promotion() {
+        let mut alice =
+            WasmEngine::from_scalar_with_pq_root("did:plc:alice".into(), &scalar(5), &[5u8; 16])
+                .unwrap();
+        let mut bob =
+            WasmEngine::from_scalar_with_pq_root("did:plc:bob".into(), &scalar(6), &[6u8; 16])
+                .unwrap();
+
+        let member = |e: &WasmEngine, operator: bool| EngineMember {
+            did: e.did(),
+            ecdh_public: e.ecdh_public(),
+            mlkem_public: Some(e.mlkem_public()),
+            is_operator: operator,
+        };
+        let at = |number: u64, previous: Option<u64>, members: Vec<EngineMember>| {
+            serde_wasm_bindgen::to_value(&EngineProvisionParams {
+                channel_id: "chan".into(),
+                epoch_id: format!("chan_epoch_{number}"),
+                epoch_number: number,
+                previous_epoch_id: previous.map(|n| format!("chan_epoch_{n}")),
+                created_at: 1_721_800_000_000,
+                members,
+            })
+            .unwrap()
+        };
+
+        let alone = vec![member(&alice, true)];
+        let both = vec![member(&alice, true), member(&bob, false)];
+        let promoted = vec![member(&alice, true), member(&bob, true)];
+
+        let first = alice.provision_epoch(at(1, None, alone)).unwrap();
+        let second = alice.provision_epoch(at(2, Some(1), both)).unwrap();
+
+        verify_epoch_genesis(first.clone(), "did:plc:alice".into()).unwrap();
+        let delta: wisy_engine::EngineTransitionDelta =
+            serde_wasm_bindgen::from_value(verify_epoch_transition(first.clone(), second).unwrap())
+                .unwrap();
+        assert_eq!(delta.added, vec!["did:plc:bob".to_string()]);
+        assert!(delta.removed.is_empty());
+
+        // Bob is a member and may mint the next height; he signs it himself, so it is intact and
+        // verifies. What refuses it is that he arrived at that height as an operator.
+        let bobs = bob.provision_epoch(at(2, Some(1), promoted)).unwrap();
+        verify_epoch_bundle(bobs.clone()).unwrap();
+        assert!(verify_epoch_transition(first, bobs).is_err());
+    }
+
     // The identity record round-trips through JS and verifies.
     #[wasm_bindgen_test]
     fn identity_record_signs_and_verifies_through_the_binding() {
