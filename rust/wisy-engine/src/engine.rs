@@ -267,6 +267,14 @@ impl Engine {
     /// whether the root came up — that is [`Engine::holds_epoch`], which is a question and not an event.
     /// ⚡ One channel's fault does not stop the sweep: this call is about a key, and the other channels'
     /// roots are owed to it regardless.
+    ///
+    /// ⚠⚠ **A key id is a published name, so a second and different key under it is refused and the one
+    /// already loaded stays.** The id names the package peers wrapped to, the identity record listed,
+    /// and every wrap's HKDF context binds — it is not a slot the host may reuse. Overwritten, a restore
+    /// that produced the wrong seed would evict the only key that opens anything, and the evidence would
+    /// be an epoch that quietly stopped opening. ⓘ The same seed twice is a restore running again, not
+    /// an event: identical derived pairs are idempotent. ⚡ The comparison is on the public halves and
+    /// needs no constant time — they are public.
     pub fn load_device_key(
         &mut self,
         key_id: &str,
@@ -274,8 +282,21 @@ impl Engine {
     ) -> Result<Vec<EngineRecoveryFault>> {
         let raw = b64_decode(seed).map_err(EngineError::from)?;
         let seed = to_array::<{ device::DEVICE_SEED_LEN }>(&raw, "device seed must be 32 bytes")?;
-        self.device_keys
-            .insert(key_id.to_string(), DeviceKeyPair::from_seed(&seed));
+        let pair = DeviceKeyPair::from_seed(&seed);
+        match self.device_keys.get(key_id) {
+            Some(held)
+                if held.ecdh_public() != pair.ecdh_public()
+                    || held.mlkem_public() != pair.mlkem_public() =>
+            {
+                return Err(EngineError::Invalid(
+                    "a different device key is already loaded under this key id",
+                ));
+            }
+            Some(_) => {}
+            None => {
+                self.device_keys.insert(key_id.to_string(), pair);
+            }
+        }
         let mut faults = Vec::new();
         for channel in self.channels.keys().cloned().collect::<Vec<_>>() {
             if let Err(reason) = self.take_up(&channel) {
@@ -779,15 +800,26 @@ impl Engine {
         Ok(accepted)
     }
 
-    /// Open the wrap this device is addressed by, if this epoch addressed one.
+    /// Open the wraps this device is addressed by, if this epoch addressed any.
     ///
     /// ⚡ The whole wrap context comes out of the bundle and the rkey it was read at, so there is no
-    /// second copy of it for a caller to get wrong. The device key is chosen the same way: the engine
-    /// looks for a wrap addressed to a key id it holds, rather than being told which of its own to try.
+    /// second copy of it for a caller to get wrong. The device keys are chosen the same way: the engine
+    /// works through the wraps addressed to key ids it holds, rather than being told which of its own to
+    /// try.
+    ///
+    /// ⚠⚠ **Every one of them, and not the first that opens.** A device rotating its key holds two at
+    /// once and is addressed twice, which is the entire point of the overlap — so a stop-at-the-first
+    /// read makes the incoming key's wrap unobservable for precisely as long as the outgoing key is
+    /// alive to hide it. ⓘ The failure is then permanent and silent: the old key is destroyed on
+    /// schedule, the root goes with it, and what is left is a signed epoch that passes coverage.
     ///
     /// ⚡⚡ **And the root is checked against the epoch's published commitment before it is returned.** A
     /// key that decrypts and then does not commit is a key for a different epoch — the ordinary unwrap
     /// is self-checking at the cost of one HKDF, which is what manifest item 11 bought beyond D44.
+    /// ⓘ That is also what makes *an epoch has one root* checkable here rather than assumed: a value
+    /// that reproduces the commitment **is** the root, so a second wrap is compared against the first
+    /// and only the first is committed against. Two roots that both committed would be a KDF collision,
+    /// and the comparison names the fault that can actually happen.
     ///
     /// ⓘ `None` — no wrap for this device — is not an error, and a wrap that *is* here and does not
     /// open is: the first is what a non-member sees, and the second is somebody's fault.
@@ -797,32 +829,44 @@ impl Engine {
         bundle: &EngineBundle,
         bundle_rkey: &str,
     ) -> Result<Option<Zeroizing<[u8; EPOCH_KEY_LEN]>>> {
-        let Some(mine) = bundle
+        let mut root: Option<Zeroizing<[u8; EPOCH_KEY_LEN]>> = None;
+        for mine in bundle
             .device_wraps
             .iter()
-            .find(|w| self.device_keys.contains_key(&w.key_id))
-        else {
-            return Ok(None);
-        };
-        let pair = &self.device_keys[&mine.key_id];
-        let wrapped = to_wrapped_epoch_key(mine.clone())?;
-        let key = unwrap_epoch_key_for_device(
-            pair,
-            &wrapped,
-            &DeviceWrapContext {
-                bundle_rkey,
-                epoch_number: bundle.epoch_number,
-                key_id: &mine.key_id,
-                created_by: &bundle.created_by,
-            },
-        )?;
+            .filter(|w| self.device_keys.contains_key(&w.key_id))
+        {
+            let pair = &self.device_keys[&mine.key_id];
+            let wrapped = to_wrapped_epoch_key(mine.clone())?;
+            let key = unwrap_epoch_key_for_device(
+                pair,
+                &wrapped,
+                &DeviceWrapContext {
+                    bundle_rkey,
+                    epoch_number: bundle.epoch_number,
+                    key_id: &mine.key_id,
+                    created_by: &bundle.created_by,
+                },
+            )?;
 
-        if !commits_to(founded_by, bundle, &key)? {
-            return Err(EngineError::Invalid(
-                "the unwrapped root does not commit to this epoch",
-            ));
+            match &root {
+                None => {
+                    if !commits_to(founded_by, bundle, &key)? {
+                        return Err(EngineError::Invalid(
+                            "the unwrapped root does not commit to this epoch",
+                        ));
+                    }
+                    root = Some(key);
+                }
+                Some(first) => {
+                    if !bool::from(first.as_slice().ct_eq(key.as_slice())) {
+                        return Err(EngineError::Invalid(
+                            "two wraps addressed to this device open to different roots",
+                        ));
+                    }
+                }
+            }
         }
-        Ok(Some(key))
+        Ok(root)
     }
 
     /// Hold a root a gate redemption produced, against the epoch's own signed commitment.
@@ -879,21 +923,25 @@ impl Engine {
     /// the only place it can ever be noticed. Collapsed into `false`, a minter who addressed a member
     /// with a ciphertext that decrypts to nothing looks exactly like a minter who left them out —
     /// deliberately, and undetectably, for as long as nobody re-walks the chain.
+    ///
+    /// ⚠⚠ **And already holding the root is not a reason to skip the wraps.** *The root is up* and *every
+    /// wrap written to me opens* are two different facts, and this is the sweep that establishes the
+    /// second: a key arriving to a channel whose root another key already opened is exactly the rotation
+    /// case, and answering `true` off the key store would retire the check at the moment it is owed.
+    /// ⓘ The answer is still read off the store afterwards, so a root taken up by a redeemed gate — with
+    /// no wrap addressing this device at all — is reported held rather than absent.
     fn take_up(&mut self, channel: &EngineChannelIdentity) -> Result<bool> {
         let Some(state) = self.channels.get(channel) else {
             return Ok(false);
         };
         let epoch_id = state.head.bundle.epoch_id.clone();
-        if self.holds_epoch(channel, &epoch_id) {
-            return Ok(true);
-        }
         let (bundle, rkey) = (state.head.bundle.clone(), state.head.rkey.clone());
         match self.open_epoch(&channel.founded_by, &bundle, &rkey)? {
             Some(key) => {
                 self.hold(channel, &epoch_id, key)?;
                 Ok(true)
             }
-            None => Ok(false),
+            None => Ok(self.holds_epoch(channel, &epoch_id)),
         }
     }
 
@@ -4028,18 +4076,54 @@ mod tests {
     /// with the minter's **own** signing key, so every check between the record and the unwrap passes.
     /// That is the only shape this fault can take — a wrap edited under an unchanged signature is caught
     /// by the bundle's own digest one gate earlier, and would prove nothing about the gate being tested.
-    fn with_a_broken_wrap_for(
+    fn with_a_broken_wrap(
         minter: &Engine,
         mut bundle: EngineBundle,
-        did: &str,
+        mut pick: impl FnMut(&EngineWrappedKey) -> bool,
     ) -> EngineBundle {
-        for w in bundle
-            .device_wraps
-            .iter_mut()
-            .filter(|w| w.member_did == did)
-        {
+        for w in bundle.device_wraps.iter_mut().filter(|w| pick(w)) {
             w.encrypted_key = vec![9u8; w.encrypted_key.len()];
         }
+        resigned(minter, bundle)
+    }
+
+    /// A minter who addressed one device twice and sealed a **different** root into the second wrap.
+    ///
+    /// ⚡ Both wraps decrypt perfectly, which is what separates this from [`with_a_broken_wrap`]: it is
+    /// the only shape in which *whichever wrap is read first wins* is a decision with a consequence, and
+    /// the reader that stops at the first has no way to notice it made one.
+    fn with_a_wrap_of_another_root(
+        minter: &Engine,
+        mut bundle: EngineBundle,
+        key: &EngineDeviceKey,
+    ) -> EngineBundle {
+        let packages = to_device_packages(std::slice::from_ref(key)).unwrap();
+        let p = &packages[0];
+        let elsewhere = wrap_epoch_key_for_device(
+            &generate_epoch_key(),
+            &p.ecdh_public,
+            &p.mlkem_public,
+            &DeviceWrapContext {
+                bundle_rkey: &format!("3kbundle{}", bundle.epoch_number),
+                epoch_number: bundle.epoch_number,
+                key_id: &p.key_id,
+                created_by: &bundle.created_by,
+            },
+        )
+        .unwrap();
+        let at = bundle
+            .device_wraps
+            .iter()
+            .position(|w| w.key_id == key.key_id)
+            .unwrap();
+        let did = bundle.device_wraps[at].member_did.clone();
+        bundle.device_wraps[at] = device_wrap(did, key.key_id.clone(), elsewhere);
+        resigned(minter, bundle)
+    }
+
+    /// The bundle re-digested and re-signed by its own minter, so that every check between the record
+    /// and the unwrap passes and the test is about the gate it names.
+    fn resigned(minter: &Engine, mut bundle: EngineBundle) -> EngineBundle {
         let (wraps_digest, claims_digest) = digests(
             &bundle.device_wraps,
             &bundle.device_snapshot,
@@ -4096,7 +4180,7 @@ mod tests {
         };
         let readings = vec![reading_of(&alice, &am), reading_of(&bob, &bm)];
         let honest = provision(&mut alice, vec![am, bm]);
-        let broken = with_a_broken_wrap_for(&alice, honest, "did:plc:bob");
+        let broken = with_a_broken_wrap(&alice, honest, |w| w.member_did == "did:plc:bob");
         verify_epoch_bundle(&broken).unwrap();
 
         // Keyless, it is an ordinary acceptance — nothing here can tell yet.
@@ -4158,6 +4242,151 @@ mod tests {
             .unwrap()
             .is_empty());
         assert!(!reader.holds_epoch(&chan(), "chan_epoch_1"));
+    }
+
+    #[test]
+    fn a_wrap_that_opens_does_not_answer_for_the_other_wrap_this_device_was_addressed_by() {
+        // ⚠⚠ A device rotates by holding two keys at once, and an epoch minted during that window
+        // addresses **both**. Stopping at the first wrap that opens makes the second one's fault
+        // unobservable for exactly as long as the first key lives — and the whole point of the overlap
+        // is that the first key is about to be destroyed. ⓘ Then the root is gone and the record that
+        // would have shown why is a signed, coverage-passing epoch.
+        let mut alice = engine("did:plc:alice", 1);
+        let mut bob = engine("did:plc:bob", 2);
+        let am = member_of(&mut alice, true);
+        let (old, new) = (
+            bob.mint_device_key("laptop", NOW),
+            bob.mint_device_key("phone", NOW),
+        );
+        let bm = EngineMember {
+            did: bob.did().to_string(),
+            is_operator: false,
+            identity_cid: format!("bafy-{}", bob.did()),
+            identity_seq: 1,
+            device_keys: vec![old.key.clone(), new.key.clone()],
+        };
+        let readings = vec![reading_of(&alice, &am), reading_of(&bob, &bm)];
+        let honest = provision(&mut alice, vec![am, bm]);
+        assert_eq!(honest.device_wraps.len(), 3);
+        let broken = with_a_broken_wrap(&alice, honest.clone(), |w| w.key_id == new.key.key_id);
+        verify_epoch_bundle(&broken).unwrap();
+
+        // The old key alone opens the epoch, and nothing at this point can see anything wrong.
+        let mut session = engine("did:plc:bob", 2);
+        session.load_device_key(&old.key.key_id, &old.seed).unwrap();
+        assert!(
+            accept(&mut session, &broken, readings.clone())
+                .unwrap()
+                .held
+        );
+
+        // ⚡⚡ The new key arrives to a root that is already up — and the fault is still the news.
+        assert_eq!(
+            session.load_device_key(&new.key.key_id, &new.seed).unwrap(),
+            vec![EngineRecoveryFault {
+                channel: chan(),
+                epoch_id: "chan_epoch_1".into(),
+                reason: "crypto error: decryption failed".into(),
+            }]
+        );
+        // ⓘ And what the working key opened stays open: one key's fault is not the other's answer.
+        assert!(session.holds_epoch(&chan(), "chan_epoch_1"));
+
+        // The same epoch reaching a session that holds both keys already refuses outright, rather than
+        // being accepted on the strength of whichever wrap happened to be listed first.
+        let mut both = engine("did:plc:bob", 2);
+        both.load_device_key(&old.key.key_id, &old.seed).unwrap();
+        both.load_device_key(&new.key.key_id, &new.seed).unwrap();
+        assert_eq!(
+            accept(&mut both, &broken, readings.clone()).err(),
+            Some(EngineError::Crypto("decryption failed"))
+        );
+        assert!(both.channel_head(&chan()).is_none());
+        assert!(!both.holds_epoch(&chan(), "chan_epoch_1"));
+
+        // ⚡⚡ And the wrap that opens and is *wrong*: a second root, sealed properly, to the same
+        // device. Both wraps decrypt, so nothing downstream would ever contradict whichever one was
+        // read first — the epoch's own commitment vouches for the root that arrives, and the second
+        // wrap is answered against it rather than against the epoch a second time.
+        let two_roots = with_a_wrap_of_another_root(&alice, honest.clone(), &new.key);
+        verify_epoch_bundle(&two_roots).unwrap();
+        let mut split = engine("did:plc:bob", 2);
+        split.load_device_key(&old.key.key_id, &old.seed).unwrap();
+        split.load_device_key(&new.key.key_id, &new.seed).unwrap();
+        assert_eq!(
+            accept(&mut split, &two_roots, readings.clone()).err(),
+            Some(EngineError::Invalid(
+                "two wraps addressed to this device open to different roots"
+            ))
+        );
+        assert!(split.channel_head(&chan()).is_none());
+
+        // ⚡ The control that keeps the refusals about the faults: the same two keys, the honest bundle,
+        // both wraps opened, nothing reported.
+        assert!(accept(&mut both, &honest, readings).unwrap().held);
+        assert!(both
+            .load_device_key(&new.key.key_id, &new.seed)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn a_second_seed_under_one_key_id_is_refused_and_the_key_that_works_stays() {
+        // ⚠⚠ A key id names a **published** package: peers wrap to it, the identity record lists it, and
+        // every wrap's HKDF context binds it. So the id is not a slot a host may reuse — a restore that
+        // hands over the wrong seed under a remembered id would silently evict the only key that opens
+        // anything, and the evidence would be an epoch that stopped opening for no stated reason.
+        let mut alice = engine("did:plc:alice", 1);
+        let mut bob = engine("did:plc:bob", 2);
+        let am = member_of(&mut alice, true);
+        let mine = bob.mint_device_key("dev", NOW);
+        let other = bob.mint_device_key("spare", NOW);
+        let bm = EngineMember {
+            did: bob.did().to_string(),
+            is_operator: false,
+            identity_cid: format!("bafy-{}", bob.did()),
+            identity_seq: 1,
+            device_keys: vec![mine.key.clone()],
+        };
+        let readings = vec![reading_of(&alice, &am), reading_of(&bob, &bm)];
+        let bundle = provision(&mut alice, vec![am, bm]);
+
+        let mut session = engine("did:plc:bob", 2);
+        session
+            .load_device_key(&mine.key.key_id, &mine.seed)
+            .unwrap();
+        assert!(accept(&mut session, &bundle, readings).unwrap().held);
+
+        // ⓘ The same seed twice is a restore running again, not an event.
+        assert!(session
+            .load_device_key(&mine.key.key_id, &mine.seed)
+            .unwrap()
+            .is_empty());
+
+        // A different key pair under that id is refused...
+        assert_eq!(
+            session.load_device_key(&mine.key.key_id, &other.seed).err(),
+            Some(EngineError::Invalid(
+                "a different device key is already loaded under this key id"
+            ))
+        );
+
+        // ...and the key that was there is untouched: forget the root, and it opens its own wrap again.
+        assert!(session.holds_device_key(&mine.key.key_id));
+        session.forget_epoch(&chan(), "chan_epoch_1");
+        assert!(session
+            .load_device_key(&mine.key.key_id, &mine.seed)
+            .unwrap()
+            .is_empty());
+        assert!(session.holds_epoch(&chan(), "chan_epoch_1"));
+
+        // ⚡ The control: the refusal is about the collision and not about the seed — under its own id
+        // the second key loads, and a device carrying two keys is the ordinary case.
+        assert!(session
+            .load_device_key(&other.key.key_id, &other.seed)
+            .unwrap()
+            .is_empty());
+        assert!(session.holds_device_key(&other.key.key_id));
     }
 
     #[test]
