@@ -133,17 +133,17 @@ pub struct Vault {
 
 impl Vault {
     /// Derive the vault from the `vaultSeed`.
-    pub fn from_seed(seed: &[u8; VAULT_SEED_LEN]) -> Self {
+    pub fn from_seed(seed: &[u8; VAULT_SEED_LEN]) -> Result<Self> {
         let (ecdh, mlkem) =
-            hybrid_from_seed(seed, &vault_mlkem_seed_info(), vault_ecdh_scalar_info);
+            hybrid_from_seed(seed, &vault_mlkem_seed_info(), vault_ecdh_scalar_info)?;
         let derived = hkdf_sha256(seed, &[], &archive_ref_key_info(), 32);
         let mut ref_key = [0u8; 32];
         ref_key.copy_from_slice(&derived);
-        Self {
+        Ok(Self {
             ecdh,
             mlkem,
             ref_key: ArchiveRefKey::from_bytes(&ref_key),
-        }
+        })
     }
 
     /// The half a working device keeps: the two public keys and the ref key.
@@ -437,7 +437,7 @@ mod tests {
     use crate::epoch::generate_epoch_key;
 
     fn vault(seed: u8) -> Vault {
-        Vault::from_seed(&[seed; VAULT_SEED_LEN])
+        Vault::from_seed(&[seed; VAULT_SEED_LEN]).unwrap()
     }
 
     fn identity(seed: u8) -> Ed25519KeyPair {
@@ -736,14 +736,14 @@ mod tests {
 
     #[test]
     fn the_vault_is_reproduced_from_the_seed_alone() {
-        let a = Vault::from_seed(&[22u8; VAULT_SEED_LEN]);
-        let b = Vault::from_seed(&[22u8; VAULT_SEED_LEN]);
+        let a = Vault::from_seed(&[22u8; VAULT_SEED_LEN]).unwrap();
+        let b = Vault::from_seed(&[22u8; VAULT_SEED_LEN]).unwrap();
         assert_eq!(a.write_only().ecdh_public(), b.write_only().ecdh_public());
         assert_eq!(
             a.write_only().ref_key().as_bytes(),
             b.write_only().ref_key().as_bytes()
         );
-        let other = Vault::from_seed(&[23u8; VAULT_SEED_LEN]);
+        let other = Vault::from_seed(&[23u8; VAULT_SEED_LEN]).unwrap();
         assert_ne!(
             a.write_only().ref_key().as_bytes(),
             other.write_only().ref_key().as_bytes()

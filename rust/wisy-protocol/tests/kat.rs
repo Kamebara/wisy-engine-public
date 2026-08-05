@@ -440,7 +440,7 @@ fn identity_from_seed_matches_the_independent_oracle() {
     let v = protocol5();
     assert!(!v.identity.is_empty());
     for c in &v.identity {
-        let id = Identity::from_seed(&arr::<32>(&c.identity_seed_hex));
+        let id = Identity::from_seed(&arr::<32>(&c.identity_seed_hex)).unwrap();
         assert_eq!(
             id.ecdh_public_raw().as_slice(),
             from_hex(&c.ecdh_public_hex).as_slice(),

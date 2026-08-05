@@ -82,17 +82,19 @@ pub struct Identity {
 impl Identity {
     /// Derive the identity from the DNA's 32-byte `identitySeed`.
     ///
-    /// ⓘ **Infallible, where the v2 form could fail.** v2 took a stored P-256 *scalar*, which a caller
-    /// could hand it out of range; a seed is 32 bytes of anything and the scalar is drawn from it by
-    /// rejection sampling, so there is no longer an input this constructor can refuse. What replaced
-    /// that refusal is a length check, one level up, where the bytes arrive.
-    pub fn from_seed(identity_seed: &[u8; 32]) -> Self {
-        let ecdh = EcdhKeyPair::derive_from_seed(identity_seed, identity_ecdh_scalar_info);
+    /// ⓘ **There is no longer an input this can refuse.** v2 took a stored P-256 *scalar*, which a
+    /// caller could hand it out of range; a seed is 32 bytes of anything and the scalar is drawn from it
+    /// by rejection sampling. What is left in the `Result` is the *search* failing rather than the
+    /// argument being wrong — [`wisy_crypto::error::CryptoError::DerivationExhausted`], at roughly
+    /// 2⁻²⁰⁴⁸. It is carried rather than asserted away because the alternative is a panic on the path
+    /// that restores an account from its backup.
+    pub fn from_seed(identity_seed: &[u8; 32]) -> Result<Self> {
+        let ecdh = EcdhKeyPair::derive_from_seed(identity_seed, identity_ecdh_scalar_info)?;
         let sign_seed = hkdf_sha256(identity_seed, &[], &identity_signing_seed_info(), 32);
-        Self {
+        Ok(Self {
             ecdh,
             signing: Ed25519KeyPair::from_seed(seed32(&sign_seed)),
-        }
+        })
     }
 
     /// The 65-byte uncompressed SEC1 self-seal ECDH public point.
@@ -208,7 +210,7 @@ mod tests {
     }
 
     fn identity() -> Identity {
-        Identity::from_seed(&seed())
+        Identity::from_seed(&seed()).unwrap()
     }
 
     #[test]
@@ -223,7 +225,7 @@ mod tests {
         // ⓘ Both halves move together with the seed and neither is a function of the other: the
         // signing key is HKDF of the seed, the self-seal scalar is a differently-labelled HKDF of it.
         let a = identity();
-        let b = Identity::from_seed(&[9u8; 32]);
+        let b = Identity::from_seed(&[9u8; 32]).unwrap();
         assert_ne!(a.signing_public(), b.signing_public());
         assert_ne!(a.ecdh_public_raw(), b.ecdh_public_raw());
         assert_ne!(

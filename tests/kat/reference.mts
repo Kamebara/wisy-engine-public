@@ -314,6 +314,49 @@ for (const c of vectors.sealedField) {
     c.ciphertextHex);
 }
 
+// --- the transcript heads, against the catalog ------------------------------------------------------
+//
+// ⚠⚠ A transcript row's catalog bytes are `transcript(head)` — the head as a length-prefixed FIELD, not
+// its raw UTF-8. Pinning the bare string would pin the name and not the framing, so an implementation
+// writing the domain as a plain prefix would match the catalog and disagree with every signature. The
+// heads below are written from the registry, and the framing from the spec, so this disagrees with the
+// engine if either moves.
+const TRANSCRIPT_HEADS: Record<string, string> = {
+  'epoch-bundle': 'wisy|v5|epoch-bundle',
+  'device-wraps': 'wisy|v5|device-wraps',
+  'device-claims': 'wisy|v5|device-claims',
+  'member-set': 'wisy|v5|member-set',
+  identity: 'wisy|v5|identity',
+  'identity-rotation': 'wisy|v5|identity-rotation',
+  'identity-fingerprint': 'wisy|v5|identity-fingerprint',
+  'device-key': 'wisy|v5|device-key',
+  'device-key-id': 'wisy|v5|device-key-id',
+  'epoch-ref-body': 'wisy|v5|epoch-ref-body',
+  'archive-entry': 'wisy|v5|archive-entry',
+  'archive-body': 'wisy|v5|archive-body',
+  'msg-aad': 'wisy|v5|msg-aad',
+};
+
+const catalog = JSON.parse(readFileSync(join(here, 'catalog.json'), 'utf8')) as {
+  name: string; feeds: string; bytesHex: string;
+}[];
+const transcriptRows = catalog.filter((e) => e.feeds === 'transcript');
+if (transcriptRows.length !== Object.keys(TRANSCRIPT_HEADS).length) {
+  console.error(
+    `reference oracle: the catalog has ${transcriptRows.length} transcript rows and this file knows ` +
+    `${Object.keys(TRANSCRIPT_HEADS).length} — a row was added or removed without a second author`,
+  );
+  process.exit(1);
+}
+for (const row of transcriptRows) {
+  const head = TRANSCRIPT_HEADS[row.name];
+  if (head === undefined) {
+    failures.push(`catalog transcript row ${row.name} is not in this file`);
+    continue;
+  }
+  expect(`catalog transcript head ${row.name}`, toHex(text(head)), row.bytesHex);
+}
+
 for (const c of vectors.ratchetSeal) {
   let chain = await deriveChainRoot(fromHex(c.rawEpochKeyHex), c.epochId, c.senderDid, c.deviceId);
   for (let i = 0; i < c.pos; i++) chain = await advanceChainKey(chain);

@@ -91,7 +91,8 @@ impl NodeEngine {
         env.to_js_value(
             &self
                 .inner
-                .mint_device_key(&device_id, created_at.get_u64().1),
+                .mint_device_key(&device_id, created_at.get_u64().1)
+                .map_err(to_napi)?,
         )
     }
 
@@ -471,6 +472,25 @@ pub fn default_policy(env: Env) -> Result<JsUnknown> {
 pub fn verify_identity_record(env: Env, record: JsUnknown) -> Result<JsUnknown> {
     let record: engine::EngineIdentityRecord = env.from_js_value(record)?;
     let fingerprints = engine::verify_identity_record(&record).map_err(to_napi)?;
+    env.to_js_value(&fingerprints)
+}
+
+/// Verify that `next` is the identity `previous` handed over to. Returns `next`'s fingerprints; throws
+/// if either record is invalid, they are not one account, or the previous identity's own key did not
+/// attest to exactly this succession.
+///
+/// ⚠⚠ **Use this, never four checks of your own.** A single record cannot prove a succession: anyone
+/// can sign a valid rotation proof with their own key and write somebody else's fingerprint beside it.
+/// Only the previous record carries the keys that fingerprint is computed from.
+#[napi(js_name = "verifyIdentitySuccessor")]
+pub fn verify_identity_successor(
+    env: Env,
+    previous: JsUnknown,
+    next: JsUnknown,
+) -> Result<JsUnknown> {
+    let previous: engine::EngineIdentityRecord = env.from_js_value(previous)?;
+    let next: engine::EngineIdentityRecord = env.from_js_value(next)?;
+    let fingerprints = engine::verify_identity_successor(&previous, &next).map_err(to_napi)?;
     env.to_js_value(&fingerprints)
 }
 

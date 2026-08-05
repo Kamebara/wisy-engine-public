@@ -128,7 +128,7 @@ impl Engine {
     /// this platform that means the keychain. A device key is deliberately not reachable from the DNA
     /// backup, so nothing else can reproduce it.
     pub fn mint_device_key(&self, device_id: String, created_at: u64) -> Result<String, WisyError> {
-        dump(&self.inner.lock().mint_device_key(&device_id, created_at))
+        dump(&self.inner.lock().mint_device_key(&device_id, created_at)?)
     }
 
     /// Reproduce a device key from the seed the host stored, and hold it under `key_id`, and answer
@@ -512,6 +512,24 @@ pub fn verify_identity_record(record_json: String) -> Result<String, WisyError> 
     let record: engine::EngineIdentityRecord = parse(&record_json)?;
     let fingerprints = engine::verify_identity_record(&record)?;
     dump(&fingerprints)
+}
+
+/// Verify that `next_json` is the identity `previous_json` handed over to. Both are
+/// `EngineIdentityRecord`; returns `next`'s `EngineFingerprints` (JSON). Fails if either record is
+/// invalid, they are not one account, or the previous identity's own key did not attest to exactly
+/// this succession.
+///
+/// ⚠⚠ **Use this, never four checks of your own.** A single record cannot prove a succession: anyone
+/// can sign a valid rotation proof with their own key and write somebody else's fingerprint beside it.
+/// Only the previous record carries the keys that fingerprint is computed from.
+#[uniffi::export]
+pub fn verify_identity_successor(
+    previous_json: String,
+    next_json: String,
+) -> Result<String, WisyError> {
+    let previous: engine::EngineIdentityRecord = parse(&previous_json)?;
+    let next: engine::EngineIdentityRecord = parse(&next_json)?;
+    dump(&engine::verify_identity_successor(&previous, &next)?)
 }
 
 /// Verify a signed epoch bundle: its member set and wrap list hash to the values the header claims,

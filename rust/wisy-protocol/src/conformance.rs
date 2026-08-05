@@ -22,10 +22,14 @@
 //!   every optional absent, under `<name>/absent`. ⚠⚠ That second entry is the whole reason the kind
 //!   exists: absent and empty are different statements, and one tag byte is the difference.
 //!
-//! ⓘ A [`Feeds::Transcript`] row renders its head alone — its fields are written at the call site and
-//! are covered by that call's own vectors. What this pins for it is the one thing the registry owns:
-//! the head, and that no other row shares it.
+//! ⚠⚠ **A [`Feeds::Transcript`] row is pinned as the bytes its consumers actually start from** —
+//! `transcript(head)`, which is the head as a length-prefixed *field*, not its raw UTF-8. The raw form
+//! was one step short in the way that matters: it pins the string and not the framing, so a binding
+//! that wrote the domain as a bare prefix would match this catalog line and derive different signed
+//! bytes than every other implementation. The fields after the head are written at the call site and
+//! are covered by that call's own vectors; the framed head is the part the registry owns.
 
+use crate::framing::transcript;
 use crate::info::{Feeds, Kind, Seg, LABELS};
 use serde::{Deserialize, Serialize};
 
@@ -58,9 +62,10 @@ pub fn catalog() -> Vec<CatalogEntry> {
             bytes_hex: hex(&bytes),
         };
         match spec.feeds {
-            Feeds::Transcript => {
-                out.push(entry(spec.name.to_string(), spec.head.as_bytes().into()))
-            }
+            Feeds::Transcript => out.push(entry(
+                spec.name.to_string(),
+                transcript(spec.head).into_bytes(),
+            )),
             Feeds::Hkdf => {
                 out.push(entry(spec.name.to_string(), spec.render(&segs(spec, true))));
                 if spec.inputs.iter().any(|i| i.kind == Kind::OptionalText) {
@@ -129,6 +134,29 @@ mod tests {
             .find(|e| e.name == "epoch-key-commit/absent")
             .unwrap();
         assert_ne!(present.bytes_hex, absent.bytes_hex);
+    }
+
+    #[test]
+    fn a_transcript_row_is_pinned_framed_and_not_as_a_bare_string() {
+        // ⚠⚠ The difference between pinning a *name* and pinning *bytes*. An implementation that wrote
+        // the domain as a raw prefix instead of a length-prefixed field would agree with the string
+        // and disagree with every signature — which is exactly the failure a catalog exists to catch.
+        let row = catalog()
+            .into_iter()
+            .find(|e| e.name == "identity")
+            .expect("the identity transcript row");
+        let head = LABELS
+            .iter()
+            .find(|l| l.name == "identity")
+            .expect("the registry row")
+            .head;
+        assert_ne!(row.bytes_hex, hex(head.as_bytes()), "not the bare string");
+        assert_eq!(row.bytes_hex, hex(&transcript(head).into_bytes()));
+        // ⓘ Spelled out once, so the shape is readable and not only equal to itself: u32 LE length,
+        // then the head.
+        assert!(row
+            .bytes_hex
+            .starts_with(&hex(&(head.len() as u32).to_le_bytes())));
     }
 
     #[test]

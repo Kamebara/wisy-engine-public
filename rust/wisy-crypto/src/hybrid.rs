@@ -15,6 +15,7 @@
 //! halves, two labels*.
 
 use crate::ecdh::EcdhKeyPair;
+use crate::error::Result;
 use crate::kdf::hkdf_sha256;
 use crate::mlkem::{MlKemKeyPair, SEED_LEN as MLKEM_SEED_LEN};
 
@@ -30,16 +31,16 @@ pub fn hybrid_from_seed(
     seed: &[u8; SEED_LEN],
     mlkem_info: &[u8],
     ecdh_info: impl Fn(u32) -> Vec<u8>,
-) -> (EcdhKeyPair, MlKemKeyPair) {
+) -> Result<(EcdhKeyPair, MlKemKeyPair)> {
     let mlkem_seed = hkdf_sha256(seed, &[], mlkem_info, MLKEM_SEED_LEN);
-    let ecdh = EcdhKeyPair::derive_from_seed(seed, ecdh_info);
+    let ecdh = EcdhKeyPair::derive_from_seed(seed, ecdh_info)?;
     let mlkem = MlKemKeyPair::from_seed(
         mlkem_seed
             .as_slice()
             .try_into()
             .expect("HKDF produced 64 bytes"),
     );
-    (ecdh, mlkem)
+    Ok((ecdh, mlkem))
 }
 
 #[cfg(test)]
@@ -57,8 +58,8 @@ mod tests {
     fn one_seed_reproduces_the_same_two_keys() {
         let seed = [3u8; SEED_LEN];
         let (m, e) = labels("a");
-        let (ecdh1, kem1) = hybrid_from_seed(&seed, &m, &e);
-        let (ecdh2, kem2) = hybrid_from_seed(&seed, &m, &e);
+        let (ecdh1, kem1) = hybrid_from_seed(&seed, &m, &e).unwrap();
+        let (ecdh2, kem2) = hybrid_from_seed(&seed, &m, &e).unwrap();
         assert_eq!(ecdh1.public_raw(), ecdh2.public_raw());
         assert_eq!(kem1.public_bytes(), kem2.public_bytes());
     }
@@ -70,8 +71,8 @@ mod tests {
         let seed = [4u8; SEED_LEN];
         let (m_a, e_a) = labels("a");
         let (m_b, e_b) = labels("b");
-        let (ecdh_a, kem_a) = hybrid_from_seed(&seed, &m_a, &e_a);
-        let (ecdh_b, kem_b) = hybrid_from_seed(&seed, &m_b, &e_b);
+        let (ecdh_a, kem_a) = hybrid_from_seed(&seed, &m_a, &e_a).unwrap();
+        let (ecdh_b, kem_b) = hybrid_from_seed(&seed, &m_b, &e_b).unwrap();
         assert_ne!(ecdh_a.public_raw(), ecdh_b.public_raw());
         assert_ne!(kem_a.public_bytes(), kem_b.public_bytes());
     }
@@ -79,8 +80,8 @@ mod tests {
     #[test]
     fn a_different_seed_is_a_different_pair() {
         let (m, e) = labels("a");
-        let (ecdh1, kem1) = hybrid_from_seed(&[5u8; SEED_LEN], &m, &e);
-        let (ecdh2, kem2) = hybrid_from_seed(&[6u8; SEED_LEN], &m, &e);
+        let (ecdh1, kem1) = hybrid_from_seed(&[5u8; SEED_LEN], &m, &e).unwrap();
+        let (ecdh2, kem2) = hybrid_from_seed(&[6u8; SEED_LEN], &m, &e).unwrap();
         assert_ne!(ecdh1.public_raw(), ecdh2.public_raw());
         assert_ne!(kem1.public_bytes(), kem2.public_bytes());
     }

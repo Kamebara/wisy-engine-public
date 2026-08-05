@@ -183,7 +183,7 @@ mod tests {
 
     #[test]
     fn a_device_wrap_roundtrips_and_is_always_hybrid() {
-        let device = DeviceKeyPair::from_seed(&[11u8; 32]);
+        let device = DeviceKeyPair::from_seed(&[11u8; 32]).unwrap();
         let key = generate_epoch_key();
         let wrapped = wrap_to(&device, &key, "bobs-phone-key");
         assert!(wrapped.kem_ciphertext.is_some());
@@ -196,8 +196,8 @@ mod tests {
     fn one_device_of_a_person_cannot_open_another_devices_wrap() {
         // ⚡ The property that makes per-key coverage mean anything: two devices of one person are two
         // recipients, and a wrap for the phone is not a wrap for the laptop.
-        let phone = DeviceKeyPair::from_seed(&[12u8; 32]);
-        let laptop = DeviceKeyPair::from_seed(&[13u8; 32]);
+        let phone = DeviceKeyPair::from_seed(&[12u8; 32]).unwrap();
+        let laptop = DeviceKeyPair::from_seed(&[13u8; 32]).unwrap();
         let key = generate_epoch_key();
         let for_phone = wrap_to(&phone, &key, "phone-key");
         assert_eq!(
@@ -208,7 +208,7 @@ mod tests {
 
     #[test]
     fn the_key_id_is_bound_so_a_wrap_cannot_be_relabelled() {
-        let device = DeviceKeyPair::from_seed(&[14u8; 32]);
+        let device = DeviceKeyPair::from_seed(&[14u8; 32]).unwrap();
         let key = generate_epoch_key();
         let wrapped = wrap_to(&device, &key, "phone-key");
         // Same device, same bytes, a different claimed key id -> different HKDF info -> auth failure.
@@ -223,7 +223,7 @@ mod tests {
         // ⚠⚠ In v3 an absent KEM ciphertext meant "this recipient has no ML-KEM key". Addressed to a
         // device key it can only mean somebody removed it, and opening anyway would make the hybrid a
         // suggestion. The positive control is the untouched wrap, which opens.
-        let device = DeviceKeyPair::from_seed(&[15u8; 32]);
+        let device = DeviceKeyPair::from_seed(&[15u8; 32]).unwrap();
         let key = generate_epoch_key();
         let wrapped = wrap_to(&device, &key, "phone-key");
         assert!(unwrap_epoch_key_for_device(&device, &wrapped, &device_ctx("phone-key")).is_ok());
@@ -240,7 +240,7 @@ mod tests {
     fn the_whole_wrap_context_is_bound() {
         // ⓘ The key id has its own test above; this covers the other three, one at a time, so a
         // failure names which binding was lost rather than only that one was.
-        let device = DeviceKeyPair::from_seed(&[16u8; 32]);
+        let device = DeviceKeyPair::from_seed(&[16u8; 32]).unwrap();
         let key = generate_epoch_key();
         let wrapped = wrap_to(&device, &key, "phone-key");
         assert!(unwrap_epoch_key_for_device(&device, &wrapped, &device_ctx("phone-key")).is_ok());

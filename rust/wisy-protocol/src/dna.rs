@@ -35,7 +35,7 @@
 
 use serde::{Deserialize, Serialize};
 use wisy_crypto::encoding::{b64url, b64url_decode};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Length of each of the two seeds a code carries.
 pub const SEED_LEN: usize = 32;
@@ -74,6 +74,11 @@ pub enum DnaFault {
 }
 
 /// The shape inside the envelope. Byte arrays rather than base64 per field: one encoding to get right.
+///
+/// ⚠ **Its two `Vec`s are the seeds in the clear, and they are wiped on drop.** Both `encode` and
+/// `decode` build one of these as a step, so an ordinary drop would leave a whole account in the
+/// allocator on every call — the surrounding `Zeroizing` covers the JSON and the code string, not the
+/// copies that produced them.
 #[derive(Serialize, Deserialize)]
 struct Payload {
     did: String,
@@ -81,6 +86,21 @@ struct Payload {
     identity_seed: Vec<u8>,
     #[serde(rename = "vaultSeed")]
     vault_seed: Vec<u8>,
+}
+
+impl Payload {
+    /// What [`Drop`] does, as something a test can call — `Drop::drop` cannot be invoked directly, and
+    /// a wipe nobody can assert on is a comment.
+    fn wipe(&mut self) {
+        self.identity_seed.zeroize();
+        self.vault_seed.zeroize();
+    }
+}
+
+impl Drop for Payload {
+    fn drop(&mut self) {
+        self.wipe();
+    }
 }
 
 /// Write a code. The result is a secret — it is zeroizing, and it must not be logged.
@@ -112,8 +132,10 @@ pub fn decode(code: &str) -> Result<DnaBackup, DnaFault> {
     if payload.did.is_empty() {
         return Err(DnaFault::Damaged);
     }
+    // ⓘ The DID is cloned rather than moved out: `Payload` owns a wipe, so it must survive to the end
+    // of this scope and run it.
     Ok(DnaBackup {
-        did: payload.did,
+        did: payload.did.clone(),
         identity_seed: seed(&payload.identity_seed)?,
         vault_seed: seed(&payload.vault_seed)?,
     })
@@ -245,6 +267,21 @@ mod tests {
         let back = decode(&encode(&backup())).unwrap();
         assert_ne!(back.identity_seed.as_slice(), back.vault_seed.as_slice());
         assert_eq!(back.identity_seed[0], 1);
+    }
+
+    #[test]
+    fn the_intermediate_payload_does_not_outlive_the_call() {
+        // ⓘ Asserted where it can be: the `Drop` impl actually wipes both fields. Whether the
+        // allocator later reuses the page is not this test's business — leaving the bytes there on
+        // purpose is.
+        let mut p = Payload {
+            did: "did:plc:alice".into(),
+            identity_seed: vec![1u8; SEED_LEN],
+            vault_seed: vec![2u8; SEED_LEN],
+        };
+        p.wipe();
+        assert!(p.identity_seed.iter().all(|b| *b == 0));
+        assert!(p.vault_seed.iter().all(|b| *b == 0));
     }
 
     #[test]

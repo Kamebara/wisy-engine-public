@@ -10,8 +10,16 @@
 //! `serde_bytes` so they cross as compact bytes (a `Uint8Array` over the WASM boundary) rather than
 //! number arrays. This is the marshalling shape only; it does not affect any signed transcript, which
 //! is defined byte-for-byte in `wisy_protocol::wire`.
+//!
+//! ⚠⚠ **Two types here do carry a secret, and they are the exceptions the rule is stated around**:
+//! [`EngineDna`] and [`EngineDeviceKeyMint`]. Both exist because a host that cannot be handed its own
+//! key material cannot store it. Both hand-write `Debug` so the secret is never printed, and both wipe
+//! it on drop. ⇒ **any new field here that holds key material owes the same two impls** — a derived
+//! `Debug` is the shortest path from a secret to a log line there is.
 
+use core::fmt;
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroize;
 
 /// The three identity fingerprints (Base64 SHA-256). `identity` is the Shadow Seal source.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,7 +41,13 @@ pub struct EngineFingerprints {
 /// belongs in exactly one other place: a `WISY-KEY-2.` code a person wrote down. ⓘ It crosses for the
 /// same reason a minted device seed does — a host that cannot be handed its own key material is a host
 /// that cannot store it.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+///
+/// ⚠⚠ **No derived `Debug`, and the seeds are wiped on drop.** A derived one prints both seeds in
+/// full, and `unwrap()` on a `Result` holding this in a test is enough to put an account into CI
+/// output. ⓘ What the wipe covers is the engine's own copy: once a seed has crossed into a JS
+/// `Uint8Array` or a Swift `Data` its lifetime is the host's, and no Rust type can reach it. That is a
+/// reason to leave nothing behind on this side, not a reason to leave both.
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EngineDna {
     /// The subject DID this account is.
@@ -44,6 +58,22 @@ pub struct EngineDna {
     /// Reproduces the archival key pair and the archive pointer sub-key.
     #[serde(with = "serde_bytes")]
     pub vault_seed: Vec<u8>,
+}
+
+impl fmt::Debug for EngineDna {
+    /// ⚠ The DID and nothing else — a DNA in a log line is the account in a log line.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EngineDna")
+            .field("did", &self.did)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for EngineDna {
+    fn drop(&mut self) {
+        self.identity_seed.zeroize();
+        self.vault_seed.zeroize();
+    }
 }
 
 /// A human-verifiable identity fingerprint: a readable code and a QR payload.
@@ -670,11 +700,29 @@ pub struct EngineDeviceList {
 /// origin-private store, a file the CLI owns — and hands it back as `deviceSeed` next session. What
 /// the guarantee rests on is not that the host cannot see it, but that **the DNA cannot reach it** and
 /// that **it expires**.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+///
+/// ⚠⚠ **No derived `Debug`, and the seed is wiped on drop** — for the same reason as [`EngineDna`],
+/// and with the same honest limit: the copy the host now owns is beyond this type's reach.
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EngineDeviceKeyMint {
     /// Base64 device seed. Store it secretly; it is not recoverable from the DNA backup.
     pub seed: String,
     /// The public, identity-signed package to publish in the identity record.
     pub key: EngineDeviceKey,
+}
+
+impl fmt::Debug for EngineDeviceKeyMint {
+    /// ⚠ The public package prints; the seed never does.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EngineDeviceKeyMint")
+            .field("key", &self.key)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for EngineDeviceKeyMint {
+    fn drop(&mut self) {
+        self.seed.zeroize();
+    }
 }

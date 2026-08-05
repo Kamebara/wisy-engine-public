@@ -350,16 +350,30 @@ pub fn verify_identity(
     )
 }
 
-/// The bytes the rotation proof signs: the PREVIOUS key attesting to a new identity fingerprint.
+/// The bytes the rotation proof signs: the PREVIOUS key attesting that it is succeeded by a new one.
 ///
-/// ⚠⚠ **The second `|`-joined string protocol 5 retires**, and it went for the same reason as the
-/// identity fingerprint's: it was kept because *the three inputs contain no `|`* — a rule held by
-/// being remembered rather than by construction, on every implementation, forever. ⓘ There was also a
-/// compatibility reason, *it interoperates with a v3 client unchanged*, and the identity it attests to
-/// no longer has a v3 form to interoperate with.
-pub fn rotation_proof_payload(did: &str, new_identity_fp: &str, rotated_at: &str) -> Vec<u8> {
+/// ⚠⚠ **`prev_identity_fp` is in here, and leaving it out was a hole.** The proof used to say *some
+/// key vouches for this successor*, with the predecessor's own identity named only in the successor's
+/// own signature — which the successor may rewrite at will. A holder of one genuine proof could
+/// therefore re-publish it claiming to continue anybody. The old key now states **which identity is
+/// being succeeded**, so the claim and the attestation are one signature or neither.
+///
+/// ⓘ This is still not the whole of a succession check: nothing in a single record ties
+/// `prev_identity_fp` to the key that signed the proof. That takes the previous record too — see
+/// `verify_identity_successor` in the engine.
+///
+/// ⚠ **The second `|`-joined string protocol 5 retires**, and it went for the same reason as the
+/// identity fingerprint's: it was kept because *the inputs contain no `|`* — a rule held by being
+/// remembered rather than by construction, on every implementation, forever.
+pub fn rotation_proof_payload(
+    did: &str,
+    prev_identity_fp: &str,
+    new_identity_fp: &str,
+    rotated_at: &str,
+) -> Vec<u8> {
     transcript(identity_rotation_domain())
         .text(did)
+        .text(prev_identity_fp)
         .text(new_identity_fp)
         .text(rotated_at)
         .into_bytes()
@@ -1089,14 +1103,31 @@ mod tests {
             out
         };
         assert_eq!(
-            rotation_proof_payload("did:plc:alice", "newfp", "2026-07-24T01:00:00.000Z"),
+            rotation_proof_payload(
+                "did:plc:alice",
+                "oldfp",
+                "newfp",
+                "2026-07-24T01:00:00.000Z"
+            ),
             [
                 f(identity_rotation_domain()),
                 f("did:plc:alice"),
+                f("oldfp"),
                 f("newfp"),
                 f("2026-07-24T01:00:00.000Z"),
             ]
             .concat()
+        );
+    }
+
+    #[test]
+    fn the_proof_names_the_identity_being_succeeded() {
+        // ⚠⚠ What the fourth field bought. The old payload was `{did, newFp, rotatedAt}` — identical
+        // bytes whichever predecessor the successor later claimed, so one genuine proof could be
+        // re-published as a succession from anybody.
+        assert_ne!(
+            rotation_proof_payload("did:plc:alice", "old-a", "newfp", "t"),
+            rotation_proof_payload("did:plc:alice", "old-b", "newfp", "t")
         );
     }
 
@@ -1106,8 +1137,8 @@ mod tests {
         // signed identical bytes: a proof attesting to one fingerprint would have verified as a proof
         // attesting to another. ⓘ Nothing here refuses a `|`; the two are simply different bytes.
         assert_ne!(
-            rotation_proof_payload("did:plc:alice", "new|fp", "t"),
-            rotation_proof_payload("did:plc:alice", "new", "fp|t")
+            rotation_proof_payload("did:plc:alice", "old", "new|fp", "t"),
+            rotation_proof_payload("did:plc:alice", "old", "new", "fp|t")
         );
     }
 

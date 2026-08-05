@@ -8,6 +8,7 @@ const assert = require('node:assert/strict');
 const {
   Engine,
   verifyIdentityRecord,
+  verifyIdentitySuccessor,
   verifyEpochBundle,
   verifyEpochTransition,
   verifyEpochGenesis,
@@ -220,6 +221,40 @@ test('identity record signs and verifies through the binding', () => {
   });
   const fingerprints = verifyIdentityRecord(record);
   assert.deepEqual(fingerprints, alice.fingerprints());
+});
+
+// ⚠⚠ A succession is a claim about two records and no single record can settle it: anyone can sign a
+// valid rotation proof with their own key and write somebody else's fingerprint beside it. A JS caller
+// must reach for this rather than compare four fields itself.
+test('a succession verifies across two records, and a forged predecessor does not', () => {
+  const old = Engine.fromIdentitySeed('did:plc:alice', identitySeed(11));
+  const next = Engine.fromIdentitySeed('did:plc:alice', identitySeed(12));
+  const mallory = Engine.fromIdentitySeed('did:plc:alice', identitySeed(13));
+  const rotatedAt = '2026-07-25T01:00:00.000Z';
+  const devices = (n) => ({ identitySeq: n, keys: [] });
+
+  const previous = old.signIdentityRecord('2026-07-25T00:00:00.000Z', null, devices(1));
+  const successor = next.signRotatedIdentityRecord(
+    '2026-07-25T01:00:00.000Z',
+    null,
+    rotatedAt,
+    old.attestSuccessor(next.fingerprints().identity, rotatedAt),
+    devices(2),
+  );
+  assert.deepEqual(verifyIdentitySuccessor(previous, successor), next.fingerprints());
+
+  // Mallory's own key attests to the same successor. Her record verifies on its own — and is not
+  // Alice's predecessor.
+  const hers = mallory.signIdentityRecord('2026-07-25T00:00:00.000Z', null, devices(1));
+  const forged = next.signRotatedIdentityRecord(
+    '2026-07-25T01:00:00.000Z',
+    null,
+    rotatedAt,
+    mallory.attestSuccessor(next.fingerprints().identity, rotatedAt),
+    devices(2),
+  );
+  assert.ok(verifyIdentityRecord(hers));
+  assert.throws(() => verifyIdentitySuccessor(previous, forged), /previous identity fingerprint/);
 });
 
 // A bundle survives the crossing into JS intact and verifies; a member set edited on the JS side does

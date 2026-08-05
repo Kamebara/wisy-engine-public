@@ -39,7 +39,7 @@ pub const SCALAR_LEN: usize = 32;
 /// larger budget than this one — it is *no* budget: on the counter rolling over it re-derives the draw
 /// it already rejected, forever, with no output and no error. ⓘ Nothing reaches that: a single draw is
 /// rejected with probability under 2⁻³², so all 64 failing is about 2⁻²⁰⁴⁸, and the value of stating it
-/// is that the impossible case has a name instead of a hang.
+/// is that the impossible case has a name — [`CryptoError::DerivationExhausted`] — instead of a hang.
 const MAX_SCALAR_DRAWS: u32 = 64;
 
 /// A P-256 key pair for ECDH key agreement.
@@ -79,7 +79,11 @@ impl EcdhKeyPair {
     /// identity's self-seal key, a device key and the Vault key three different keys from the same
     /// construction. The counter is almost always `0`; see the module header for why a rejected draw
     /// is re-derived under `counter + 1` rather than reduced into range.
-    pub fn derive_from_seed(seed: &[u8; SCALAR_LEN], info: impl Fn(u32) -> Vec<u8>) -> Self {
+    /// Returns [`CryptoError::DerivationExhausted`] if no draw in the bounded search is a scalar.
+    pub fn derive_from_seed(
+        seed: &[u8; SCALAR_LEN],
+        info: impl Fn(u32) -> Vec<u8>,
+    ) -> Result<Self> {
         Self::from_candidates(|counter| {
             let okm = hkdf_sha256(seed, &[], &info(counter), SCALAR_LEN);
             let mut draw = Zeroizing::new([0u8; SCALAR_LEN]);
@@ -90,24 +94,29 @@ impl EcdhKeyPair {
 
     /// The rejection sampler itself, over a caller-supplied source of candidate scalars.
     ///
-    /// ⚡ **Crate-private, and that is what lets the exhaustion case panic.** Splitting the loop from
-    /// its HKDF source is what makes the rejection path reachable from a test at all — a real seed
-    /// produces a valid scalar on the first draw with probability `1 - 2⁻³²`, so a test that only ever
-    /// derives from seeds would pass just as happily with the loop deleted. ⓘ The seam is not a
-    /// pluggable KDF: the only caller outside tests is [`Self::derive_from_seed`], so no outside input
-    /// chooses the candidates, and the bound below can be a fault rather than an error to handle.
+    /// ⚡ **Crate-private, and it stays that way.** Splitting the loop from its HKDF source is what
+    /// makes the rejection path reachable from a test at all — a real seed produces a valid scalar on
+    /// the first draw with probability `1 - 2⁻³²`, so a test that only ever derives from seeds would
+    /// pass just as happily with the loop deleted. ⓘ It is not a pluggable KDF: the only caller outside
+    /// tests is [`Self::derive_from_seed`].
+    ///
+    /// ⚠⚠ **Exhaustion is an error and not a `panic!`.** It used to abort, on the argument that no
+    /// outside input reaches here — which is not true of the *label*: `derive_from_seed` is public and
+    /// takes a caller-supplied `info` closure, so a caller can pick the one thing the search depends on.
+    /// A public derivation whose worst case is killing the process is a boundary a host cannot defend,
+    /// and in a WASM binding it takes the page's whole engine down rather than failing one call.
     pub(crate) fn from_candidates(
         mut candidate: impl FnMut(u32) -> Zeroizing<[u8; SCALAR_LEN]>,
-    ) -> Self {
+    ) -> Result<Self> {
         for counter in 0..MAX_SCALAR_DRAWS {
             let draw = candidate(counter);
             if let Ok(pair) = Self::from_scalar(&draw) {
-                return pair;
+                return Ok(pair);
             }
             // ⓘ `draw` is dropped — and therefore zeroized — at the end of this iteration, so a
             // rejected candidate is not left in memory while the next one is derived.
         }
-        panic!("no valid P-256 scalar in {MAX_SCALAR_DRAWS} draws");
+        Err(CryptoError::DerivationExhausted)
     }
 
     /// The uncompressed SEC1 public point (`0x04 || X || Y`), 65 bytes.
@@ -213,7 +222,8 @@ mod tests {
                 1 => valid,
                 _ => panic!("the search ran past the first valid draw"),
             })
-        });
+        })
+        .unwrap();
         assert_eq!(
             pair.public_raw(),
             EcdhKeyPair::from_scalar(&valid).unwrap().public_raw()
@@ -221,17 +231,28 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "no valid P-256 scalar in 64 draws")]
-    fn the_search_is_bounded_and_the_counter_never_wraps() {
-        // ⚠⚠ What `wrapping_add` gave instead: on rolling over it re-derives the draw it has already
-        // rejected and never returns. The counter is asserted to advance by exactly one each time, so a
-        // repeated or skipped value fails this test with a different message than the one expected.
+    fn the_search_is_bounded_and_ends_in_an_error_rather_than_an_abort() {
+        // ⚠⚠ Two failures in one test, because they are one story. `wrapping_add` never left the loop
+        // at all — the counter is asserted to advance by exactly one, so a repeated or skipped value
+        // fails here. And what leaving it produces is a **value**: a `panic!` in a public derivation
+        // path is a fault the caller cannot catch, and in a WASM binding it takes the whole engine down.
         let mut expected = 0u32;
-        EcdhKeyPair::from_candidates(|counter| {
+        let out = EcdhKeyPair::from_candidates(|counter| {
             assert_eq!(counter, expected, "the search did not advance by one");
             expected += 1;
             Zeroizing::new([0u8; SCALAR_LEN])
         });
+        assert_eq!(out.err(), Some(CryptoError::DerivationExhausted));
+        assert_eq!(expected, MAX_SCALAR_DRAWS, "the whole budget was spent");
+    }
+
+    #[test]
+    fn a_caller_supplied_label_cannot_take_the_process_down_with_it() {
+        // ⚡ Why this is an error and not a fault: `derive_from_seed` is public and the label closure is
+        // the caller's. Nothing in the protocol passes a bad one — and *nothing in the protocol* is not
+        // the boundary this function has. Held to a `Result` so a host can answer for it.
+        let seed = [1u8; SCALAR_LEN];
+        assert!(EcdhKeyPair::derive_from_seed(&seed, |c| format!("x|{c}").into_bytes()).is_ok());
     }
 
     #[test]
@@ -242,16 +263,28 @@ mod tests {
         let a = |c: u32| format!("test|a|{c}").into_bytes();
         let b = |c: u32| format!("test|b|{c}").into_bytes();
         assert_eq!(
-            EcdhKeyPair::derive_from_seed(&seed, a).public_raw(),
-            EcdhKeyPair::derive_from_seed(&seed, a).public_raw()
+            EcdhKeyPair::derive_from_seed(&seed, a)
+                .unwrap()
+                .public_raw(),
+            EcdhKeyPair::derive_from_seed(&seed, a)
+                .unwrap()
+                .public_raw()
         );
         assert_ne!(
-            EcdhKeyPair::derive_from_seed(&seed, a).public_raw(),
-            EcdhKeyPair::derive_from_seed(&seed, b).public_raw()
+            EcdhKeyPair::derive_from_seed(&seed, a)
+                .unwrap()
+                .public_raw(),
+            EcdhKeyPair::derive_from_seed(&seed, b)
+                .unwrap()
+                .public_raw()
         );
         assert_ne!(
-            EcdhKeyPair::derive_from_seed(&seed, a).public_raw(),
-            EcdhKeyPair::derive_from_seed(&[8u8; SCALAR_LEN], a).public_raw()
+            EcdhKeyPair::derive_from_seed(&seed, a)
+                .unwrap()
+                .public_raw(),
+            EcdhKeyPair::derive_from_seed(&[8u8; SCALAR_LEN], a)
+                .unwrap()
+                .public_raw()
         );
     }
 

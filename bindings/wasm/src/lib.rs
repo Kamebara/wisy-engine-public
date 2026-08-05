@@ -91,7 +91,7 @@ impl WasmEngine {
         device_id: String,
         created_at: f64,
     ) -> Result<JsValue, JsError> {
-        to_js(&self.inner.mint_device_key(&device_id, created_at as u64))
+        to_js(&self.inner.mint_device_key(&device_id, created_at as u64)?)
     }
 
     /// Reproduce a device key from the seed the host stored, and hold it under `keyId`.
@@ -439,6 +439,20 @@ pub fn verify_identity_record(record: JsValue) -> Result<JsValue, JsError> {
     to_js(&engine::verify_identity_record(&record)?)
 }
 
+/// Verify that `next` is the identity `previous` handed over to. Returns `next`'s fingerprints; throws
+/// if either record is invalid, they are not one account, or the previous identity's own key did not
+/// attest to exactly this succession.
+///
+/// ⚠⚠ **Use this, never four checks of your own.** A single record cannot prove a succession: anyone
+/// can sign a valid rotation proof with their own key and write somebody else's fingerprint beside it.
+/// Only the previous record carries the keys that fingerprint is computed from.
+#[wasm_bindgen(js_name = verifyIdentitySuccessor)]
+pub fn verify_identity_successor(previous: JsValue, next: JsValue) -> Result<JsValue, JsError> {
+    let previous: EngineIdentityRecord = from_js(previous)?;
+    let next: EngineIdentityRecord = from_js(next)?;
+    to_js(&engine::verify_identity_successor(&previous, &next)?)
+}
+
 /// Verify a signed epoch bundle: its member set and wrap list hash to the values the header claims,
 /// and the provisioner's signature covers that header. Throws if any of it fails.
 ///
@@ -588,7 +602,7 @@ mod tests {
             is_operator: operator,
             identity_cid: format!("bafy-{}", e.did()),
             identity_seq: 1,
-            device_keys: vec![mint.key],
+            device_keys: vec![mint.key.clone()],
         }
     }
 
@@ -710,7 +724,7 @@ mod tests {
         // ⓘ The answer is the channels where this key was addressed and could not open — empty here,
         // and a host that drops it is one where a minter's faulty wrap reads as an ordinary absence.
         let faults: Vec<wisy_engine::EngineRecoveryFault> = serde_wasm_bindgen::from_value(
-            next.load_device_key(mint.key.key_id.clone(), mint.seed)
+            next.load_device_key(mint.key.key_id.clone(), mint.seed.clone())
                 .unwrap(),
         )
         .unwrap();
@@ -825,7 +839,7 @@ mod tests {
         let original =
             WasmEngine::from_identity_seed(parsed.did.clone(), &parsed.identity_seed).unwrap();
         let elsewhere =
-            WasmEngine::from_identity_seed(restored.did, &restored.identity_seed).unwrap();
+            WasmEngine::from_identity_seed(restored.did.clone(), &restored.identity_seed).unwrap();
         assert_eq!(original.signing_public(), elsewhere.signing_public());
 
         // ⚠⚠ A person shown "damaged" for a valid older backup would go looking for a typo.
@@ -847,7 +861,7 @@ mod tests {
         assert!(!mint.seed.is_empty());
         let devices = to_js(&EngineDeviceList {
             identity_seq: 1,
-            keys: vec![mint.key],
+            keys: vec![mint.key.clone()],
         })
         .unwrap();
         let record = alice
@@ -864,6 +878,64 @@ mod tests {
                 .unwrap(),
             alice.inner.fingerprints()
         );
+    }
+
+    // ⚠⚠ A succession is a claim about two records, so it crosses as two. No single record can settle
+    // it: anyone can sign a valid rotation proof with their own key and write somebody else's
+    // fingerprint beside it, and a JS caller must reach for this rather than compare four fields.
+    #[wasm_bindgen_test]
+    fn a_succession_crosses_as_two_records_and_a_stranger_is_not_a_predecessor() {
+        let old =
+            WasmEngine::from_identity_seed("did:plc:alice".into(), &identity_seed(11)).unwrap();
+        let next =
+            WasmEngine::from_identity_seed("did:plc:alice".into(), &identity_seed(12)).unwrap();
+        let mallory =
+            WasmEngine::from_identity_seed("did:plc:alice".into(), &identity_seed(13)).unwrap();
+        let rotated_at = "2026-07-25T01:00:00.000Z";
+        let devices = |n: u64| {
+            to_js(&EngineDeviceList {
+                identity_seq: n,
+                keys: vec![],
+            })
+            .unwrap()
+        };
+        let next_fp = next.inner.fingerprints().identity;
+
+        let previous = old
+            .sign_identity_record("2026-07-25T00:00:00.000Z".into(), None, devices(1))
+            .unwrap();
+        let rotated = |proof: JsValue| {
+            next.sign_rotated_identity_record(
+                "2026-07-25T01:00:00.000Z".into(),
+                None,
+                rotated_at.into(),
+                proof,
+                devices(2),
+            )
+            .unwrap()
+        };
+
+        let real = rotated(
+            old.attest_successor(next_fp.clone(), rotated_at.into())
+                .unwrap(),
+        );
+        let verified = verify_identity_successor(previous.clone(), real).unwrap();
+        assert_eq!(
+            serde_wasm_bindgen::from_value::<wisy_engine::EngineFingerprints>(verified)
+                .unwrap()
+                .identity,
+            next_fp
+        );
+
+        // Mallory's own key attests to the same successor; her record is valid on its own, and it is
+        // not the record `previous` names.
+        let forged = rotated(
+            mallory
+                .attest_successor(next_fp, rotated_at.into())
+                .unwrap(),
+        );
+        assert!(verify_identity_record(forged.clone()).is_ok());
+        assert!(verify_identity_successor(previous, forged).is_err());
     }
 
     // A sealed display field survives the JS marshalling both ways, and a wrong channelId fails

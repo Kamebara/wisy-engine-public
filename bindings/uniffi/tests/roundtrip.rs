@@ -11,7 +11,10 @@ use wisy_engine::{
     EngineLocatedBundle, EngineLocatedIdentity, EngineMember, EngineProvisionParams,
     EngineRecoveryFault,
 };
-use wisy_uniffi::{derive_channel_ref, verify_epoch_bundle, verify_identity_record, Engine};
+use wisy_uniffi::{
+    derive_channel_ref, verify_epoch_bundle, verify_identity_record, verify_identity_successor,
+    Engine,
+};
 
 /// A deterministic 32-byte `identitySeed` (same helper shape as the Node smoke suite).
 fn identity_seed(seed: u8) -> Vec<u8> {
@@ -50,7 +53,7 @@ fn provision_json(engine: &Engine) -> String {
             is_operator: true,
             identity_cid: "bafy-alice".to_string(),
             identity_seq: 1,
-            device_keys: vec![mint.key],
+            device_keys: vec![mint.key.clone()],
         }],
     };
     serde_json::to_string(&params).unwrap()
@@ -149,6 +152,52 @@ fn identity_record_signs_and_verifies() {
     assert_eq!(verified, expected);
 }
 
+// ⚠⚠ A succession is a claim about two records, so it crosses as two. No single record can settle it:
+// anyone can sign a valid rotation proof with their own key and write somebody else's fingerprint
+// beside it, and a Swift caller must reach for this rather than compare four fields itself.
+#[test]
+fn a_succession_verifies_across_two_records_and_a_stranger_is_not_a_predecessor() {
+    let old = Engine::from_identity_seed("did:plc:alice".to_string(), identity_seed(11)).unwrap();
+    let next = Engine::from_identity_seed("did:plc:alice".to_string(), identity_seed(12)).unwrap();
+    let mallory =
+        Engine::from_identity_seed("did:plc:alice".to_string(), identity_seed(13)).unwrap();
+    let rotated_at = "2026-07-25T01:00:00.000Z".to_string();
+    let devices = |n: u64| serde_json::json!({ "identitySeq": n, "keys": [] }).to_string();
+    let next_fp: EngineFingerprints = serde_json::from_str(&next.fingerprints().unwrap()).unwrap();
+
+    let previous = old
+        .sign_identity_record("2026-07-25T00:00:00.000Z".to_string(), None, devices(1))
+        .unwrap();
+    let rotated = |proof: String| {
+        next.sign_rotated_identity_record(
+            "2026-07-25T01:00:00.000Z".to_string(),
+            None,
+            rotated_at.clone(),
+            proof,
+            devices(2),
+        )
+        .unwrap()
+    };
+
+    let real = rotated(
+        old.attest_successor(next_fp.identity.clone(), rotated_at.clone())
+            .unwrap(),
+    );
+    let verified: EngineFingerprints =
+        serde_json::from_str(&verify_identity_successor(previous.clone(), real).unwrap()).unwrap();
+    assert_eq!(verified, next_fp);
+
+    // Mallory's own key attests to the same successor; her record is perfectly valid on its own, and
+    // it is not the record `previous` names.
+    let forged = rotated(
+        mallory
+            .attest_successor(next_fp.identity.clone(), rotated_at.clone())
+            .unwrap(),
+    );
+    verify_identity_record(forged.clone()).unwrap();
+    assert!(verify_identity_successor(previous, forged).is_err());
+}
+
 // A bundle survives the JSON crossing intact and verifies; a member set edited on the far side does
 // not. The edit is the one that matters — the member set decides who may mint the next epoch, and the
 // signature covers only its hash, so nothing but the recomputation catches this.
@@ -224,7 +273,7 @@ fn an_epoch_is_accepted_through_the_bridge_and_refused_when_the_minter_key_is_no
         is_operator: false,
         identity_cid: "bafy-bob".to_string(),
         identity_seq: 1,
-        device_keys: vec![bobs_mint.key],
+        device_keys: vec![bobs_mint.key.clone()],
     });
     let bundle: EngineBundle = serde_json::from_str(
         &alice
@@ -289,7 +338,11 @@ fn an_epoch_is_accepted_through_the_bridge_and_refused_when_the_minter_key_is_no
     let strangers_mint: EngineDeviceKeyMint =
         serde_json::from_str(&stranger.mint_device_key("dev".to_string(), NOW).unwrap()).unwrap();
     let mut lied_about = readings;
-    lied_about[0] = reading(&stranger, "bafy-alice", &[strangers_mint.key]);
+    lied_about[0] = reading(
+        &stranger,
+        "bafy-alice",
+        std::slice::from_ref(&strangers_mint.key),
+    );
     let elsewhere =
         Engine::from_identity_seed("did:plc:bob".to_string(), identity_seed(6)).unwrap();
     assert!(elsewhere.accept_epoch(accept(lied_about)).is_err());

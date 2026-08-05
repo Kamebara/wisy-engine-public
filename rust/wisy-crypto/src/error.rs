@@ -18,6 +18,12 @@ pub enum CryptoError {
     InvalidEncoding,
     /// A signature failed to verify.
     BadSignature,
+    /// A seed-derived scalar was not found within the bounded rejection search.
+    ///
+    /// ⓘ Distinct from [`CryptoError::InvalidInput`] on purpose: the input was fine and the *search*
+    /// ran out, which is a different sentence for whoever reads it. Reaching it needs about 2⁻²⁰⁴⁸ of
+    /// luck; it exists so the impossible case is a value a caller can hold rather than a dead process.
+    DerivationExhausted,
 }
 
 impl fmt::Display for CryptoError {
@@ -27,6 +33,7 @@ impl fmt::Display for CryptoError {
             CryptoError::InvalidInput => "invalid cryptographic input",
             CryptoError::InvalidEncoding => "invalid base64 encoding",
             CryptoError::BadSignature => "signature verification failed",
+            CryptoError::DerivationExhausted => "no valid scalar within the bounded search",
         };
         f.write_str(msg)
     }

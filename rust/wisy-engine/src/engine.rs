@@ -16,6 +16,7 @@ use zeroize::Zeroizing;
 
 use serde::{Deserialize, Serialize};
 use wisy_crypto::aead::NONCE_LEN;
+use wisy_crypto::ecdh::EcdhKeyPair;
 use wisy_crypto::encoding::{b64, b64_decode};
 use wisy_crypto::sign::verify;
 use wisy_protocol::admission;
@@ -168,12 +169,13 @@ impl Engine {
     /// Load an identity from the `identitySeed` half of its DNA backup: 32 bytes from which the
     /// Ed25519 signing key and the P-256 self-seal key are both derived.
     ///
-    /// ⓘ The only thing this can refuse is the length. The v2 constructor took a stored P-256 scalar
-    /// and an independent ML-KEM root, and could fail on an out-of-range scalar; a seed is 32 bytes of
-    /// anything, and the scalar is drawn from it rather than handed in.
+    /// ⓘ What this refuses is the length, and — at about 2⁻²⁰⁴⁸ — a rejection search that ran out of
+    /// draws. The v2 constructor took a stored P-256 scalar and an independent ML-KEM root, and could
+    /// fail on an out-of-range scalar; a seed is 32 bytes of anything, and the scalar is drawn from it
+    /// rather than handed in.
     pub fn from_identity_seed(did: impl Into<String>, identity_seed: &[u8]) -> Result<Self> {
         let seed = to_array::<32>(identity_seed, "identity seed must be 32 bytes")?;
-        Ok(Self::new(did.into(), Identity::from_seed(&seed)))
+        Ok(Self::new(did.into(), Identity::from_seed(&seed)?))
     }
 
     fn new(did: String, identity: Identity) -> Self {
@@ -230,15 +232,19 @@ impl Engine {
     /// window is the protocol's rather than the caller's.
     /// ⓘ The minted pair is **installed** as well as returned. A device that had to hand its own seed
     /// back to itself before it could open anything would be a device with one more chance to lose it.
-    pub fn mint_device_key(&mut self, device_id: &str, created_at: u64) -> EngineDeviceKeyMint {
-        let (pair, seed) = DeviceKeyPair::generate();
+    pub fn mint_device_key(
+        &mut self,
+        device_id: &str,
+        created_at: u64,
+    ) -> Result<EngineDeviceKeyMint> {
+        let (pair, seed) = DeviceKeyPair::generate()?;
         let package = pair.package(self.identity.signing(), &self.did, device_id, created_at);
         let key = to_engine_device_key(&package);
         self.device_keys.insert(package.key_id.clone(), pair);
-        EngineDeviceKeyMint {
+        Ok(EngineDeviceKeyMint {
             seed: b64(seed.as_slice()),
             key,
-        }
+        })
     }
 
     /// Reproduce a device key from the seed the host stored, and hold it under `key_id`.
@@ -276,7 +282,7 @@ impl Engine {
     ) -> Result<Vec<EngineRecoveryFault>> {
         let raw = b64_decode(seed).map_err(EngineError::from)?;
         let seed = to_array::<{ device::DEVICE_SEED_LEN }>(&raw, "device seed must be 32 bytes")?;
-        let pair = DeviceKeyPair::from_seed(&seed);
+        let pair = DeviceKeyPair::from_seed(&seed)?;
         match self.device_keys.get(key_id) {
             Some(held)
                 if held.ecdh_public() != pair.ecdh_public()
@@ -353,9 +359,10 @@ impl Engine {
     /// a verifier can chain trust from this identity to the new one. `new_identity_fp` is the successor's
     /// `fingerprints().identity`; `rotated_at` is an ISO-8601 string.
     pub fn attest_successor(&self, new_identity_fp: &str, rotated_at: &str) -> EngineRotationProof {
-        let payload = wire::rotation_proof_payload(&self.did, new_identity_fp, rotated_at);
-        let sig = self.identity.signing().sign(&payload);
         let fp = self.identity.fingerprints(&self.did);
+        let payload =
+            wire::rotation_proof_payload(&self.did, &fp.identity, new_identity_fp, rotated_at);
+        let sig = self.identity.signing().sign(&payload);
         EngineRotationProof {
             prev_identity_fp: fp.identity,
             prev_signing_public_key: b64(&self.identity.signing_public()),
@@ -1427,6 +1434,28 @@ pub fn open_channel_field(channel_id: &str, field: &EngineSealedField) -> Result
 /// the verified fingerprints. This is pure cryptography — deciding whether the DID or the previous
 /// identity is TRUSTED (via a Shadow Seal or a prior contact) is a separate, out-of-band decision.
 pub fn verify_identity_record(record: &EngineIdentityRecord) -> Result<EngineFingerprints> {
+    // ⚠⚠ **Version and suite are checked, not merely hashed.** The fingerprint is computed with the
+    // constants this build knows, so a record naming a different version still produces a fingerprint
+    // that matches its keys — the two fields would be a *signed* claim nobody ever reads. A record
+    // saying `version: 999` and one saying `2` would then be equally acceptable, which is the same
+    // failure as accepting an unknown protocol version anywhere else: *cannot check* dressed as
+    // *checked*.
+    if record.version != CRYPTO_IDENTITY_VERSION {
+        return Err(EngineError::Invalid(
+            "identity record is not this protocol's version",
+        ));
+    }
+    if record.suite != CRYPTO_SUITE {
+        return Err(EngineError::Invalid(
+            "identity record names a different crypto suite",
+        ));
+    }
+
+    // ⚠⚠ **On the curve, not merely 65 bytes long.** A signed point that is off the curve is a key
+    // nobody can agree with, and the error surfaces at whoever is *obliged* to use it rather than at
+    // its owner. Length is a shape check; this is the validity one.
+    EcdhKeyPair::validate_public(&record.ecdh_public)
+        .map_err(|_| EngineError::Invalid("identity ecdh public is not a P-256 point"))?;
     let ecdh = to_array::<65>(&record.ecdh_public, "identity ecdh public must be 65 bytes")?;
     let signing = to_array::<32>(
         &record.signing_public,
@@ -1490,11 +1519,65 @@ pub fn verify_identity_record(record: &EngineIdentityRecord) -> Result<EngineFin
             "previous signing public must be 32 bytes",
         )?;
         let proof = to_array::<64>(&b64_decode(&r.proof)?, "rotation proof must be 64 bytes")?;
-        let payload = wire::rotation_proof_payload(&record.did, &claimed.identity, rotated_at);
+        let payload = wire::rotation_proof_payload(
+            &record.did,
+            &r.prev_identity_fp,
+            &claimed.identity,
+            rotated_at,
+        );
         verify(&prev_pub, &payload, &proof)?;
     }
 
     Ok(record.fingerprints.clone())
+}
+
+/// Verify that `next` really is the identity `previous` handed over to: both records are valid, they
+/// are one account, and the previous identity's own key attested to exactly this succession.
+///
+/// ⚡⚡ **A succession is a claim about two records, so it takes two.** [`verify_identity_record`] can
+/// check that the proof beside a record was made by the key the record names — and nothing in that one
+/// record says the key is the *previous identity's*. An attacker signs a perfectly valid proof with
+/// their own key, writes somebody else's fingerprint into `prevIdentityFp`, and every signature checks
+/// out. What closes it is the predecessor's record: it carries the public keys the fingerprint is
+/// computed from, so the two claims can be compared instead of believed.
+///
+/// ⇒ **clients must not assemble this themselves.** Four checks, four chances to keep three of them,
+/// on every implementation — which is the same argument that moved the DNA codec in here.
+///
+/// ⚠ Still cryptography, not trust: this proves the handover happened. Whether `previous` was ever the
+/// person you meant is the Shadow Seal's question, out of band, exactly as before.
+pub fn verify_identity_successor(
+    previous: &EngineIdentityRecord,
+    next: &EngineIdentityRecord,
+) -> Result<EngineFingerprints> {
+    let previous_fp = verify_identity_record(previous)?;
+    let next_fp = verify_identity_record(next)?;
+
+    if previous.did != next.did {
+        return Err(EngineError::Invalid(
+            "a successor identity must carry the same DID",
+        ));
+    }
+    let Some(rotation) = &next.rotation else {
+        // ⓘ *Claims nothing* must not read as *continues whatever you pass beside it*.
+        return Err(EngineError::Invalid(
+            "the successor record claims no previous identity",
+        ));
+    };
+    if rotation.prev_identity_fp != previous_fp.identity {
+        return Err(EngineError::Invalid(
+            "the successor names a previous identity fingerprint that is not this record's",
+        ));
+    }
+    // ⚡ The check the whole function exists for. `verify_identity_record` already proved the proof was
+    // made by *this key*; here that key is proved to be the previous record's own.
+    if b64_decode(&rotation.prev_signing_public_key)? != previous.signing_public {
+        return Err(EngineError::Invalid(
+            "the rotation proof was not made by the previous identity's key",
+        ));
+    }
+
+    Ok(next_fp)
 }
 
 /// Verify a signed epoch bundle end to end: its member set and its wrap list hash to the values the
@@ -2226,6 +2309,7 @@ mod tests {
     use super::*;
     use crate::types::EngineMember;
     use wisy_crypto::sign::Ed25519KeyPair;
+    use zeroize::Zeroize;
 
     fn identity_seed(seed: u8) -> [u8; 32] {
         let mut s = [0u8; 32];
@@ -2263,13 +2347,13 @@ mod tests {
     /// ⓘ `&mut` because minting installs: the engine that owns the key is the engine that can open a
     /// wrap addressed to it, and a test that had to hand the seed back would be testing the host.
     fn member_of(e: &mut Engine, operator: bool) -> EngineMember {
-        let mint = e.mint_device_key("dev", NOW);
+        let mint = e.mint_device_key("dev", NOW).unwrap();
         EngineMember {
             did: e.did().to_string(),
             is_operator: operator,
             identity_cid: format!("bafy-{}", e.did()),
             identity_seq: 1,
-            device_keys: vec![mint.key],
+            device_keys: vec![mint.key.clone()],
         }
     }
 
@@ -2422,7 +2506,7 @@ mod tests {
         // every epoch of it and holds none of them.
         let (_alice, _bob, bundle, readings) = genesis();
         let mut mallory = engine("did:plc:mallory", 9);
-        mallory.mint_device_key("hers", NOW);
+        mallory.mint_device_key("hers", NOW).unwrap();
 
         let accepted = accept(&mut mallory, &bundle, readings).unwrap();
         assert!(!accepted.held);
@@ -2947,7 +3031,9 @@ mod tests {
         // omitted him would be indistinguishable from one that never read his record.
         let mut alice = engine("did:plc:alice", 1);
         let mut bob = engine("did:plc:bob", 2);
-        let stale = bob.mint_device_key("old", NOW - 60 * 24 * 60 * 60 * 1000);
+        let stale = bob
+            .mint_device_key("old", NOW - 60 * 24 * 60 * 60 * 1000)
+            .unwrap();
 
         let members = vec![
             member_of(&mut alice, true),
@@ -2956,7 +3042,7 @@ mod tests {
                 is_operator: false,
                 identity_cid: "bafy-bob".into(),
                 identity_seq: 1,
-                device_keys: vec![stale.key],
+                device_keys: vec![stale.key.clone()],
             },
         ];
         let bundle = provision(&mut alice, members);
@@ -3004,7 +3090,7 @@ mod tests {
         // session, and the same wraps open. Nothing else about the device is persisted.
         let mut alice = engine("did:plc:alice", 1);
         let mut bob = engine("did:plc:bob", 2);
-        let mint = bob.mint_device_key("phone", NOW);
+        let mint = bob.mint_device_key("phone", NOW).unwrap();
         let members = vec![
             member_of(&mut alice, true),
             EngineMember {
@@ -3162,6 +3248,47 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_two_secret_bearing_types_never_print_what_they_carry() {
+        // ⚠⚠ A derived `Debug` puts a whole account into any log line, and it takes no mistake to
+        // reach one: `unwrap()` on a `Result` holding either of these prints it, and CI output is
+        // public. ⓘ These two types are the only ones on this boundary that carry a secret at all.
+        let dna = create_dna("did:plc:alice");
+        let shown = format!("{dna:?}");
+        assert!(shown.contains("did:plc:alice"));
+        for byte in dna.identity_seed.iter().chain(dna.vault_seed.iter()) {
+            // The seeds are random, so this asserts on the rendering rather than on a fixed string:
+            // a derived `Debug` writes each byte as a decimal number.
+            assert!(!shown.contains(&format!("{byte}, ")), "{shown}");
+        }
+
+        let mut alice = engine("did:plc:alice", 1);
+        let mint = alice.mint_device_key("phone", NOW).unwrap();
+        let shown = format!("{mint:?}");
+        assert!(shown.contains(&mint.key.key_id), "the public half prints");
+        assert!(!shown.contains(&mint.seed), "{shown}");
+    }
+
+    #[test]
+    fn a_secret_bearing_value_is_wiped_when_it_goes() {
+        // ⓘ Asserted through a clone, because the original is what a caller keeps. What this covers is
+        // the engine's own copy — once a seed has crossed into a `Uint8Array` or a Swift `Data` its
+        // lifetime belongs to the host, and no Rust type can reach it. That is a reason to leave
+        // nothing behind on this side rather than a reason to leave both.
+        let dna = create_dna("did:plc:alice");
+        let mut copy = dna.clone();
+        assert_eq!(copy.identity_seed.len(), 32);
+        // Exactly what the `Drop` impl runs — called here so the result is observable rather than
+        // asserted about a value that has already gone.
+        copy.identity_seed.zeroize();
+        copy.vault_seed.zeroize();
+        assert!(copy.identity_seed.is_empty());
+        assert!(copy.vault_seed.is_empty());
+        // ⓘ And the original is untouched: wiping a clone is not wiping the value.
+        assert_eq!(dna.identity_seed.len(), 32);
+        assert_ne!(dna.identity_seed, vec![0u8; 32]);
+    }
+
     // --- sealing a value to yourself ----------------------------------------
 
     #[test]
@@ -3213,14 +3340,14 @@ mod tests {
     #[test]
     fn a_minted_device_key_travels_in_the_identity_record_and_verifies_with_it() {
         let mut alice = engine("did:plc:alice", 1);
-        let mint = alice.mint_device_key("phone", 1_721_800_000_000);
+        let mint = alice.mint_device_key("phone", 1_721_800_000_000).unwrap();
         assert!(!mint.seed.is_empty());
         assert_eq!(mint.key.did, "did:plc:alice");
 
         let record = alice.sign_identity_record(
             "2026-07-25T00:00:00.000Z",
             None,
-            devices(3, vec![mint.key]),
+            devices(3, vec![mint.key.clone()]),
         );
         assert_eq!(record.identity_seq, 3);
         assert!(verify_identity_record(&record).is_ok());
@@ -3232,7 +3359,11 @@ mod tests {
         // refuses it is that the package inside carries Bob's identity signature and Bob's DID.
         let alice = engine("did:plc:alice", 1);
         let mut bob = engine("did:plc:bob", 2);
-        let borrowed = bob.mint_device_key("phone", 1_721_800_000_000).key;
+        let borrowed = bob
+            .mint_device_key("phone", 1_721_800_000_000)
+            .unwrap()
+            .key
+            .clone();
 
         let record = alice.sign_identity_record(
             "2026-07-25T00:00:00.000Z",
@@ -3252,8 +3383,16 @@ mod tests {
         // Revocation is a positive statement, so the record signs the list itself. Removing a line
         // from a published record leaves every package's own signature intact and the record's broken.
         let mut alice = engine("did:plc:alice", 1);
-        let phone = alice.mint_device_key("phone", 1_721_800_000_000).key;
-        let laptop = alice.mint_device_key("laptop", 1_721_800_000_000).key;
+        let phone = alice
+            .mint_device_key("phone", 1_721_800_000_000)
+            .unwrap()
+            .key
+            .clone();
+        let laptop = alice
+            .mint_device_key("laptop", 1_721_800_000_000)
+            .unwrap()
+            .key
+            .clone();
         let mut record = alice.sign_identity_record(
             "2026-07-25T00:00:00.000Z",
             None,
@@ -3341,6 +3480,264 @@ mod tests {
         assert_eq!(
             verify_identity_record(&record).err(),
             Some(EngineError::Crypto("bad signature"))
+        );
+    }
+
+    /// Re-sign a mutated record with `e`'s own key, and refresh the fingerprints to match its keys.
+    ///
+    /// ⚡ Without this a tampered field is answered by the signature check, which proves nothing about
+    /// the field. Every attack below is a record its owner really signed.
+    fn resign(e: &Engine, record: &mut EngineIdentityRecord) {
+        let ecdh = to_array::<65>(&record.ecdh_public, "65").unwrap_or([4u8; 65]);
+        let signing = to_array::<32>(&record.signing_public, "32").unwrap();
+        record.fingerprints = to_engine_fp(fingerprints_from_public(&record.did, &ecdh, &signing));
+        let fp = from_engine_fp(&record.fingerprints);
+        let listed: Vec<DeviceListEntry> = record
+            .device_keys
+            .iter()
+            .map(|d| DeviceListEntry {
+                key_id: &d.key_id,
+                revoked_at: d.revoked_at,
+            })
+            .collect();
+        let header = IdentityHeader {
+            did: &record.did,
+            handle: record.handle.as_deref(),
+            version: record.version,
+            suite: &record.suite,
+            ecdh_public: &ecdh,
+            signing_public: &signing,
+            fingerprints: &fp,
+            created_at: &record.created_at,
+            rotated_at: record.rotated_at.as_deref(),
+            rotation: record.rotation.as_ref().map(|r| RotationHeader {
+                prev_identity_fp: &r.prev_identity_fp,
+                prev_signing_public_key: &r.prev_signing_public_key,
+                proof: &r.proof,
+            }),
+            identity_seq: record.identity_seq,
+            device_keys: &listed,
+        };
+        record.signature = wire::sign_identity(e.identity.signing(), &header).to_vec();
+    }
+
+    #[test]
+    fn a_signed_claim_about_the_version_or_the_suite_is_still_checked() {
+        // ⚠⚠ The fingerprint is computed with *this build's* constants, so a record naming another
+        // version still has fingerprints matching its keys and a signature over its own bytes. Two
+        // contradictory statements, both signed — and without an explicit check the one nobody reads
+        // is the one a future reader would have believed.
+        let alice = engine("did:plc:alice", 1);
+        let signed =
+            alice.sign_identity_record("2026-07-25T00:00:00.000Z", None, devices(1, vec![]));
+
+        let mut wrong_version = signed.clone();
+        wrong_version.version = 999;
+        resign(&alice, &mut wrong_version);
+        assert_eq!(
+            verify_identity_record(&wrong_version).err(),
+            Some(EngineError::Invalid(
+                "identity record is not this protocol's version"
+            ))
+        );
+
+        let mut wrong_suite = signed.clone();
+        wrong_suite.suite = "anything".into();
+        resign(&alice, &mut wrong_suite);
+        assert_eq!(
+            verify_identity_record(&wrong_suite).err(),
+            Some(EngineError::Invalid(
+                "identity record names a different crypto suite"
+            ))
+        );
+
+        // ⓘ The positive control: the same re-signing path over an untouched record still verifies, so
+        // the two refusals above are about the fields and not about `resign`.
+        let mut untouched = signed;
+        resign(&alice, &mut untouched);
+        assert!(verify_identity_record(&untouched).is_ok());
+    }
+
+    #[test]
+    fn a_signed_ecdh_public_that_is_not_on_the_curve_is_refused() {
+        // ⚠⚠ 65 bytes beginning `0x04` is a shape, not a point. Published, such a key is one nobody can
+        // agree with — and the cost lands on whoever is *obliged* to use it rather than on its owner.
+        let alice = engine("did:plc:alice", 1);
+        let mut record =
+            alice.sign_identity_record("2026-07-25T00:00:00.000Z", None, devices(1, vec![]));
+        // Keep the length and the SEC1 tag; move the point off the curve.
+        record.ecdh_public = [vec![0x04u8], vec![0xabu8; 64]].concat();
+        resign(&alice, &mut record);
+        assert_eq!(
+            verify_identity_record(&record).err(),
+            Some(EngineError::Invalid(
+                "identity ecdh public is not a P-256 point"
+            ))
+        );
+    }
+
+    #[test]
+    fn a_successor_cannot_move_the_predecessor_a_genuine_proof_named() {
+        // ⚠⚠ The attack the proof used to permit. The old key signed `{did, newFp, rotatedAt}` and
+        // said nothing about *which* identity it was succeeding — so the successor, who holds a real
+        // proof and can re-sign its own record freely, could publish that same proof under any
+        // `prevIdentityFp` it liked. A reader who trusts the predecessor by fingerprint would then
+        // accept a chain the predecessor never attested to. The proof binds all four values now.
+        let old = engine("did:plc:alice", 1);
+        let new = engine("did:plc:alice", 5);
+        let rotated_at = "2026-07-25T01:00:00.000Z";
+        let mut proof = old.attest_successor(&new.fingerprints().identity, rotated_at);
+
+        // Everything about the proof stays genuine except the predecessor it claims.
+        proof.prev_identity_fp = "some-other-identity-fingerprint".into();
+        let record = new.sign_rotated_identity_record(
+            "2026-07-25T01:00:00.000Z",
+            None,
+            rotated_at,
+            proof,
+            devices(2, vec![]),
+        );
+        assert_eq!(
+            verify_identity_record(&record).err(),
+            Some(EngineError::Crypto("bad signature"))
+        );
+    }
+
+    #[test]
+    fn one_record_cannot_prove_a_succession_and_two_can() {
+        // ⚠⚠ The residual, and it is not closable inside one record. Mallory holds her own key, signs
+        // a perfectly valid proof with it, and publishes `prevIdentityFp = Alice's`. Every signature
+        // checks out: the proof really was made by the key it names. What no single record carries is
+        // Alice's *other* public key, so `verify_identity_record` cannot recompute her fingerprint and
+        // cannot see that the attesting key is not hers.
+        // ⇒ succession is a question about two records, and it gets a function that takes two.
+        // ⓘ Mallory's engine carries Alice's DID and her own key — the DID is bound into the proof, so
+        // the attack is *a keypair claiming to have been this account's previous identity*, which is
+        // exactly the claim nothing yet checks.
+        let alice = engine("did:plc:alice", 1);
+        let mallory = engine("did:plc:alice", 9);
+        let rotated_at = "2026-07-25T01:00:00.000Z";
+        let successor = engine("did:plc:alice", 5);
+
+        let alice_record =
+            alice.sign_identity_record("2026-07-25T00:00:00.000Z", None, devices(1, vec![]));
+
+        // Mallory signs a proof naming *Alice's* fingerprint as the identity being succeeded. Nothing
+        // stops her: the payload is public and the key signing it is her own.
+        let alice_fp = alice.fingerprints().identity;
+        let proof = EngineRotationProof {
+            prev_identity_fp: alice_fp.clone(),
+            prev_signing_public_key: b64(&mallory.identity.signing_public()),
+            proof: b64(&mallory
+                .identity
+                .signing()
+                .sign(&wire::rotation_proof_payload(
+                    "did:plc:alice",
+                    &alice_fp,
+                    &successor.fingerprints().identity,
+                    rotated_at,
+                ))),
+        };
+        let forged = successor.sign_rotated_identity_record(
+            "2026-07-25T01:00:00.000Z",
+            None,
+            rotated_at,
+            proof,
+            devices(2, vec![]),
+        );
+
+        // The record verifies on its own — which is the finding, stated rather than hidden.
+        assert!(verify_identity_record(&forged).is_ok());
+        assert_eq!(
+            verify_identity_successor(&alice_record, &forged).err(),
+            Some(EngineError::Invalid(
+                "the rotation proof was not made by the previous identity's key"
+            ))
+        );
+    }
+
+    #[test]
+    fn a_real_succession_passes_the_two_record_check() {
+        // ⓘ The positive control. Without it the test above passes just as well against a verifier
+        // that refuses every succession there is.
+        let old = engine("did:plc:alice", 1);
+        let new = engine("did:plc:alice", 5);
+        let rotated_at = "2026-07-25T01:00:00.000Z";
+
+        let previous =
+            old.sign_identity_record("2026-07-25T00:00:00.000Z", None, devices(1, vec![]));
+        let next = new.sign_rotated_identity_record(
+            "2026-07-25T01:00:00.000Z",
+            None,
+            rotated_at,
+            old.attest_successor(&new.fingerprints().identity, rotated_at),
+            devices(2, vec![]),
+        );
+        assert_eq!(
+            verify_identity_successor(&previous, &next).unwrap(),
+            new.fingerprints()
+        );
+    }
+
+    #[test]
+    fn a_succession_is_refused_across_two_dids_and_across_no_rotation_at_all() {
+        let old = engine("did:plc:alice", 1);
+        let new = engine("did:plc:alice", 5);
+        let rotated_at = "2026-07-25T01:00:00.000Z";
+        let previous =
+            old.sign_identity_record("2026-07-25T00:00:00.000Z", None, devices(1, vec![]));
+        let next = new.sign_rotated_identity_record(
+            "2026-07-25T01:00:00.000Z",
+            None,
+            rotated_at,
+            old.attest_successor(&new.fingerprints().identity, rotated_at),
+            devices(2, vec![]),
+        );
+
+        // ⓘ A rotation is one account re-keying. Two DIDs is two people, whoever signed what.
+        let bob = engine("did:plc:bob", 3);
+        let bobs = bob.sign_identity_record("2026-07-25T00:00:00.000Z", None, devices(1, vec![]));
+        assert_eq!(
+            verify_identity_successor(&bobs, &next).err(),
+            Some(EngineError::Invalid(
+                "a successor identity must carry the same DID"
+            ))
+        );
+
+        // ⚠ A record with no rotation block claims no predecessor, and *claims nothing* must not read
+        // as *continues whatever you pass beside it*.
+        assert_eq!(
+            verify_identity_successor(&previous, &previous).err(),
+            Some(EngineError::Invalid(
+                "the successor record claims no previous identity"
+            ))
+        );
+    }
+
+    #[test]
+    fn a_successor_naming_the_wrong_predecessor_key_is_refused() {
+        // ⓘ The fourth check, on its own: `prevSigningPublicKey` must be the key the previous record
+        // actually published. Without it a chain could name Alice's fingerprint and carry a proof made
+        // by a key that is not in her record at all.
+        let old = engine("did:plc:alice", 1);
+        let new = engine("did:plc:alice", 5);
+        let other = engine("did:plc:alice", 7);
+        let rotated_at = "2026-07-25T01:00:00.000Z";
+
+        let previous =
+            other.sign_identity_record("2026-07-25T00:00:00.000Z", None, devices(1, vec![]));
+        let next = new.sign_rotated_identity_record(
+            "2026-07-25T01:00:00.000Z",
+            None,
+            rotated_at,
+            old.attest_successor(&new.fingerprints().identity, rotated_at),
+            devices(2, vec![]),
+        );
+        assert_eq!(
+            verify_identity_successor(&previous, &next).err(),
+            Some(EngineError::Invalid(
+                "the successor names a previous identity fingerprint that is not this record's"
+            ))
         );
     }
 
@@ -4030,7 +4427,7 @@ mod tests {
         let mut alice = engine("did:plc:alice", 1);
         let mut bob = engine("did:plc:bob", 2);
         let am = member_of(&mut alice, true);
-        let mint = bob.mint_device_key("dev", NOW);
+        let mint = bob.mint_device_key("dev", NOW).unwrap();
         let bm = EngineMember {
             did: bob.did().to_string(),
             is_operator: false,
@@ -4289,7 +4686,7 @@ mod tests {
         let mut alice = engine("did:plc:alice", 1);
         let mut bob = engine("did:plc:bob", 2);
         let am = member_of(&mut alice, true);
-        let mint = bob.mint_device_key("dev", NOW);
+        let mint = bob.mint_device_key("dev", NOW).unwrap();
         let bm = EngineMember {
             did: bob.did().to_string(),
             is_operator: false,
@@ -4353,7 +4750,7 @@ mod tests {
         // ⚡ The control that makes the distinction a distinction: a reader the epoch never addressed
         // sweeps the very same bundle and reports nothing, because nothing is wrong.
         let mut carol = engine("did:plc:carol", 5);
-        let hers = carol.mint_device_key("dev", NOW);
+        let hers = carol.mint_device_key("dev", NOW).unwrap();
         let mut reader = engine("did:plc:carol", 5);
         accept(&mut reader, &broken, readings).unwrap();
         assert!(reader
@@ -4374,8 +4771,8 @@ mod tests {
         let mut bob = engine("did:plc:bob", 2);
         let am = member_of(&mut alice, true);
         let (old, new) = (
-            bob.mint_device_key("laptop", NOW),
-            bob.mint_device_key("phone", NOW),
+            bob.mint_device_key("laptop", NOW).unwrap(),
+            bob.mint_device_key("phone", NOW).unwrap(),
         );
         let bm = EngineMember {
             did: bob.did().to_string(),
@@ -4458,8 +4855,8 @@ mod tests {
         let mut alice = engine("did:plc:alice", 1);
         let mut bob = engine("did:plc:bob", 2);
         let am = member_of(&mut alice, true);
-        let mine = bob.mint_device_key("dev", NOW);
-        let other = bob.mint_device_key("spare", NOW);
+        let mine = bob.mint_device_key("dev", NOW).unwrap();
+        let other = bob.mint_device_key("spare", NOW).unwrap();
         let bm = EngineMember {
             did: bob.did().to_string(),
             is_operator: false,

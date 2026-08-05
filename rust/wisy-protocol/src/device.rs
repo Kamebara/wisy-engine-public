@@ -136,16 +136,16 @@ impl DeviceKeyPair {
     /// takes in protocol 5, so a host has one thing to keep safe per device instead of three. The
     /// derivation itself is [`hybrid_from_seed`], shared with the vault key ([`crate::archive`]); the
     /// two are different keys because the **labels** here are different ones, and for no other reason.
-    pub fn from_seed(seed: &[u8; DEVICE_SEED_LEN]) -> Self {
+    pub fn from_seed(seed: &[u8; DEVICE_SEED_LEN]) -> CryptoResult<Self> {
         let (ecdh, mlkem) =
-            hybrid_from_seed(seed, &device_mlkem_seed_info(), device_ecdh_scalar_info);
-        Self { ecdh, mlkem }
+            hybrid_from_seed(seed, &device_mlkem_seed_info(), device_ecdh_scalar_info)?;
+        Ok(Self { ecdh, mlkem })
     }
 
     /// Mint a fresh device key and hand back the seed that reproduces it.
-    pub fn generate() -> (Self, Zeroizing<[u8; DEVICE_SEED_LEN]>) {
+    pub fn generate() -> CryptoResult<(Self, Zeroizing<[u8; DEVICE_SEED_LEN]>)> {
         let seed = Self::generate_seed();
-        (Self::from_seed(&seed), seed)
+        Ok((Self::from_seed(&seed)?, seed))
     }
 
     /// The uncompressed SEC1 ECDH public point.
@@ -527,9 +527,12 @@ mod tests {
     }
 
     fn package(device_id: &str, created_at: u64) -> DeviceKeyPackage {
-        DeviceKeyPair::generate()
-            .0
-            .package(&identity(), "did:plc:aaa", device_id, created_at)
+        DeviceKeyPair::generate().unwrap().0.package(
+            &identity(),
+            "did:plc:aaa",
+            device_id,
+            created_at,
+        )
     }
 
     fn one(pkg: &DeviceKeyPackage) -> &[DeviceKeyPackage] {
@@ -541,12 +544,12 @@ mod tests {
         // The host stores one value and gets the same two key pairs back — which is the whole reason
         // the seed leaves the engine at all.
         let seed = [3u8; DEVICE_SEED_LEN];
-        let a = DeviceKeyPair::from_seed(&seed);
-        let b = DeviceKeyPair::from_seed(&seed);
+        let a = DeviceKeyPair::from_seed(&seed).unwrap();
+        let b = DeviceKeyPair::from_seed(&seed).unwrap();
         assert_eq!(a.ecdh_public(), b.ecdh_public());
         assert_eq!(a.mlkem_public(), b.mlkem_public());
 
-        let other = DeviceKeyPair::from_seed(&[4u8; DEVICE_SEED_LEN]);
+        let other = DeviceKeyPair::from_seed(&[4u8; DEVICE_SEED_LEN]).unwrap();
         assert_ne!(a.ecdh_public(), other.ecdh_public());
         assert_ne!(a.mlkem_public(), other.mlkem_public());
     }
@@ -555,8 +558,10 @@ mod tests {
     fn a_device_key_is_not_reachable_from_the_identity() {
         // ⚡ The property the whole module exists for, asserted rather than asserted about: two
         // devices of one identity share no key material, and neither is a function of the identity.
-        let identity_ecdh = crate::identity::Identity::from_seed(&[9u8; 32]).ecdh_public_raw();
-        let (device, _) = DeviceKeyPair::generate();
+        let identity_ecdh = crate::identity::Identity::from_seed(&[9u8; 32])
+            .unwrap()
+            .ecdh_public_raw();
+        let (device, _) = DeviceKeyPair::generate().unwrap();
         assert_ne!(device.ecdh_public(), identity_ecdh);
     }
 
