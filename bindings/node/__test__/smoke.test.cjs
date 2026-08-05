@@ -17,13 +17,8 @@ const {
   defaultPolicy,
 } = require('../index.js');
 
-function scalar(seed) {
+function identitySeed(seed) {
   return Buffer.from(Array.from({ length: 32 }, (_, i) => (i + seed) & 0xff));
-}
-
-// The INDEPENDENT ML-KEM root seed carried alongside the scalar in the DNA backup.
-function pqRoot(seed) {
-  return Buffer.from(Array.from({ length: 16 }, () => seed & 0xff));
 }
 
 const NOW = 1721800000000;
@@ -88,7 +83,7 @@ function at(minter, epochNumber, previous, members) {
 // Full marshalling path AND OS randomness (provision generates a fresh epoch key): provision an epoch
 // for a single member, seal a message, round-trip the sealed object back through JS, and open it.
 test('provision and message through the binding', () => {
-  const alice = Engine.fromScalarWithPqRoot('did:plc:alice', scalar(1), pqRoot(1));
+  const alice = Engine.fromIdentitySeed('did:plc:alice', identitySeed(1));
 
   const bundle = at(alice, 1, null, [member(alice, true)]);
 
@@ -107,8 +102,8 @@ test('provision and message through the binding', () => {
 // The device half of the lifecycle across N-API: the host stores one Base64 seed, hands it back on a
 // fresh engine, and accepting the epoch — the only route by which a root is ever held — opens it.
 test('a device key loaded from its stored seed opens the wrap', () => {
-  const alice = Engine.fromScalarWithPqRoot('did:plc:alice', scalar(11), pqRoot(11));
-  const bob = Engine.fromScalarWithPqRoot('did:plc:bob', scalar(12), pqRoot(12));
+  const alice = Engine.fromIdentitySeed('did:plc:alice', identitySeed(11));
+  const bob = Engine.fromIdentitySeed('did:plc:bob', identitySeed(12));
   const mint = bob.mintDeviceKey('phone', BigInt(NOW));
 
   const aliceMember = member(alice, true);
@@ -123,7 +118,7 @@ test('a device key loaded from its stored seed opens the wrap', () => {
   const bundle = at(alice, 1, null, [aliceMember, bobMember]);
   verifyEpochBundle(bundle);
 
-  const next = Engine.fromScalarWithPqRoot('did:plc:bob', scalar(12), pqRoot(12));
+  const next = Engine.fromIdentitySeed('did:plc:bob', identitySeed(12));
   assert.equal(next.holdsDeviceKey(mint.key.keyId), false);
   // ⓘ The answer is the channels where this key was addressed and could not open — empty here, and a
   // host that drops it is a host where a minter's faulty wrap reads as an ordinary absence.
@@ -144,13 +139,13 @@ test('a device key loaded from its stored seed opens the wrap', () => {
   assert.equal(head.epochNumber, 1);
   assert.equal(head.cid, 'bafy-chan_epoch_1');
   const sealed = next.exportChannelCheckpoint(CHAN);
-  const restarted = Engine.fromScalarWithPqRoot('did:plc:bob', scalar(12), pqRoot(12));
+  const restarted = Engine.fromIdentitySeed('did:plc:bob', identitySeed(12));
   assert.deepEqual(restarted.importChannelCheckpoint(sealed), head);
-  const mallory = Engine.fromScalarWithPqRoot('did:plc:mallory', scalar(14), pqRoot(14));
+  const mallory = Engine.fromIdentitySeed('did:plc:mallory', identitySeed(14));
   assert.throws(() => mallory.importChannelCheckpoint(sealed), /decryption failed/);
 
   // And a wrap read from the wrong record does not open: the rkey is bound and is not in the bundle.
-  const other = Engine.fromScalarWithPqRoot('did:plc:bob', scalar(12), pqRoot(12));
+  const other = Engine.fromIdentitySeed('did:plc:bob', identitySeed(12));
   other.loadDeviceKey(mint.key.keyId, mint.seed);
   assert.throws(() =>
     other.acceptEpoch({
@@ -164,7 +159,7 @@ test('a device key loaded from its stored seed opens the wrap', () => {
   // publishes — the join nothing else in the bundle makes. Alice's reading is replaced with an
   // impostor's record: self-consistent, verifying, naming her DID — and publishing the wrong key,
   // which is what a reader fetching from the wrong repository would be holding.
-  const stranger = Engine.fromScalarWithPqRoot('did:plc:alice', scalar(13), pqRoot(13));
+  const stranger = Engine.fromIdentitySeed('did:plc:alice', identitySeed(13));
   const impostorReading = resolved(stranger, member(stranger, true));
   assert.throws(
     () =>
@@ -179,7 +174,7 @@ test('a device key loaded from its stored seed opens the wrap', () => {
 
 // The identity record round-trips through JS and verifies; the returned fingerprints match the engine.
 test('identity record signs and verifies through the binding', () => {
-  const alice = Engine.fromScalarWithPqRoot('did:plc:alice', scalar(2), pqRoot(2));
+  const alice = Engine.fromIdentitySeed('did:plc:alice', identitySeed(2));
   // A minted device key crosses into JS and comes back inside the record that lists it. The seed is
   // the one secret the engine hands out, and it is the host's job to store it.
   const mint = alice.mintDeviceKey('phone', 1721800000000n);
@@ -196,7 +191,7 @@ test('identity record signs and verifies through the binding', () => {
 // not. The edit is the one that matters — the member set decides who may mint the next epoch, and the
 // signature covers only its hash.
 test('an epoch bundle verifies, and a swapped member set does not', () => {
-  const alice = Engine.fromScalarWithPqRoot('did:plc:alice', scalar(5), pqRoot(5));
+  const alice = Engine.fromIdentitySeed('did:plc:alice', identitySeed(5));
   const bundle = at(alice, 1, null, [member(alice, true)]);
 
   verifyEpochBundle(bundle);
@@ -209,8 +204,8 @@ test('an epoch bundle verifies, and a swapped member set does not', () => {
 // member who mints himself an operator badge is refused. The delta is what a caller acts on next, so
 // it crossing back as camelCase JS with the right names is as much the test as the refusal is.
 test('the transition rule crosses N-API and still refuses a self-promotion', () => {
-  const alice = Engine.fromScalarWithPqRoot('did:plc:alice', scalar(6), pqRoot(6));
-  const bob = Engine.fromScalarWithPqRoot('did:plc:bob', scalar(7), pqRoot(7));
+  const alice = Engine.fromIdentitySeed('did:plc:alice', identitySeed(6));
+  const bob = Engine.fromIdentitySeed('did:plc:bob', identitySeed(7));
 
   const first = at(alice, 1, null, [member(alice, true)]);
   const second = at(alice, 2, first, [member(alice, true), member(bob, false)]);
@@ -231,8 +226,8 @@ test('the transition rule crosses N-API and still refuses a self-promotion', () 
 // epoch is not the thing standing between a forged member set and an accepted chain. Writing yourself
 // into the PREVIOUS set is how a stranger becomes somebody it named.
 test('the transition verifier does not take the previous epoch on trust', () => {
-  const alice = Engine.fromScalarWithPqRoot('did:plc:alice', scalar(8), pqRoot(8));
-  const mallory = Engine.fromScalarWithPqRoot('did:plc:mallory', scalar(9), pqRoot(9));
+  const alice = Engine.fromIdentitySeed('did:plc:alice', identitySeed(8));
+  const mallory = Engine.fromIdentitySeed('did:plc:mallory', identitySeed(9));
 
   const first = at(alice, 1, null, [member(alice, true)]);
   const hers = at(mallory, 2, first, [member(alice, true), member(mallory, false)]);
@@ -243,11 +238,11 @@ test('the transition verifier does not take the previous epoch on trust', () => 
 
 // Wrong key fails closed: a second identity cannot open Alice's epoch (it never held the key).
 test('a non-member cannot open a foreign epoch', () => {
-  const alice = Engine.fromScalarWithPqRoot('did:plc:alice', scalar(3), pqRoot(3));
+  const alice = Engine.fromIdentitySeed('did:plc:alice', identitySeed(3));
   at(alice, 1, null, [member(alice, true)]);
   const sealed = alice.sealMessage(CHAN, 'chan_epoch_1', 'devA', 0,Buffer.from('secret'));
 
-  const mallory = Engine.fromScalarWithPqRoot('did:plc:mallory', scalar(9), pqRoot(9));
+  const mallory = Engine.fromIdentitySeed('did:plc:mallory', identitySeed(9));
   assert.throws(() => mallory.openMessage(CHAN, sealed));
 });
 
@@ -286,9 +281,9 @@ test('opens a field sealed by the reference client', () => {
 // the claim the primitive exists for, since the scalar is what a DNA backup restores. And it does not
 // come back for anybody else, which is the only thing keeping a membership graph private.
 test('a self-index value seals to the identity and to nobody else', () => {
-  const alice = Engine.fromScalarWithPqRoot('did:plc:alice', scalar(1), pqRoot(1));
-  const restored = Engine.fromScalarWithPqRoot('did:plc:alice', scalar(1), pqRoot(1));
-  const bob = Engine.fromScalarWithPqRoot('did:plc:bob', scalar(2), pqRoot(2));
+  const alice = Engine.fromIdentitySeed('did:plc:alice', identitySeed(1));
+  const restored = Engine.fromIdentitySeed('did:plc:alice', identitySeed(1));
+  const bob = Engine.fromIdentitySeed('did:plc:bob', identitySeed(2));
 
   const uri = 'at://did:plc:alice/ge.shadowcaster.wsync.channel/nyjbadqeeirow';
   const sealed = alice.sealSelfIndex(uri);
@@ -302,16 +297,12 @@ test('a self-index value seals to the identity and to nobody else', () => {
   assert.notEqual(alice.sealSelfIndex(uri).ciphertext, sealed.ciphertext);
 });
 
-// Byte parity again, for the field the retired client already wrote onto real membership records.
-// These bytes came out of `deriveSelfIndexKey` + `encryptToSelfIndex` in the same file.
-test('opens a self-index value sealed by the reference client', () => {
-  const alice = Engine.fromScalarWithPqRoot('did:plc:alice', scalar(1), pqRoot(1));
-  assert.equal(
-    alice.openSelfIndex({
-      iv: 'U46mZKshE0Je5kmP',
-      ciphertext:
-        'Ym4yE/JFIBL9zTVmAyxE7q2vD5XGwt9LRj/28cvbgS2eCPKj+tcwOXrMgvV3niUwpkb2aH7NZpGim7TSFhNWzESC5jX8ZkEWXGuyn9ObPqjq5m+w9isCT3Y66pKqOkG+SA==',
-    }),
-    'at://did:plc:z72i7hdynmk6r22z27h6tvur/ge.shadowcaster.wsync.channel/nyjbadqeeirow',
-  );
-});
+// ⚠⚠ A pinned self-index ciphertext from the retired client stood here, and protocol 5 ended it — not
+// by changing the sealing, which is untouched, but by changing the key. The self-index key is derived
+// from the identity's own ECDH scalar, and that scalar is no longer a stored value from the DNA: it is
+// drawn from the `identitySeed`. ⇒ nothing the frozen client ever sealed opens under a protocol-5
+// identity, and there is nothing to assert about bytes only a v1 account could produce.
+//
+// ⓘ This costs nothing that was not already decided. `WISY-KEY-1` codes are refused rather than
+// migrated, so a v1 account does not become a v5 one — a self-index it wrote is not a record this
+// engine will ever be handed.

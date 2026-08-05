@@ -164,20 +164,15 @@ struct CheckpointPayload {
 }
 
 impl Engine {
-    /// Load an identity from its DNA backup: the 32-byte ECDH scalar and an INDEPENDENT ML-KEM root
-    /// seed. The ECDH agreement key and the Ed25519 signing key come from the scalar; the ML-KEM key
-    /// comes from `pq_root`, so a quantum adversary who recovers the scalar learns nothing about the
-    /// post-quantum secret. Errors if the scalar is not a valid P-256 private key or not 32 bytes.
-    pub fn from_scalar_with_pq_root(
-        did: impl Into<String>,
-        scalar: &[u8],
-        pq_root: &[u8],
-    ) -> Result<Self> {
-        let scalar = to_array::<32>(scalar, "identity scalar must be 32 bytes")?;
-        Ok(Self::new(
-            did.into(),
-            Identity::from_scalar_with_pq_root(&scalar, pq_root)?,
-        ))
+    /// Load an identity from the `identitySeed` half of its DNA backup: 32 bytes from which the
+    /// Ed25519 signing key and the P-256 self-seal key are both derived.
+    ///
+    /// ⓘ The only thing this can refuse is the length. The v2 constructor took a stored P-256 scalar
+    /// and an independent ML-KEM root, and could fail on an out-of-range scalar; a seed is 32 bytes of
+    /// anything, and the scalar is drawn from it rather than handed in.
+    pub fn from_identity_seed(did: impl Into<String>, identity_seed: &[u8]) -> Result<Self> {
+        let seed = to_array::<32>(identity_seed, "identity seed must be 32 bytes")?;
+        Ok(Self::new(did.into(), Identity::from_seed(&seed)))
     }
 
     fn new(did: String, identity: Identity) -> Self {
@@ -197,14 +192,12 @@ impl Engine {
         &self.did
     }
 
-    /// The raw uncompressed SEC1 ECDH public point (65 bytes) — what peers wrap epoch keys to.
+    /// The raw uncompressed SEC1 self-seal ECDH public point (65 bytes).
+    ///
+    /// ⚠ **Not what peers wrap epoch keys to** — that has been a device key since D46. This is the
+    /// published commitment to the key this account seals its own state with.
     pub fn ecdh_public(&self) -> Vec<u8> {
         self.identity.ecdh_public_raw().to_vec()
-    }
-
-    /// The raw ML-KEM-768 public key bytes — published so peers wrap the hybrid path to it.
-    pub fn mlkem_public(&self) -> Vec<u8> {
-        self.identity.mlkem_public()
     }
 
     /// The raw Ed25519 signing public key (32 bytes) — verifies this identity's bundles and records.
@@ -212,7 +205,7 @@ impl Engine {
         self.identity.signing_public().to_vec()
     }
 
-    /// The four identity fingerprints under this identity's DID.
+    /// The three identity fingerprints under this identity's DID.
     pub fn fingerprints(&self) -> EngineFingerprints {
         to_engine_fp(self.identity.fingerprints(&self.did))
     }
@@ -414,7 +407,6 @@ impl Engine {
     ) -> EngineIdentityRecord {
         let fp = self.identity.fingerprints(&self.did);
         let ecdh = self.identity.ecdh_public_raw();
-        let mlkem = self.identity.mlkem_public();
         let signing = self.identity.signing_public();
 
         let rotation_header = rotation.as_ref().map(|r| RotationHeader {
@@ -436,7 +428,6 @@ impl Engine {
             version: CRYPTO_IDENTITY_VERSION,
             suite: CRYPTO_SUITE,
             ecdh_public: &ecdh,
-            mlkem_public: &mlkem,
             signing_public: &signing,
             fingerprints: &fp,
             created_at,
@@ -454,7 +445,6 @@ impl Engine {
             version: CRYPTO_IDENTITY_VERSION,
             suite: CRYPTO_SUITE.to_string(),
             ecdh_public: ecdh.to_vec(),
-            mlkem_public: mlkem,
             signing_public: signing.to_vec(),
             fingerprints: to_engine_fp(fp),
             created_at: created_at.to_string(),
@@ -1380,7 +1370,7 @@ pub fn verify_identity_record(record: &EngineIdentityRecord) -> Result<EngineFin
     let signature = to_array::<64>(&record.signature, "identity signature must be 64 bytes")?;
 
     // A signer cannot claim a fingerprint it did not derive from its own keys.
-    let expected = fingerprints_from_public(&record.did, &ecdh, &record.mlkem_public, &signing);
+    let expected = fingerprints_from_public(&record.did, &ecdh, &signing);
     let claimed = from_engine_fp(&record.fingerprints);
     if expected != claimed {
         return Err(EngineError::Invalid(
@@ -1407,7 +1397,6 @@ pub fn verify_identity_record(record: &EngineIdentityRecord) -> Result<EngineFin
         version: record.version,
         suite: &record.suite,
         ecdh_public: &ecdh,
-        mlkem_public: &record.mlkem_public,
         signing_public: &signing,
         fingerprints: &claimed,
         created_at: &record.created_at,
@@ -2138,7 +2127,6 @@ fn to_array<const N: usize>(bytes: &[u8], err: &'static str) -> Result<[u8; N]> 
 fn to_engine_fp(fp: Fingerprints) -> EngineFingerprints {
     EngineFingerprints {
         ecdh: fp.ecdh,
-        mlkem: fp.mlkem,
         signing: fp.signing,
         identity: fp.identity,
     }
@@ -2147,7 +2135,6 @@ fn to_engine_fp(fp: Fingerprints) -> EngineFingerprints {
 fn from_engine_fp(fp: &EngineFingerprints) -> Fingerprints {
     Fingerprints {
         ecdh: fp.ecdh.clone(),
-        mlkem: fp.mlkem.clone(),
         signing: fp.signing.clone(),
         identity: fp.identity.clone(),
     }
@@ -2175,7 +2162,7 @@ mod tests {
     use crate::types::EngineMember;
     use wisy_crypto::sign::Ed25519KeyPair;
 
-    fn scalar(seed: u8) -> [u8; 32] {
+    fn identity_seed(seed: u8) -> [u8; 32] {
         let mut s = [0u8; 32];
         for (i, b) in s.iter_mut().enumerate() {
             *b = (i as u8).wrapping_add(seed);
@@ -2184,7 +2171,7 @@ mod tests {
     }
 
     fn engine(did: &str, seed: u8) -> Engine {
-        Engine::from_scalar_with_pq_root(did, &scalar(seed), &[seed; 16]).unwrap()
+        Engine::from_identity_seed(did, &identity_seed(seed)).unwrap()
     }
 
     fn devices(identity_seq: u64, keys: Vec<EngineDeviceKey>) -> EngineDeviceList {
@@ -3035,11 +3022,15 @@ mod tests {
     }
 
     #[test]
-    fn bad_scalar_length_is_rejected() {
+    fn a_seed_of_the_wrong_length_is_rejected() {
+        // ⓘ The only refusal left in the constructor. A 32-byte seed is never out of range — the P-256
+        // scalar is drawn from it by rejection sampling rather than handed in — so what a caller can
+        // still get wrong is the length, and nothing else.
         assert_eq!(
-            Engine::from_scalar_with_pq_root("did:plc:x", &[0u8; 16], b"pq").err(),
-            Some(EngineError::Invalid("identity scalar must be 32 bytes"))
+            Engine::from_identity_seed("did:plc:x", &[0u8; 16]).err(),
+            Some(EngineError::Invalid("identity seed must be 32 bytes"))
         );
+        assert!(Engine::from_identity_seed("did:plc:x", &[0u8; 32]).is_ok());
     }
 
     // --- sealing a value to yourself ----------------------------------------
@@ -3174,7 +3165,6 @@ mod tests {
         record.fingerprints = to_engine_fp(fingerprints_from_public(
             &record.did,
             &record.ecdh_public,
-            &record.mlkem_public,
             &to_array::<32>(&record.signing_public, "32").unwrap(),
         ));
         assert!(verify_identity_record(&record).is_err());

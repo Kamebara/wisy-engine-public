@@ -34,18 +34,12 @@ pub struct NodeEngine {
 
 #[napi]
 impl NodeEngine {
-    /// Load an identity from its DNA backup: the 32-byte ECDH scalar and an INDEPENDENT ML-KEM root
-    /// seed. The ECDH and Ed25519 keys come from the scalar; ML-KEM comes from `pq_root`, so recovering
-    /// the scalar reveals nothing about the post-quantum secret. Throws if the scalar is invalid.
-    #[napi(factory, js_name = "fromScalarWithPqRoot")]
-    pub fn from_scalar_with_pq_root(
-        did: String,
-        scalar: Buffer,
-        pq_root: Buffer,
-    ) -> Result<NodeEngine> {
+    /// Load an identity from the `identitySeed` half of its DNA backup: 32 bytes from which the
+    /// Ed25519 signing key and the P-256 self-seal key are both derived. Throws on a wrong length.
+    #[napi(factory, js_name = "fromIdentitySeed")]
+    pub fn from_identity_seed(did: String, identity_seed: Buffer) -> Result<NodeEngine> {
         Ok(NodeEngine {
-            inner: engine::Engine::from_scalar_with_pq_root(did, &scalar, &pq_root)
-                .map_err(to_napi)?,
+            inner: engine::Engine::from_identity_seed(did, &identity_seed).map_err(to_napi)?,
         })
     }
 
@@ -57,16 +51,10 @@ impl NodeEngine {
         self.inner.did().to_string()
     }
 
-    /// The raw uncompressed SEC1 ECDH public point (65 bytes).
+    /// The raw uncompressed SEC1 self-seal ECDH public point (65 bytes).
     #[napi(js_name = "ecdhPublic")]
     pub fn ecdh_public(&self) -> Buffer {
         self.inner.ecdh_public().into()
-    }
-
-    /// The raw ML-KEM-768 public key bytes.
-    #[napi(js_name = "mlkemPublic")]
-    pub fn mlkem_public(&self) -> Buffer {
-        self.inner.mlkem_public().into()
     }
 
     /// The raw Ed25519 signing public key (32 bytes).

@@ -38,17 +38,12 @@ pub struct WasmEngine {
 
 #[wasm_bindgen]
 impl WasmEngine {
-    /// Load an identity from its DNA backup: the 32-byte ECDH scalar and an INDEPENDENT ML-KEM root
-    /// seed. The ECDH and Ed25519 keys come from the scalar; ML-KEM comes from `pq_root`, so recovering
-    /// the scalar reveals nothing about the post-quantum secret. Throws if the scalar is invalid.
-    #[wasm_bindgen(js_name = fromScalarWithPqRoot)]
-    pub fn from_scalar_with_pq_root(
-        did: String,
-        scalar: &[u8],
-        pq_root: &[u8],
-    ) -> Result<WasmEngine, JsError> {
+    /// Load an identity from the `identitySeed` half of its DNA backup: 32 bytes from which the
+    /// Ed25519 signing key and the P-256 self-seal key are both derived. Throws on a wrong length.
+    #[wasm_bindgen(js_name = fromIdentitySeed)]
+    pub fn from_identity_seed(did: String, identity_seed: &[u8]) -> Result<WasmEngine, JsError> {
         Ok(WasmEngine {
-            inner: engine::Engine::from_scalar_with_pq_root(did, scalar, pq_root)?,
+            inner: engine::Engine::from_identity_seed(did, identity_seed)?,
         })
     }
 
@@ -60,16 +55,10 @@ impl WasmEngine {
         self.inner.did().to_string()
     }
 
-    /// The raw uncompressed SEC1 ECDH public point (65 bytes).
+    /// The raw uncompressed SEC1 self-seal ECDH public point (65 bytes).
     #[wasm_bindgen(js_name = ecdhPublic)]
     pub fn ecdh_public(&self) -> Vec<u8> {
         self.inner.ecdh_public()
-    }
-
-    /// The raw ML-KEM-768 public key bytes.
-    #[wasm_bindgen(js_name = mlkemPublic)]
-    pub fn mlkem_public(&self) -> Vec<u8> {
-        self.inner.mlkem_public()
     }
 
     /// The raw Ed25519 signing public key (32 bytes).
@@ -78,7 +67,7 @@ impl WasmEngine {
         self.inner.signing_public()
     }
 
-    /// The four identity fingerprints.
+    /// The three identity fingerprints.
     #[wasm_bindgen(js_name = fingerprints)]
     pub fn fingerprints(&self) -> Result<JsValue, JsError> {
         to_js(&self.inner.fingerprints())
@@ -553,7 +542,7 @@ mod tests {
 
     const NOW: f64 = 1_721_800_000_000.0;
 
-    fn scalar(seed: u8) -> Vec<u8> {
+    fn identity_seed(seed: u8) -> Vec<u8> {
         (0u8..32).map(|i| i.wrapping_add(seed)).collect()
     }
 
@@ -597,8 +586,7 @@ mod tests {
     #[wasm_bindgen_test]
     fn provision_and_message_through_the_binding() {
         let mut alice =
-            WasmEngine::from_scalar_with_pq_root("did:plc:alice".into(), &scalar(1), &[1u8; 16])
-                .unwrap();
+            WasmEngine::from_identity_seed("did:plc:alice".into(), &identity_seed(1)).unwrap();
 
         let alone = vec![member(&mut alice, true)];
         alice
@@ -661,11 +649,9 @@ mod tests {
     #[wasm_bindgen_test]
     fn a_device_key_loaded_from_its_seed_opens_the_wrap_through_the_binding() {
         let mut alice =
-            WasmEngine::from_scalar_with_pq_root("did:plc:alice".into(), &scalar(7), &[7u8; 16])
-                .unwrap();
+            WasmEngine::from_identity_seed("did:plc:alice".into(), &identity_seed(7)).unwrap();
         let mut bob =
-            WasmEngine::from_scalar_with_pq_root("did:plc:bob".into(), &scalar(8), &[8u8; 16])
-                .unwrap();
+            WasmEngine::from_identity_seed("did:plc:bob".into(), &identity_seed(8)).unwrap();
         let minted = bob.mint_device_key("phone".into(), NOW).unwrap();
         let mint: EngineDeviceKeyMint = serde_wasm_bindgen::from_value(minted).unwrap();
 
@@ -687,8 +673,7 @@ mod tests {
         let bundle: EngineBundle = serde_wasm_bindgen::from_value(bundle).unwrap();
 
         let mut next =
-            WasmEngine::from_scalar_with_pq_root("did:plc:bob".into(), &scalar(8), &[8u8; 16])
-                .unwrap();
+            WasmEngine::from_identity_seed("did:plc:bob".into(), &identity_seed(8)).unwrap();
         // ⓘ The answer is the channels where this key was addressed and could not open — empty here,
         // and a host that drops it is one where a minter's faulty wrap reads as an ordinary absence.
         let faults: Vec<wisy_engine::EngineRecoveryFault> = serde_wasm_bindgen::from_value(
@@ -711,8 +696,7 @@ mod tests {
         // from the same scalar resumes at the head this one accepted.
         let sealed = next.export_channel_checkpoint(chan()).unwrap();
         let mut restarted =
-            WasmEngine::from_scalar_with_pq_root("did:plc:bob".into(), &scalar(8), &[8u8; 16])
-                .unwrap();
+            WasmEngine::from_identity_seed("did:plc:bob".into(), &identity_seed(8)).unwrap();
         let head: wisy_engine::EngineChannelHead =
             serde_wasm_bindgen::from_value(restarted.import_channel_checkpoint(sealed).unwrap())
                 .unwrap();
@@ -726,8 +710,7 @@ mod tests {
     #[wasm_bindgen_test]
     fn epoch_bundle_verifies_and_a_swapped_member_set_does_not() {
         let mut alice =
-            WasmEngine::from_scalar_with_pq_root("did:plc:alice".into(), &scalar(3), &[3u8; 16])
-                .unwrap();
+            WasmEngine::from_identity_seed("did:plc:alice".into(), &identity_seed(3)).unwrap();
         let alone = vec![member(&mut alice, true)];
         let bundle = alice
             .provision_epoch(serde_wasm_bindgen::to_value(&params(1, None, alone)).unwrap())
@@ -747,11 +730,9 @@ mod tests {
     #[wasm_bindgen_test]
     fn the_transition_rule_crosses_into_js_and_still_refuses_a_self_promotion() {
         let mut alice =
-            WasmEngine::from_scalar_with_pq_root("did:plc:alice".into(), &scalar(5), &[5u8; 16])
-                .unwrap();
+            WasmEngine::from_identity_seed("did:plc:alice".into(), &identity_seed(5)).unwrap();
         let mut bob =
-            WasmEngine::from_scalar_with_pq_root("did:plc:bob".into(), &scalar(6), &[6u8; 16])
-                .unwrap();
+            WasmEngine::from_identity_seed("did:plc:bob".into(), &identity_seed(6)).unwrap();
 
         let at = |number: u64, previous: Option<&EngineBundle>, members: Vec<EngineMember>| {
             serde_wasm_bindgen::to_value(&params(number, previous, members)).unwrap()
@@ -784,8 +765,7 @@ mod tests {
     #[wasm_bindgen_test]
     fn identity_record_signs_and_verifies_through_the_binding() {
         let mut alice =
-            WasmEngine::from_scalar_with_pq_root("did:plc:alice".into(), &scalar(2), &[2u8; 16])
-                .unwrap();
+            WasmEngine::from_identity_seed("did:plc:alice".into(), &identity_seed(2)).unwrap();
         // A minted device key crosses into JS and comes back inside the record that lists it.
         let minted = alice
             .mint_device_key("phone".into(), 1_721_800_000_000.0)

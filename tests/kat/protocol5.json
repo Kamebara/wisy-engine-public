@@ -160,5 +160,40 @@
       "plaintextHex": "736563726574206d657373616765",
       "ciphertextHex": "4153d38bfa924e94328671ae73945859a4382b12bb701fc62652b56e70e9"
     }
+  ],
+  "identity": [
+    {
+      "did": "did:plc:alice",
+      "identitySeedHex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+      "ecdhPublicHex": "049145a15c02451f4196e905b9f30f23e58583a95ec694d203069e4beb7d05f99328702a641c1c0d31ddcdac462c399ec0f07d9a9a834df5cbfdb0a877aaaf40d6",
+      "signingPublicHex": "dd92704647097aa54f7f1834c21d3dfed29d9ab6447c5fdd2721fc39f83c96db",
+      "ecdhFp": "J4D3A6xIXK1QcvSmAZuKvrGqGiRxNPbXgog/v3tG56w=",
+      "signingFp": "miv/GExEPG/GKJ+h2l+4p0QqxQEZIH3Of4RFE5aVEgQ=",
+      "identityFp": "iFNR3KV58XXr7OD2fYTiJY74psOPS6erwP+VPiF60OQ=",
+      "sealCode": "H19N-3Q55-F7RQ-BTZC-W3V7-V172-4P7F-H9P3-HX5T-FAY0-ZYAK-W8BT",
+      "sealQr": "shadowseal:v2:did:plc:alice:iFNR3KV58XXr7OD2fYTiJY74psOPS6erwP+VPiF60OQ="
+    },
+    {
+      "did": "did:web:example.com",
+      "identitySeedHex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "ecdhPublicHex": "04a4b39190fab4167e4f21dca70a7fed1b02dc1e17f443991b8dc7bc7e366d10df14d18629809ff36dd6dc9ba74f15c5480d96ec46f9d54ea1fcd887a53572a2ab",
+      "signingPublicHex": "0f4b524abcd2eeb36335e0e861fb662bbb94545b1eb78bfd98daa6fe4df2045c",
+      "ecdhFp": "v9AxHDHObX1GNUVPDpIDl2LjrlUW+ybCRzvv3J3HLdU=",
+      "signingFp": "Ik6G9Xq9kwj/797xNMe+8zfqFq2hB5Lau5tT5bf5Jp4=",
+      "identityFp": "KvGLU4lMNF5BFhVFc+urVuW/kJfH65SROIExA0pwjc4=",
+      "sealCode": "5BRR-PMW9-9GT5-WG8P-2N2Q-7TXB-AVJV-Z44Q-RZNS-949R-G4RG-6JKG",
+      "sealQr": "shadowseal:v2:did:web:example.com:KvGLU4lMNF5BFhVFc+urVuW/kJfH65SROIExA0pwjc4="
+    },
+    {
+      "did": "did:plc:a|b",
+      "identitySeedHex": "0000000000000000000000000000000000000000000000000000000000000001",
+      "ecdhPublicHex": "041d72758bd8e59cdb54456208b7765911d21cff98ff0664a974883ed1961471949f6109b1a298675dd0c38a8b441691ad02208c474f0304560996dcf707dd9149",
+      "signingPublicHex": "3eebaaaf32459b11892c628d1217f9a3953d5dab153304b3a85d2d638abe3915",
+      "ecdhFp": "tgZqQdZBiVemmmdWz+9L7aLPvNKh8ge5C9tLG7YKTrk=",
+      "signingFp": "JjBZmCsmRwAZJA4+w2hTsZzEJKIAphZiVBU/yPBcbs0=",
+      "identityFp": "OhzuPYcN4gXjejj30fmr9l2tUPHPR04pSXo2/iwSji4=",
+      "sealCode": "78EE-WFC7-1QH0-BRVT-73VX-3YDB-YSET-TM7H-SX3M-WAA9-F8VF-WB0J",
+      "sealQr": "shadowseal:v2:did:plc:a|b:OhzuPYcN4gXjejj30fmr9l2tUPHPR04pSXo2/iwSji4="
+    }
   ]
 }

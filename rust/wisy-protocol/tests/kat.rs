@@ -1,21 +1,23 @@
 //! Known-Answer Tests: two files, and the difference between them matters.
 //!
-//! **`vectors.json` — cross-client.** Asserts the Rust engine reproduces, byte-for-byte, the vectors
-//! generated from the reference client (the WEB engine, `WEB/src/engine/*`) — see
-//! `tests/kat/generate.mts`.
+//! **`vectors.json` — cross-client, and now PRIMITIVES only.** Asserts the Rust engine reproduces,
+//! byte-for-byte, the vectors generated from the reference client (the WEB engine, `WEB/src/engine/*`)
+//! — see `tests/kat/generate.mts`. What is left there is Crockford Base32, P-256 scalar→point, and the
+//! two third-party keygens this engine re-implements against a different library (ML-KEM-768 vs
+//! `@noble`, Ed25519 vs `tweetnacl`), plus AES-GCM: the layer where the frozen client is still a
+//! meaningful second author.
 //!
-//! **`protocol5.json` — re-pinned from the engine, and checked by an independent oracle.** ⚠⚠ Protocol
-//! 5's length-prefixed labels moved the bytes of every derivation with an interpolated segment, and the
-//! frozen reference client will never produce them. What *this* file asserts is therefore only that the
-//! bytes have not changed. ⚡⚡ **The evidence that they are reproducible is `tests/kat/reference.mts`**
-//! — a second implementation of the framing that shares no code with the engine, and runs as its own CI
-//! job. ⚠⚠ *"wasm, node and uniffi all pass"* is **not** that evidence: all three call this same Rust
-//! core, so they prove the binding layer and never the bytes.
-//! The pure primitives are already checked against public standard KATs; this pins the reference's
-//! specific COMPOSITIONS (domain-bound HKDF info strings, base64url ref encoding, Crockford base32,
-//! the identity fingerprint layout, the member-set canonicalization, the message ratchet) AND the two
-//! third-party keygens the engine re-implements against a different library (ML-KEM-768 vs `@noble`,
-//! Ed25519 vs `tweetnacl`), so a subtle divergence between the JS reference and this engine is caught.
+//! **`protocol5.json` — the compositions, checked by an independent oracle.** ⚠⚠ Protocol 5's
+//! length-prefixed labels moved the bytes of every derivation with an interpolated segment, and the
+//! reshaped identity moved the rest — the frozen reference client will never produce any of them. What
+//! *this* file asserts is therefore only that the bytes have not changed. ⚡⚡ **The evidence that they
+//! are reproducible is `tests/kat/reference.mts`** — a second implementation of the framing that shares
+//! no code with the engine, and runs as its own CI job. ⚠⚠ *"wasm, node and uniffi all pass"* is **not**
+//! that evidence: all three call this same Rust core, so they prove the binding layer and never the
+//! bytes.
+//!
+//! ⓘ The identity vectors went further than moving: they were **computed by the oracle first** and
+//! pinned from there, so the engine is the party agreeing.
 //!
 //! The vectors are embedded at build time, so editing them forces a recompile of this test.
 
@@ -24,12 +26,10 @@ use serde::Deserialize;
 use wisy_crypto::aead;
 use wisy_crypto::ecdh::EcdhKeyPair;
 use wisy_crypto::encoding::base32_crockford;
-use wisy_crypto::kdf::hkdf_sha256;
 use wisy_crypto::mlkem::MlKemKeyPair;
 use wisy_crypto::sign::Ed25519KeyPair;
 use wisy_protocol::channel::ChannelIdentity;
-use wisy_protocol::identity::{fingerprints_from_public, shadow_seal, Identity};
-use wisy_protocol::info::mlkem_independent_seed_info;
+use wisy_protocol::identity::{fingerprints_from_public, Identity};
 use wisy_protocol::member_set::{compute_member_set, MemberSetEntry, Role};
 use wisy_protocol::message::{advance_chain_key, derive_chain_root, seal_v2, RatchetPos};
 use wisy_protocol::refs::{derive_channel_ref, derive_channel_tag, derive_invitee_ref};
@@ -41,18 +41,12 @@ const PROTOCOL5_JSON: &str = include_str!("../../../tests/kat/protocol5.json");
 struct Vectors {
     #[serde(rename = "base32Crockford")]
     base32_crockford: Vec<Base32Vec>,
-    #[serde(rename = "mlkemSeedFromRoot")]
-    mlkem_seed_from_root: Vec<MlkemSeedVec>,
     #[serde(rename = "ecdhPointFromScalar")]
     ecdh_point_from_scalar: Vec<EcdhPointVec>,
     #[serde(rename = "mlkemKeygen")]
     mlkem_keygen: Vec<KeygenVec>,
     #[serde(rename = "ed25519Keygen")]
     ed25519_keygen: Vec<KeygenVec>,
-    #[serde(rename = "identityFingerprints")]
-    identity_fingerprints: Vec<IdentityVec>,
-    #[serde(rename = "identityV2")]
-    identity_v2: Vec<IdentityV2Vec>,
     #[serde(rename = "aeadGcm")]
     aead_gcm: Vec<AeadVec>,
 }
@@ -72,6 +66,7 @@ struct Protocol5 {
     ratchet_chain: Vec<RatchetChainVec>,
     #[serde(rename = "ratchetSeal")]
     ratchet_seal: Vec<RatchetSealVec>,
+    identity: Vec<IdentityVec>,
 }
 
 #[derive(Deserialize)]
@@ -124,14 +119,6 @@ struct ChannelTagVec {
 }
 
 #[derive(Deserialize)]
-struct MlkemSeedVec {
-    #[serde(rename = "rootSeedHex")]
-    root_seed_hex: String,
-    #[serde(rename = "seedHex")]
-    seed_hex: String,
-}
-
-#[derive(Deserialize)]
 struct EcdhPointVec {
     #[serde(rename = "scalarHex")]
     scalar_hex: String,
@@ -150,43 +137,14 @@ struct KeygenVec {
 #[derive(Deserialize)]
 struct IdentityVec {
     did: String,
-    #[serde(rename = "ecdhRawHex")]
-    ecdh_raw_hex: String,
-    #[serde(rename = "mlkemPublicHex")]
-    mlkem_public_hex: String,
+    #[serde(rename = "identitySeedHex")]
+    identity_seed_hex: String,
+    #[serde(rename = "ecdhPublicHex")]
+    ecdh_public_hex: String,
     #[serde(rename = "signingPublicHex")]
     signing_public_hex: String,
     #[serde(rename = "ecdhFp")]
     ecdh_fp: String,
-    #[serde(rename = "mlkemFp")]
-    mlkem_fp: String,
-    #[serde(rename = "signingFp")]
-    signing_fp: String,
-    #[serde(rename = "identityFp")]
-    identity_fp: String,
-    #[serde(rename = "sealCode")]
-    seal_code: String,
-    #[serde(rename = "sealQr")]
-    seal_qr: String,
-}
-
-#[derive(Deserialize)]
-struct IdentityV2Vec {
-    did: String,
-    #[serde(rename = "ecdhScalarHex")]
-    ecdh_scalar_hex: String,
-    #[serde(rename = "pqRootHex")]
-    pq_root_hex: String,
-    #[serde(rename = "ecdhRawHex")]
-    ecdh_raw_hex: String,
-    #[serde(rename = "mlkemPublicHex")]
-    mlkem_public_hex: String,
-    #[serde(rename = "signingPublicHex")]
-    signing_public_hex: String,
-    #[serde(rename = "ecdhFp")]
-    ecdh_fp: String,
-    #[serde(rename = "mlkemFp")]
-    mlkem_fp: String,
     #[serde(rename = "signingFp")]
     signing_fp: String,
     #[serde(rename = "identityFp")]
@@ -356,26 +314,6 @@ fn channel_tag_is_pinned() {
     }
 }
 
-#[test]
-fn mlkem_independent_seed_matches_reference() {
-    let v = vectors();
-    assert!(!v.mlkem_seed_from_root.is_empty());
-    for c in &v.mlkem_seed_from_root {
-        let seed = hkdf_sha256(
-            &from_hex(&c.root_seed_hex),
-            &[],
-            &mlkem_independent_seed_info(),
-            64,
-        );
-        assert_eq!(
-            seed.as_slice(),
-            from_hex(&c.seed_hex).as_slice(),
-            "mlkemSeed from {}",
-            c.root_seed_hex
-        );
-    }
-}
-
 // --- increment 2: identity keygen + compositions ---------------------------------------------------
 
 #[test]
@@ -424,51 +362,24 @@ fn ed25519_keygen_matches_tweetnacl() {
     }
 }
 
+/// ⚠⚠ **This vector's provenance is the other way round from every other one here.** The protocol-5
+/// identity has no form the frozen WEB client ever produced — it lost its ML-KEM key, changed its
+/// derivation input from a stored scalar to a seed, and moved its fingerprint source to a framed
+/// transcript. So these values were **computed by `reference.mts` first** and pinned from there; this
+/// test is the engine agreeing with a second author, not a second author agreeing with the engine.
+///
+/// ⓘ One vector's DID contains a `|` on purpose. Under the retired `did|signing|ecdh|mlkem|suite`
+/// source that DID moved every boundary after it; here it is simply a longer first field.
 #[test]
-fn identity_fingerprints_and_shadow_seal_match_reference() {
-    let v = vectors();
-    assert!(!v.identity_fingerprints.is_empty());
-    for c in &v.identity_fingerprints {
-        let fp = fingerprints_from_public(
-            &c.did,
-            &from_hex(&c.ecdh_raw_hex),
-            &from_hex(&c.mlkem_public_hex),
-            &arr::<32>(&c.signing_public_hex),
-        );
-        assert_eq!(fp.ecdh, c.ecdh_fp, "ecdh fp for {}", c.did);
-        assert_eq!(fp.mlkem, c.mlkem_fp, "mlkem fp for {}", c.did);
-        assert_eq!(fp.signing, c.signing_fp, "signing fp for {}", c.did);
-        assert_eq!(fp.identity, c.identity_fp, "identity fp for {}", c.did);
-
-        let seal = shadow_seal(&fp.identity, &c.did).expect("valid base64 identity fp");
-        assert_eq!(seal.code, c.seal_code, "shadow seal code for {}", c.did);
-        assert_eq!(seal.qr, c.seal_qr, "shadow seal qr for {}", c.did);
-    }
-}
-
-#[test]
-fn identity_v2_from_independent_seed_matches_reference() {
-    // The FLIPPED default: `Identity::from_scalar_with_pq_root` — ML-KEM keyed on an independent root,
-    // ECDH + Ed25519 on the scalar — must reproduce the reference's full v2 identity byte-for-byte.
-    let v = vectors();
-    assert!(!v.identity_v2.is_empty());
-    for c in &v.identity_v2 {
-        let id = Identity::from_scalar_with_pq_root(
-            &arr::<32>(&c.ecdh_scalar_hex),
-            &from_hex(&c.pq_root_hex),
-        )
-        .expect("valid P-256 scalar");
-
+fn identity_from_seed_matches_the_independent_oracle() {
+    let v = protocol5();
+    assert!(!v.identity.is_empty());
+    for c in &v.identity {
+        let id = Identity::from_seed(&arr::<32>(&c.identity_seed_hex));
         assert_eq!(
             id.ecdh_public_raw().as_slice(),
-            from_hex(&c.ecdh_raw_hex).as_slice(),
-            "ecdh public for {}",
-            c.did
-        );
-        assert_eq!(
-            id.mlkem_public().as_slice(),
-            from_hex(&c.mlkem_public_hex).as_slice(),
-            "independent ml-kem public for {}",
+            from_hex(&c.ecdh_public_hex).as_slice(),
+            "self-seal ecdh public for {}",
             c.did
         );
         assert_eq!(
@@ -480,9 +391,15 @@ fn identity_v2_from_independent_seed_matches_reference() {
 
         let fp = id.fingerprints(&c.did);
         assert_eq!(fp.ecdh, c.ecdh_fp, "ecdh fp for {}", c.did);
-        assert_eq!(fp.mlkem, c.mlkem_fp, "mlkem fp for {}", c.did);
         assert_eq!(fp.signing, c.signing_fp, "signing fp for {}", c.did);
         assert_eq!(fp.identity, c.identity_fp, "identity fp for {}", c.did);
+
+        // ⓘ And the public-key-only path reaches the same fingerprints — what a verifier runs, having
+        // never seen the seed.
+        assert_eq!(
+            fingerprints_from_public(&c.did, &id.ecdh_public_raw(), &id.signing_public()),
+            fp
+        );
 
         let seal = id.shadow_seal(&c.did);
         assert_eq!(seal.code, c.seal_code, "shadow seal code for {}", c.did);

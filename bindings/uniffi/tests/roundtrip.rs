@@ -13,14 +13,9 @@ use wisy_engine::{
 };
 use wisy_uniffi::{derive_channel_ref, verify_epoch_bundle, verify_identity_record, Engine};
 
-/// A deterministic, valid-looking 32-byte scalar (same helper shape as the Node smoke suite).
-fn scalar(seed: u8) -> Vec<u8> {
+/// A deterministic 32-byte `identitySeed` (same helper shape as the Node smoke suite).
+fn identity_seed(seed: u8) -> Vec<u8> {
     (0u8..32).map(|i| i.wrapping_add(seed)).collect()
-}
-
-/// The INDEPENDENT ML-KEM root seed carried alongside the scalar in the DNA backup.
-fn pq_root(seed: u8) -> Vec<u8> {
-    vec![seed; 16]
 }
 
 const NOW: u64 = 1_721_800_000_000;
@@ -65,9 +60,7 @@ fn provision_json(engine: &Engine) -> String {
 // a single member, seal a message, round-trip the sealed JSON, and open it back to plaintext.
 #[test]
 fn provision_and_message_round_trip() {
-    let alice =
-        Engine::from_scalar_with_pq_root("did:plc:alice".to_string(), scalar(1), pq_root(1))
-            .unwrap();
+    let alice = Engine::from_identity_seed("did:plc:alice".to_string(), identity_seed(1)).unwrap();
 
     let bundle_json = alice.provision_epoch(provision_json(&alice)).unwrap();
     let bundle: EngineBundle = serde_json::from_str(&bundle_json).unwrap();
@@ -95,9 +88,7 @@ fn provision_and_message_round_trip() {
 // The identity record round-trips through JSON and verifies; the returned fingerprints match the engine.
 #[test]
 fn identity_record_signs_and_verifies() {
-    let alice =
-        Engine::from_scalar_with_pq_root("did:plc:alice".to_string(), scalar(2), pq_root(2))
-            .unwrap();
+    let alice = Engine::from_identity_seed("did:plc:alice".to_string(), identity_seed(2)).unwrap();
 
     // The device key crosses the boundary as JSON and comes back inside the record it was listed in.
     let mint_json = alice
@@ -127,9 +118,7 @@ fn identity_record_signs_and_verifies() {
 // signature covers only its hash, so nothing but the recomputation catches this.
 #[test]
 fn epoch_bundle_verifies_and_a_swapped_member_set_does_not() {
-    let alice =
-        Engine::from_scalar_with_pq_root("did:plc:alice".to_string(), scalar(5), pq_root(5))
-            .unwrap();
+    let alice = Engine::from_identity_seed("did:plc:alice".to_string(), identity_seed(5)).unwrap();
     let bundle_json = alice.provision_epoch(provision_json(&alice)).unwrap();
     verify_epoch_bundle(bundle_json.clone()).unwrap();
 
@@ -141,9 +130,7 @@ fn epoch_bundle_verifies_and_a_swapped_member_set_does_not() {
 // Wrong key fails closed: a second identity cannot open Alice's epoch (it never held the key).
 #[test]
 fn non_member_cannot_open_foreign_epoch() {
-    let alice =
-        Engine::from_scalar_with_pq_root("did:plc:alice".to_string(), scalar(3), pq_root(3))
-            .unwrap();
+    let alice = Engine::from_identity_seed("did:plc:alice".to_string(), identity_seed(3)).unwrap();
     alice.provision_epoch(provision_json(&alice)).unwrap();
     let sealed_json = alice
         .seal_message(
@@ -157,8 +144,7 @@ fn non_member_cannot_open_foreign_epoch() {
         .unwrap();
 
     let mallory =
-        Engine::from_scalar_with_pq_root("did:plc:mallory".to_string(), scalar(9), pq_root(9))
-            .unwrap();
+        Engine::from_identity_seed("did:plc:mallory".to_string(), identity_seed(9)).unwrap();
     assert!(mallory
         .open_message(ALICE.to_string(), "chan".to_string(), sealed_json)
         .is_err());
@@ -191,11 +177,8 @@ fn reading(engine: &Engine, cid: &str, keys: &[EngineDeviceKey]) -> EngineLocate
 // that does not marshal turns a refusal into an acceptance.
 #[test]
 fn an_epoch_is_accepted_through_the_bridge_and_refused_when_the_minter_key_is_not_theirs() {
-    let alice =
-        Engine::from_scalar_with_pq_root("did:plc:alice".to_string(), scalar(5), pq_root(5))
-            .unwrap();
-    let bob =
-        Engine::from_scalar_with_pq_root("did:plc:bob".to_string(), scalar(6), pq_root(6)).unwrap();
+    let alice = Engine::from_identity_seed("did:plc:alice".to_string(), identity_seed(5)).unwrap();
+    let bob = Engine::from_identity_seed("did:plc:bob".to_string(), identity_seed(6)).unwrap();
     let bobs_mint: EngineDeviceKeyMint =
         serde_json::from_str(&bob.mint_device_key("phone".to_string(), NOW).unwrap()).unwrap();
 
@@ -253,37 +236,33 @@ fn an_epoch_is_accepted_through_the_bridge_and_refused_when_the_minter_key_is_no
         .export_channel_checkpoint(ALICE.to_string(), "chan".to_string())
         .unwrap();
     let restarted =
-        Engine::from_scalar_with_pq_root("did:plc:bob".to_string(), scalar(6), pq_root(6)).unwrap();
+        Engine::from_identity_seed("did:plc:bob".to_string(), identity_seed(6)).unwrap();
     let head: EngineChannelHead =
         serde_json::from_str(&restarted.import_channel_checkpoint(sealed.clone()).unwrap())
             .unwrap();
     assert_eq!(head.epoch_number, 1);
     assert_eq!(head.cid, "bafy-ep1");
     let mallory =
-        Engine::from_scalar_with_pq_root("did:plc:mallory".to_string(), scalar(9), pq_root(9))
-            .unwrap();
+        Engine::from_identity_seed("did:plc:mallory".to_string(), identity_seed(9)).unwrap();
     assert!(mallory.import_channel_checkpoint(sealed).is_err());
 
     // The impostor's record is self-consistent, verifying, and names Alice's DID — and publishes the
     // wrong key, which is what a reader fetching from the wrong repository would be holding.
     let stranger =
-        Engine::from_scalar_with_pq_root("did:plc:alice".to_string(), scalar(7), pq_root(7))
-            .unwrap();
+        Engine::from_identity_seed("did:plc:alice".to_string(), identity_seed(7)).unwrap();
     let strangers_mint: EngineDeviceKeyMint =
         serde_json::from_str(&stranger.mint_device_key("dev".to_string(), NOW).unwrap()).unwrap();
     let mut lied_about = readings;
     lied_about[0] = reading(&stranger, "bafy-alice", &[strangers_mint.key]);
     let elsewhere =
-        Engine::from_scalar_with_pq_root("did:plc:bob".to_string(), scalar(6), pq_root(6)).unwrap();
+        Engine::from_identity_seed("did:plc:bob".to_string(), identity_seed(6)).unwrap();
     assert!(elsewhere.accept_epoch(accept(lied_about)).is_err());
 }
 
 // Malformed JSON is rejected with a generic, secret-free message — the offending input is not echoed.
 #[test]
 fn malformed_json_is_rejected_generically() {
-    let alice =
-        Engine::from_scalar_with_pq_root("did:plc:alice".to_string(), scalar(4), pq_root(4))
-            .unwrap();
+    let alice = Engine::from_identity_seed("did:plc:alice".to_string(), identity_seed(4)).unwrap();
     let err = alice
         .provision_epoch("{ not valid json".to_string())
         .unwrap_err();
@@ -315,14 +294,10 @@ fn derive_channel_ref_is_deterministic() {
 #[test]
 fn self_index_seals_to_the_identity_and_to_nobody_else() {
     let uri = "at://did:plc:alice/ge.shadowcaster.wsync.channel/nyjbadqeeirow".to_string();
-    let alice =
-        Engine::from_scalar_with_pq_root("did:plc:alice".to_string(), scalar(6), pq_root(6))
-            .unwrap();
+    let alice = Engine::from_identity_seed("did:plc:alice".to_string(), identity_seed(6)).unwrap();
     let restored =
-        Engine::from_scalar_with_pq_root("did:plc:alice".to_string(), scalar(6), pq_root(6))
-            .unwrap();
-    let bob =
-        Engine::from_scalar_with_pq_root("did:plc:bob".to_string(), scalar(7), pq_root(7)).unwrap();
+        Engine::from_identity_seed("did:plc:alice".to_string(), identity_seed(6)).unwrap();
+    let bob = Engine::from_identity_seed("did:plc:bob".to_string(), identity_seed(7)).unwrap();
 
     let sealed = alice.seal_self_index(uri.clone()).unwrap();
     assert_eq!(restored.open_self_index(sealed.clone()).unwrap(), uri);

@@ -1,46 +1,66 @@
-//! Long-term identity: the ECDH / ML-KEM / Ed25519 keypairs, their fingerprints, and the Shadow Seal.
+//! Long-term identity: the Ed25519 signing key, the P-256 self-seal key, their fingerprints, and the
+//! Shadow Seal.
 //!
-//! One 32-byte ECDH scalar (the DNA backup) seeds the whole identity. The ML-KEM and Ed25519 keys
-//! are derived from it by HKDF with distinct domain labels, so a single backed-up value reproduces
-//! every key. The four fingerprints bind the public keys, and the Shadow Seal turns the identity
-//! fingerprint into a human-comparable code that closes first-contact MITM out of band.
+//! One 32-byte `identitySeed` (half of the DNA backup) reproduces the whole identity. Both keys are
+//! derived from it by HKDF under distinct `wisy|v5|` labels, so a single backed-up value is enough to
+//! be this person again on a machine that has never seen them. The three fingerprints bind the public
+//! keys, and the Shadow Seal turns the identity fingerprint into a human-comparable code that closes
+//! first-contact MITM out of band.
 //!
-//! Ported from `deriveAuxSecrets` / `installAuxSecrets` / `computeIdentityFingerprints` /
-//! `computeShadowSeal` in the reference client.
+//! ⚡⚡ **The identity has no ML-KEM key, and losing one is not losing post-quantum protection.** What
+//! a post-quantum half protects is a *wrap* — and since protocol 5 nothing is wrapped to an identity:
+//! epoch keys go to **device** keys (D46) and archives to the **Vault** key, both of which are hybrid
+//! and stay so. The identity's remaining ECDH key never agrees with a peer at all; it seals this
+//! account's own state to itself (the self-index, the channel-name key, the acceptance checkpoint), so
+//! there is no ciphertext an adversary can harvest now and open later. ⓘ The v2 identity carried an
+//! ML-KEM key that, by the end, **nothing decapsulated with** — it was published, hashed into a
+//! fingerprint, and signed over. Removing it removes a 1184-byte public key from every identity record
+//! and a fingerprint from every comparison, and takes nothing with it.
 //!
-//! **PQ independence.** The ML-KEM seed comes from an INDEPENDENT root seed (`pq_root`), never from
-//! the ECDH scalar. Deriving it from the scalar (the legacy v1 form) would give no independent
-//! post-quantum protection — a quantum adversary who recovered the scalar from the P-256 public key
-//! would recover the ML-KEM secret too. The DNA backup therefore carries both the scalar and the
-//! `pq_root`. See `[[crypto_pq_hybrid_not_independent]]`.
+//! ⓘ Its history is still worth keeping: that key was re-rooted in v2 because deriving it from the
+//! ECDH scalar gave no independent PQ protection at all (`[[crypto_pq_hybrid_not_independent]]`). The
+//! same rule now lives where it still bites — device and Vault keys each carry an independent seed.
 
-use crate::info::{mlkem_independent_seed_info, signing_seed_info};
+use crate::framing::transcript;
+use crate::info::{identity_ecdh_scalar_info, identity_signing_seed_info};
 use wisy_crypto::ecdh::EcdhKeyPair;
-use wisy_crypto::encoding::{b64, b64_decode, base32_crockford};
+use wisy_crypto::encoding::{b64_decode, base32_crockford};
 use wisy_crypto::error::Result;
 use wisy_crypto::hash::sha256_b64;
 use wisy_crypto::kdf::hkdf_sha256;
-use wisy_crypto::mlkem::MlKemKeyPair;
 use wisy_crypto::sign::Ed25519KeyPair;
 
-/// Hybrid suite tag baked into the identity fingerprint and Shadow Seal source.
-/// Provisional `shadowcaster` brand token — see [`crate::info`].
-pub const CRYPTO_SUITE: &str = "shadowcaster-hybrid-v1";
-/// NSID for the client-signed public crypto-identity record. Provisional namespace — see plan.
+/// Suite tag baked into the identity fingerprint, the Shadow Seal source, and the signed record.
+pub const CRYPTO_SUITE: &str = "wisy-identity-v2";
+/// NSID for the client-signed public crypto-identity record.
+///
+/// ⚠ Deliberately still `ge.shadowcaster.*`. The record's *shape* changed with protocol 5; its
+/// authority did not, and an NSID is a published name rather than a brand token — see
+/// `[[versioning_release_and_nsid]]`.
 pub const CRYPTO_IDENTITY_TYPE: &str = "ge.shadowcaster.engine.identity";
 /// Identity record schema version (bumped only on a shape change, not a re-key).
-pub const CRYPTO_IDENTITY_VERSION: u16 = 1;
+///
+/// ⚡ `2` since protocol 5: the record lost its ML-KEM public key and one fingerprint, so a v1 reader
+/// meeting one of these would find a field missing rather than a record it can refuse by number.
+pub const CRYPTO_IDENTITY_VERSION: u16 = 2;
 
-/// The four identity fingerprints; `identity` is the Shadow Seal source.
+/// Domain of the transcript the identity fingerprint hashes.
+///
+/// ⚠⚠ **This replaced a `|`-joined string**, `"{did}|{signing}|{ecdh}|{suite}"` — the exact
+/// construction D39.1 abolished everywhere else and the last one left in the protocol. It was never
+/// ambiguous in practice (a DID contains no `|`), which is precisely the argument that kept it: the
+/// rule held *by being remembered*, on every implementation, forever. Framing discharges it.
+const IDENTITY_FP_DOMAIN: &str = "wisy|v5|identity-fingerprint";
+
+/// The three identity fingerprints; `identity` is the Shadow Seal source.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Fingerprints {
-    /// Base64 SHA-256 of the raw ECDH public point.
+    /// Base64 SHA-256 of the raw self-seal ECDH public point.
     pub ecdh: String,
-    /// Base64 SHA-256 of the ML-KEM public key.
-    pub mlkem: String,
     /// Base64 SHA-256 of the Ed25519 signing public key.
     pub signing: String,
-    /// Base64 SHA-256 binding all keys + the DID + the suite.
+    /// Base64 SHA-256 of the canonical transcript binding both keys, the DID, the suite and the
+    /// schema version.
     pub identity: String,
 }
 
@@ -53,37 +73,31 @@ pub struct ShadowSeal {
     pub qr: String,
 }
 
-/// A full identity: the ECDH agreement key plus the derived ML-KEM and Ed25519 keys.
+/// A full identity: the Ed25519 signing key and the P-256 self-seal key.
 pub struct Identity {
     ecdh: EcdhKeyPair,
-    mlkem: MlKemKeyPair,
     signing: Ed25519KeyPair,
 }
 
 impl Identity {
-    /// Derive the identity from the 32-byte ECDH scalar and an INDEPENDENT ML-KEM root seed. The ECDH
-    /// agreement key and the Ed25519 signing key come from the scalar; the ML-KEM key comes from
-    /// `pq_root`, so recovering the scalar reveals nothing about the post-quantum secret. Errors if the
-    /// scalar is not a valid P-256 private key.
-    pub fn from_scalar_with_pq_root(scalar: &[u8; 32], pq_root: &[u8]) -> Result<Self> {
-        let ecdh = EcdhKeyPair::from_scalar(scalar)?;
-        let mlkem_seed = hkdf_sha256(pq_root, &[], &mlkem_independent_seed_info(), 64);
-        let sign_seed = hkdf_sha256(scalar, &[], &signing_seed_info(), 32);
-        Ok(Self {
+    /// Derive the identity from the DNA's 32-byte `identitySeed`.
+    ///
+    /// ⓘ **Infallible, where the v2 form could fail.** v2 took a stored P-256 *scalar*, which a caller
+    /// could hand it out of range; a seed is 32 bytes of anything and the scalar is drawn from it by
+    /// rejection sampling, so there is no longer an input this constructor can refuse. What replaced
+    /// that refusal is a length check, one level up, where the bytes arrive.
+    pub fn from_seed(identity_seed: &[u8; 32]) -> Self {
+        let ecdh = EcdhKeyPair::derive_from_seed(identity_seed, identity_ecdh_scalar_info);
+        let sign_seed = hkdf_sha256(identity_seed, &[], &identity_signing_seed_info(), 32);
+        Self {
             ecdh,
-            mlkem: MlKemKeyPair::from_seed(seed64(&mlkem_seed)),
             signing: Ed25519KeyPair::from_seed(seed32(&sign_seed)),
-        })
+        }
     }
 
-    /// The 65-byte uncompressed SEC1 ECDH public point.
+    /// The 65-byte uncompressed SEC1 self-seal ECDH public point.
     pub fn ecdh_public_raw(&self) -> [u8; 65] {
         self.ecdh.public_raw()
-    }
-
-    /// The ML-KEM-768 public key bytes.
-    pub fn mlkem_public(&self) -> Vec<u8> {
-        self.mlkem.public_bytes()
     }
 
     /// The 32-byte Ed25519 signing public key.
@@ -91,14 +105,9 @@ impl Identity {
         self.signing.public_bytes()
     }
 
-    /// Borrow the ECDH keypair (for epoch key agreement).
+    /// Borrow the self-seal keypair (for sealing this account's own state to itself).
     pub fn ecdh(&self) -> &EcdhKeyPair {
         &self.ecdh
-    }
-
-    /// Borrow the ML-KEM keypair (for epoch key decapsulation).
-    pub fn mlkem(&self) -> &MlKemKeyPair {
-        &self.mlkem
     }
 
     /// Borrow the Ed25519 keypair (for bundle signing).
@@ -106,14 +115,9 @@ impl Identity {
         &self.signing
     }
 
-    /// The four fingerprints for this identity under `did`.
+    /// The three fingerprints for this identity under `did`.
     pub fn fingerprints(&self, did: &str) -> Fingerprints {
-        fingerprints_from_public(
-            did,
-            &self.ecdh_public_raw(),
-            &self.mlkem_public(),
-            &self.signing_public(),
-        )
+        fingerprints_from_public(did, &self.ecdh_public_raw(), &self.signing_public())
     }
 
     /// This identity's Shadow Seal under `did`.
@@ -124,31 +128,52 @@ impl Identity {
     }
 }
 
-/// Compute the four fingerprints from PUBLIC keys alone (no private material). A verifier uses this to
+/// The canonical bytes the identity fingerprint hashes.
+///
+/// ⚡ **The public keys go in raw, not as their own fingerprints.** The v2 source hashed the *strings*
+/// `ecdh` and `mlkem` — a hash of hashes, which binds nothing a hash of the keys does not and gives
+/// two implementations one more encoding to disagree about. ⚠⚠ The **version** is in here too: a v3
+/// identity that reuses these two keys must not be able to produce a v2 identity's fingerprint, and
+/// therefore not its Shadow Seal either.
+pub fn identity_fingerprint_transcript(
+    did: &str,
+    ecdh_public: &[u8],
+    signing_public: &[u8; 32],
+) -> Vec<u8> {
+    transcript(IDENTITY_FP_DOMAIN)
+        .text(did)
+        .text(CRYPTO_SUITE)
+        .u64(CRYPTO_IDENTITY_VERSION as u64)
+        .field(ecdh_public)
+        .field(signing_public)
+        .into_bytes()
+}
+
+/// Compute the three fingerprints from PUBLIC keys alone (no private material). A verifier uses this to
 /// check that a public identity record's claimed fingerprints actually match its keys, and to source a
 /// Shadow Seal from a peer's published keys. Identical formula to [`Identity::fingerprints`].
 pub fn fingerprints_from_public(
     did: &str,
     ecdh_public: &[u8],
-    mlkem_public: &[u8],
     signing_public: &[u8; 32],
 ) -> Fingerprints {
-    let ecdh = sha256_b64(ecdh_public);
-    let mlkem = sha256_b64(mlkem_public);
-    let signing = sha256_b64(signing_public);
-    let signing_b64 = b64(signing_public);
-    let identity_source = format!("{did}|{signing_b64}|{ecdh}|{mlkem}|{CRYPTO_SUITE}");
-    let identity = sha256_b64(identity_source.as_bytes());
     Fingerprints {
-        ecdh,
-        mlkem,
-        signing,
-        identity,
+        ecdh: sha256_b64(ecdh_public),
+        signing: sha256_b64(signing_public),
+        identity: sha256_b64(&identity_fingerprint_transcript(
+            did,
+            ecdh_public,
+            signing_public,
+        )),
     }
 }
 
 /// Compute the Shadow Seal from an identity-fingerprint (Base64) and a DID.
 /// Errors only if `identity_fp_b64` is not valid Base64.
+///
+/// ⓘ The QR prefix is `v2` because the fingerprint under it is a different value for the same person:
+/// a code scanned from one version and compared against the other must fail to match, and must say so
+/// as a version mismatch rather than as *this is not the person you think*.
 pub fn shadow_seal(identity_fp_b64: &str, did: &str) -> Result<ShadowSeal> {
     let bytes = b64_decode(identity_fp_b64)?;
     let b32 = base32_crockford(&bytes);
@@ -161,12 +186,8 @@ pub fn shadow_seal(identity_fp_b64: &str, did: &str) -> Result<ShadowSeal> {
         .join("-");
     Ok(ShadowSeal {
         code,
-        qr: format!("shadowseal:v1:{did}:{identity_fp_b64}"),
+        qr: format!("shadowseal:v2:{did}:{identity_fp_b64}"),
     })
-}
-
-fn seed64(bytes: &[u8]) -> &[u8; 64] {
-    bytes.try_into().expect("HKDF produced 64 bytes")
 }
 
 fn seed32(bytes: &[u8]) -> &[u8; 32] {
@@ -178,8 +199,7 @@ mod tests {
     use super::*;
     use wisy_crypto::encoding::b64;
 
-    fn scalar() -> [u8; 32] {
-        // A valid, reproducible P-256 scalar (well within [1, n-1]).
+    fn seed() -> [u8; 32] {
         let mut s = [0u8; 32];
         for (i, b) in s.iter_mut().enumerate() {
             *b = (i as u8).wrapping_add(1);
@@ -187,10 +207,8 @@ mod tests {
         s
     }
 
-    const PQ_ROOT: &[u8] = b"independent-root-seed";
-
     fn identity() -> Identity {
-        Identity::from_scalar_with_pq_root(&scalar(), PQ_ROOT).unwrap()
+        Identity::from_seed(&seed())
     }
 
     #[test]
@@ -198,7 +216,21 @@ mod tests {
         let a = identity();
         let b = identity();
         assert_eq!(a.fingerprints("did:plc:x"), b.fingerprints("did:plc:x"));
-        assert_eq!(a.mlkem_public().len(), 1184);
+    }
+
+    #[test]
+    fn one_seed_is_two_independent_keys() {
+        // ⓘ Both halves move together with the seed and neither is a function of the other: the
+        // signing key is HKDF of the seed, the self-seal scalar is a differently-labelled HKDF of it.
+        let a = identity();
+        let b = Identity::from_seed(&[9u8; 32]);
+        assert_ne!(a.signing_public(), b.signing_public());
+        assert_ne!(a.ecdh_public_raw(), b.ecdh_public_raw());
+        assert_ne!(
+            a.signing_public().as_slice(),
+            &a.ecdh_public_raw()[1..33],
+            "the two halves are not the same bytes"
+        );
     }
 
     #[test]
@@ -211,27 +243,53 @@ mod tests {
     }
 
     #[test]
-    fn pq_root_is_an_independent_input() {
-        // The same scalar under two different PQ roots keeps ECDH + Ed25519 but re-keys ML-KEM: the
-        // ML-KEM secret is a function of the independent root alone, not of the ECDH scalar.
-        let a = Identity::from_scalar_with_pq_root(&scalar(), b"root-a").unwrap();
-        let b = Identity::from_scalar_with_pq_root(&scalar(), b"root-b").unwrap();
-        let fa = a.fingerprints("did:plc:x");
-        let fb = b.fingerprints("did:plc:x");
-        assert_eq!(fa.ecdh, fb.ecdh);
-        assert_eq!(fa.signing, fb.signing);
-        assert_ne!(fa.mlkem, fb.mlkem);
+    fn the_fingerprint_source_is_a_canonical_transcript() {
+        // ⚠⚠ Spelled out to the byte, because this is the value a Shadow Seal is compared on. Under
+        // the retired `|`-joined form these bytes were a rendered string; here they are framed fields,
+        // so no segment can reach into its neighbour and no implementation can join them differently.
+        let id = identity();
+        let ecdh = id.ecdh_public_raw();
+        let signing = id.signing_public();
+        let f = |b: &[u8]| {
+            let mut out = (b.len() as u32).to_le_bytes().to_vec();
+            out.extend_from_slice(b);
+            out
+        };
+        let want: Vec<u8> = [
+            f(IDENTITY_FP_DOMAIN.as_bytes()),
+            f(b"did:plc:x"),
+            f(CRYPTO_SUITE.as_bytes()),
+            2u64.to_le_bytes().to_vec(),
+            f(&ecdh),
+            f(&signing),
+        ]
+        .concat();
+        assert_eq!(
+            identity_fingerprint_transcript("did:plc:x", &ecdh, &signing),
+            want
+        );
+        assert_eq!(id.fingerprints("did:plc:x").identity, sha256_b64(&want));
+    }
+
+    #[test]
+    fn a_did_can_no_longer_reach_across_into_the_suite() {
+        // ⓘ What framing bought, stated as the attack it retires: under `did|signing|ecdh|mlkem|suite`
+        // a DID containing `|` moved every boundary after it. Nothing refuses such a DID here; it
+        // simply produces its own fingerprint.
+        let id = identity();
+        let ecdh = id.ecdh_public_raw();
+        let signing = id.signing_public();
+        assert_ne!(
+            fingerprints_from_public("did:plc:x", &ecdh, &signing).identity,
+            fingerprints_from_public("did:plc:x|extra", &ecdh, &signing).identity
+        );
     }
 
     #[test]
     fn public_only_fingerprints_match_the_identity() {
         let id = identity();
-        let from_keys = fingerprints_from_public(
-            "did:plc:x",
-            &id.ecdh_public_raw(),
-            &id.mlkem_public(),
-            &id.signing_public(),
-        );
+        let from_keys =
+            fingerprints_from_public("did:plc:x", &id.ecdh_public_raw(), &id.signing_public());
         assert_eq!(from_keys, id.fingerprints("did:plc:x"));
     }
 
@@ -244,6 +302,6 @@ mod tests {
             seal.code,
             "0000-0000-0000-0000-0000-0000-0000-0000-0000-0000-0000-0000"
         );
-        assert_eq!(seal.qr, format!("shadowseal:v1:did:plc:x:{fp}"));
+        assert_eq!(seal.qr, format!("shadowseal:v2:did:plc:x:{fp}"));
     }
 }

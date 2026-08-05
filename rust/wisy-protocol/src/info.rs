@@ -245,19 +245,18 @@ pub const LABELS: &[Label] = &[
         introduced_in: 1,
     },
     Label {
-        name: "mlkem-independent-seed",
-        head: "shadowcaster|v2|mlkem768-independent-seed",
-        purpose:
-            "identity ML-KEM seed, keyed on a dedicated root so it is independent of the scalar",
+        name: "identity-signing-seed",
+        head: "wisy|v5|identity-signing-seed",
+        purpose: "identity Ed25519 signing seed, from the DNA's identitySeed",
         inputs: &[],
-        introduced_in: 2,
+        introduced_in: 5,
     },
     Label {
-        name: "signing-seed",
-        head: "shadowcaster-signing-seed-v1",
-        purpose: "identity Ed25519 signing seed, separate from the ECDH key",
-        inputs: &[],
-        introduced_in: 1,
+        name: "identity-ecdh-scalar",
+        head: "wisy|v5|identity-ecdh-scalar",
+        purpose: "P-256 self-seal half of the identity, with the same rejection counter",
+        inputs: &[num("counter")],
+        introduced_in: 5,
     },
     Label {
         name: "device-mlkem-seed",
@@ -488,18 +487,25 @@ pub fn epoch_ref_info() -> Vec<u8> {
     label("epoch-ref").render(&[])
 }
 
-/// Independent ML-KEM seed derivation label — keyed on a dedicated root seed (the HNDL fix). Keeping
-/// the `v2` marker distinguishes it from the retired scalar-keyed label so the two can never collide.
-pub fn mlkem_independent_seed_info() -> Vec<u8> {
-    label("mlkem-independent-seed").render(&[])
+/// Ed25519 signing-seed derivation label (separate signing keypair, never the self-seal ECDH key).
+///
+/// ⓘ Until protocol 5 this read `shadowcaster-signing-seed-v1` — the one label with no `|` in it at
+/// all, kept verbatim because tidying a label is changing a key. The identity is now derived from the
+/// DNA's `identitySeed` rather than from a stored scalar, so this derivation's *input* changed anyway
+/// and there is nothing left for the old spelling to stay compatible with.
+pub fn identity_signing_seed_info() -> Vec<u8> {
+    label("identity-signing-seed").render(&[])
 }
 
-/// Ed25519 signing-seed derivation label (separate signing keypair, never the ECDH key).
+/// P-256 scalar for the identity's **self-seal** key, with the same rejection counter a device key
+/// uses ([`wisy_crypto::ecdh::EcdhKeyPair::derive_from_seed`]).
 ///
-/// ⓘ The one label with no `|` in it at all — it predates the convention and the registry records
-/// that rather than tidying it, because tidying a label is changing a key.
-pub fn signing_seed_info() -> Vec<u8> {
-    label("signing-seed").render(&[])
+/// ⚡ *Self-seal*, not agreement: since protocol 5 nobody wraps an epoch key to this key — that is what
+/// device keys are for (D46). It seals this identity's own state to itself — the self-index, the
+/// channel-name key, the acceptance checkpoint — which is why it must be reproducible from the DNA on
+/// a machine that has never seen any of them, and why it is published as a commitment all the same.
+pub fn identity_ecdh_scalar_info(counter: u32) -> Vec<u8> {
+    label("identity-ecdh-scalar").render(&[Seg::Num(counter as u64)])
 }
 
 /// ML-KEM seed for a **device** key, derived from that device's stored seed.
@@ -603,10 +609,9 @@ mod tests {
         );
         assert_eq!(epoch_ref_info(), b"shadowcaster|v1|epoch-ref");
         assert_eq!(
-            mlkem_independent_seed_info(),
-            b"shadowcaster|v2|mlkem768-independent-seed"
+            identity_signing_seed_info(),
+            b"wisy|v5|identity-signing-seed"
         );
-        assert_eq!(signing_seed_info(), b"shadowcaster-signing-seed-v1");
         assert_eq!(device_mlkem_seed_info(), b"wisy|v5|device-mlkem-seed");
         assert_eq!(vault_mlkem_seed_info(), b"wisy|v5|vault-mlkem-seed");
         assert_eq!(archive_ref_key_info(), b"wisy|v5|archive-ref-key");
@@ -779,6 +784,8 @@ mod tests {
         );
         assert_ne!(vault_mlkem_seed_info(), device_mlkem_seed_info());
         assert_ne!(vault_ecdh_scalar_info(0), device_ecdh_scalar_info(0));
+        assert_ne!(identity_ecdh_scalar_info(0), device_ecdh_scalar_info(0));
+        assert_ne!(identity_ecdh_scalar_info(0), vault_ecdh_scalar_info(0));
     }
 
     #[test]

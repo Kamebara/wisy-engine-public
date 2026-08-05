@@ -555,9 +555,7 @@ mod tests {
     fn a_device_key_is_not_reachable_from_the_identity() {
         // ⚡ The property the whole module exists for, asserted rather than asserted about: two
         // devices of one identity share no key material, and neither is a function of the identity.
-        let identity_ecdh = crate::identity::Identity::from_scalar_with_pq_root(&[9u8; 32], b"pq")
-            .unwrap()
-            .ecdh_public_raw();
+        let identity_ecdh = crate::identity::Identity::from_seed(&[9u8; 32]).ecdh_public_raw();
         let (device, _) = DeviceKeyPair::generate();
         assert_ne!(device.ecdh_public(), identity_ecdh);
     }

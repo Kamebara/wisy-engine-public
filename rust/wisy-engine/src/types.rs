@@ -13,17 +13,16 @@
 
 use serde::{Deserialize, Serialize};
 
-/// The four identity fingerprints (Base64 SHA-256). `identity` is the Shadow Seal source.
+/// The three identity fingerprints (Base64 SHA-256). `identity` is the Shadow Seal source.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EngineFingerprints {
-    /// Fingerprint of the ECDH public key.
+    /// Fingerprint of the self-seal ECDH public key.
     pub ecdh: String,
-    /// Fingerprint of the ML-KEM public key.
-    pub mlkem: String,
     /// Fingerprint of the Ed25519 signing public key.
     pub signing: String,
-    /// Fingerprint binding all keys, the DID, and the suite (the Shadow Seal source).
+    /// Fingerprint binding both keys, the DID, the suite and the schema version (the Shadow Seal
+    /// source).
     pub identity: String,
 }
 
@@ -572,18 +571,15 @@ pub struct EngineIdentityRecord {
     pub handle: Option<String>,
     /// Record schema version.
     pub version: u16,
-    /// Hybrid suite tag.
+    /// Suite tag.
     pub suite: String,
-    /// Raw uncompressed SEC1 ECDH public point (65 bytes).
+    /// Raw uncompressed SEC1 self-seal ECDH public point (65 bytes).
     #[serde(with = "serde_bytes")]
     pub ecdh_public: Vec<u8>,
-    /// Raw ML-KEM-768 public key bytes.
-    #[serde(with = "serde_bytes")]
-    pub mlkem_public: Vec<u8>,
     /// Raw Ed25519 signing public key (32 bytes).
     #[serde(with = "serde_bytes")]
     pub signing_public: Vec<u8>,
-    /// The four fingerprints (a verifier recomputes these from the keys above).
+    /// The three fingerprints (a verifier recomputes these from the keys above).
     pub fingerprints: EngineFingerprints,
     /// Creation timestamp (ISO-8601).
     pub created_at: String,

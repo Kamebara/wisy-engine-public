@@ -84,19 +84,12 @@ pub struct Engine {
 
 #[uniffi::export]
 impl Engine {
-    /// Load an identity from its DNA backup: the 32-byte ECDH scalar and an INDEPENDENT ML-KEM root
-    /// seed. The ECDH and Ed25519 keys come from the scalar; ML-KEM comes from `pq_root`, so recovering
-    /// the scalar reveals nothing about the post-quantum secret. Fails if the scalar is invalid.
+    /// Load an identity from the `identitySeed` half of its DNA backup: 32 bytes from which the
+    /// Ed25519 signing key and the P-256 self-seal key are both derived. Fails on a wrong length.
     #[uniffi::constructor]
-    pub fn from_scalar_with_pq_root(
-        did: String,
-        scalar: Vec<u8>,
-        pq_root: Vec<u8>,
-    ) -> Result<Arc<Self>, WisyError> {
+    pub fn from_identity_seed(did: String, identity_seed: Vec<u8>) -> Result<Arc<Self>, WisyError> {
         Ok(Arc::new(Self {
-            inner: Mutex::new(engine::Engine::from_scalar_with_pq_root(
-                did, &scalar, &pq_root,
-            )?),
+            inner: Mutex::new(engine::Engine::from_identity_seed(did, &identity_seed)?),
         }))
     }
 
@@ -107,14 +100,9 @@ impl Engine {
         self.inner.lock().did().to_string()
     }
 
-    /// The raw uncompressed SEC1 ECDH public point (65 bytes).
+    /// The raw uncompressed SEC1 self-seal ECDH public point (65 bytes).
     pub fn ecdh_public(&self) -> Vec<u8> {
         self.inner.lock().ecdh_public()
-    }
-
-    /// The raw ML-KEM-768 public key bytes.
-    pub fn mlkem_public(&self) -> Vec<u8> {
-        self.inner.lock().mlkem_public()
     }
 
     /// The raw Ed25519 signing public key (32 bytes).
@@ -122,7 +110,7 @@ impl Engine {
         self.inner.lock().signing_public()
     }
 
-    /// The four identity fingerprints (JSON).
+    /// The three identity fingerprints (JSON).
     pub fn fingerprints(&self) -> Result<String, WisyError> {
         dump(&self.inner.lock().fingerprints())
     }

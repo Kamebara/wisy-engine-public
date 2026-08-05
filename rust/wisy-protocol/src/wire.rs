@@ -43,7 +43,11 @@ use zeroize::Zeroizing;
 const DEVICE_BUNDLE_DOMAIN: &str = "wisy|v5|epoch-bundle";
 const DEVICE_WRAPS_DOMAIN: &str = "wisy|v5|device-wraps";
 const DEVICE_CLAIMS_DOMAIN: &str = "wisy|v5|device-claims";
-const IDENTITY_DOMAIN: &str = "shadowcaster|v4|identity";
+// ⓘ Renamed here rather than in the one rename move, because the identity transcript's *shape* changed
+// with protocol 5 (it lost the ML-KEM public key and a fingerprint) — a v4 head over v5 fields would
+// name a record no v4 reader can parse.
+const IDENTITY_DOMAIN: &str = "wisy|v5|identity";
+const IDENTITY_ROTATION_DOMAIN: &str = "wisy|v5|identity-rotation";
 const EPOCH_REF_DOMAIN: &str = "shadowcaster|v4|epoch-ref";
 
 // --- wrapped-keys digest ----------------------------------------------------
@@ -258,13 +262,16 @@ pub struct IdentityHeader<'a> {
     pub version: u16,
     /// Hybrid suite tag.
     pub suite: &'a str,
-    /// Raw uncompressed SEC1 ECDH public point (65 bytes).
+    /// Raw uncompressed SEC1 self-seal ECDH public point (65 bytes).
+    ///
+    /// ⚡ Published although nothing wraps to it: since D46 an epoch key reaches a **device**, and this
+    /// key only ever seals its owner's state to itself. What the record still owes is a *commitment* —
+    /// the self-index and the acceptance checkpoint are sealed to a key restored from the DNA, and
+    /// publishing its public half is how a restore can be shown to have produced the same key.
     pub ecdh_public: &'a [u8; 65],
-    /// Raw ML-KEM-768 public key bytes.
-    pub mlkem_public: &'a [u8],
     /// Raw Ed25519 signing public key (32 bytes).
     pub signing_public: &'a [u8; 32],
-    /// The four fingerprints (recomputed by a verifier from the keys above).
+    /// The three fingerprints (recomputed by a verifier from the keys above).
     pub fingerprints: &'a Fingerprints,
     /// Creation timestamp (an ISO-8601 string, opaque here).
     pub created_at: &'a str,
@@ -304,10 +311,8 @@ pub fn identity_signing_transcript(h: &IdentityHeader) -> Vec<u8> {
         .u64(h.version as u64)
         .text(h.suite)
         .field(h.ecdh_public)
-        .field(h.mlkem_public)
         .field(h.signing_public)
         .text(&h.fingerprints.ecdh)
-        .text(&h.fingerprints.mlkem)
         .text(&h.fingerprints.signing)
         .text(&h.fingerprints.identity)
         .text(h.created_at)
@@ -352,10 +357,17 @@ pub fn verify_identity(
 
 /// The bytes the rotation proof signs: the PREVIOUS key attesting to a new identity fingerprint.
 ///
-/// Kept as a plain pipe-delimited string (byte-identical to the reference client): the three inputs
-/// contain no `|`, so the form is already unambiguous and interoperates with a v3 client unchanged.
+/// ⚠⚠ **The second `|`-joined string protocol 5 retires**, and it went for the same reason as the
+/// identity fingerprint's: it was kept because *the three inputs contain no `|`* — a rule held by
+/// being remembered rather than by construction, on every implementation, forever. ⓘ There was also a
+/// compatibility reason, *it interoperates with a v3 client unchanged*, and the identity it attests to
+/// no longer has a v3 form to interoperate with.
 pub fn rotation_proof_payload(did: &str, new_identity_fp: &str, rotated_at: &str) -> Vec<u8> {
-    format!("sc|identity-rotation|v1|{did}|{new_identity_fp}|{rotated_at}").into_bytes()
+    transcript(IDENTITY_ROTATION_DOMAIN)
+        .text(did)
+        .text(new_identity_fp)
+        .text(rotated_at)
+        .into_bytes()
 }
 
 // --- signed device key package (protocol 5, D33/D37) ------------------------
@@ -674,7 +686,6 @@ mod tests {
     fn fingerprints() -> Fingerprints {
         Fingerprints {
             ecdh: "ecdh-fp".into(),
-            mlkem: "mlkem-fp".into(),
             signing: "signing-fp".into(),
             identity: "identity-fp".into(),
         }
@@ -687,10 +698,9 @@ mod tests {
         IdentityHeader {
             did: "did:plc:alice",
             handle: Some("alice.wisy.network"),
-            version: 1,
-            suite: "shadowcaster-hybrid-v1",
+            version: 2,
+            suite: "wisy-identity-v2",
             ecdh_public: &[3u8; 65],
-            mlkem_public: &[4u8; 1184],
             signing_public: &[5u8; 32],
             fingerprints: fp,
             created_at: "2026-07-24T00:00:00.000Z",
@@ -1093,9 +1103,31 @@ mod tests {
 
     #[test]
     fn rotation_proof_payload_is_byte_exact() {
+        let f = |s: &str| {
+            let mut out = (s.len() as u32).to_le_bytes().to_vec();
+            out.extend_from_slice(s.as_bytes());
+            out
+        };
         assert_eq!(
             rotation_proof_payload("did:plc:alice", "newfp", "2026-07-24T01:00:00.000Z"),
-            b"sc|identity-rotation|v1|did:plc:alice|newfp|2026-07-24T01:00:00.000Z".to_vec()
+            [
+                f(IDENTITY_ROTATION_DOMAIN),
+                f("did:plc:alice"),
+                f("newfp"),
+                f("2026-07-24T01:00:00.000Z"),
+            ]
+            .concat()
+        );
+    }
+
+    #[test]
+    fn a_rotation_proof_boundary_can_no_longer_be_moved() {
+        // ⚠⚠ The reason the pipe-joined form went. Under `sc|identity-rotation|v1|did|fp|at` these two
+        // signed identical bytes: a proof attesting to one fingerprint would have verified as a proof
+        // attesting to another. ⓘ Nothing here refuses a `|`; the two are simply different bytes.
+        assert_ne!(
+            rotation_proof_payload("did:plc:alice", "new|fp", "t"),
+            rotation_proof_payload("did:plc:alice", "new", "fp|t")
         );
     }
 

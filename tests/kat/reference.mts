@@ -23,7 +23,7 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
-import { webcrypto } from 'node:crypto';
+import { createECDH, createPrivateKey, createPublicKey, webcrypto } from 'node:crypto';
 
 const subtle = webcrypto.subtle;
 
@@ -35,6 +35,7 @@ const fromHex = (h: string): Uint8Array =>
 const toHex = (b: Uint8Array): string => [...b].map((x) => x.toString(16).padStart(2, '0')).join('');
 const b64url = (b: Uint8Array): string => Buffer.from(b).toString('base64url');
 const b64 = (b: Uint8Array): string => Buffer.from(b).toString('base64');
+const fromB64 = (s: string): Uint8Array => new Uint8Array(Buffer.from(s, 'base64'));
 
 function concat(...parts: Uint8Array[]): Uint8Array {
   const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
@@ -84,6 +85,22 @@ const msgChainInfo = (epochId: string, senderDid: string, deviceId: string) =>
   parameterised('shadowcaster|v2|msgchain', text(epochId), text(senderDid), text(deviceId));
 const msgKeyInfo = () => fixed('shadowcaster|v2|msgkey');
 const msgNextInfo = () => fixed('shadowcaster|v2|msgnext');
+const identitySigningSeedInfo = () => fixed('wisy|v5|identity-signing-seed');
+const identityEcdhScalarInfo = (counter: number) =>
+  parameterised('wisy|v5|identity-ecdh-scalar', u64(counter));
+
+// The identity fingerprint source. Not a label — a transcript that is hashed — but the same encoder,
+// and the value a Shadow Seal is compared on. ⚡ The public keys go in RAW, and the schema version is
+// bound, so a later identity version reusing these keys cannot reproduce this fingerprint.
+const identityFpTranscript = (did: string, ecdhPublic: Uint8Array, signingPublic: Uint8Array) =>
+  concat(
+    text('wisy|v5|identity-fingerprint'),
+    text(did),
+    text('wisy-identity-v2'),
+    u64(2),
+    field(ecdhPublic),
+    field(signingPublic),
+  );
 
 // The v2 ratchet AAD is not a label: it is bound by AES-GCM, not read as fields by a KDF.
 const ratchetAad = (epochId: string, senderDid: string, deviceId: string, pos: number) =>
@@ -112,6 +129,41 @@ async function aesGcmSeal(key: Uint8Array, nonce: Uint8Array, aad: Uint8Array, p
   return new Uint8Array(ct);
 }
 
+const sha256 = async (b: Uint8Array) => new Uint8Array(await subtle.digest('SHA-256', b));
+
+// Crockford Base32, no padding: five-bit groups MSB first, final partial group zero-padded.
+function base32Crockford(bytes: Uint8Array): string {
+  const ALPHABET = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
+  let out = '', bits = 0, value = 0;
+  for (const byte of bytes) {
+    value = (value << 8) | byte;
+    bits += 8;
+    while (bits >= 5) { out += ALPHABET[(value >>> (bits - 5)) & 0x1f]; bits -= 5; }
+    value &= (1 << bits) - 1;
+  }
+  if (bits > 0) out += ALPHABET[(value << (5 - bits)) & 0x1f];
+  return out;
+}
+
+// P-256 scalar -> uncompressed SEC1 point. `setPrivateKey` is also the range check: it throws on zero
+// and on anything at or above the group order, which is exactly the rejection the sampler below needs.
+function p256Point(scalar: Uint8Array): Uint8Array | null {
+  try {
+    const ec = createECDH('prime256v1');
+    ec.setPrivateKey(Buffer.from(scalar));
+    return new Uint8Array(ec.getPublicKey());
+  } catch { return null; }
+}
+
+// Ed25519 seed -> public key, through a hand-built PKCS#8 wrapper. The 16-byte prefix is the fixed
+// SEQUENCE/OID/OCTET-STRING header for an Ed25519 private key; the seed is the only variable part.
+function ed25519Public(seed: Uint8Array): Uint8Array {
+  const der = Buffer.concat([Buffer.from('302e020100300506032b657004220420', 'hex'), Buffer.from(seed)]);
+  const priv = createPrivateKey({ key: der, format: 'der', type: 'pkcs8' });
+  const spki = createPublicKey(priv).export({ format: 'der', type: 'spki' });
+  return new Uint8Array(spki.subarray(spki.length - 32));
+}
+
 const EMPTY = new Uint8Array(0);
 
 // --- the derivations under test --------------------------------------------------------------------
@@ -134,6 +186,29 @@ const deriveChainRoot = (rawEpochKey: Uint8Array, epochId: string, senderDid: st
 const advanceChainKey = (chainKey: Uint8Array) => hkdf(chainKey, EMPTY, msgNextInfo(), 32);
 const messageKeyFromChain = (chainKey: Uint8Array) => hkdf(chainKey, EMPTY, msgKeyInfo(), 32);
 
+// The whole identity, from the DNA's identitySeed. ⚡ The rejection loop is written out rather than
+// assumed away: a draw that is not a P-256 scalar is not repaired, it is re-derived under the next
+// counter. Every vector here is answered at counter 0 — which is why the engine's own forced-rejection
+// test, not this file, is what holds the loop up.
+async function identityFromSeed(did: string, identitySeed: Uint8Array) {
+  let ecdhPublic: Uint8Array | null = null;
+  for (let counter = 0; counter < 64 && !ecdhPublic; counter++) {
+    ecdhPublic = p256Point(await hkdf(identitySeed, EMPTY, identityEcdhScalarInfo(counter), 32));
+  }
+  if (!ecdhPublic) throw new Error('no valid P-256 scalar in 64 draws');
+  const signingPublic = ed25519Public(await hkdf(identitySeed, EMPTY, identitySigningSeedInfo(), 32));
+  const identityFp = b64(await sha256(identityFpTranscript(did, ecdhPublic, signingPublic)));
+  return {
+    ecdhPublic: toHex(ecdhPublic),
+    signingPublic: toHex(signingPublic),
+    ecdhFp: b64(await sha256(ecdhPublic)),
+    signingFp: b64(await sha256(signingPublic)),
+    identityFp,
+    sealCode: (base32Crockford(fromB64(identityFp)).slice(0, 48).match(/.{1,4}/g) ?? []).join('-'),
+    sealQr: `shadowseal:v2:${did}:${identityFp}`,
+  };
+}
+
 // ⓘ Sorted here, because this is the minter's side. A verifier hashes what arrived, so an unsorted list
 // is refused rather than repaired — a distinction this file can only honour by not hiding it in a helper.
 async function memberSetHash(members: { did: string; role: string }[]) {
@@ -148,6 +223,11 @@ type ChannelRefVec = Chan & { ref: string };
 type InviteeRefVec = Chan & { inviteeDid: string; ref: string };
 type ChannelTagVec = Chan & { epochKeyHex: string; tag: string };
 type MemberEntryVec = { did: string; role: string };
+type IdentityVec = {
+  did: string; identitySeedHex: string;
+  ecdhPublicHex: string; signingPublicHex: string;
+  ecdhFp: string; signingFp: string; identityFp: string; sealCode: string; sealQr: string;
+};
 type MemberSetVec = { members: MemberEntryVec[]; entries: MemberEntryVec[]; hash: string };
 type RatchetChainVec = {
   rawEpochKeyHex: string; epochId: string; senderDid: string; deviceId: string; chainKeysHex: string[];
@@ -161,6 +241,7 @@ const vectors = JSON.parse(readFileSync(join(here, 'protocol5.json'), 'utf8')) a
   channelRef: ChannelRefVec[]; inviteeRef: InviteeRefVec[];
   channelTag: ChannelTagVec[]; memberSet: MemberSetVec;
   ratchetChain: RatchetChainVec[]; ratchetSeal: RatchetSealVec[];
+  identity: IdentityVec[];
 };
 
 let checked = 0;
@@ -198,6 +279,17 @@ for (const c of vectors.ratchetChain) {
     expect(`chainKey[${i}] for ${c.epochId}`, toHex(chain), c.chainKeysHex[i]!);
     chain = await advanceChainKey(chain);
   }
+}
+
+for (const c of vectors.identity) {
+  const id = await identityFromSeed(c.did, fromHex(c.identitySeedHex));
+  expect(`identity ecdhPublic ${c.did}`, id.ecdhPublic, c.ecdhPublicHex);
+  expect(`identity signingPublic ${c.did}`, id.signingPublic, c.signingPublicHex);
+  expect(`identity ecdhFp ${c.did}`, id.ecdhFp, c.ecdhFp);
+  expect(`identity signingFp ${c.did}`, id.signingFp, c.signingFp);
+  expect(`identity identityFp ${c.did}`, id.identityFp, c.identityFp);
+  expect(`shadow seal code ${c.did}`, id.sealCode, c.sealCode);
+  expect(`shadow seal qr ${c.did}`, id.sealQr, c.sealQr);
 }
 
 for (const c of vectors.ratchetSeal) {
