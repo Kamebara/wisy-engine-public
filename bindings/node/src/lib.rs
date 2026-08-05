@@ -190,15 +190,17 @@ impl NodeEngine {
         env.to_js_value(&bundle)
     }
 
-    /// Open the wrap this device is addressed by in `bundle`, read from the record at `bundleRkey`,
-    /// and HOLD the root. Throws (fail-closed) if no wrap is for a key this engine holds, if the
-    /// context does not match, or if the root does not commit to this epoch.
-    #[napi(js_name = "unwrapEpoch")]
-    pub fn unwrap_epoch(&mut self, env: Env, bundle: JsUnknown, bundle_rkey: String) -> Result<()> {
-        let bundle: engine::EngineBundle = env.from_js_value(bundle)?;
-        self.inner
-            .unwrap_epoch(&bundle, &bundle_rkey)
-            .map_err(to_napi)
+    /// Accept one epoch of a chain and, if it addressed a device key this engine holds, HOLD its root.
+    ///
+    /// The whole decision in one call: the bundle and its predecessor are verified, the predecessor is
+    /// checked to be the record it was read at, the chain rule is applied, the signing key is checked
+    /// against the minter's own identity record, device coverage is checked against what the reader
+    /// resolved, and only then is a root installed. Throws (fail-closed) on any of them.
+    #[napi(js_name = "acceptEpoch")]
+    pub fn accept_epoch(&mut self, env: Env, params: JsUnknown) -> Result<JsUnknown> {
+        let params: engine::EngineAcceptParams = env.from_js_value(params)?;
+        let accepted = self.inner.accept_epoch(params).map_err(to_napi)?;
+        env.to_js_value(&accepted)
     }
 
     /// Whether this engine currently holds the key for `epochId`.

@@ -9,8 +9,9 @@
 //! counter and any receive-side de-duplication. The engine is a pure function of `(held key,
 //! coordinates, plaintext)`, so it stays reload-safe and has nothing to persist itself.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
+use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 use wisy_crypto::aead::NONCE_LEN;
@@ -19,6 +20,7 @@ use wisy_crypto::sign::verify;
 use wisy_protocol::admission;
 use wisy_protocol::coverage::{
     self, CoverageRefusal, CoverageView, DeviceRecipient, DeviceSnapshot, NotWrapped,
+    ResolvedIdentity, VerifiedCoverage,
 };
 use wisy_protocol::device::{self, DeviceKeyPackage, DeviceKeyPair};
 use wisy_protocol::epoch::{
@@ -29,7 +31,9 @@ use wisy_protocol::identity::{
     fingerprints_from_public, Fingerprints, Identity, CRYPTO_IDENTITY_VERSION, CRYPTO_SUITE,
 };
 use wisy_protocol::info::EpochKeyCommitCtx;
-use wisy_protocol::member_set::{compute_member_set, member_set_hash, MemberSetEntry, Role};
+use wisy_protocol::member_set::{
+    compute_member_set, is_canonical, member_set_hash, MemberSetEntry, Role,
+};
 use wisy_protocol::message::{open_v2, seal_v2, RatchetPos};
 use wisy_protocol::policy::{Authority, Gate, Join, Policy};
 use wisy_protocol::refs::derive_channel_tag;
@@ -44,12 +48,12 @@ use wisy_protocol::PROTOCOL_VERSION;
 
 use crate::error::{EngineError, Result};
 use crate::types::{
-    EngineBundle, EngineDeviceKey, EngineDeviceKeyMint, EngineDeviceList, EngineDeviceSnapshot,
-    EngineEncryptedRef, EngineEpochRef, EngineFingerprints, EngineGateEnvelope,
-    EngineIdentityRecord, EngineMemberSetEntry, EngineNotWrapped, EnginePassphraseEnvelope,
-    EnginePolicy, EngineProvisionParams, EngineQuestionGate, EngineRotationProof,
-    EngineSealedField, EngineSealedMessage, EngineShadowSeal, EngineTransitionDelta,
-    EngineWrappedKey,
+    EngineAcceptParams, EngineAcceptedEpoch, EngineBundle, EngineDeviceKey, EngineDeviceKeyMint,
+    EngineDeviceList, EngineDeviceSnapshot, EngineEncryptedRef, EngineEpochRef, EngineFingerprints,
+    EngineGateEnvelope, EngineIdentityRecord, EngineMemberSetEntry, EngineNotWrapped,
+    EnginePassphraseEnvelope, EnginePolicy, EngineProvisionParams, EngineQuestionGate,
+    EngineRotationProof, EngineSealedField, EngineSealedMessage, EngineSeqFloor, EngineShadowSeal,
+    EngineTransitionDelta, EngineWrappedKey,
 };
 
 /// A session identity, the device keys it can open wraps with, and the epoch keys it holds.
@@ -434,7 +438,7 @@ impl Engine {
         };
         let signature = wire::sign_device_bundle(self.identity.signing(), &header).to_vec();
 
-        self.epoch_keys.insert(params.epoch_id.clone(), epoch_key);
+        self.hold(&params.epoch_id, epoch_key)?;
 
         Ok(EngineBundle {
             channel_id: params.channel_id,
@@ -460,28 +464,181 @@ impl Engine {
         })
     }
 
-    /// Open the wrap this device is addressed by, and HOLD the root under the epoch's id.
+    /// Accept one epoch of a chain: check everything about it, and only then hold its root.
     ///
-    /// ⚡ The whole wrap context comes out of the bundle and the rkey it was read from, so there is no
-    /// second copy of it for a caller to get wrong — which is what the old parameter block was. The
-    /// device key is chosen the same way: the engine looks for a wrap addressed to a key id it holds,
-    /// rather than being told which of its own keys to try.
+    /// ⚡⚡ **One entry point, because the alternative is an ordering every client has to remember.** An
+    /// engine that exposes *open this wrap* and *check this epoch* as two calls is an engine whose
+    /// safety depends on four clients making the second call, in the right order, on every path — which
+    /// is the divergence this crate exists to end. So opening is not public: a root enters the engine
+    /// through this function or not at all, and success is the evidence that it did.
     ///
-    /// ⚡⚡ **And the root is checked against the epoch's published commitment before it is held.** A key
-    /// that decrypts and then does not commit is a key for a different epoch — the ordinary unwrap is
-    /// self-checking at the cost of one HKDF, which is what manifest item 11 bought beyond D44.
+    /// What it establishes, in order:
     ///
-    /// ⚠ This does not verify the bundle. [`verify_epoch_bundle`] is a separate call and both are
-    /// needed: opening proves somebody wrapped a key to this device, never that the epoch is one the
-    /// chain accepts.
-    pub fn unwrap_epoch(&mut self, bundle: &EngineBundle, bundle_rkey: &str) -> Result<()> {
-        let mine = bundle
+    /// 1. The bundle is intact and self-consistent, and so is its predecessor ([`verify_epoch_bundle`]).
+    /// 2. **`previousBundleCid` is the record the predecessor was actually read at.** ⚠⚠ Until this is
+    ///    checked against a CID the *reader* holds, the field is a claim an epoch makes about its own
+    ///    parentage — and a contested height is exactly two epochs each claiming the same one.
+    /// 3. The chain accepts it: right height, a minter the previous signed set names, roles nobody
+    ///    restated ([`verify_epoch_transition`] / [`verify_epoch_genesis`]).
+    /// 4. **The signing key is `createdBy`'s own**, from the reader's copy of their identity record.
+    ///    ⚠⚠ Without it the chain proves the minter was *a member* and the signature proves *somebody*
+    ///    made the bytes, and nothing joins the two: an ex-member with any valid signing key mints
+    ///    epochs in a stranger's name and every other check here passes.
+    /// 5. Device coverage against what the reader found, and the sequence ratchet (D43).
+    /// 6. The wrap addressed to a device key this engine holds, if there is one, opened and committed.
+    ///
+    /// ⓘ A member the reader could not resolve is simply absent from `resolved` — except the minter,
+    /// whose record is not optional. An epoch nobody can attribute is one this function refuses rather
+    /// than accepts-and-notes, because *who signed it* is the question every later rule is measured
+    /// against.
+    pub fn accept_epoch(&mut self, params: EngineAcceptParams) -> Result<EngineAcceptedEpoch> {
+        let bundle = &params.next.bundle;
+
+        // ⚡ Which rule applies is the bundle's own signed height, never the caller's argument list. A
+        // caller that could omit the predecessor could opt an epoch out of the transition rule.
+        match (&params.previous, bundle.epoch_number) {
+            (None, 1) => {}
+            (Some(_), n) if n > 1 => {}
+            (Some(_), _) => {
+                return Err(EngineError::Invalid(
+                    "the first epoch of a chain has no predecessor to be accepted after",
+                ))
+            }
+            (None, _) => {
+                return Err(EngineError::Invalid(
+                    "an epoch after the first cannot be accepted without the one before it",
+                ))
+            }
+        }
+
+        let delta = match &params.previous {
+            Some(previous) => {
+                // ⚡⚡ The predecessor is named by the address it was *read* at, not by a claim it makes
+                // about itself. Two rivals at height `N` sign different bytes and both verify; only
+                // this says which one this epoch was built on.
+                if bundle.previous_bundle_cid.as_deref() != Some(previous.cid.as_str()) {
+                    return Err(EngineError::Invalid(
+                        "it does not name the record its predecessor was read at",
+                    ));
+                }
+                verify_epoch_transition(&previous.bundle, bundle, &params.creator_did)?
+            }
+            None => {
+                verify_epoch_genesis(bundle, &params.creator_did)?;
+                EngineTransitionDelta::default()
+            }
+        };
+
+        // ⚡⚡ The join the chain rule cannot make. `createdBy` is a name the bundle writes about itself;
+        // the identity record binds that name to a signing key inside one signature, and the reader who
+        // fetched it for the coverage rule below is already holding both.
+        let minter = params
+            .resolved
+            .iter()
+            .find(|r| r.did == bundle.created_by)
+            .ok_or(EngineError::Invalid(
+                "the minter's identity record was not resolved, so who signed this epoch is unestablished",
+            ))?;
+        coverage::verify_minter_key(
+            &bundle.created_by,
+            &to_array::<32>(
+                &bundle.signing_public_key,
+                "bundle signing public must be 32 bytes",
+            )?,
+            &minter.did,
+            &to_array::<32>(
+                &minter.signing_public,
+                "a resolved identity's signing public must be 32 bytes",
+            )?,
+        )
+        .map_err(coverage_refused)?;
+
+        let live: Vec<Vec<&str>> = params
+            .resolved
+            .iter()
+            .map(|r| r.live_key_ids.iter().map(String::as_str).collect())
+            .collect();
+        let signing: Vec<[u8; 32]> = params
+            .resolved
+            .iter()
+            .map(|r| {
+                to_array::<32>(
+                    &r.signing_public,
+                    "a resolved identity's signing public must be 32 bytes",
+                )
+            })
+            .collect::<Result<_>>()?;
+        let resolved: BTreeMap<&str, ResolvedIdentity> = params
+            .resolved
+            .iter()
+            .zip(&live)
+            .zip(&signing)
+            .map(|((r, keys), key)| {
+                (
+                    r.did.as_str(),
+                    ResolvedIdentity::Seen {
+                        identity_cid: &r.identity_cid,
+                        identity_seq: r.identity_seq,
+                        live_key_ids: keys,
+                        signing_public: key,
+                    },
+                )
+            })
+            .collect();
+        let mut floor: BTreeMap<String, u64> = params
+            .seq_floor
+            .iter()
+            .map(|f| (f.did.clone(), f.seq))
+            .collect();
+
+        let entries = entries_of(bundle);
+        let verified = check_coverage(bundle, &entries, &resolved, &floor)?;
+
+        // Last, because nothing above it depends on this engine being a member at all: a reader walking
+        // a chain for a channel it is not in accepts every epoch and holds none of them.
+        let held = match self.open_epoch(bundle, &params.next.rkey)? {
+            Some(key) => {
+                self.hold(&bundle.epoch_id, key)?;
+                true
+            }
+            None => false,
+        };
+
+        coverage::raise_seq_floor(&mut floor, &verified);
+        Ok(EngineAcceptedEpoch {
+            epoch_id: bundle.epoch_id.clone(),
+            delta,
+            confirmed: seq_floor(verified.confirmed()),
+            unverified: verified.unverified().to_vec(),
+            seq_floor: seq_floor(&floor),
+            held,
+        })
+    }
+
+    /// Open the wrap this device is addressed by, if this epoch addressed one.
+    ///
+    /// ⚡ The whole wrap context comes out of the bundle and the rkey it was read at, so there is no
+    /// second copy of it for a caller to get wrong. The device key is chosen the same way: the engine
+    /// looks for a wrap addressed to a key id it holds, rather than being told which of its own to try.
+    ///
+    /// ⚡⚡ **And the root is checked against the epoch's published commitment before it is returned.** A
+    /// key that decrypts and then does not commit is a key for a different epoch — the ordinary unwrap
+    /// is self-checking at the cost of one HKDF, which is what manifest item 11 bought beyond D44.
+    ///
+    /// ⓘ `None` — no wrap for this device — is not an error, and a wrap that *is* here and does not
+    /// open is: the first is what a non-member sees, and the second is somebody's fault.
+    fn open_epoch(
+        &self,
+        bundle: &EngineBundle,
+        bundle_rkey: &str,
+    ) -> Result<Option<Zeroizing<[u8; EPOCH_KEY_LEN]>>> {
+        let Some(mine) = bundle
             .device_wraps
             .iter()
             .find(|w| self.device_keys.contains_key(&w.key_id))
-            .ok_or(EngineError::Invalid(
-                "no wrap in this epoch is addressed to a device key this engine holds",
-            ))?;
+        else {
+            return Ok(None);
+        };
         let pair = &self.device_keys[&mine.key_id];
         let wrapped = to_wrapped_epoch_key(mine.clone())?;
         let key = unwrap_epoch_key_for_device(
@@ -509,8 +666,28 @@ impl Engine {
                 "the unwrapped root does not commit to this epoch",
             ));
         }
+        Ok(Some(key))
+    }
 
-        self.epoch_keys.insert(bundle.epoch_id.clone(), key);
+    /// Hold a root under an epoch id, refusing a second and different answer.
+    ///
+    /// ⚡⚡ **An epoch has one key, so a second one is a fault and never an update.** Every path that
+    /// installs a root comes through here — acceptance, a redeemed gate, minting — and the rule is the
+    /// same for all of them: re-holding what is already held is a no-op, and holding something else
+    /// under a name already taken is refused. ⚠ Without it, a root arriving by any route at all
+    /// silently replaces one that arrived by a checked one, and the epoch id is the only thing the two
+    /// have to agree on.
+    fn hold(&mut self, epoch_id: &str, key: Zeroizing<[u8; EPOCH_KEY_LEN]>) -> Result<()> {
+        if let Some(existing) = self.epoch_keys.get(epoch_id) {
+            return if bool::from(existing.as_slice().ct_eq(key.as_slice())) {
+                Ok(())
+            } else {
+                Err(EngineError::Invalid(
+                    "a different key is already held for this epoch",
+                ))
+            };
+        }
+        self.epoch_keys.insert(epoch_id.to_string(), key);
         Ok(())
     }
 
@@ -639,8 +816,7 @@ impl Engine {
         code: &str,
     ) -> Result<()> {
         let key = admission::redeem_epoch_code_gate(&from_engine_env(env), code)?;
-        self.epoch_keys.insert(epoch_id.to_string(), key);
-        Ok(())
+        self.hold(epoch_id, key)
     }
 
     /// Provisioner side: ECDH-wrap a held epoch key for a channel's question-gate public key (needs no
@@ -680,8 +856,7 @@ impl Engine {
             ciphertext: env.ciphertext.clone(),
         };
         let key = admission::unwrap_epoch_with_gate(&gate_env, &gate, channel_id, epoch_id)?;
-        self.epoch_keys.insert(epoch_id.to_string(), key);
-        Ok(())
+        self.hold(epoch_id, key)
     }
 
     // --- internals ---------------------------------------------------------
@@ -854,6 +1029,15 @@ pub fn verify_epoch_bundle(bundle: &EngineBundle) -> Result<()> {
     )?;
 
     let entries = entries_of(bundle);
+    // ⚡⚡ Order is asserted, not inferred from the hash agreeing. The hash is taken over the entries as
+    // they arrive, so a minter that never sorted signs the hash of what it published and every check
+    // that recomputes it agrees — with itself. ⚠ Strictly ascending, which is also what makes one DID
+    // twice, in two roles, a shape the member set cannot represent.
+    if !is_canonical(&entries) {
+        return Err(EngineError::Invalid(
+            "member set is not in canonical order, or names somebody twice",
+        ));
+    }
     if member_set_hash(&entries) != bundle.member_set_hash {
         return Err(EngineError::Invalid(
             "member set does not hash to the signed memberSetHash",
@@ -895,11 +1079,26 @@ pub fn verify_epoch_bundle(bundle: &EngineBundle) -> Result<()> {
     };
     wire::verify_device_bundle(&signing, &header, &signature)?;
 
-    // ⚡⚡ **And the lists must be the same list.** Everything above proves the bundle is intact — and
-    // intact is exactly what a bundle wrapping a key for a device its own snapshot never mentions would
-    // be, because the signature covers the digests and every one of them would be correct. Every roster
-    // in the system is drawn from the member set, so a passenger admitted this way reads the channel
-    // while appearing in no list of who can.
+    check_coverage(bundle, &entries, &Default::default(), &Default::default())?;
+    Ok(())
+}
+
+/// The coverage rule over a bundle, with whatever the reader established about its members.
+///
+/// ⚡⚡ **And the lists must be the same list.** Everything the caller checked before this proves the
+/// bundle is intact — and intact is exactly what a bundle wrapping a key for a device its own snapshot
+/// never mentions would be, because the signature covers the digests and every one of them would be
+/// correct. Every roster in the system is drawn from the member set, so a passenger admitted this way
+/// reads the channel while appearing in no list of who can.
+///
+/// ⓘ One function for the offline call and the resolved one, differing only in what is passed: two
+/// copies of a rule are two rules, and the second one is discovered by a client that disagrees.
+fn check_coverage(
+    bundle: &EngineBundle,
+    entries: &[MemberSetEntry],
+    resolved: &BTreeMap<&str, ResolvedIdentity>,
+    floor: &BTreeMap<String, u64>,
+) -> Result<VerifiedCoverage> {
     let recipients: Vec<DeviceRecipient> = bundle
         .device_wraps
         .iter()
@@ -935,16 +1134,25 @@ pub fn verify_epoch_bundle(bundle: &EngineBundle) -> Result<()> {
         .collect();
     coverage::verify_device_coverage(
         &CoverageView {
-            members: &entries,
+            members: entries,
             recipients: &recipients,
             snapshots: &snapshots,
             not_wrapped: &missed,
         },
-        &Default::default(),
-        &Default::default(),
+        resolved,
+        floor,
     )
-    .map_err(coverage_refused)?;
-    Ok(())
+    .map_err(coverage_refused)
+}
+
+/// A DID-keyed sequence map as the boundary's sorted list.
+fn seq_floor(map: &BTreeMap<String, u64>) -> Vec<EngineSeqFloor> {
+    map.iter()
+        .map(|(did, seq)| EngineSeqFloor {
+            did: did.clone(),
+            seq: *seq,
+        })
+        .collect()
 }
 
 /// Whether `next` is the chain's height after `previous`, and what it changed.
@@ -1409,7 +1617,7 @@ fn from_engine_env(env: &EnginePassphraseEnvelope) -> admission::PassphraseEnvel
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::EngineMember;
+    use crate::types::{EngineLocatedBundle, EngineMember, EngineResolvedIdentity};
     use wisy_crypto::sign::Ed25519KeyPair;
 
     fn scalar(seed: u8) -> [u8; 32] {
@@ -1475,12 +1683,63 @@ mod tests {
             .unwrap()
     }
 
-    #[test]
-    fn full_provision_unwrap_and_message_roundtrip() {
+    /// A bundle as a reader holds it: the record's own address and content address.
+    ///
+    /// ⓘ The CID follows `provision_at`'s convention, so the epoch after it names the same string a
+    /// reader would have fetched it at. That agreement *is* the predecessor rule.
+    fn located(bundle: &EngineBundle) -> EngineLocatedBundle {
+        EngineLocatedBundle {
+            bundle: bundle.clone(),
+            rkey: format!("3kbundle{}", bundle.epoch_number),
+            cid: format!("bafy-{}", bundle.epoch_id),
+        }
+    }
+
+    /// What a reader who fetched this member's identity record found — including which of their keys
+    /// *it* judged live, which is the finding the minter's claim is checked against.
+    fn resolved_of(e: &Engine, m: &EngineMember) -> EngineResolvedIdentity {
+        EngineResolvedIdentity {
+            did: m.did.clone(),
+            identity_cid: m.identity_cid.clone(),
+            identity_seq: m.identity_seq,
+            live_key_ids: m
+                .device_keys
+                .iter()
+                .filter(|k| k.not_before <= NOW && NOW < k.not_after && k.revoked_at.is_none())
+                .map(|k| k.key_id.clone())
+                .collect(),
+            signing_public: e.signing_public(),
+        }
+    }
+
+    fn accept(
+        reader: &mut Engine,
+        next: &EngineBundle,
+        previous: Option<&EngineBundle>,
+        resolved: Vec<EngineResolvedIdentity>,
+    ) -> Result<EngineAcceptedEpoch> {
+        reader.accept_epoch(EngineAcceptParams {
+            next: located(next),
+            previous: previous.map(located),
+            creator_did: "did:plc:alice".into(),
+            resolved,
+            seq_floor: vec![],
+        })
+    }
+
+    /// The ordinary two-member genesis, with everything a reader would have resolved about it.
+    fn genesis() -> (Engine, Engine, EngineBundle, Vec<EngineResolvedIdentity>) {
         let mut alice = engine("did:plc:alice", 1);
         let mut bob = engine("did:plc:bob", 2);
-        let members = vec![member_of(&mut alice, true), member_of(&mut bob, false)];
-        let bundle = provision(&mut alice, members);
+        let (am, bm) = (member_of(&mut alice, true), member_of(&mut bob, false));
+        let readings = vec![resolved_of(&alice, &am), resolved_of(&bob, &bm)];
+        let bundle = provision(&mut alice, vec![am, bm]);
+        (alice, bob, bundle, readings)
+    }
+
+    #[test]
+    fn full_provision_unwrap_and_message_roundtrip() {
+        let (alice, mut bob, bundle, readings) = genesis();
 
         // The bundle is signed by Alice and verifies.
         assert_eq!(bundle.signing_public_key, alice.signing_public());
@@ -1489,8 +1748,12 @@ mod tests {
         assert_eq!(bundle.protocol_version, PROTOCOL_VERSION);
         verify_epoch_bundle(&bundle).unwrap();
 
-        // Bob opens the wrap addressed to his device and now holds the epoch.
-        bob.unwrap_epoch(&bundle, "3kbundle1").unwrap();
+        // Bob accepts the epoch, which is the only thing that can have opened it.
+        let accepted = accept(&mut bob, &bundle, None, readings).unwrap();
+        assert!(accepted.held);
+        assert_eq!(accepted.epoch_id, "chan_epoch_1");
+        assert!(accepted.unverified.is_empty());
+        assert_eq!(accepted.seq_floor.len(), 2);
         assert!(bob.holds_epoch("chan_epoch_1"));
         assert!(alice.holds_epoch("chan_epoch_1"));
 
@@ -1508,56 +1771,238 @@ mod tests {
     }
 
     #[test]
-    fn a_non_member_has_no_wrap_to_try() {
-        let mut alice = engine("did:plc:alice", 1);
-        let mut bob = engine("did:plc:bob", 2);
+    fn a_non_member_accepts_the_epoch_and_holds_nothing() {
+        // ⚡ Mallory holds device keys of her own — she simply is not addressed, and that is an ordinary
+        // outcome rather than a fault: a reader walking a chain for a channel it is not in accepts
+        // every epoch of it and holds none of them.
+        let (_alice, _bob, bundle, readings) = genesis();
         let mut mallory = engine("did:plc:mallory", 9);
-        let members = vec![member_of(&mut alice, true), member_of(&mut bob, false)];
-        let bundle = provision(&mut alice, members);
-
-        // ⚡ Mallory holds device keys of her own — she simply is not addressed. The refusal names that
-        // rather than a decryption failure, because it is a fact about the epoch and not about a key.
         mallory.mint_device_key("hers", NOW);
-        assert_eq!(
-            mallory.unwrap_epoch(&bundle, "3kbundle1").err(),
-            Some(EngineError::Invalid(
-                "no wrap in this epoch is addressed to a device key this engine holds"
-            ))
-        );
+
+        let accepted = accept(&mut mallory, &bundle, None, readings).unwrap();
+        assert!(!accepted.held);
         assert!(!mallory.holds_epoch("chan_epoch_1"));
     }
 
     #[test]
     fn a_wrap_read_from_the_wrong_record_does_not_open() {
-        // ⚠ The rkey is not in the bundle — a record cannot state its own address — so it is the one
-        // piece of the wrap context the caller supplies, and it fails closed.
-        let mut alice = engine("did:plc:alice", 1);
-        let mut bob = engine("did:plc:bob", 2);
-        let members = vec![member_of(&mut alice, true), member_of(&mut bob, false)];
-        let bundle = provision(&mut alice, members);
+        // ⚠ The rkey is not in the bundle — a record cannot state its own address — so it comes from
+        // the reader that fetched it, and a wrong one fails closed.
+        let (_alice, mut bob, bundle, readings) = genesis();
 
         assert_eq!(
-            bob.unwrap_epoch(&bundle, "3ksomeotherrkey").err(),
+            bob.accept_epoch(EngineAcceptParams {
+                next: EngineLocatedBundle {
+                    rkey: "3ksomeotherrkey".into(),
+                    ..located(&bundle)
+                },
+                previous: None,
+                creator_did: "did:plc:alice".into(),
+                resolved: readings.clone(),
+                seq_floor: vec![],
+            })
+            .err(),
             Some(EngineError::Crypto("decryption failed"))
         );
-        assert!(bob.unwrap_epoch(&bundle, "3kbundle1").is_ok());
+        assert!(!bob.holds_epoch("chan_epoch_1"));
+        assert!(accept(&mut bob, &bundle, None, readings).unwrap().held);
     }
 
     #[test]
     fn a_root_that_does_not_commit_to_this_epoch_is_refused_after_it_decrypts() {
         // ⚡⚡ What manifest item 11 buys on the ordinary path: the wrap opens — it really is a wrap for
         // Bob's device, minted by Alice, at this rkey — and the epoch it belongs to is still checked.
-        // Here the bundle's stated predecessor is edited after signing, so the root no longer commits.
-        let mut alice = engine("did:plc:alice", 1);
-        let mut bob = engine("did:plc:bob", 2);
-        let members = vec![member_of(&mut alice, true), member_of(&mut bob, false)];
-        let mut bundle = provision(&mut alice, members);
+        // The bundle's stated predecessor is edited after signing, so the root no longer commits.
+        //
+        // ⓘ Asked of the opening step directly, because the commitment is the *last* thing acceptance
+        // checks and every rule before it would refuse this bundle first. That ordering is right — the
+        // cheap checks come first — and it is exactly why this one needs its own test.
+        let (_alice, bob, mut bundle, _readings) = genesis();
         bundle.previous_bundle_cid = Some("bafy-a-different-predecessor".into());
 
         assert_eq!(
-            bob.unwrap_epoch(&bundle, "3kbundle1").err(),
+            bob.open_epoch(&bundle, "3kbundle1").err(),
             Some(EngineError::Invalid(
                 "the unwrapped root does not commit to this epoch"
+            ))
+        );
+    }
+
+    #[test]
+    fn a_second_and_different_root_never_replaces_one_already_held() {
+        // ⚡⚡ The overwrite this closes. Mallory wraps a root of her own choosing to Bob's *published*
+        // device key — she can, it is public — and hands him a bundle naming the epoch he already
+        // holds. Every route into the engine goes through one hold, and the epoch id is the only thing
+        // the two roots have to agree on.
+        let (_alice, mut bob, real, readings) = genesis();
+        assert!(accept(&mut bob, &real, None, readings).unwrap().held);
+
+        assert_eq!(
+            bob.hold("chan_epoch_1", generate_epoch_key()).err(),
+            Some(EngineError::Invalid(
+                "a different key is already held for this epoch"
+            ))
+        );
+        // ⓘ And re-holding what is already held is a no-op, so re-walking a chain is not a fault.
+        let same = bob.open_epoch(&real, "3kbundle1").unwrap().unwrap();
+        bob.hold("chan_epoch_1", same).unwrap();
+        assert!(bob.holds_epoch("chan_epoch_1"));
+    }
+
+    #[test]
+    fn an_epoch_signed_by_a_key_that_is_not_the_minters_is_refused() {
+        // ⚡⚡ The join nothing else makes. The chain rule proves `createdBy` is somebody it names, and
+        // the signature proves *whoever holds this key* wrote the bytes — and until the two meet, an
+        // ex-member with any valid signing key mints epochs in Alice's name and every other check here
+        // passes. Resealed with a stranger's key: the bundle is intact, the genesis rule is satisfied,
+        // and the only thing wrong is who actually signed it.
+        let (_alice, mut bob, bundle, readings) = genesis();
+        let forged = reseal(bundle);
+        verify_epoch_bundle(&forged).unwrap();
+        verify_epoch_genesis(&forged, "did:plc:alice").unwrap();
+
+        assert_eq!(
+            accept(&mut bob, &forged, None, readings).err(),
+            Some(EngineError::Invalid(
+                "the bundle's signing key is not the one its minter publishes"
+            ))
+        );
+        assert!(!bob.holds_epoch("chan_epoch_1"));
+    }
+
+    #[test]
+    fn an_epoch_whose_minter_was_not_resolved_is_not_accepted() {
+        // ⚠ Not an *unverified* member like any other: who signed the epoch is the question every rule
+        // above is measured against, so a reader that could not establish it has no verdict to record.
+        let (_alice, mut bob, bundle, readings) = genesis();
+        let without_the_minter: Vec<_> = readings
+            .into_iter()
+            .filter(|r| r.did != "did:plc:alice")
+            .collect();
+
+        assert_eq!(
+            accept(&mut bob, &bundle, None, without_the_minter).err(),
+            Some(EngineError::Invalid(
+                "the minter's identity record was not resolved, so who signed this epoch is unestablished"
+            ))
+        );
+    }
+
+    #[test]
+    fn an_epoch_built_on_a_rival_at_the_same_height_is_refused() {
+        // ⚡⚡ The contested height, closed properly. Alice mints two genesis epochs with the same id and
+        // the same members: their member-set hashes are **identical**, so every field an epoch can
+        // state about its predecessor agrees with both. Only the address the reader actually fetched
+        // the predecessor at tells them apart — which is why it comes from the reader and not the bytes.
+        let mut alice = engine("did:plc:alice", 1);
+        let mut bob = engine("did:plc:bob", 2);
+        let (am, bm) = (member_of(&mut alice, true), member_of(&mut bob, false));
+        let readings = vec![resolved_of(&alice, &am), resolved_of(&bob, &bm)];
+        let first = provision(&mut alice, vec![am.clone(), bm.clone()]);
+        let second = provision_at(&mut alice, 2, Some(&first), vec![am, bm]);
+        assert!(
+            accept(&mut bob, &first, None, readings.clone())
+                .unwrap()
+                .held
+        );
+
+        let rival = EngineLocatedBundle {
+            cid: "bafy-the-other-one".into(),
+            ..located(&first)
+        };
+        assert_eq!(first.member_set_hash, rival.bundle.member_set_hash);
+
+        assert_eq!(
+            bob.accept_epoch(EngineAcceptParams {
+                next: located(&second),
+                previous: Some(rival),
+                creator_did: "did:plc:alice".into(),
+                resolved: readings.clone(),
+                seq_floor: vec![],
+            })
+            .err(),
+            Some(EngineError::Invalid(
+                "it does not name the record its predecessor was read at"
+            ))
+        );
+        // And on the record it was really built on, it is accepted.
+        assert!(
+            accept(&mut bob, &second, Some(&first), readings)
+                .unwrap()
+                .held
+        );
+    }
+
+    #[test]
+    fn which_rule_applies_is_the_signed_height_and_not_the_argument_list() {
+        // ⚠⚠ A caller that could omit the predecessor could opt an epoch out of the transition rule
+        // altogether, and a genesis handed one would be judged by a rule it was never subject to.
+        let mut alice = engine("did:plc:alice", 1);
+        let mut bob = engine("did:plc:bob", 2);
+        let (am, bm) = (member_of(&mut alice, true), member_of(&mut bob, false));
+        let readings = vec![resolved_of(&alice, &am), resolved_of(&bob, &bm)];
+        let first = provision(&mut alice, vec![am.clone(), bm.clone()]);
+        let second = provision_at(&mut alice, 2, Some(&first), vec![am, bm]);
+
+        assert_eq!(
+            accept(&mut bob, &second, None, readings.clone()).err(),
+            Some(EngineError::Invalid(
+                "an epoch after the first cannot be accepted without the one before it"
+            ))
+        );
+        assert_eq!(
+            accept(&mut bob, &first, Some(&first), readings).err(),
+            Some(EngineError::Invalid(
+                "the first epoch of a chain has no predecessor to be accepted after"
+            ))
+        );
+    }
+
+    #[test]
+    fn the_sequence_ratchet_turns_on_acceptance_rather_than_on_a_caller_remembering_to() {
+        // ⚡ D43 through the acceptance path: the floor an accepted epoch establishes comes back in the
+        // result, and the epoch after it cannot cite anything below it. ⚠ The floor rises only on what
+        // the reader confirmed — a claim nobody checked ratchets nothing.
+        let mut alice = engine("did:plc:alice", 1);
+        let mut bob = engine("did:plc:bob", 2);
+        let am = member_of(&mut alice, true);
+        let fresh = EngineMember {
+            identity_seq: 3,
+            ..member_of(&mut bob, false)
+        };
+        let readings = vec![resolved_of(&alice, &am), resolved_of(&bob, &fresh)];
+        let first = provision(&mut alice, vec![am.clone(), fresh.clone()]);
+        let accepted = accept(&mut bob, &first, None, readings.clone()).unwrap();
+        assert_eq!(
+            accepted.confirmed,
+            vec![
+                EngineSeqFloor {
+                    did: "did:plc:alice".into(),
+                    seq: 1
+                },
+                EngineSeqFloor {
+                    did: "did:plc:bob".into(),
+                    seq: 3
+                },
+            ]
+        );
+
+        let stale = EngineMember {
+            identity_seq: 1,
+            ..fresh
+        };
+        let second = provision_at(&mut alice, 2, Some(&first), vec![am, stale]);
+        assert_eq!(
+            bob.accept_epoch(EngineAcceptParams {
+                next: located(&second),
+                previous: Some(located(&first)),
+                creator_did: "did:plc:alice".into(),
+                resolved: readings,
+                seq_floor: accepted.seq_floor,
+            })
+            .err(),
+            Some(EngineError::Invalid(
+                "it cites an identity record older than one the chain already cited"
             ))
         );
     }
@@ -1588,7 +2033,7 @@ mod tests {
         assert_eq!(bundle.not_wrapped[0].did, "did:plc:bob");
         assert_eq!(bundle.member_set.len(), 2);
         verify_epoch_bundle(&bundle).unwrap();
-        assert!(bob.unwrap_epoch(&bundle, "3kbundle1").is_err());
+        assert!(bob.open_epoch(&bundle, "3kbundle1").unwrap().is_none());
     }
 
     #[test]
@@ -1641,13 +2086,13 @@ mod tests {
         next_session
             .load_device_key(&mint.key.key_id, &mint.seed)
             .unwrap();
-        next_session.unwrap_epoch(&bundle, "3kbundle1").unwrap();
-        assert!(next_session.holds_epoch("chan_epoch_1"));
+        let key = next_session.open_epoch(&bundle, "3kbundle1").unwrap();
+        assert!(key.is_some());
 
         // And forgetting the device key is what makes the epoch unreachable again.
         next_session.forget_device_key(&mint.key.key_id);
-        let mut third = engine("did:plc:bob", 2);
-        assert!(third.unwrap_epoch(&bundle, "3kbundle1").is_err());
+        let third = engine("did:plc:bob", 2);
+        assert!(third.open_epoch(&bundle, "3kbundle1").unwrap().is_none());
     }
 
     #[test]
@@ -1995,10 +2440,37 @@ mod tests {
 
     #[test]
     fn a_member_set_out_of_canonical_order_is_refused() {
+        // ⚡⚡ Resealed, which is the whole test. A reversed list under the *sorted* hash is caught by
+        // the recomputation and proves nothing — the minter this rule is about never sorted, so it
+        // signs the hash of what it published and every hash in the bundle agrees with itself.
         let mut bundle = signed_bundle();
         bundle.member_set.reverse();
 
-        assert!(verify_epoch_bundle(&bundle).is_err());
+        assert_eq!(
+            verify_epoch_bundle(&reseal(bundle)).err(),
+            Some(EngineError::Invalid(
+                "member set is not in canonical order, or names somebody twice"
+            ))
+        );
+    }
+
+    #[test]
+    fn a_member_set_naming_one_did_twice_is_refused() {
+        // ⚠ Sorted, and still not canonical: two roles for one person is two answers to a question
+        // every admission rule asks once.
+        let mut bundle = signed_bundle();
+        bundle.member_set.push(EngineMemberSetEntry {
+            did: "did:plc:bob".into(),
+            is_operator: true,
+        });
+        bundle.member_set.sort_by(|a, b| a.did.cmp(&b.did));
+
+        assert_eq!(
+            verify_epoch_bundle(&reseal(bundle)).err(),
+            Some(EngineError::Invalid(
+                "member set is not in canonical order, or names somebody twice"
+            ))
+        );
     }
 
     #[test]
@@ -2111,9 +2583,10 @@ mod tests {
 
     /// Re-sign a bundle after a test has edited it, so the only thing left to catch it is the rule.
     ///
-    /// ⚡ The digests are recomputed too. A test that only re-signed would be caught by the digest
-    /// check and would prove nothing about the rule it names — the failure has to arrive at the last
-    /// gate, not the first.
+    /// ⚡ Every hash the bundle carries is recomputed too — the digests and the member-set hash. A test
+    /// that only re-signed would be caught by the first recomputation and would prove nothing about the
+    /// rule it names; the failure has to arrive at the last gate, not the first. ⚠ This is also what a
+    /// minter who never sorted actually produces, which is why the order rule needs it to be tested.
     fn reseal(mut bundle: EngineBundle) -> EngineBundle {
         let signer = Ed25519KeyPair::from_seed(&[42u8; 32]);
         let (wraps_digest, claims_digest) = digests(
@@ -2124,6 +2597,7 @@ mod tests {
         .unwrap();
         bundle.device_wraps_digest = wraps_digest;
         bundle.device_claims_digest = claims_digest;
+        bundle.member_set_hash = member_set_hash(&entries_of(&bundle));
 
         let policy = to_policy(&bundle.policy).unwrap();
         let header = DeviceBundleHeader {

@@ -127,6 +127,13 @@ pub enum ResolvedIdentity<'a> {
         identity_seq: u64,
         /// The key ids live at the epoch's signed `created_at`, sorted.
         live_key_ids: &'a [&'a str],
+        /// The Ed25519 signing key that record publishes.
+        ///
+        /// ⚡⚡ Here rather than in an argument of its own, because it comes from the same fetch. A
+        /// record binds a DID to its signing key **inside one signature**, so a reader that resolved
+        /// it for the rule below is already holding what [`verify_minter_key`] needs — and a second
+        /// way to supply it is a second thing a caller can get wrong.
+        signing_public: &'a [u8; 32],
     },
     /// The CID could not be resolved. ⚠ **Not a fault and not a pass** — every check that needs this
     /// member is skipped, and the caller is told which ones by getting no verdict about them.
@@ -427,6 +434,7 @@ pub fn verify_device_coverage(
             identity_cid,
             identity_seq,
             live_key_ids,
+            ..
         }) = resolved.get(*did)
         else {
             unverified.push((*did).to_string());
@@ -579,11 +587,14 @@ mod tests {
         }
     }
 
+    const SIGNING: [u8; 32] = [9u8; 32];
+
     fn seen_at<'a>(cid: &'a str, seq: u64, live: &'a [&'a str]) -> ResolvedIdentity<'a> {
         ResolvedIdentity::Seen {
             identity_cid: cid,
             identity_seq: seq,
             live_key_ids: live,
+            signing_public: &SIGNING,
         }
     }
 

@@ -71,15 +71,32 @@ pub fn compute_member_set(members: &[MemberSetEntry]) -> (Vec<MemberSetEntry>, S
     (entries, hash)
 }
 
+/// Whether a snapshot is in the only order its hash means anything in.
+///
+/// ⚡⚡ **Recomputing the hash proves the list was not swapped for another one; it cannot prove the
+/// list is canonical.** [`member_set_hash`] hashes the entries as they arrive, so a minter that sorts
+/// nothing and hashes what it published produces a bundle every signature and digest check passes —
+/// the recomputation only ever agrees with itself. Order is a separate assertion or it is not made at
+/// all.
+///
+/// ⚠⚠ And it is asserted **strictly**, `did[i] < did[i+1]`, which also rules out one DID appearing
+/// twice. That is the fault worth naming: a set listing Alice as `member` and again as `operator`
+/// gives two answers to a question every admission rule asks once, and which answer a verifier reaches
+/// first is an implementation detail rather than a rule.
+pub fn is_canonical(entries: &[MemberSetEntry]) -> bool {
+    entries.windows(2).all(|pair| pair[0].did < pair[1].did)
+}
+
 /// The Base64 SHA-256 of a snapshot that already exists.
 ///
 /// A verifier is handed the snapshot and the signed hash as two separate things, and the signature
 /// covers only the hash. Recomputing it here is what stops a member set from being swapped for
 /// another one under a signature that still checks out.
 ///
-/// The entries are hashed in the order given, deliberately: the canonical form is DID-sorted, so a
-/// list that arrives out of order produces a different hash and is refused rather than quietly
-/// repaired.
+/// The entries are hashed in the order given, deliberately: an honest list is DID-sorted, so a list
+/// that arrives out of order under a signature made over the *sorted* hash is refused rather than
+/// quietly repaired. ⚠ That is the only unsorted list this catches — see [`is_canonical`] for the one
+/// it cannot.
 pub fn member_set_hash(entries: &[MemberSetEntry]) -> String {
     let mut w = transcript(MEMBER_SET_DOMAIN).u64(entries.len() as u64);
     for e in entries {
@@ -144,5 +161,38 @@ mod tests {
         let sorted = compute_member_set(&[member("did:plc:aaa"), member("did:plc:bbb")]).1;
         let arrived = [member("did:plc:bbb"), member("did:plc:aaa")];
         assert_ne!(member_set_hash(&arrived), sorted);
+    }
+
+    #[test]
+    fn an_unsorted_list_hashed_by_its_own_author_still_agrees_with_itself() {
+        // ⚡⚡ Why `is_canonical` has to exist. The hash catches a list swapped *under* a signature; it
+        // cannot catch a minter that never sorted, because that minter signs the hash of what it
+        // published and the recomputation reproduces it exactly.
+        let arrived = [member("did:plc:bbb"), member("did:plc:aaa")];
+        assert_eq!(member_set_hash(&arrived), member_set_hash(&arrived));
+        assert!(!is_canonical(&arrived));
+        assert!(is_canonical(&compute_member_set(&arrived).0));
+    }
+
+    #[test]
+    fn one_did_cannot_hold_two_roles() {
+        let twice = [
+            member("did:plc:aaa"),
+            MemberSetEntry {
+                did: "did:plc:aaa".into(),
+                role: Role::Operator,
+            },
+        ];
+        // Sorted by DID and still not canonical: strict order is what makes a duplicate expressible
+        // only as a fault. ⓘ `compute_member_set` cannot repair this one either — sorting a duplicate
+        // leaves a duplicate, which is why the check is on the verifier's side.
+        assert!(!is_canonical(&twice));
+        assert!(!is_canonical(&compute_member_set(&twice).0));
+    }
+
+    #[test]
+    fn a_set_of_one_and_a_set_of_none_are_canonical() {
+        assert!(is_canonical(&[]));
+        assert!(is_canonical(&[member("did:plc:aaa")]));
     }
 }

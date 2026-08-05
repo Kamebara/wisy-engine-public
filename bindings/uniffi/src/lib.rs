@@ -212,13 +212,17 @@ impl Engine {
         dump(&bundle)
     }
 
-    /// Open the wrap this device is addressed by in `bundle_json` (an `EngineBundle`), read from the
-    /// record at `bundle_rkey`, and HOLD the root. Fails closed if no wrap is for a key this engine
-    /// holds, if the context does not match, or if the root does not commit to this epoch.
-    pub fn unwrap_epoch(&self, bundle_json: String, bundle_rkey: String) -> Result<(), WisyError> {
-        let bundle: engine::EngineBundle = parse(&bundle_json)?;
-        self.inner.lock().unwrap_epoch(&bundle, &bundle_rkey)?;
-        Ok(())
+    /// Accept one epoch of a chain and, if it addressed a device key this engine holds, HOLD its root.
+    ///
+    /// `params_json` is an `EngineAcceptParams`; returns the `EngineAcceptedEpoch` (JSON). The whole
+    /// decision in one call: the bundle and its predecessor are verified, the predecessor is checked to
+    /// be the record it was read at, the chain rule is applied, the signing key is checked against the
+    /// minter's own identity record, device coverage is checked against what the reader resolved, and
+    /// only then is a root installed. Fails closed on any of them.
+    pub fn accept_epoch(&self, params_json: String) -> Result<String, WisyError> {
+        let params: engine::EngineAcceptParams = parse(&params_json)?;
+        let accepted = self.inner.lock().accept_epoch(params)?;
+        dump(&accepted)
     }
 
     /// Whether this engine currently holds the key for `epoch_id`.

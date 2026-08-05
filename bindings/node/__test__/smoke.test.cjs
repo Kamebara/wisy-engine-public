@@ -40,6 +40,28 @@ function member(e, isOperator) {
   };
 }
 
+// What a reader who fetched this member's identity record found — including their signing key, which
+// is what joins `createdBy` to the key that actually signed an epoch.
+function resolved(e, m) {
+  return {
+    did: m.did,
+    identityCid: m.identityCid,
+    identitySeq: m.identitySeq,
+    liveKeyIds: m.deviceKeys.map((k) => k.keyId),
+    signingPublic: e.signingPublic(),
+  };
+}
+
+// A bundle as a reader holds it: the record's own address and content address, neither of which a
+// record can state about itself.
+function located(bundle) {
+  return {
+    bundle,
+    rkey: `3kbundle${bundle.epochNumber}`,
+    cid: `bafy-${bundle.epochId}`,
+  };
+}
+
 // `previous` is the predecessor BUNDLE, not a height: protocol 5 binds which of two rivals at that
 // height an epoch was built on, so a helper that only knew the number could not express the case.
 function at(minter, epochNumber, previous, members) {
@@ -77,34 +99,70 @@ test('provision and message through the binding', () => {
 });
 
 // The device half of the lifecycle across N-API: the host stores one Base64 seed, hands it back on a
-// fresh engine, and the wrap addressed to that key id opens.
+// fresh engine, and accepting the epoch — the only route by which a root is ever held — opens it.
 test('a device key loaded from its stored seed opens the wrap', () => {
   const alice = Engine.fromScalarWithPqRoot('did:plc:alice', scalar(11), pqRoot(11));
   const bob = Engine.fromScalarWithPqRoot('did:plc:bob', scalar(12), pqRoot(12));
   const mint = bob.mintDeviceKey('phone', BigInt(NOW));
 
-  const bundle = at(alice, 1, null, [
-    member(alice, true),
-    {
-      did: bob.did,
-      isOperator: false,
-      identityCid: 'bafy-bob',
-      identitySeq: 1,
-      deviceKeys: [mint.key],
-    },
-  ]);
+  const aliceMember = member(alice, true);
+  const bobMember = {
+    did: bob.did,
+    isOperator: false,
+    identityCid: 'bafy-bob',
+    identitySeq: 1,
+    deviceKeys: [mint.key],
+  };
+  const readings = [resolved(alice, aliceMember), resolved(bob, bobMember)];
+  const bundle = at(alice, 1, null, [aliceMember, bobMember]);
   verifyEpochBundle(bundle);
 
   const next = Engine.fromScalarWithPqRoot('did:plc:bob', scalar(12), pqRoot(12));
   assert.equal(next.holdsDeviceKey(mint.key.keyId), false);
   next.loadDeviceKey(mint.key.keyId, mint.seed);
-  next.unwrapEpoch(bundle, '3kbundle1');
+  const accepted = next.acceptEpoch({
+    next: located(bundle),
+    previous: null,
+    creatorDid: 'did:plc:alice',
+    resolved: readings,
+    seqFloor: [],
+  });
+  assert.equal(accepted.held, true);
+  assert.equal(accepted.epochId, 'chan_epoch_1');
+  assert.deepEqual(accepted.unverified, []);
   assert.ok(next.holdsEpoch('chan_epoch_1'));
 
   // And a wrap read from the wrong record does not open: the rkey is bound and is not in the bundle.
   const other = Engine.fromScalarWithPqRoot('did:plc:bob', scalar(12), pqRoot(12));
   other.loadDeviceKey(mint.key.keyId, mint.seed);
-  assert.throws(() => other.unwrapEpoch(bundle, '3kwrongrkey'));
+  assert.throws(() =>
+    other.acceptEpoch({
+      next: { ...located(bundle), rkey: '3kwrongrkey' },
+      previous: null,
+      creatorDid: 'did:plc:alice',
+      resolved: readings,
+      seqFloor: [],
+    }),
+  );
+
+  // ⚡⚡ And the epoch is refused outright when its signing key is not the one the minter's own record
+  // publishes — the join nothing else in the bundle makes. Alice's reading is replaced with a
+  // stranger's key, which is what a reader would find if an ex-member had signed in her name.
+  const stranger = Engine.fromScalarWithPqRoot('did:plc:alice', scalar(13), pqRoot(13));
+  assert.throws(
+    () =>
+      other.acceptEpoch({
+        next: located(bundle),
+        previous: null,
+        creatorDid: 'did:plc:alice',
+        resolved: [
+          { ...readings[0], signingPublic: stranger.signingPublic() },
+          readings[1],
+        ],
+        seqFloor: [],
+      }),
+    /not the one its minter publishes/,
+  );
 });
 
 // The identity record round-trips through JS and verifies; the returned fingerprints match the engine.

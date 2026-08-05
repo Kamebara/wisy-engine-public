@@ -178,6 +178,101 @@ pub struct EngineTransitionDelta {
     pub removed: Vec<String>,
 }
 
+/// An epoch bundle together with the two things a record cannot state about itself.
+///
+/// ⚡⚡ **A record cannot carry its own address or its own hash**, and both are load-bearing: the rkey
+/// is bound into every wrap, and the CID is what the epoch after it names as its predecessor. So they
+/// arrive from the reader that fetched the record, in one value — the two facts come from one fetch,
+/// and splitting them into two arguments is an invitation to pair the rkey of one record with the CID
+/// of another.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineLocatedBundle {
+    /// The bundle as read.
+    pub bundle: EngineBundle,
+    /// The record key it was read at.
+    pub rkey: String,
+    /// The content address it was read at.
+    pub cid: String,
+}
+
+/// What a reader established about one member's identity record by fetching it.
+///
+/// ⚡ There is no *unverifiable* variant, because absence already says it: a member this list does not
+/// mention is one the reader did not resolve. The same shape as [`EngineMember`], for the same reason —
+/// a claim that can only be built by somebody who actually read a record is a claim with evidential
+/// value, and a "could not look" entry is a claim about somebody else's server.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineResolvedIdentity {
+    /// The member's DID.
+    pub did: String,
+    /// Content address of the record the reader actually fetched.
+    pub identity_cid: String,
+    /// The `identitySeq` that record carries.
+    pub identity_seq: u64,
+    /// The key ids live at the epoch's signed instant.
+    pub live_key_ids: Vec<String>,
+    /// The Ed25519 signing public key that record publishes (32 bytes).
+    #[serde(with = "serde_bytes")]
+    pub signing_public: Vec<u8>,
+}
+
+/// One member's identity-sequence floor: the highest sequence the chain has already cited for them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineSeqFloor {
+    /// The member's DID.
+    pub did: String,
+    /// The sequence established for them.
+    pub seq: u64,
+}
+
+/// Everything one acceptance decision needs: the epoch, where it was read, what came before it, and
+/// what the reader found.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineAcceptParams {
+    /// The epoch being accepted, as read.
+    pub next: EngineLocatedBundle,
+    /// The epoch before it, as read — `None` only for genesis.
+    ///
+    /// ⚠ Not the caller's choice which rule applies: the bundle's own signed height decides, and a
+    /// mismatch between the height and this field is a refusal rather than a fallback.
+    pub previous: Option<EngineLocatedBundle>,
+    /// The channel's creator, which `mayMint`/`mayAdmit: creator` are measured against.
+    pub creator_did: String,
+    /// The identity records the reader resolved. A member absent from this was not resolved.
+    pub resolved: Vec<EngineResolvedIdentity>,
+    /// The chain's per-member sequence floor so far. Empty is correct at genesis and wrong after it.
+    pub seq_floor: Vec<EngineSeqFloor>,
+}
+
+/// What accepting one epoch established — and the only value that can have installed its root.
+///
+/// ⚡⚡ Success is not `()` for [`wisy_protocol::coverage::VerifiedCoverage`]'s reason: an acceptance
+/// that resolved nothing must not be indistinguishable from one that resolved everything.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineAcceptedEpoch {
+    /// The epoch accepted.
+    pub epoch_id: String,
+    /// What it changed from its predecessor's member set. Empty at genesis.
+    pub delta: EngineTransitionDelta,
+    /// Members whose cited record the reader fetched and agreed with.
+    pub confirmed: Vec<EngineSeqFloor>,
+    /// Members the reader could not resolve — accepted on the bundle's own bytes, and outstanding.
+    pub unverified: Vec<String>,
+    /// The floor after this epoch, DID-sorted. ⚡ Raised here rather than by the caller: a ratchet a
+    /// caller can forget to turn is a ratchet that stops for whoever forgets.
+    pub seq_floor: Vec<EngineSeqFloor>,
+    /// Whether this epoch addressed a device key this engine holds, and its root is now held.
+    ///
+    /// ⓘ `false` is an ordinary outcome, not a fault: a reader walking a chain for a channel it is not
+    /// in accepts every epoch and holds none of them.
+    pub held: bool,
+}
+
 /// Inputs to provision a new epoch. The provisioner is always the engine's own identity.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

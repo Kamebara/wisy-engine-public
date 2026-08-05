@@ -15,9 +15,9 @@
 use wasm_bindgen::prelude::*;
 
 use wisy_engine::{
-    self as engine, EngineBundle, EngineDeviceList, EngineEncryptedRef, EngineEpochRef,
-    EngineGateEnvelope, EngineIdentityRecord, EnginePassphraseEnvelope, EngineProvisionParams,
-    EngineRotationProof, EngineSealedField, EngineSealedMessage,
+    self as engine, EngineAcceptParams, EngineBundle, EngineDeviceList, EngineEncryptedRef,
+    EngineEpochRef, EngineGateEnvelope, EngineIdentityRecord, EnginePassphraseEnvelope,
+    EngineProvisionParams, EngineRotationProof, EngineSealedField, EngineSealedMessage,
 };
 
 fn to_js<T: serde::Serialize>(value: &T) -> Result<JsValue, JsError> {
@@ -184,14 +184,16 @@ impl WasmEngine {
         to_js(&self.inner.provision_epoch(params)?)
     }
 
-    /// Open the wrap this device is addressed by in `bundle`, read from the record at `bundleRkey`,
-    /// and HOLD the root. Throws (fail-closed) if no wrap is for a key this engine holds, if the
-    /// context does not match, or if the root does not commit to this epoch.
-    #[wasm_bindgen(js_name = unwrapEpoch)]
-    pub fn unwrap_epoch(&mut self, bundle: JsValue, bundle_rkey: String) -> Result<(), JsError> {
-        let bundle: EngineBundle = from_js(bundle)?;
-        self.inner.unwrap_epoch(&bundle, &bundle_rkey)?;
-        Ok(())
+    /// Accept one epoch of a chain and, if it addressed a device key this engine holds, HOLD its root.
+    ///
+    /// The whole decision in one call: the bundle and its predecessor are verified, the predecessor is
+    /// checked to be the record it was read at, the chain rule is applied, the signing key is checked
+    /// against the minter's own identity record, device coverage is checked against what the reader
+    /// resolved, and only then is a root installed. Throws (fail-closed) on any of them.
+    #[wasm_bindgen(js_name = acceptEpoch)]
+    pub fn accept_epoch(&mut self, params: JsValue) -> Result<JsValue, JsError> {
+        let params: EngineAcceptParams = from_js(params)?;
+        to_js(&self.inner.accept_epoch(params)?)
     }
 
     /// Whether this engine currently holds the key for `epochId`.
@@ -448,7 +450,10 @@ pub fn derive_invitee_ref(channel_id: String, invitee_did: String) -> String {
 mod tests {
     use super::*;
     use wasm_bindgen_test::wasm_bindgen_test;
-    use wisy_engine::{EngineDeviceKeyMint, EngineMember, EngineProvisionParams};
+    use wisy_engine::{
+        EngineDeviceKeyMint, EngineLocatedBundle, EngineMember, EngineProvisionParams,
+        EngineResolvedIdentity,
+    };
 
     const NOW: f64 = 1_721_800_000_000.0;
 
@@ -509,9 +514,38 @@ mod tests {
         assert_eq!(opened, b"through wasm");
     }
 
-    // The device half of the crossing: a second engine loads the stored seed and opens the wrap that
-    // was addressed to that key id. This is the lifecycle a browser actually runs — the seed leaves as
-    // Base64 into an origin-private store and comes back next session.
+    /// What a reader who fetched this member's identity record found.
+    fn resolved(e: &WasmEngine, m: &EngineMember) -> EngineResolvedIdentity {
+        EngineResolvedIdentity {
+            did: m.did.clone(),
+            identity_cid: m.identity_cid.clone(),
+            identity_seq: m.identity_seq,
+            live_key_ids: m.device_keys.iter().map(|k| k.key_id.clone()).collect(),
+            signing_public: e.signing_public(),
+        }
+    }
+
+    fn accept_params(
+        bundle: &EngineBundle,
+        resolved: Vec<EngineResolvedIdentity>,
+    ) -> EngineAcceptParams {
+        EngineAcceptParams {
+            next: EngineLocatedBundle {
+                bundle: bundle.clone(),
+                rkey: format!("3kbundle{}", bundle.epoch_number),
+                cid: format!("bafy-{}", bundle.epoch_id),
+            },
+            previous: None,
+            creator_did: "did:plc:alice".into(),
+            resolved,
+            seq_floor: vec![],
+        }
+    }
+
+    // The device half of the crossing: a second engine loads the stored seed and accepts the epoch
+    // that addressed that key id. This is the lifecycle a browser actually runs — the seed leaves as
+    // Base64 into an origin-private store and comes back next session — and acceptance is the only
+    // route by which a root gets held, so the whole decision crosses the boundary with it.
     #[wasm_bindgen_test]
     fn a_device_key_loaded_from_its_seed_opens_the_wrap_through_the_binding() {
         let mut alice =
@@ -523,26 +557,36 @@ mod tests {
         let minted = bob.mint_device_key("phone".into(), NOW).unwrap();
         let mint: EngineDeviceKeyMint = serde_wasm_bindgen::from_value(minted).unwrap();
 
-        let members = vec![
-            member(&mut alice, true),
-            EngineMember {
-                did: bob.did(),
-                is_operator: false,
-                identity_cid: "bafy-bob".into(),
-                identity_seq: 1,
-                device_keys: vec![mint.key.clone()],
-            },
-        ];
+        let alice_member = member(&mut alice, true);
+        let bob_member = EngineMember {
+            did: bob.did(),
+            is_operator: false,
+            identity_cid: "bafy-bob".into(),
+            identity_seq: 1,
+            device_keys: vec![mint.key.clone()],
+        };
+        let readings = vec![resolved(&alice, &alice_member), resolved(&bob, &bob_member)];
         let bundle = alice
-            .provision_epoch(serde_wasm_bindgen::to_value(&params(1, None, members)).unwrap())
+            .provision_epoch(
+                serde_wasm_bindgen::to_value(&params(1, None, vec![alice_member, bob_member]))
+                    .unwrap(),
+            )
             .unwrap();
+        let bundle: EngineBundle = serde_wasm_bindgen::from_value(bundle).unwrap();
 
         let mut next =
             WasmEngine::from_scalar_with_pq_root("did:plc:bob".into(), &scalar(8), &[8u8; 16])
                 .unwrap();
         next.load_device_key(mint.key.key_id.clone(), mint.seed)
             .unwrap();
-        next.unwrap_epoch(bundle, "3kbundle1".into()).unwrap();
+        let accepted: wisy_engine::EngineAcceptedEpoch = serde_wasm_bindgen::from_value(
+            next.accept_epoch(
+                serde_wasm_bindgen::to_value(&accept_params(&bundle, readings)).unwrap(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(accepted.held);
         assert!(next.holds_epoch("chan_epoch_1".into()));
     }
 
