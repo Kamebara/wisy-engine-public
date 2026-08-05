@@ -184,16 +184,43 @@ impl WasmEngine {
         to_js(&self.inner.provision_epoch(params)?)
     }
 
-    /// Accept one epoch of a chain and, if it addressed a device key this engine holds, HOLD its root.
+    /// Accept one epoch of a channel's chain, hold its root if it addresses this device, and advance
+    /// the engine's own state for the channel to it.
     ///
-    /// The whole decision in one call: the bundle and its predecessor are verified, the predecessor is
-    /// checked to be the record it was read at, the chain rule is applied, the signing key is checked
-    /// against the minter's own identity record, device coverage is checked against what the reader
-    /// resolved, and only then is a root installed. Throws (fail-closed) on any of them.
+    /// The whole decision in one call, against the engine's own state: a genesis only where no chain
+    /// exists yet, anything later only on the head this engine last accepted; every resolved identity
+    /// record verified and every fact derived from it; the signing key checked against the minter's
+    /// own record; device coverage and the sequence ratchet against the floor the engine itself
+    /// raised; and only then a root installed. Throws (fail-closed) on any of them. Re-presenting the
+    /// accepted head returns what acceptance returned.
     #[wasm_bindgen(js_name = acceptEpoch)]
     pub fn accept_epoch(&mut self, params: JsValue) -> Result<JsValue, JsError> {
         let params: EngineAcceptParams = from_js(params)?;
         to_js(&self.inner.accept_epoch(params)?)
+    }
+
+    /// Where one channel's accepted chain currently ends, or `undefined` if this engine accepted none
+    /// of it.
+    #[wasm_bindgen(js_name = channelHead)]
+    pub fn channel_head(&self, channel_id: String) -> Result<JsValue, JsError> {
+        to_js(&self.inner.channel_head(&channel_id))
+    }
+
+    /// Seal one channel's acceptance state to this identity, for reload after a restart. Only the same
+    /// identity can load it back; an altered byte fails closed. ⚠ Authenticated, never fresh — a host
+    /// that replays an older checkpoint rewinds only its own view.
+    #[wasm_bindgen(js_name = exportChannelCheckpoint)]
+    pub fn export_channel_checkpoint(&self, channel_id: String) -> Result<JsValue, JsError> {
+        to_js(&self.inner.export_channel_checkpoint(&channel_id)?)
+    }
+
+    /// Load a channel's acceptance state this identity sealed earlier; returns the resumed head.
+    /// Throws if the engine already holds state for the channel — an import never rolls a live chain
+    /// back.
+    #[wasm_bindgen(js_name = importChannelCheckpoint)]
+    pub fn import_channel_checkpoint(&mut self, sealed: JsValue) -> Result<JsValue, JsError> {
+        let sealed: EngineSealedField = from_js(sealed)?;
+        to_js(&self.inner.import_channel_checkpoint(&sealed)?)
     }
 
     /// Whether this engine currently holds the key for `epochId`.
@@ -296,7 +323,9 @@ impl WasmEngine {
         to_js(&self.inner.build_epoch_code_gate(&epoch_id, &code)?)
     }
 
-    /// Joiner: recover an epoch key from an epoch-code gate and HOLD it. A wrong code throws.
+    /// Joiner: recover an epoch key from an epoch-code gate as a CANDIDATE — held only once the
+    /// epoch's own signed commitment vouches for it (at once if the epoch is this engine's accepted
+    /// head, at `acceptEpoch` otherwise; `holdsEpoch` answers which). A wrong code throws.
     #[wasm_bindgen(js_name = redeemEpochCodeGate)]
     pub fn redeem_epoch_code_gate(
         &mut self,
@@ -325,8 +354,9 @@ impl WasmEngine {
         )
     }
 
-    /// Joiner: recover the gate private key with the answer, unwrap the epoch key, and HOLD it. A wrong
-    /// answer or mismatched context throws.
+    /// Joiner: recover the gate private key with the answer and unwrap the epoch key as a CANDIDATE —
+    /// held only once the epoch's own commitment vouches for it, as `redeemEpochCodeGate` describes. A
+    /// wrong answer or mismatched context throws.
     #[wasm_bindgen(js_name = redeemQuestionGate)]
     pub fn redeem_question_gate(
         &mut self,
@@ -451,8 +481,8 @@ mod tests {
     use super::*;
     use wasm_bindgen_test::wasm_bindgen_test;
     use wisy_engine::{
-        EngineDeviceKeyMint, EngineLocatedBundle, EngineMember, EngineProvisionParams,
-        EngineResolvedIdentity,
+        EngineDeviceKeyMint, EngineLocatedBundle, EngineLocatedIdentity, EngineMember,
+        EngineProvisionParams,
     };
 
     const NOW: f64 = 1_721_800_000_000.0;
@@ -514,20 +544,29 @@ mod tests {
         assert_eq!(opened, b"through wasm");
     }
 
-    /// What a reader who fetched this member's identity record found.
-    fn resolved(e: &WasmEngine, m: &EngineMember) -> EngineResolvedIdentity {
-        EngineResolvedIdentity {
-            did: m.did.clone(),
-            identity_cid: m.identity_cid.clone(),
-            identity_seq: m.identity_seq,
-            live_key_ids: m.device_keys.iter().map(|k| k.key_id.clone()).collect(),
-            signing_public: e.signing_public(),
+    /// This member's identity record as a reader would have fetched it — the record itself crosses,
+    /// and the engine derives the signing key, sequence and live keys from what verifies.
+    fn resolved(e: &WasmEngine, m: &EngineMember) -> EngineLocatedIdentity {
+        let record = e
+            .sign_identity_record(
+                "2026-07-25T00:00:00.000Z".into(),
+                None,
+                to_js(&EngineDeviceList {
+                    identity_seq: m.identity_seq,
+                    keys: m.device_keys.clone(),
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        EngineLocatedIdentity {
+            record: serde_wasm_bindgen::from_value(record).unwrap(),
+            cid: m.identity_cid.clone(),
         }
     }
 
     fn accept_params(
         bundle: &EngineBundle,
-        resolved: Vec<EngineResolvedIdentity>,
+        resolved: Vec<EngineLocatedIdentity>,
     ) -> EngineAcceptParams {
         EngineAcceptParams {
             next: EngineLocatedBundle {
@@ -535,10 +574,8 @@ mod tests {
                 rkey: format!("3kbundle{}", bundle.epoch_number),
                 cid: format!("bafy-{}", bundle.epoch_id),
             },
-            previous: None,
             creator_did: "did:plc:alice".into(),
             resolved,
-            seq_floor: vec![],
         }
     }
 
@@ -588,6 +625,18 @@ mod tests {
         .unwrap();
         assert!(accepted.held);
         assert!(next.holds_epoch("chan_epoch_1".into()));
+
+        // And the acceptance state crosses a restart through the sealed checkpoint: a fresh engine
+        // from the same scalar resumes at the head this one accepted.
+        let sealed = next.export_channel_checkpoint("chan".into()).unwrap();
+        let mut restarted =
+            WasmEngine::from_scalar_with_pq_root("did:plc:bob".into(), &scalar(8), &[8u8; 16])
+                .unwrap();
+        let head: wisy_engine::EngineChannelHead =
+            serde_wasm_bindgen::from_value(restarted.import_channel_checkpoint(sealed).unwrap())
+                .unwrap();
+        assert_eq!(head.epoch_number, 1);
+        assert_eq!(head.cid, "bafy-chan_epoch_1");
     }
 
     // A bundle survives the crossing into JS intact and verifies; a member set edited on the JS side

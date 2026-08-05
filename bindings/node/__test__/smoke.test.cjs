@@ -40,15 +40,16 @@ function member(e, isOperator) {
   };
 }
 
-// What a reader who fetched this member's identity record found — including their signing key, which
-// is what joins `createdBy` to the key that actually signed an epoch.
+// This member's identity record as a reader would have fetched it. The record itself crosses the
+// boundary — the engine verifies it and derives the signing key, sequence and live keys from what
+// survived, so a caller can no longer just assert them.
 function resolved(e, m) {
   return {
-    did: m.did,
-    identityCid: m.identityCid,
-    identitySeq: m.identitySeq,
-    liveKeyIds: m.deviceKeys.map((k) => k.keyId),
-    signingPublic: e.signingPublic(),
+    record: e.signIdentityRecord('2026-07-25T00:00:00.000Z', null, {
+      identitySeq: m.identitySeq,
+      keys: m.deviceKeys,
+    }),
+    cid: m.identityCid,
   };
 }
 
@@ -122,15 +123,24 @@ test('a device key loaded from its stored seed opens the wrap', () => {
   next.loadDeviceKey(mint.key.keyId, mint.seed);
   const accepted = next.acceptEpoch({
     next: located(bundle),
-    previous: null,
     creatorDid: 'did:plc:alice',
     resolved: readings,
-    seqFloor: [],
   });
   assert.equal(accepted.held, true);
   assert.equal(accepted.epochId, 'chan_epoch_1');
   assert.deepEqual(accepted.unverified, []);
   assert.ok(next.holdsEpoch('chan_epoch_1'));
+
+  // The engine now holds the chain's head, and a sealed checkpoint carries it across a restart: the
+  // fresh engine resumes at the head without re-walking, and only this identity's engine can.
+  const head = next.channelHead('chan');
+  assert.equal(head.epochNumber, 1);
+  assert.equal(head.cid, 'bafy-chan_epoch_1');
+  const sealed = next.exportChannelCheckpoint('chan');
+  const restarted = Engine.fromScalarWithPqRoot('did:plc:bob', scalar(12), pqRoot(12));
+  assert.deepEqual(restarted.importChannelCheckpoint(sealed), head);
+  const mallory = Engine.fromScalarWithPqRoot('did:plc:mallory', scalar(14), pqRoot(14));
+  assert.throws(() => mallory.importChannelCheckpoint(sealed), /decryption failed/);
 
   // And a wrap read from the wrong record does not open: the rkey is bound and is not in the bundle.
   const other = Engine.fromScalarWithPqRoot('did:plc:bob', scalar(12), pqRoot(12));
@@ -138,28 +148,23 @@ test('a device key loaded from its stored seed opens the wrap', () => {
   assert.throws(() =>
     other.acceptEpoch({
       next: { ...located(bundle), rkey: '3kwrongrkey' },
-      previous: null,
       creatorDid: 'did:plc:alice',
       resolved: readings,
-      seqFloor: [],
     }),
   );
 
   // ⚡⚡ And the epoch is refused outright when its signing key is not the one the minter's own record
-  // publishes — the join nothing else in the bundle makes. Alice's reading is replaced with a
-  // stranger's key, which is what a reader would find if an ex-member had signed in her name.
+  // publishes — the join nothing else in the bundle makes. Alice's reading is replaced with an
+  // impostor's record: self-consistent, verifying, naming her DID — and publishing the wrong key,
+  // which is what a reader fetching from the wrong repository would be holding.
   const stranger = Engine.fromScalarWithPqRoot('did:plc:alice', scalar(13), pqRoot(13));
+  const impostorReading = resolved(stranger, member(stranger, true));
   assert.throws(
     () =>
       other.acceptEpoch({
         next: located(bundle),
-        previous: null,
         creatorDid: 'did:plc:alice',
-        resolved: [
-          { ...readings[0], signingPublic: stranger.signingPublic() },
-          readings[1],
-        ],
-        seqFloor: [],
+        resolved: [{ record: impostorReading.record, cid: readings[0].cid }, readings[1]],
       }),
     /not the one its minter publishes/,
   );

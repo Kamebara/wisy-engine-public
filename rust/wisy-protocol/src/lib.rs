@@ -13,6 +13,7 @@
 
 pub mod admission;
 pub mod archive;
+pub mod checkpoint;
 pub mod coverage;
 pub mod device;
 pub mod epoch;

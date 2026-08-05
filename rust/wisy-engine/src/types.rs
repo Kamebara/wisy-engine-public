@@ -196,26 +196,33 @@ pub struct EngineLocatedBundle {
     pub cid: String,
 }
 
-/// What a reader established about one member's identity record by fetching it.
+/// One member's identity record, as the reader fetched it.
 ///
-/// ⚡ There is no *unverifiable* variant, because absence already says it: a member this list does not
-/// mention is one the reader did not resolve. The same shape as [`EngineMember`], for the same reason —
-/// a claim that can only be built by somebody who actually read a record is a claim with evidential
-/// value, and a "could not look" entry is a claim about somebody else's server.
+/// ⚡⚡ **Evidence is a record, never a caller's summary of one.** The signing key, the sequence and
+/// the live key ids used to cross this boundary as five loose fields, and every one of them was a
+/// claim the engine adopted unchecked — a caller could invent a "resolved" identity outright. Now the
+/// record itself crosses: the engine verifies it end to end ([`crate::verify_identity_record`]) and
+/// *derives* those facts from what survived, so the only way to state them is to hand over something
+/// that proves them.
+///
+/// ⚠⚠ **What the caller still owes, and cannot be relieved of: that this record came from that DID's
+/// repository.** A record binds a DID to its keys inside its own signature, but the signature is made
+/// by the key the record itself publishes — so a stranger can sign a well-formed record naming any
+/// DID. What makes it *the* DID's record is where it was fetched from, because a repository is the
+/// signature — and where a thing was fetched from is a fact about the fetch, which an engine with no
+/// network can carry but never establish. The `cid` is the same kind of fact, for the same reason a
+/// bundle's is ([`EngineLocatedBundle`]).
+///
+/// ⚡ There is still no *unverifiable* variant, because absence already says it: a member this list
+/// does not mention is one the reader did not resolve, and a "could not look" entry is a claim about
+/// somebody else's server.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct EngineResolvedIdentity {
-    /// The member's DID.
-    pub did: String,
-    /// Content address of the record the reader actually fetched.
-    pub identity_cid: String,
-    /// The `identitySeq` that record carries.
-    pub identity_seq: u64,
-    /// The key ids live at the epoch's signed instant.
-    pub live_key_ids: Vec<String>,
-    /// The Ed25519 signing public key that record publishes (32 bytes).
-    #[serde(with = "serde_bytes")]
-    pub signing_public: Vec<u8>,
+pub struct EngineLocatedIdentity {
+    /// The identity record as read. Verified by the engine before any fact is taken from it.
+    pub record: EngineIdentityRecord,
+    /// The content address it was read at.
+    pub cid: String,
 }
 
 /// One member's identity-sequence floor: the highest sequence the chain has already cited for them.
@@ -228,24 +235,30 @@ pub struct EngineSeqFloor {
     pub seq: u64,
 }
 
-/// Everything one acceptance decision needs: the epoch, where it was read, what came before it, and
-/// what the reader found.
+/// Everything one acceptance decision needs from outside the engine: the epoch, where it was read,
+/// the creator anchor, and what the reader found.
+///
+/// ⚡⚡ **No predecessor and no floor, because the engine holds both.** They used to be arguments, and
+/// an argument is a fact the caller manages: a self-made "epoch 1" could stand in for the genesis this
+/// chain actually started from, and an empty `seqFloor` re-passed on every call reset the ratchet to
+/// zero. The predecessor of an epoch is the head this engine last accepted for the channel, and the
+/// floor is what its acceptances raised — neither is anybody's to state.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EngineAcceptParams {
     /// The epoch being accepted, as read.
     pub next: EngineLocatedBundle,
-    /// The epoch before it, as read — `None` only for genesis.
-    ///
-    /// ⚠ Not the caller's choice which rule applies: the bundle's own signed height decides, and a
-    /// mismatch between the height and this field is a refusal rather than a fallback.
-    pub previous: Option<EngineLocatedBundle>,
     /// The channel's creator, which `mayMint`/`mayAdmit: creator` are measured against.
+    ///
+    /// ⚠ A trust input exactly once: at genesis, where it is the anchor — the channel id is the rkey
+    /// of a record in the creator's own repository, and which repository that was is a fact about the
+    /// caller's fetch. After genesis the engine's own state is the authority, and a call that names
+    /// anybody else is refused rather than believed.
     pub creator_did: String,
-    /// The identity records the reader resolved. A member absent from this was not resolved.
-    pub resolved: Vec<EngineResolvedIdentity>,
-    /// The chain's per-member sequence floor so far. Empty is correct at genesis and wrong after it.
-    pub seq_floor: Vec<EngineSeqFloor>,
+    /// The identity records the reader resolved, each as read. A member absent from this was not
+    /// resolved; a record here that does not verify refuses the whole acceptance — a corrupt exhibit
+    /// is a fault, not an absence.
+    pub resolved: Vec<EngineLocatedIdentity>,
 }
 
 /// What accepting one epoch established — and the only value that can have installed its root.
@@ -263,14 +276,38 @@ pub struct EngineAcceptedEpoch {
     pub confirmed: Vec<EngineSeqFloor>,
     /// Members the reader could not resolve — accepted on the bundle's own bytes, and outstanding.
     pub unverified: Vec<String>,
-    /// The floor after this epoch, DID-sorted. ⚡ Raised here rather than by the caller: a ratchet a
-    /// caller can forget to turn is a ratchet that stops for whoever forgets.
+    /// The channel's floor after this epoch, DID-sorted. ⚡ Raised and *held* by the engine — a
+    /// ratchet a caller can forget to turn is a ratchet that stops for whoever forgets, and one a
+    /// caller re-supplies is one it can reset. Reported here so a client can display it, never so it
+    /// can hand it back.
     pub seq_floor: Vec<EngineSeqFloor>,
     /// Whether this epoch addressed a device key this engine holds, and its root is now held.
     ///
     /// ⓘ `false` is an ordinary outcome, not a fault: a reader walking a chain for a channel it is not
     /// in accepts every epoch and holds none of them.
     pub held: bool,
+}
+
+/// Where one channel's accepted chain currently ends, as this engine holds it.
+///
+/// Returned by [`crate::Engine::channel_head`] and by a checkpoint import, so a caller knows which
+/// height to resume reading from. Everything here is a fact the engine established by accepting; none
+/// of it is an input anywhere.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineChannelHead {
+    /// The channel this is the head of.
+    pub channel_id: String,
+    /// The creator the chain was anchored to at genesis.
+    pub creator_did: String,
+    /// The accepted head's epoch identifier.
+    pub epoch_id: String,
+    /// The accepted head's height.
+    pub epoch_number: u64,
+    /// The content address the head was read at — what the next epoch must name as its predecessor.
+    pub cid: String,
+    /// The channel's identity-sequence floor after the head, DID-sorted.
+    pub seq_floor: Vec<EngineSeqFloor>,
 }
 
 /// Inputs to provision a new epoch. The provisioner is always the engine's own identity.

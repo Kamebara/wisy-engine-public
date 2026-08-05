@@ -190,17 +190,51 @@ impl NodeEngine {
         env.to_js_value(&bundle)
     }
 
-    /// Accept one epoch of a chain and, if it addressed a device key this engine holds, HOLD its root.
+    /// Accept one epoch of a channel's chain, hold its root if it addresses this device, and advance
+    /// the engine's own state for the channel to it.
     ///
-    /// The whole decision in one call: the bundle and its predecessor are verified, the predecessor is
-    /// checked to be the record it was read at, the chain rule is applied, the signing key is checked
-    /// against the minter's own identity record, device coverage is checked against what the reader
-    /// resolved, and only then is a root installed. Throws (fail-closed) on any of them.
+    /// The whole decision in one call, against the engine's own state: a genesis only where no chain
+    /// exists yet, anything later only on the head this engine last accepted; every resolved identity
+    /// record verified and every fact derived from it; the signing key checked against the minter's
+    /// own record; device coverage and the sequence ratchet against the floor the engine itself
+    /// raised; and only then a root installed. Throws (fail-closed) on any of them. Re-presenting the
+    /// accepted head returns what acceptance returned.
     #[napi(js_name = "acceptEpoch")]
     pub fn accept_epoch(&mut self, env: Env, params: JsUnknown) -> Result<JsUnknown> {
         let params: engine::EngineAcceptParams = env.from_js_value(params)?;
         let accepted = self.inner.accept_epoch(params).map_err(to_napi)?;
         env.to_js_value(&accepted)
+    }
+
+    /// Where one channel's accepted chain currently ends, or `null` if this engine accepted none of it.
+    #[napi(js_name = "channelHead")]
+    pub fn channel_head(&self, env: Env, channel_id: String) -> Result<JsUnknown> {
+        env.to_js_value(&self.inner.channel_head(&channel_id))
+    }
+
+    /// Seal one channel's acceptance state to this identity, for reload after a restart. Only the same
+    /// identity can load it back; an altered byte fails closed. ⚠ Authenticated, never fresh — a host
+    /// that replays an older checkpoint rewinds only its own view.
+    #[napi(js_name = "exportChannelCheckpoint")]
+    pub fn export_channel_checkpoint(&self, env: Env, channel_id: String) -> Result<JsUnknown> {
+        let sealed = self
+            .inner
+            .export_channel_checkpoint(&channel_id)
+            .map_err(to_napi)?;
+        env.to_js_value(&sealed)
+    }
+
+    /// Load a channel's acceptance state this identity sealed earlier; returns the resumed head.
+    /// Throws if the engine already holds state for the channel — an import never rolls a live chain
+    /// back.
+    #[napi(js_name = "importChannelCheckpoint")]
+    pub fn import_channel_checkpoint(&mut self, env: Env, sealed: JsUnknown) -> Result<JsUnknown> {
+        let sealed: engine::EngineSealedField = env.from_js_value(sealed)?;
+        let head = self
+            .inner
+            .import_channel_checkpoint(&sealed)
+            .map_err(to_napi)?;
+        env.to_js_value(&head)
     }
 
     /// Whether this engine currently holds the key for `epochId`.
@@ -325,7 +359,9 @@ impl NodeEngine {
         env.to_js_value(&out)
     }
 
-    /// Joiner: recover an epoch key from an epoch-code gate and HOLD it. A wrong code throws.
+    /// Joiner: recover an epoch key from an epoch-code gate as a CANDIDATE — held only once the
+    /// epoch's own signed commitment vouches for it (at once if the epoch is this engine's accepted
+    /// head, at `acceptEpoch` otherwise; `holdsEpoch` answers which). A wrong code throws.
     #[napi(js_name = "redeemEpochCodeGate")]
     pub fn redeem_epoch_code_gate(
         &mut self,
@@ -357,8 +393,9 @@ impl NodeEngine {
         env.to_js_value(&out)
     }
 
-    /// Joiner: recover the gate private key with the answer, unwrap the epoch key, and HOLD it. A wrong
-    /// answer or mismatched context throws.
+    /// Joiner: recover the gate private key with the answer and unwrap the epoch key as a CANDIDATE —
+    /// held only once the epoch's own commitment vouches for it, as `redeemEpochCodeGate` describes. A
+    /// wrong answer or mismatched context throws.
     #[napi(js_name = "redeemQuestionGate")]
     pub fn redeem_question_gate(
         &mut self,

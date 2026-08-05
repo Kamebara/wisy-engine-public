@@ -6,8 +6,9 @@
 //! the mobile app exercises, minus the language bridge (which UniFFI generates and CI bindgen-checks).
 
 use wisy_engine::{
-    EngineAcceptParams, EngineAcceptedEpoch, EngineBundle, EngineDeviceKeyMint, EngineFingerprints,
-    EngineLocatedBundle, EngineMember, EngineProvisionParams, EngineResolvedIdentity,
+    EngineAcceptParams, EngineAcceptedEpoch, EngineBundle, EngineChannelHead, EngineDeviceKey,
+    EngineDeviceKeyMint, EngineFingerprints, EngineLocatedBundle, EngineLocatedIdentity,
+    EngineMember, EngineProvisionParams,
 };
 use wisy_uniffi::{derive_channel_ref, verify_epoch_bundle, verify_identity_record, Engine};
 
@@ -142,10 +143,31 @@ fn non_member_cannot_open_foreign_epoch() {
     assert!(mallory.open_message(sealed_json).is_err());
 }
 
+/// This identity's record as a reader would have fetched it — the record itself crosses the bridge,
+/// and the engine derives every acceptance fact from what verifies.
+fn reading(engine: &Engine, cid: &str, keys: &[EngineDeviceKey]) -> EngineLocatedIdentity {
+    let devices = serde_json::json!({
+        "identitySeq": 1,
+        "keys": serde_json::to_value(keys).unwrap(),
+    });
+    let record_json = engine
+        .sign_identity_record(
+            "2026-07-25T00:00:00.000Z".to_string(),
+            None,
+            devices.to_string(),
+        )
+        .unwrap();
+    EngineLocatedIdentity {
+        record: serde_json::from_str(&record_json).unwrap(),
+        cid: cid.to_string(),
+    }
+}
+
 // The acceptance decision across the bridge: a two-member epoch is accepted by the member it
-// addressed, and the same epoch is refused when the minter's own record publishes a different signing
-// key. The second is the crossing worth testing — the reader's findings are the half of the decision
-// the phone supplies, so a field that does not marshal turns a refusal into an acceptance.
+// addressed, its state survives a restart through the sealed checkpoint, and the same epoch is
+// refused when the minter's own record publishes a different signing key. The refusal is the crossing
+// worth testing — the reader's findings are the half of the decision the phone supplies, so a field
+// that does not marshal turns a refusal into an acceptance.
 #[test]
 fn an_epoch_is_accepted_through_the_bridge_and_refused_when_the_minter_key_is_not_theirs() {
     let alice =
@@ -157,7 +179,6 @@ fn an_epoch_is_accepted_through_the_bridge_and_refused_when_the_minter_key_is_no
         serde_json::from_str(&bob.mint_device_key("phone".to_string(), NOW).unwrap()).unwrap();
 
     let mut params: EngineProvisionParams = serde_json::from_str(&provision_json(&alice)).unwrap();
-    let bobs_key_id = bobs_mint.key.key_id.clone();
     params.members.push(EngineMember {
         did: bob.did(),
         is_operator: false,
@@ -165,7 +186,6 @@ fn an_epoch_is_accepted_through_the_bridge_and_refused_when_the_minter_key_is_no
         identity_seq: 1,
         device_keys: vec![bobs_mint.key],
     });
-    let alices_key_id = params.members[0].device_keys[0].key_id.clone();
     let bundle: EngineBundle = serde_json::from_str(
         &alice
             .provision_epoch(serde_json::to_string(&params).unwrap())
@@ -174,32 +194,18 @@ fn an_epoch_is_accepted_through_the_bridge_and_refused_when_the_minter_key_is_no
     .unwrap();
 
     let readings = vec![
-        EngineResolvedIdentity {
-            did: alice.did(),
-            identity_cid: "bafy-alice".to_string(),
-            identity_seq: 1,
-            live_key_ids: vec![alices_key_id],
-            signing_public: alice.signing_public(),
-        },
-        EngineResolvedIdentity {
-            did: bob.did(),
-            identity_cid: "bafy-bob".to_string(),
-            identity_seq: 1,
-            live_key_ids: vec![bobs_key_id],
-            signing_public: bob.signing_public(),
-        },
+        reading(&alice, "bafy-alice", &params.members[0].device_keys),
+        reading(&bob, "bafy-bob", &params.members[1].device_keys),
     ];
-    let accept = |resolved: Vec<EngineResolvedIdentity>| {
+    let accept = |resolved: Vec<EngineLocatedIdentity>| {
         serde_json::to_string(&EngineAcceptParams {
             next: EngineLocatedBundle {
                 bundle: bundle.clone(),
                 rkey: "3kbundleone".to_string(),
                 cid: "bafy-ep1".to_string(),
             },
-            previous: None,
             creator_did: "did:plc:alice".to_string(),
             resolved,
-            seq_floor: vec![],
         })
         .unwrap()
     };
@@ -210,11 +216,29 @@ fn an_epoch_is_accepted_through_the_bridge_and_refused_when_the_minter_key_is_no
     assert_eq!(accepted.epoch_id, "ep1");
     assert!(bob.holds_epoch("ep1".to_string()));
 
+    // The chain's head crosses a restart through the sealed checkpoint, and only for this identity.
+    let sealed = bob.export_channel_checkpoint("chan".to_string()).unwrap();
+    let restarted =
+        Engine::from_scalar_with_pq_root("did:plc:bob".to_string(), scalar(6), pq_root(6)).unwrap();
+    let head: EngineChannelHead =
+        serde_json::from_str(&restarted.import_channel_checkpoint(sealed.clone()).unwrap())
+            .unwrap();
+    assert_eq!(head.epoch_number, 1);
+    assert_eq!(head.cid, "bafy-ep1");
+    let mallory =
+        Engine::from_scalar_with_pq_root("did:plc:mallory".to_string(), scalar(9), pq_root(9))
+            .unwrap();
+    assert!(mallory.import_channel_checkpoint(sealed).is_err());
+
+    // The impostor's record is self-consistent, verifying, and names Alice's DID — and publishes the
+    // wrong key, which is what a reader fetching from the wrong repository would be holding.
     let stranger =
         Engine::from_scalar_with_pq_root("did:plc:alice".to_string(), scalar(7), pq_root(7))
             .unwrap();
+    let strangers_mint: EngineDeviceKeyMint =
+        serde_json::from_str(&stranger.mint_device_key("dev".to_string(), NOW).unwrap()).unwrap();
     let mut lied_about = readings;
-    lied_about[0].signing_public = stranger.signing_public();
+    lied_about[0] = reading(&stranger, "bafy-alice", &[strangers_mint.key]);
     let elsewhere =
         Engine::from_scalar_with_pq_root("did:plc:bob".to_string(), scalar(6), pq_root(6)).unwrap();
     assert!(elsewhere.accept_epoch(accept(lied_about)).is_err());

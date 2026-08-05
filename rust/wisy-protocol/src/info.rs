@@ -304,6 +304,13 @@ pub const LABELS: &[Label] = &[
         introduced_in: 5,
     },
     Label {
+        name: "acceptance-checkpoint",
+        head: "wisy|v5|acceptance-checkpoint",
+        purpose: "identity-derived key that seals a channel's acceptance state across a restart",
+        inputs: &[],
+        introduced_in: 5,
+    },
+    Label {
         name: "msg-chain",
         head: "shadowcaster|v2|msgchain",
         purpose: "chainKey[0] of one (epoch, sender, device) message ratchet, from the epoch root",
@@ -443,6 +450,15 @@ pub fn self_index_key_info() -> Vec<u8> {
     label("self-index").render(&[])
 }
 
+/// Identity-derived key that seals a channel's acceptance state across a restart (D48).
+///
+/// Keyed on the identity scalar for [`self_index_key_info`]'s reason — the state must survive a
+/// restore from the DNA on a machine that has never seen the channel — and a distinct label so a
+/// sealed checkpoint can never be opened as a self-index field or the reverse.
+pub fn acceptance_checkpoint_info() -> Vec<u8> {
+    label("acceptance-checkpoint").render(&[])
+}
+
 /// Epoch-key-derived subkey that encrypts the channel reference on a public epoch record.
 pub fn epoch_ref_info() -> Vec<u8> {
     label("epoch-ref").render(&[])
@@ -554,6 +570,10 @@ mod tests {
         assert_eq!(invitee_ref_info(), b"shadowcaster|v1|invitee-ref");
         assert_eq!(channel_name_key_info(), b"shadowcaster|v1|channel-name");
         assert_eq!(self_index_key_info(), b"shadowcaster|v1|self-index");
+        assert_eq!(
+            acceptance_checkpoint_info(),
+            b"wisy|v5|acceptance-checkpoint"
+        );
         assert_eq!(epoch_ref_info(), b"shadowcaster|v1|epoch-ref");
         assert_eq!(
             mlkem_independent_seed_info(),

@@ -212,17 +212,48 @@ impl Engine {
         dump(&bundle)
     }
 
-    /// Accept one epoch of a chain and, if it addressed a device key this engine holds, HOLD its root.
+    /// Accept one epoch of a channel's chain, hold its root if it addresses this device, and advance
+    /// the engine's own state for the channel to it.
     ///
     /// `params_json` is an `EngineAcceptParams`; returns the `EngineAcceptedEpoch` (JSON). The whole
-    /// decision in one call: the bundle and its predecessor are verified, the predecessor is checked to
-    /// be the record it was read at, the chain rule is applied, the signing key is checked against the
-    /// minter's own identity record, device coverage is checked against what the reader resolved, and
-    /// only then is a root installed. Fails closed on any of them.
+    /// decision in one call, against the engine's own state: a genesis only where no chain exists yet,
+    /// anything later only on the head this engine last accepted; every resolved identity record
+    /// verified and every fact derived from it; the signing key checked against the minter's own
+    /// record; device coverage and the sequence ratchet against the floor the engine itself raised;
+    /// and only then a root installed. Fails closed on any of them. Re-presenting the accepted head
+    /// returns what acceptance returned.
     pub fn accept_epoch(&self, params_json: String) -> Result<String, WisyError> {
         let params: engine::EngineAcceptParams = parse(&params_json)?;
         let accepted = self.inner.lock().accept_epoch(params)?;
         dump(&accepted)
+    }
+
+    /// Where one channel's accepted chain currently ends, as an `EngineChannelHead` (JSON), or `None`
+    /// if this engine accepted none of it.
+    pub fn channel_head(&self, channel_id: String) -> Result<Option<String>, WisyError> {
+        self.inner
+            .lock()
+            .channel_head(&channel_id)
+            .map(|head| dump(&head))
+            .transpose()
+    }
+
+    /// Seal one channel's acceptance state to this identity for reload after a restart, as an
+    /// `EngineSealedField` (JSON). Only the same identity can load it back; an altered byte fails
+    /// closed. ⚠ Authenticated, never fresh — a host replaying an older checkpoint rewinds only its
+    /// own view.
+    pub fn export_channel_checkpoint(&self, channel_id: String) -> Result<String, WisyError> {
+        let sealed = self.inner.lock().export_channel_checkpoint(&channel_id)?;
+        dump(&sealed)
+    }
+
+    /// Load a channel's acceptance state this identity sealed earlier; returns the resumed
+    /// `EngineChannelHead` (JSON). Fails if the engine already holds state for the channel — an
+    /// import never rolls a live chain back.
+    pub fn import_channel_checkpoint(&self, sealed_json: String) -> Result<String, WisyError> {
+        let sealed: engine::EngineSealedField = parse(&sealed_json)?;
+        let head = self.inner.lock().import_channel_checkpoint(&sealed)?;
+        dump(&head)
     }
 
     /// Whether this engine currently holds the key for `epoch_id`.
@@ -326,7 +357,9 @@ impl Engine {
         dump(&out)
     }
 
-    /// Joiner: recover an epoch key from an epoch-code gate and HOLD it. `envelope_json` is an
+    /// Joiner: recover an epoch key from an epoch-code gate as a CANDIDATE — held only once the
+    /// epoch's own signed commitment vouches for it (at once if the epoch is this engine's accepted
+    /// head, at `accept_epoch` otherwise; `holds_epoch` answers which). `envelope_json` is an
     /// `EnginePassphraseEnvelope`. A wrong code fails closed.
     pub fn redeem_epoch_code_gate(
         &self,
@@ -356,9 +389,10 @@ impl Engine {
         dump(&out)
     }
 
-    /// Joiner: recover the gate private key with the answer, unwrap the epoch key, and HOLD it.
-    /// `envelope_json` is an `EngineGateEnvelope`, `wrapped_private_json` an `EnginePassphraseEnvelope`.
-    /// A wrong answer or mismatched context fails closed.
+    /// Joiner: recover the gate private key with the answer and unwrap the epoch key as a CANDIDATE —
+    /// held only once the epoch's own commitment vouches for it, as `redeem_epoch_code_gate`
+    /// describes. `envelope_json` is an `EngineGateEnvelope`, `wrapped_private_json` an
+    /// `EnginePassphraseEnvelope`. A wrong answer or mismatched context fails closed.
     pub fn redeem_question_gate(
         &self,
         epoch_id: String,
