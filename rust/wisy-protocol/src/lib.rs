@@ -17,6 +17,7 @@ pub mod channel;
 pub mod checkpoint;
 pub mod coverage;
 pub mod device;
+pub mod dna;
 pub mod epoch;
 mod framing;
 pub mod identity;

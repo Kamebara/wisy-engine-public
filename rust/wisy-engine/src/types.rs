@@ -26,6 +26,26 @@ pub struct EngineFingerprints {
     pub identity: String,
 }
 
+/// The two seeds a DNA code carries, and the DID they belong to.
+///
+/// ⚠⚠ **Both fields are secrets and this type is the one place they cross the boundary.** A device
+/// keeps `identitySeed` (the mobile keychain slot, the browser's sealed vault) and the whole value
+/// belongs in exactly one other place: a `WISY-KEY-2.` code a person wrote down. ⓘ It crosses for the
+/// same reason a minted device seed does — a host that cannot be handed its own key material is a host
+/// that cannot store it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineDna {
+    /// The subject DID this account is.
+    pub did: String,
+    /// Reproduces the Ed25519 signing key and the P-256 self-seal key.
+    #[serde(with = "serde_bytes")]
+    pub identity_seed: Vec<u8>,
+    /// Reproduces the archival key pair and the archive pointer sub-key.
+    #[serde(with = "serde_bytes")]
+    pub vault_seed: Vec<u8>,
+}
+
 /// A human-verifiable identity fingerprint: a readable code and a QR payload.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

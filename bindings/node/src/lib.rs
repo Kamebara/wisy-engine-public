@@ -545,3 +545,26 @@ pub fn derive_invitee_ref(env: Env, channel: JsUnknown, invitee_did: String) -> 
     let channel: engine::EngineChannelIdentity = env.from_js_value(channel)?;
     Ok(engine::derive_invitee_ref(&channel, &invitee_did))
 }
+
+/// Draw a fresh account under `did`: `{ did, identitySeed, vaultSeed }`.
+///
+/// ⚠⚠ Both seeds are secrets. `identitySeed` goes to `fromIdentitySeed` and is what this device keeps;
+/// the whole value goes to `encodeDna` once, for a person to write down.
+#[napi(js_name = "createDna")]
+pub fn create_dna(env: Env, did: String) -> Result<JsUnknown> {
+    env.to_js_value(&engine::create_dna(&did))
+}
+
+/// Write the `WISY-KEY-2.` code a person keeps. ⚠⚠ The returned string is the account.
+#[napi(js_name = "encodeDna")]
+pub fn encode_dna(env: Env, dna: JsUnknown) -> Result<String> {
+    let dna: engine::EngineDna = env.from_js_value(dna)?;
+    engine::encode_dna(&dna).map_err(to_napi)
+}
+
+/// Read a DNA code back. A `WISY-KEY-1` code throws `unsupported protocol version: 1` — it is a real
+/// backup in the key model protocol 5 replaced, and there is no migration.
+#[napi(js_name = "decodeDna")]
+pub fn decode_dna(env: Env, code: String) -> Result<JsUnknown> {
+    env.to_js_value(&engine::decode_dna(&code).map_err(to_napi)?)
+}

@@ -590,3 +590,25 @@ pub fn derive_channel_ref(founded_by: String, channel_id: String) -> String {
 pub fn derive_invitee_ref(founded_by: String, channel_id: String, invitee_did: String) -> String {
     engine::derive_invitee_ref(&channel_of(founded_by, channel_id), &invitee_did)
 }
+
+/// Draw a fresh account under `did`, as JSON: `{ did, identitySeed, vaultSeed }`.
+///
+/// ⚠⚠ Both seeds are secrets. `identitySeed` goes to `fromIdentitySeed` and is what this device keeps
+/// in its keychain; the whole value goes to `encodeDna` once, for a person to write down.
+#[uniffi::export]
+pub fn create_dna(did: String) -> Result<String, WisyError> {
+    dump(&engine::create_dna(&did))
+}
+
+/// Write the `WISY-KEY-2.` code a person keeps. ⚠⚠ The returned string is the account.
+#[uniffi::export]
+pub fn encode_dna(dna_json: String) -> Result<String, WisyError> {
+    Ok(engine::encode_dna(&parse(&dna_json)?)?)
+}
+
+/// Read a DNA code back, as JSON. A `WISY-KEY-1` code fails with `unsupported protocol version: 1` —
+/// it is a real backup in the key model protocol 5 replaced, and there is no migration.
+#[uniffi::export]
+pub fn decode_dna(code: String) -> Result<String, WisyError> {
+    dump(&engine::decode_dna(&code)?)
+}

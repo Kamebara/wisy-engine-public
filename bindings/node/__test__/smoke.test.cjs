@@ -15,6 +15,9 @@ const {
   sealChannelField,
   openChannelField,
   defaultPolicy,
+  createDna,
+  encodeDna,
+  decodeDna,
 } = require('../index.js');
 
 function identitySeed(seed) {
@@ -22,6 +25,30 @@ function identitySeed(seed) {
 }
 
 const NOW = 1721800000000;
+
+// The DNA code is the only form either seed is meant to exist in outside the engine, so the crossing
+// is part of the claim: a code written here restores the same account, and an old one says so.
+test('a DNA code crosses to JS and back, and a v1 code is refused by number', () => {
+  const dna = createDna('did:plc:alice');
+  assert.equal(dna.did, 'did:plc:alice');
+  assert.equal(dna.identitySeed.length, 32);
+  assert.equal(dna.vaultSeed.length, 32);
+  assert.notDeepEqual(dna.identitySeed, dna.vaultSeed);
+
+  const code = encodeDna(dna);
+  assert.ok(code.startsWith('WISY-KEY-2.'));
+  const restored = decodeDna(code);
+  assert.deepEqual(restored, dna);
+
+  // The account the seed rebuilds is the same one — which is the whole of what a backup promises.
+  const original = Engine.fromIdentitySeed(dna.did, Buffer.from(dna.identitySeed));
+  const elsewhere = Engine.fromIdentitySeed(restored.did, Buffer.from(restored.identitySeed));
+  assert.deepEqual(original.fingerprints(), elsewhere.fingerprints());
+
+  // ⚠⚠ A person shown "this code is damaged" for a valid older backup would go looking for a typo.
+  assert.throws(() => decodeDna('WISY-KEY-1.eyJkaWQiOiJ4In0'), /unsupported protocol version: 1/);
+  assert.throws(() => decodeDna('nonsense'), /not a Wisy key code/);
+});
 
 // The channel these tests are about: Alice's, at rkey `chan`. ⓘ A channel is `(foundedBy, channelId)`
 // and crosses as an object — an rkey is unique in one repository, so it names a channel only with the

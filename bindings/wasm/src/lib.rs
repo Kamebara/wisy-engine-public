@@ -519,6 +519,29 @@ pub fn derive_invitee_ref(channel: JsValue, invitee_did: String) -> Result<Strin
     Ok(engine::derive_invitee_ref(&channel, &invitee_did))
 }
 
+/// Draw a fresh account under `did`: `{ did, identitySeed, vaultSeed }`.
+///
+/// ⚠⚠ Both seeds are secrets. `identitySeed` goes to `fromIdentitySeed` and is what this device keeps;
+/// the whole value goes to `encodeDna` once, for a person to write down.
+#[wasm_bindgen(js_name = createDna)]
+pub fn create_dna(did: String) -> Result<JsValue, JsError> {
+    to_js(&engine::create_dna(&did))
+}
+
+/// Write the `WISY-KEY-2.` code a person keeps. ⚠⚠ The returned string is the account.
+#[wasm_bindgen(js_name = encodeDna)]
+pub fn encode_dna(dna: JsValue) -> Result<String, JsError> {
+    let dna: engine::EngineDna = from_js(dna)?;
+    Ok(engine::encode_dna(&dna)?)
+}
+
+/// Read a DNA code back. A `WISY-KEY-1` code throws `unsupported protocol version: 1` — it is a real
+/// backup in the key model protocol 5 replaced, and there is no migration.
+#[wasm_bindgen(js_name = decodeDna)]
+pub fn decode_dna(code: String) -> Result<JsValue, JsError> {
+    to_js(&engine::decode_dna(&code)?)
+}
+
 // The binding is exercised on its real target (wasm) via `wasm-pack test --node`; these tests are
 // gated off the native build so the workspace's native `cargo test` stays clean.
 #[cfg(all(test, target_arch = "wasm32"))]
@@ -759,6 +782,33 @@ mod tests {
         let bobs = bob.provision_epoch(at(2, Some(&head), promoted)).unwrap();
         verify_epoch_bundle(bobs.clone()).unwrap();
         assert!(verify_epoch_transition(first, bobs, "did:plc:alice".into()).is_err());
+    }
+
+    // The DNA code is the only form either seed is meant to exist in outside the engine, so the
+    // crossing is part of the claim: a code written here restores the same account, and an old one
+    // comes back as a version rather than as damage.
+    #[wasm_bindgen_test]
+    fn a_dna_code_crosses_to_js_and_an_old_one_is_refused_by_number() {
+        let dna = create_dna("did:plc:alice".into()).unwrap();
+        let parsed: wisy_engine::EngineDna = serde_wasm_bindgen::from_value(dna.clone()).unwrap();
+        assert_eq!(parsed.identity_seed.len(), 32);
+        assert_ne!(parsed.identity_seed, parsed.vault_seed);
+
+        let code = encode_dna(dna).unwrap();
+        assert!(code.starts_with("WISY-KEY-2."));
+        let restored: wisy_engine::EngineDna =
+            serde_wasm_bindgen::from_value(decode_dna(code).unwrap()).unwrap();
+        assert_eq!(restored.identity_seed, parsed.identity_seed);
+
+        let original =
+            WasmEngine::from_identity_seed(parsed.did.clone(), &parsed.identity_seed).unwrap();
+        let elsewhere =
+            WasmEngine::from_identity_seed(restored.did, &restored.identity_seed).unwrap();
+        assert_eq!(original.signing_public(), elsewhere.signing_public());
+
+        // ⚠⚠ A person shown "damaged" for a valid older backup would go looking for a typo.
+        assert!(decode_dna("WISY-KEY-1.eyJkaWQiOiJ4In0".into()).is_err());
+        assert!(decode_dna("nonsense".into()).is_err());
     }
 
     // The identity record round-trips through JS and verifies.

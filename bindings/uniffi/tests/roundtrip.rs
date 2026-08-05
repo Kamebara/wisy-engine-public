@@ -56,6 +56,30 @@ fn provision_json(engine: &Engine) -> String {
     serde_json::to_string(&params).unwrap()
 }
 
+// The DNA code across the bridge: a code written on one side restores the same account on the other,
+// and an old code comes back as a version rather than as damage.
+#[test]
+fn a_dna_code_crosses_the_bridge_and_an_old_one_is_refused_by_number() {
+    let dna_json = wisy_uniffi::create_dna("did:plc:alice".to_string()).unwrap();
+    let dna: serde_json::Value = serde_json::from_str(&dna_json).unwrap();
+    assert_eq!(dna["did"], "did:plc:alice");
+
+    let code = wisy_uniffi::encode_dna(dna_json).unwrap();
+    assert!(code.starts_with("WISY-KEY-2."));
+    let restored: serde_json::Value =
+        serde_json::from_str(&wisy_uniffi::decode_dna(code).unwrap()).unwrap();
+    assert_eq!(restored, dna);
+
+    // ⚠⚠ The message a person is shown depends on this crossing as a version and not as a parse error.
+    let refused = wisy_uniffi::decode_dna("WISY-KEY-1.eyJkaWQiOiJ4In0".to_string()).unwrap_err();
+    assert!(
+        refused
+            .to_string()
+            .contains("unsupported protocol version: 1"),
+        "{refused}"
+    );
+}
+
 // Full marshalling path AND OS randomness (provision mints a fresh epoch key): provision an epoch for
 // a single member, seal a message, round-trip the sealed JSON, and open it back to plaintext.
 #[test]

@@ -26,6 +26,7 @@ use wisy_protocol::coverage::{
     ResolvedIdentity, VerifiedCoverage,
 };
 use wisy_protocol::device::{self, DeviceKeyPackage, DeviceKeyPair};
+use wisy_protocol::dna;
 use wisy_protocol::epoch::{
     epoch_key_commitment, generate_epoch_key, unwrap_epoch_key_for_device,
     wrap_epoch_key_for_device, DeviceWrapContext, WrappedEpochKey, EPOCH_KEY_LEN,
@@ -53,7 +54,7 @@ use crate::error::{EngineError, Result};
 use crate::types::{
     EngineAcceptParams, EngineAcceptedEpoch, EngineBundle, EngineChannelHead,
     EngineChannelIdentity, EngineDeviceKey, EngineDeviceKeyMint, EngineDeviceList,
-    EngineDeviceSnapshot, EngineEncryptedRef, EngineEpochRef, EngineFingerprints,
+    EngineDeviceSnapshot, EngineDna, EngineEncryptedRef, EngineEpochRef, EngineFingerprints,
     EngineGateEnvelope, EngineIdentityRecord, EngineLocatedBundle, EngineLocatedIdentity,
     EngineMemberSetEntry, EngineNotWrapped, EnginePassphraseEnvelope, EnginePolicy,
     EngineProvisionParams, EngineQuestionGate, EngineRecoveryFault, EngineRotationProof,
@@ -1312,6 +1313,70 @@ pub fn derive_channel_ref(channel: &EngineChannelIdentity) -> String {
 /// The opaque per-(channel, invitee) reference, keeping the invitation graph closed. Key-free.
 pub fn derive_invitee_ref(channel: &EngineChannelIdentity, invitee_did: &str) -> String {
     refs::derive_invitee_ref(&channel_of(channel), invitee_did)
+}
+
+// --- the DNA code -----------------------------------------------------------
+
+/// Draw a fresh account: two independent 32-byte seeds under `did`.
+///
+/// ⚡ **The engine draws them, not the host.** A host that generates its own key material is a host
+/// that can generate it badly — and there are two seeds precisely because neither may be a function of
+/// the other ([`wisy_protocol::dna`]), which is a property a caller cannot be trusted to remember.
+///
+/// ⚠⚠ The returned seeds are secrets. `identitySeed` goes to [`Engine::from_identity_seed`] and is what
+/// a device keeps; the whole value goes to [`encode_dna`] once, to be written down. Neither is a value
+/// to log, and the DNA code is the only form either is meant to be stored in outside the engine.
+pub fn create_dna(did: &str) -> EngineDna {
+    let mut identity_seed = Zeroizing::new([0u8; dna::SEED_LEN]);
+    let mut vault_seed = Zeroizing::new([0u8; dna::SEED_LEN]);
+    getrandom::fill(identity_seed.as_mut_slice()).expect("OS randomness is available");
+    getrandom::fill(vault_seed.as_mut_slice()).expect("OS randomness is available");
+    EngineDna {
+        did: did.to_string(),
+        identity_seed: identity_seed.to_vec(),
+        vault_seed: vault_seed.to_vec(),
+    }
+}
+
+/// Write the DNA code a person keeps: `WISY-KEY-2.` and the two seeds under it.
+pub fn encode_dna(dna: &EngineDna) -> Result<String> {
+    Ok(dna::encode(&to_backup(dna)?).to_string())
+}
+
+/// Read a DNA code back, or refuse it with a reason a client can turn into a sentence.
+///
+/// ⚡ A `WISY-KEY-1` code comes back as [`EngineError::UnsupportedVersion`] carrying `1`, never as a
+/// parse failure: it is a real backup of a real account, in a key model protocol 5 replaced. There is
+/// no migration — a v1 identity's every derived key is different — and a caller can only say so if the
+/// refusal tells it which version it was holding.
+pub fn decode_dna(code: &str) -> Result<EngineDna> {
+    let backup = dna::decode(code).map_err(|fault| match fault {
+        dna::DnaFault::NotAKeyCode => EngineError::Invalid("not a Wisy key code"),
+        dna::DnaFault::UnsupportedVersion(v) => EngineError::UnsupportedVersion(v),
+        dna::DnaFault::Damaged => EngineError::Invalid("this key code is damaged"),
+    })?;
+    Ok(EngineDna {
+        did: backup.did,
+        identity_seed: backup.identity_seed.to_vec(),
+        vault_seed: backup.vault_seed.to_vec(),
+    })
+}
+
+fn to_backup(dna: &EngineDna) -> Result<dna::DnaBackup> {
+    if dna.did.is_empty() {
+        return Err(EngineError::Invalid("a DNA code must name a DID"));
+    }
+    Ok(dna::DnaBackup {
+        did: dna.did.clone(),
+        identity_seed: Zeroizing::new(to_array::<{ dna::SEED_LEN }>(
+            &dna.identity_seed,
+            "identity seed must be 32 bytes",
+        )?),
+        vault_seed: Zeroizing::new(to_array::<{ dna::SEED_LEN }>(
+            &dna.vault_seed,
+            "vault seed must be 32 bytes",
+        )?),
+    })
 }
 
 /// Mint a fresh question-gate: a stable ECDH pseudo-member for a channel whose private key is wrapped
@@ -3031,6 +3096,70 @@ mod tests {
             Some(EngineError::Invalid("identity seed must be 32 bytes"))
         );
         assert!(Engine::from_identity_seed("did:plc:x", &[0u8; 32]).is_ok());
+    }
+
+    // --- the DNA code --------------------------------------------------------
+
+    #[test]
+    fn a_dna_code_restores_the_same_account_and_nothing_else() {
+        let dna = create_dna("did:plc:alice");
+        assert_ne!(
+            dna.identity_seed, dna.vault_seed,
+            "the two seeds are independent draws"
+        );
+
+        let restored = decode_dna(&encode_dna(&dna).unwrap()).unwrap();
+        assert_eq!(restored.did, "did:plc:alice");
+        assert_eq!(restored.identity_seed, dna.identity_seed);
+        assert_eq!(restored.vault_seed, dna.vault_seed);
+
+        // ⚡ The claim the code exists for: an engine built from a restored seed *is* the same person.
+        let original = Engine::from_identity_seed(&dna.did, &dna.identity_seed).unwrap();
+        let elsewhere = Engine::from_identity_seed(&restored.did, &restored.identity_seed).unwrap();
+        assert_eq!(original.fingerprints(), elsewhere.fingerprints());
+        assert_eq!(original.shadow_seal().code, elsewhere.shadow_seal().code);
+
+        // ⓘ And a second draw under the same DID is a different account — the DID is not the identity.
+        let again = create_dna("did:plc:alice");
+        assert_ne!(again.identity_seed, dna.identity_seed);
+    }
+
+    #[test]
+    fn an_old_key_code_is_refused_by_number_and_a_stranger_by_name() {
+        // ⚠⚠ Not the same refusal. A `WISY-KEY-1` code is a real backup of a real account in the key
+        // model protocol 5 replaced, and a client can only offer the right sentence — *this is an
+        // older code, and there is no migration* — if the refusal says which version it was holding.
+        assert_eq!(
+            decode_dna("WISY-KEY-1.eyJkaWQiOiJkaWQ6cGxjOmFsaWNlIn0").err(),
+            Some(EngineError::UnsupportedVersion(1))
+        );
+        assert_eq!(
+            decode_dna("just some text").err(),
+            Some(EngineError::Invalid("not a Wisy key code"))
+        );
+        assert_eq!(
+            decode_dna("WISY-KEY-2.!!!!").err(),
+            Some(EngineError::Invalid("this key code is damaged"))
+        );
+    }
+
+    #[test]
+    fn a_dna_value_the_host_built_wrong_is_refused_rather_than_written() {
+        // ⓘ `EngineDna` crosses the boundary, so its fields are a caller's to get wrong — and a code
+        // written over a 31-byte seed is a backup that restores nothing.
+        let mut dna = create_dna("did:plc:alice");
+        dna.identity_seed.pop();
+        assert_eq!(
+            encode_dna(&dna).err(),
+            Some(EngineError::Invalid("identity seed must be 32 bytes"))
+        );
+
+        let mut nameless = create_dna("");
+        nameless.did = String::new();
+        assert_eq!(
+            encode_dna(&nameless).err(),
+            Some(EngineError::Invalid("a DNA code must name a DID"))
+        );
     }
 
     // --- sealing a value to yourself ----------------------------------------
