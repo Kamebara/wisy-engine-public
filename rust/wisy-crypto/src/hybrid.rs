@@ -5,11 +5,14 @@
 //! **vault** key (which is derived from the DNA's `vaultSeed`). The construction is the same in both
 //! and the labels are not, which is exactly what a shared derivation with caller-supplied labels says.
 //!
-//! ⚡ It lives here rather than in either caller because the awkward part is a **P-256 fact**, not a
-//! protocol one: a uniform 32-byte draw is not always a valid scalar, so a rejected candidate has to
-//! be re-derived — and the retry counter goes **into the label** so the retry is deterministic rather
-//! than a second, unrecorded source of randomness. ⓘ It also keeps the two callers from importing each
-//! other: they are separate security boundaries, and a shared *primitive* is not a shared boundary.
+//! ⚡ It lives here rather than in either caller so the two callers need not import each other: they
+//! are separate security boundaries, and a shared *primitive* is not a shared boundary.
+//!
+//! ⓘ What this module is **not** is the P-256 derivation. That is a curve fact rather than a protocol
+//! one, the identity's self-seal key needs it without needing an ML-KEM half beside it, and a rejection
+//! loop written a third time is a third chance to write it differently — so it lives once, in
+//! [`EcdhKeyPair::derive_from_seed`]. What is left here is genuinely this module's: *one seed, two
+//! halves, two labels*.
 
 use crate::ecdh::EcdhKeyPair;
 use crate::kdf::hkdf_sha256;
@@ -29,18 +32,7 @@ pub fn hybrid_from_seed(
     ecdh_info: impl Fn(u32) -> Vec<u8>,
 ) -> (EcdhKeyPair, MlKemKeyPair) {
     let mlkem_seed = hkdf_sha256(seed, &[], mlkem_info, MLKEM_SEED_LEN);
-    let mut counter: u32 = 0;
-    let ecdh = loop {
-        let candidate = hkdf_sha256(seed, &[], &ecdh_info(counter), SEED_LEN);
-        let scalar: &[u8; SEED_LEN] = candidate
-            .as_slice()
-            .try_into()
-            .expect("HKDF produced 32 bytes");
-        if let Ok(pair) = EcdhKeyPair::from_scalar(scalar) {
-            break pair;
-        }
-        counter = counter.wrapping_add(1);
-    };
+    let ecdh = EcdhKeyPair::derive_from_seed(seed, ecdh_info);
     let mlkem = MlKemKeyPair::from_seed(
         mlkem_seed
             .as_slice()

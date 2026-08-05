@@ -6,8 +6,23 @@
 //!
 //! The private scalar lives inside [`EcdhKeyPair`] and never leaves except as a zeroizing backup
 //! export ([`EcdhKeyPair::scalar_bytes`]); the shared secret is returned zeroizing too.
+//!
+//! ## Deriving a scalar from a seed
+//!
+//! Three keys in the protocol are reproduced from a stored or backed-up 32-byte seed rather than
+//! generated: the identity's self-seal key, a device key, and the Vault key. All three go through
+//! [`EcdhKeyPair::derive_from_seed`], because the awkward part is a **P-256 fact** and not a protocol
+//! one: a uniform 32-byte draw is not always a valid scalar, so a rejected draw has to be re-derived.
+//!
+//! ⚡⚡ **The retry is a new derivation, never a repair of the old one.** The counter goes *into the
+//! HKDF label*, so a rejected draw is followed by an independent, deterministic next draw that every
+//! implementation reproduces. The alternative — reducing the draw modulo the group order — would be
+//! the same one line on five bindings and is not done anywhere here: it biases the scalar towards the
+//! low end of the range and, worse, it turns *no valid answer* into *an answer*, which is the one
+//! outcome a rejection sampler exists to keep impossible.
 
 use crate::error::{CryptoError, Result};
+use crate::kdf::hkdf_sha256;
 use p256::ecdh::diffie_hellman;
 use p256::elliptic_curve::sec1::ToSec1Point;
 use p256::{PublicKey, SecretKey};
@@ -17,6 +32,15 @@ use zeroize::Zeroizing;
 pub const PUBLIC_LEN: usize = 65;
 /// Length of the private scalar / shared secret.
 pub const SCALAR_LEN: usize = 32;
+
+/// How many counter values a seed-derived scalar is searched over before the search is a fault.
+///
+/// ⚠⚠ **A bound, not a wrap.** The search used to increment with `wrapping_add`, which is not a
+/// larger budget than this one — it is *no* budget: on the counter rolling over it re-derives the draw
+/// it already rejected, forever, with no output and no error. ⓘ Nothing reaches that: a single draw is
+/// rejected with probability under 2⁻³², so all 64 failing is about 2⁻²⁰⁴⁸, and the value of stating it
+/// is that the impossible case has a name instead of a hang.
+const MAX_SCALAR_DRAWS: u32 = 64;
 
 /// A P-256 key pair for ECDH key agreement.
 pub struct EcdhKeyPair {
@@ -39,10 +63,51 @@ impl EcdhKeyPair {
 
     /// Reconstruct a key pair from a stored 32-byte scalar (the DNA-backup form).
     /// Returns [`CryptoError::InvalidInput`] if the scalar is not a valid P-256 private key.
+    ///
+    /// ⚡ This is where *valid* is decided, for every path in the crate: `SecretKey::from_slice`
+    /// accepts only `[1, n-1]`, so zero and any value at or above the group order are refused here
+    /// rather than folded into range by a caller.
     pub fn from_scalar(scalar: &[u8; SCALAR_LEN]) -> Result<Self> {
         let secret = SecretKey::from_slice(scalar).map_err(|_| CryptoError::InvalidInput)?;
         let public = secret.public_key();
         Ok(Self { secret, public })
+    }
+
+    /// Derive a key pair deterministically from a 32-byte seed, by HKDF under a counter-bearing label.
+    ///
+    /// `info` is the calling purpose's label, taking the rejection counter — it is what makes the
+    /// identity's self-seal key, a device key and the Vault key three different keys from the same
+    /// construction. The counter is almost always `0`; see the module header for why a rejected draw
+    /// is re-derived under `counter + 1` rather than reduced into range.
+    pub fn derive_from_seed(seed: &[u8; SCALAR_LEN], info: impl Fn(u32) -> Vec<u8>) -> Self {
+        Self::from_candidates(|counter| {
+            let okm = hkdf_sha256(seed, &[], &info(counter), SCALAR_LEN);
+            let mut draw = Zeroizing::new([0u8; SCALAR_LEN]);
+            draw.copy_from_slice(&okm);
+            draw
+        })
+    }
+
+    /// The rejection sampler itself, over a caller-supplied source of candidate scalars.
+    ///
+    /// ⚡ **Crate-private, and that is what lets the exhaustion case panic.** Splitting the loop from
+    /// its HKDF source is what makes the rejection path reachable from a test at all — a real seed
+    /// produces a valid scalar on the first draw with probability `1 - 2⁻³²`, so a test that only ever
+    /// derives from seeds would pass just as happily with the loop deleted. ⓘ The seam is not a
+    /// pluggable KDF: the only caller outside tests is [`Self::derive_from_seed`], so no outside input
+    /// chooses the candidates, and the bound below can be a fault rather than an error to handle.
+    pub(crate) fn from_candidates(
+        mut candidate: impl FnMut(u32) -> Zeroizing<[u8; SCALAR_LEN]>,
+    ) -> Self {
+        for counter in 0..MAX_SCALAR_DRAWS {
+            let draw = candidate(counter);
+            if let Ok(pair) = Self::from_scalar(&draw) {
+                return pair;
+            }
+            // ⓘ `draw` is dropped — and therefore zeroized — at the end of this iteration, so a
+            // rejected candidate is not left in memory while the next one is derived.
+        }
+        panic!("no valid P-256 scalar in {MAX_SCALAR_DRAWS} draws");
     }
 
     /// The uncompressed SEC1 public point (`0x04 || X || Y`), 65 bytes.
@@ -113,6 +178,81 @@ mod tests {
         let scalar = a.scalar_bytes();
         let b = EcdhKeyPair::from_scalar(&scalar).unwrap();
         assert_eq!(a.public_raw(), b.public_raw());
+    }
+
+    /// The P-256 group order `n`. The first value that is *not* a scalar.
+    const ORDER: [u8; SCALAR_LEN] = [
+        0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xbc, 0xe6, 0xfa, 0xad, 0xa7, 0x17, 0x9e, 0x84, 0xf3, 0xb9, 0xca, 0xc2, 0xfc, 0x63,
+        0x25, 0x51,
+    ];
+
+    #[test]
+    fn zero_and_out_of_range_are_not_scalars() {
+        // ⚡ The two ends the sampler exists for. A modulo reduction would map every one of these to a
+        // key instead — including zero, which reduces to zero and would then be *used*.
+        assert!(EcdhKeyPair::from_scalar(&[0u8; SCALAR_LEN]).is_err());
+        assert!(EcdhKeyPair::from_scalar(&ORDER).is_err());
+        assert!(EcdhKeyPair::from_scalar(&[0xffu8; SCALAR_LEN]).is_err());
+
+        let mut below = ORDER;
+        below[SCALAR_LEN - 1] -= 1;
+        assert!(EcdhKeyPair::from_scalar(&below).is_ok(), "n-1 is a scalar");
+    }
+
+    #[test]
+    fn a_rejected_draw_is_refused_and_the_next_counter_is_taken() {
+        // ⚠⚠ The test the loop is actually held up by. A seed-derived draw is valid with probability
+        // `1 - 2⁻³²`, so every ordinary vector — random or pinned — is answered at counter 0, and
+        // deleting the loop entirely would not disturb one of them. Here counter 0 is out of range and
+        // counter 1 is a scalar, so the rejection path is the only path to an answer.
+        let valid = [0x11u8; SCALAR_LEN];
+        let pair = EcdhKeyPair::from_candidates(|counter| {
+            Zeroizing::new(match counter {
+                0 => [0xffu8; SCALAR_LEN],
+                1 => valid,
+                _ => panic!("the search ran past the first valid draw"),
+            })
+        });
+        assert_eq!(
+            pair.public_raw(),
+            EcdhKeyPair::from_scalar(&valid).unwrap().public_raw()
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "no valid P-256 scalar in 64 draws")]
+    fn the_search_is_bounded_and_the_counter_never_wraps() {
+        // ⚠⚠ What `wrapping_add` gave instead: on rolling over it re-derives the draw it has already
+        // rejected and never returns. The counter is asserted to advance by exactly one each time, so a
+        // repeated or skipped value fails this test with a different message than the one expected.
+        let mut expected = 0u32;
+        EcdhKeyPair::from_candidates(|counter| {
+            assert_eq!(counter, expected, "the search did not advance by one");
+            expected += 1;
+            Zeroizing::new([0u8; SCALAR_LEN])
+        });
+    }
+
+    #[test]
+    fn a_seed_derives_one_key_per_label() {
+        // ⓘ The property the three callers rest on: one stored seed under two labels is two keys, so a
+        // Vault key can never be reached from a device key's derivation or back.
+        let seed = [7u8; SCALAR_LEN];
+        let a = |c: u32| format!("test|a|{c}").into_bytes();
+        let b = |c: u32| format!("test|b|{c}").into_bytes();
+        assert_eq!(
+            EcdhKeyPair::derive_from_seed(&seed, a).public_raw(),
+            EcdhKeyPair::derive_from_seed(&seed, a).public_raw()
+        );
+        assert_ne!(
+            EcdhKeyPair::derive_from_seed(&seed, a).public_raw(),
+            EcdhKeyPair::derive_from_seed(&seed, b).public_raw()
+        );
+        assert_ne!(
+            EcdhKeyPair::derive_from_seed(&seed, a).public_raw(),
+            EcdhKeyPair::derive_from_seed(&[8u8; SCALAR_LEN], a).public_raw()
+        );
     }
 
     #[test]
