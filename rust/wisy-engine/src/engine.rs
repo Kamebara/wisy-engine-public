@@ -3023,6 +3023,125 @@ mod tests {
         assert_eq!(bob.channel_head(&chan()).unwrap().cid, "bafy-chan_epoch_1");
     }
 
+    /// A rival: the same height on the same predecessor, under an epoch id of its own — which is the
+    /// only thing that makes it a second record rather than the same one twice.
+    fn provision_rival(
+        minter: &mut Engine,
+        epoch_id: &str,
+        number: u64,
+        previous: &EngineBundle,
+        previous_cid: &str,
+        members: Vec<EngineMember>,
+    ) -> EngineBundle {
+        minter
+            .provision_epoch(EngineProvisionParams {
+                channel: chan(),
+                epoch_id: epoch_id.into(),
+                bundle_rkey: format!("3kbundle{number}"),
+                epoch_number: number,
+                previous_epoch_id: Some(previous.epoch_id.clone()),
+                previous_member_set_hash: Some(previous.member_set_hash.clone()),
+                previous_bundle_cid: Some(previous_cid.into()),
+                created_at: NOW,
+                policy: default_policy(),
+                members,
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn two_readers_served_different_rivals_first_split_the_channel_for_ever() {
+        // ⚠⚠ **This test asserts a fault, not a guarantee, and nothing here fixes it.** It is written
+        // so the fault is a thing the suite states rather than a paragraph somebody has to believe;
+        // when the canonicalization question is answered it is this test that inverts.
+        //
+        // ⚡⚡ **`first-seen` is a rule about the reader, not about the chain.** Two members may both
+        // mint the height after a head they both accepted — `mayMint: anyMember` says so — and the two
+        // records agree on every field either can state: same height, same predecessor CID, same
+        // member set. What settles which one continues the chain is which one reached *this engine*
+        // first, so two honest readers can settle it differently.
+        //
+        // ⚠ And the split is **permanent**, which is the part a `first-seen` rule hides: the successor
+        // must name the CID its predecessor was read at, so from here every epoch either reader accepts
+        // is unacceptable to the other. One channel becomes two, under one name, with no rejoin.
+        let mut alice = engine("did:plc:alice", 1);
+        let mut bob = engine("did:plc:bob", 2);
+        let (am, bm) = (member_of(&mut alice, true), member_of(&mut bob, false));
+        let readings = vec![reading_of(&alice, &am), reading_of(&bob, &bm)];
+        let members = vec![am, bm];
+        let first = provision(&mut alice, members.clone());
+        let head = "bafy-chan_epoch_1";
+        accept(&mut alice, &first, readings.clone()).unwrap();
+        accept(&mut bob, &first, readings.clone()).unwrap();
+
+        // Two epochs 2, both honest, both built on the head both readers hold.
+        let a2 = provision_rival(
+            &mut alice,
+            "chan_epoch_2a",
+            2,
+            &first,
+            head,
+            members.clone(),
+        );
+        let b2 = provision_rival(&mut bob, "chan_epoch_2b", 2, &first, head, members.clone());
+        // ⓘ Nothing inside the records tells them apart: every field the chain rule reads agrees.
+        assert_eq!(a2.epoch_number, b2.epoch_number);
+        assert_eq!(a2.previous_bundle_cid, b2.previous_bundle_cid);
+        assert_eq!(a2.member_set_hash, b2.member_set_hash);
+
+        // Each reader is served one of them first, and each is right to take it.
+        assert!(accept(&mut alice, &a2, readings.clone()).unwrap().held);
+        assert!(accept(&mut bob, &b2, readings.clone()).unwrap().held);
+
+        // The other one now arrives, and is refused as a rival of a settled height — on both sides.
+        let settled = Some(EngineError::Invalid(
+            "this height is already accepted, and this is not the record it was accepted at",
+        ));
+        assert_eq!(accept(&mut alice, &b2, readings.clone()).err(), settled);
+        assert_eq!(accept(&mut bob, &a2, readings.clone()).err(), settled);
+
+        // ⚠⚠ And it does not end at the contested height. Each reader continues its own branch, and
+        // each refuses the other's continuation for ever — for naming a predecessor it never read.
+        let a3 = provision_rival(
+            &mut alice,
+            "chan_epoch_3a",
+            3,
+            &a2,
+            "bafy-chan_epoch_2a",
+            members.clone(),
+        );
+        let b3 = provision_rival(
+            &mut bob,
+            "chan_epoch_3b",
+            3,
+            &b2,
+            "bafy-chan_epoch_2b",
+            members,
+        );
+
+        // ⓘ Offered at a height neither reader has yet reached — so this is not the contested-height
+        // rule speaking. It is **ancestry**: a height nobody is arguing about is unreachable because
+        // of a record read one step earlier.
+        let unreachable = Some(EngineError::Invalid(
+            "it does not name the record its predecessor was read at",
+        ));
+        assert_eq!(accept(&mut alice, &b3, readings.clone()).err(), unreachable);
+        assert_eq!(accept(&mut bob, &a3, readings.clone()).err(), unreachable);
+
+        assert!(accept(&mut alice, &a3, readings.clone()).unwrap().held);
+        assert!(accept(&mut bob, &b3, readings).unwrap().held);
+
+        // Two heads, two histories, one channel identity — and no message either sends is readable by
+        // the other, because they no longer hold an epoch in common.
+        assert_eq!(
+            alice.channel_head(&chan()).unwrap().cid,
+            "bafy-chan_epoch_3a"
+        );
+        assert_eq!(bob.channel_head(&chan()).unwrap().cid, "bafy-chan_epoch_3b");
+        assert!(!alice.holds_epoch(&chan(), "chan_epoch_3b"));
+        assert!(!bob.holds_epoch(&chan(), "chan_epoch_3a"));
+    }
+
     #[test]
     fn the_chain_position_is_the_engines_state_and_not_the_callers_account() {
         // ⚠⚠ What the stateless shape left to the caller. `previous` was an argument, so a self-made
@@ -3579,6 +3698,87 @@ mod tests {
         )
         .unwrap();
         assert_eq!(accepted.first_contact, vec!["did:plc:mallory".to_string()]);
+    }
+
+    #[test]
+    fn a_retired_signing_key_still_mints_where_the_rotation_never_reached() {
+        // ⚠⚠ **A fault this test states rather than prevents.** The other half of the rule above: an
+        // identity this engine watched retire is one whose *records* it must keep reading, and that is
+        // liveness. But nothing distinguishes reading an old record from **authorising a new
+        // transition with the key that signed it** — so the retired key mints the next epoch of a
+        // channel whose floor never reached the rotation, and every check passes.
+        //
+        // ⚡⚡ The sharp part is the last assertion: **the engine is holding the fact that would refuse
+        // it.** It knows this identity was replaced; it has no rule that says a replaced identity may
+        // no longer speak for the future. A rotation is very often *because* the old key leaked.
+        let mut alice = engine("did:plc:alice", 1);
+        let mut bob = engine("did:plc:bob", 2);
+        let mut mallory = engine("did:plc:mallory", 9);
+        let (am, bm) = (member_of(&mut alice, true), member_of(&mut bob, false));
+        let mm = member_of(&mut mallory, true);
+        let bobs = reading_of(&bob, &bm);
+        let first = provision(&mut alice, vec![am.clone(), bm.clone()]);
+        accept(
+            &mut bob,
+            &first,
+            vec![reading_of(&alice, &am), bobs.clone()],
+        )
+        .unwrap();
+
+        // Alice re-keys, and Bob is there for it.
+        let mut alice2 = engine("did:plc:alice", 5);
+        let (am2, alices2) = rotate(&alice, &mut alice2, 2, "2026-07-26T00:00:00.000Z");
+        let second = provision_at(&mut alice2, 2, Some(&first), vec![am2, bm.clone()]);
+        accept(&mut bob, &second, vec![alices2, bobs.clone()]).unwrap();
+
+        // Another channel, whose chain has only ever cited Alice at sequence 1.
+        let stale = provision_naming(
+            &mut mallory,
+            founded("did:plc:mallory", "hers"),
+            1,
+            None,
+            None,
+            vec![mm.clone(), am.clone(), bm.clone()],
+        );
+        accept_elsewhere(
+            &mut bob,
+            "did:plc:mallory",
+            &stale,
+            vec![
+                reading_of(&mallory, &mm),
+                reading_of(&alice, &am),
+                bobs.clone(),
+            ],
+        )
+        .unwrap();
+
+        // ⚠ And the key Alice retired mints that channel's next epoch, for a set it chooses.
+        let stolen = provision_naming(
+            &mut alice,
+            founded("did:plc:mallory", "hers"),
+            2,
+            Some(&stale),
+            Some("bafy-chan_epoch_1-1".into()),
+            vec![mm.clone(), am.clone(), bm],
+        );
+        let accepted = bob
+            .accept_epoch(EngineAcceptParams {
+                next: EngineLocatedBundle {
+                    bundle: stolen,
+                    rkey: "3kbundle2".into(),
+                    cid: "bafy-hers-2".into(),
+                },
+                founded_by: "did:plc:mallory".into(),
+                resolved: vec![reading_of(&mallory, &mm), reading_of(&alice, &am), bobs],
+            })
+            .unwrap();
+        assert!(accepted.held);
+
+        // ⚡⚡ What the engine knew while it accepted: this DID's current identity is the one that
+        // replaced the minter's, and the minter's is on the retired list.
+        let anchor = &bob.identities["did:plc:alice"];
+        assert_eq!(anchor.head.identity_seq, 2);
+        assert_eq!(anchor.retired, vec![alice.fingerprints().identity]);
     }
 
     #[test]
