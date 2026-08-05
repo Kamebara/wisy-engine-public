@@ -39,11 +39,17 @@
 //! is made in **one move** with the KAT re-pin — never piecemeal, and never one label at a time.
 //! ⓘ The registry is what makes that move a diff in one column instead of a search across six files.
 //!
+//! ⓘ So a row may already carry protocol-5 **inputs** under a head that still reads `v1` or `v3` — the
+//! channel-naming labels gained `foundedBy` with D10. A row is its head *and* its inputs, both
+//! published; nothing here has ever claimed that a version token in a head implies the shape beside it.
+//! The heads and the `introduced_in` column are corrected together, in that one move.
+//!
 //! ⬜ **Not yet in the registry:** the signing-transcript domains in [`crate::wire`]. They are the same
 //! class of thing — a constant string two implementations must agree on byte for byte — and since both
 //! now go through [`crate::framing`] the difference is only which function consumes the bytes. They
 //! join the registry with the KATs, in this phase.
 
+use crate::channel::ChannelIdentity;
 use crate::framing::transcript;
 use wisy_crypto::error::{CryptoError, Result};
 
@@ -181,6 +187,7 @@ pub const LABELS: &[Label] = &[
         head: "wisy|v5|epoch-key-commit",
         purpose: "published commitment to an epoch root, bound to the place it belongs to",
         inputs: &[
+            text("foundedBy"),
             text("channelId"),
             num("epochNumber"),
             opt_text("previousBundleCid"),
@@ -192,28 +199,28 @@ pub const LABELS: &[Label] = &[
         name: "gate-wrap",
         head: "shadowcaster|v3|gate-wrap",
         purpose: "epoch-key wrap addressed to a channel's join-policy gate",
-        inputs: &[text("channelId"), text("epochId")],
+        inputs: &[text("foundedBy"), text("channelId"), text("epochId")],
         introduced_in: 3,
     },
     Label {
         name: "channel-tag",
         head: "shadowcaster|v1|channel-tag",
         purpose: "per-epoch opaque channel pseudonym, keyed on the epoch key (members only)",
-        inputs: &[text("channelId")],
+        inputs: &[text("foundedBy"), text("channelId")],
         introduced_in: 1,
     },
     Label {
         name: "channel-ref",
         head: "shadowcaster|v1|channel-ref",
-        purpose: "per-channel opaque reference, derivable by anyone who knows the channel id",
-        inputs: &[],
+        purpose: "per-channel opaque reference, derivable by anyone who knows the channel",
+        inputs: &[text("foundedBy"), text("channelId")],
         introduced_in: 1,
     },
     Label {
         name: "invitee-ref",
         head: "shadowcaster|v1|invitee-ref",
         purpose: "opaque per-(channel, invitee) reference keeping the invitation graph closed",
-        inputs: &[],
+        inputs: &[text("foundedBy"), text("channelId")],
         introduced_in: 1,
     },
     Label {
@@ -293,7 +300,7 @@ pub const LABELS: &[Label] = &[
         name: "archive-ref",
         head: "wisy|v5|archive-ref",
         purpose: "one channel's opaque archive reference — the rkey prefix deletion lists by",
-        inputs: &[text("channelId")],
+        inputs: &[text("foundedBy"), text("channelId")],
         introduced_in: 5,
     },
     Label {
@@ -377,8 +384,10 @@ pub fn epoch_wrap_info_v5(ctx: &EpochWrapCtxV5) -> Vec<u8> {
 
 /// Context passed to [`epoch_key_commit_info`] (manifest item 11).
 pub struct EpochKeyCommitCtx<'a> {
-    /// Channel identifier. Stops a commitment being valid in another channel.
-    pub channel_id: &'a str,
+    /// Which channel this is, founder and all. Stops a commitment being valid in another channel —
+    /// ⚠ and `channelId` alone would not have, because an rkey is only unique in one repository
+    /// ([`crate::channel`]).
+    pub channel: ChannelIdentity<'a>,
     /// Monotonic epoch number. `1` is the genesis epoch, and the only height that may cite no
     /// predecessor bundle.
     pub epoch_number: u64,
@@ -413,34 +422,49 @@ pub fn epoch_key_commit_info(ctx: &EpochKeyCommitCtx) -> Result<Vec<u8>> {
         return Err(CryptoError::InvalidInput);
     }
     Ok(label("epoch-key-commit").render(&[
-        Seg::Text(ctx.channel_id),
+        Seg::Text(ctx.channel.founded_by),
+        Seg::Text(ctx.channel.channel_id),
         Seg::Num(ctx.epoch_number),
         Seg::OptText(ctx.previous_bundle_cid),
         Seg::Text(ctx.member_set_hash),
     ]))
 }
 
+/// The two fields that stand for a channel wherever a label names one (D10).
+///
+/// ⓘ Both are rendered even where the channel id is also the derivation's `ikm` or `salt`
+/// ([`channel_ref_info`], [`channel_name_key_info`], [`invitee_ref_info`]). The duplication buys one
+/// rule instead of four: **a label that names a channel takes the pair, in this order** — and a fifth
+/// binding never has to remember which three labels put half of it somewhere else.
+fn channel_segs<'a>(channel: &ChannelIdentity<'a>) -> [Seg<'a>; 2] {
+    [Seg::Text(channel.founded_by), Seg::Text(channel.channel_id)]
+}
+
 /// Epoch-key wrap addressed to a channel's join-policy gate (question-gate pseudo-member).
-pub fn gate_wrap_info(channel_id: &str, epoch_id: &str) -> Vec<u8> {
-    label("gate-wrap").render(&[Seg::Text(channel_id), Seg::Text(epoch_id)])
+pub fn gate_wrap_info(channel: &ChannelIdentity, epoch_id: &str) -> Vec<u8> {
+    let [a, b] = channel_segs(channel);
+    label("gate-wrap").render(&[a, b, Seg::Text(epoch_id)])
 }
 
 /// Per-epoch opaque channel pseudonym ("channelTag").
-pub fn channel_tag_info(channel_id: &str) -> Vec<u8> {
-    label("channel-tag").render(&[Seg::Text(channel_id)])
+pub fn channel_tag_info(channel: &ChannelIdentity) -> Vec<u8> {
+    label("channel-tag").render(&channel_segs(channel))
 }
 
 /// Per-channel opaque reference ("channelRef").
-pub fn channel_ref_info() -> Vec<u8> {
-    label("channel-ref").render(&[])
+pub fn channel_ref_info(channel: &ChannelIdentity) -> Vec<u8> {
+    label("channel-ref").render(&channel_segs(channel))
 }
 
 /// Opaque per-(channel, invitee) reference ("inviteeRef").
-pub fn invitee_ref_info() -> Vec<u8> {
-    label("invitee-ref").render(&[])
+pub fn invitee_ref_info(channel: &ChannelIdentity) -> Vec<u8> {
+    label("invitee-ref").render(&channel_segs(channel))
 }
 
 /// Key that encrypts an invite/secret channel's display fields (channelId-derived).
+///
+/// ⚠ **The one channel-naming derivation D10 deliberately left alone** — see [`crate::sealing`] for
+/// why separating two same-rkey channels here would protect nothing that is not already public.
 pub fn channel_name_key_info() -> Vec<u8> {
     label("channel-name").render(&[])
 }
@@ -515,8 +539,8 @@ pub fn archive_ref_key_info() -> Vec<u8> {
 }
 
 /// One channel's opaque archive reference — the rkey prefix that makes deletion a prefix listing.
-pub fn archive_ref_info(channel_id: &str) -> Vec<u8> {
-    label("archive-ref").render(&[Seg::Text(channel_id)])
+pub fn archive_ref_info(channel: &ChannelIdentity) -> Vec<u8> {
+    label("archive-ref").render(&channel_segs(channel))
 }
 
 /// The wrap that seals one archived epoch to the vault key.
@@ -564,10 +588,13 @@ mod tests {
         parts.concat()
     }
 
+    const CHAN: ChannelIdentity = ChannelIdentity {
+        founded_by: "did:plc:alice",
+        channel_id: "chan",
+    };
+
     #[test]
     fn a_fixed_label_is_its_head_verbatim() {
-        assert_eq!(channel_ref_info(), b"shadowcaster|v1|channel-ref");
-        assert_eq!(invitee_ref_info(), b"shadowcaster|v1|invitee-ref");
         assert_eq!(channel_name_key_info(), b"shadowcaster|v1|channel-name");
         assert_eq!(self_index_key_info(), b"shadowcaster|v1|self-index");
         assert_eq!(
@@ -593,16 +620,36 @@ mod tests {
         // Spelled out to the byte: the head as a length-prefixed field, then one field per segment.
         let mut want = vec![27u8, 0, 0, 0];
         want.extend_from_slice(b"shadowcaster|v1|channel-tag");
+        want.extend_from_slice(&[13, 0, 0, 0]);
+        want.extend_from_slice(b"did:plc:alice");
         want.extend_from_slice(&[4, 0, 0, 0, b'c', b'h', b'a', b'n']);
-        assert_eq!(channel_tag_info("chan"), want);
+        assert_eq!(channel_tag_info(&CHAN), want);
 
+        // ⚡ A channel is two fields wherever one is named (D10) — including the three labels whose
+        // channel id is also the derivation's own ikm or salt.
         assert_eq!(
-            gate_wrap_info("c", "e"),
-            cat(&[f("shadowcaster|v3|gate-wrap"), f("c"), f("e")])
+            channel_ref_info(&CHAN),
+            cat(&[
+                f("shadowcaster|v1|channel-ref"),
+                f("did:plc:alice"),
+                f("chan")
+            ])
         );
         assert_eq!(
-            archive_ref_info("chan"),
-            cat(&[f("wisy|v5|archive-ref"), f("chan")])
+            invitee_ref_info(&CHAN),
+            cat(&[
+                f("shadowcaster|v1|invitee-ref"),
+                f("did:plc:alice"),
+                f("chan")
+            ])
+        );
+        assert_eq!(
+            gate_wrap_info(&ChannelIdentity::new("f", "c"), "e"),
+            cat(&[f("shadowcaster|v3|gate-wrap"), f("f"), f("c"), f("e")])
+        );
+        assert_eq!(
+            archive_ref_info(&CHAN),
+            cat(&[f("wisy|v5|archive-ref"), f("did:plc:alice"), f("chan")])
         );
         assert_eq!(
             message_chain_info("ep1", "did:plc:bob", "dev1"),
@@ -629,8 +676,8 @@ mod tests {
         // ⚡⚡ The reason the check is gone rather than centralised. Under the old form both of these
         // rendered `…|a|b|c`; a `|` in a segment had to be refused because it was one input
         // impersonating two. Now the two are simply different byte strings, and neither is refused.
-        let left = gate_wrap_info("a|b", "c");
-        let right = gate_wrap_info("a", "b|c");
+        let left = gate_wrap_info(&ChannelIdentity::new("f", "a|b"), "c");
+        let right = gate_wrap_info(&ChannelIdentity::new("f", "a"), "b|c");
         assert_ne!(left, right);
 
         // And the same holds for every parameterised, all-text label at once.
@@ -658,14 +705,14 @@ mod tests {
         // ⚠⚠ The genesis case. `None` at height 1 is a claim; `Some("")` is a different one, and under
         // the old form they were the same bytes — which is why one of them had to be refused.
         let genesis = epoch_key_commit_info(&EpochKeyCommitCtx {
-            channel_id: "chan",
+            channel: CHAN,
             epoch_number: 1,
             previous_bundle_cid: None,
             member_set_hash: "msh",
         })
         .unwrap();
         let empty = epoch_key_commit_info(&EpochKeyCommitCtx {
-            channel_id: "chan",
+            channel: CHAN,
             epoch_number: 1,
             previous_bundle_cid: Some(""),
             member_set_hash: "msh",
@@ -677,6 +724,7 @@ mod tests {
             genesis,
             cat(&[
                 f("wisy|v5|epoch-key-commit"),
+                f("did:plc:alice"),
                 f("chan"),
                 1u64.to_le_bytes().to_vec(),
                 vec![0],
@@ -689,7 +737,7 @@ mod tests {
     fn a_height_above_genesis_must_name_its_predecessor() {
         // ⓘ The rule the encoding cannot supply: a missing statement stays missing however it is framed.
         assert!(epoch_key_commit_info(&EpochKeyCommitCtx {
-            channel_id: "chan",
+            channel: CHAN,
             epoch_number: 2,
             previous_bundle_cid: None,
             member_set_hash: "msh",
@@ -805,16 +853,18 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "takes 2 segments, given 1")]
+    #[should_panic(expected = "takes 3 segments, given 1")]
     fn too_few_segments_is_a_fault_and_not_a_shorter_label() {
-        // ⚠⚠ The failure that would otherwise be silent: the render is well-formed, and wrong.
+        // ⚠⚠ The failure that would otherwise be silent: the render is well-formed, and wrong. ⓘ And
+        // it is exactly the shape a caller passing a bare channel id would produce now that a channel
+        // is two fields — half an identity renders as a shorter, perfectly valid transcript.
         label("gate-wrap").render(&[Seg::Text("c")]);
     }
 
     #[test]
-    #[should_panic(expected = "takes 1 segments, given 2")]
+    #[should_panic(expected = "takes 2 segments, given 3")]
     fn too_many_segments_is_a_fault() {
-        label("channel-tag").render(&[Seg::Text("c"), Seg::Text("e")]);
+        label("channel-tag").render(&[Seg::Text("f"), Seg::Text("c"), Seg::Text("e")]);
     }
 
     #[test]
@@ -835,6 +885,7 @@ mod tests {
         // are different bytes by one tag byte, so passing the first where the second belongs would be a
         // silently different key rather than a compile error — the arity failure's quieter sibling.
         label("epoch-key-commit").render(&[
+            Seg::Text("did:plc:alice"),
             Seg::Text("chan"),
             Seg::Num(1),
             Seg::Text("bafy"),

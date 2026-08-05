@@ -71,8 +71,15 @@ function u64(n: number | bigint): Uint8Array {
 const fixed = (head: string): Uint8Array => utf8(head);
 const parameterised = (head: string, ...segs: Uint8Array[]): Uint8Array => concat(text(head), ...segs);
 
-const channelTagInfo = (channelId: string) =>
-  parameterised('shadowcaster|v1|channel-tag', text(channelId));
+// ⚡ A channel is TWO framed fields wherever a label names one (D10) — the founding DID then the rkey.
+// Written out at each label rather than through a shared helper: a helper here would be one place for
+// this file and the engine to be wrong together.
+const channelTagInfo = (foundedBy: string, channelId: string) =>
+  parameterised('shadowcaster|v1|channel-tag', text(foundedBy), text(channelId));
+const channelRefInfo = (foundedBy: string, channelId: string) =>
+  parameterised('shadowcaster|v1|channel-ref', text(foundedBy), text(channelId));
+const inviteeRefInfo = (foundedBy: string, channelId: string) =>
+  parameterised('shadowcaster|v1|invitee-ref', text(foundedBy), text(channelId));
 const msgChainInfo = (epochId: string, senderDid: string, deviceId: string) =>
   parameterised('shadowcaster|v2|msgchain', text(epochId), text(senderDid), text(deviceId));
 const msgKeyInfo = () => fixed('shadowcaster|v2|msgkey');
@@ -109,8 +116,17 @@ const EMPTY = new Uint8Array(0);
 
 // --- the derivations under test --------------------------------------------------------------------
 
-const deriveChannelTag = async (epochKey: Uint8Array, channelId: string) =>
-  b64url(await hkdf(epochKey, EMPTY, channelTagInfo(channelId), 16));
+const deriveChannelTag = async (epochKey: Uint8Array, foundedBy: string, channelId: string) =>
+  b64url(await hkdf(epochKey, EMPTY, channelTagInfo(foundedBy, channelId), 16));
+
+// ⓘ ikm and salt are as they always were — the channel id and the invitee's DID. What D10 added is the
+// pair in the info, which is why these two could leave the frozen client's file rather than stay pinned
+// to bytes nothing can regenerate.
+const deriveChannelRef = async (foundedBy: string, channelId: string) =>
+  b64url(await hkdf(utf8(channelId), EMPTY, channelRefInfo(foundedBy, channelId), 16));
+
+const deriveInviteeRef = async (foundedBy: string, channelId: string, inviteeDid: string) =>
+  b64url(await hkdf(utf8(inviteeDid), utf8(channelId), inviteeRefInfo(foundedBy, channelId), 16));
 
 const deriveChainRoot = (rawEpochKey: Uint8Array, epochId: string, senderDid: string, deviceId: string) =>
   hkdf(rawEpochKey, EMPTY, msgChainInfo(epochId, senderDid, deviceId), 32);
@@ -127,7 +143,10 @@ async function memberSetHash(members: { did: string; role: string }[]) {
 
 // --- the comparison ---------------------------------------------------------------------------------
 
-type ChannelTagVec = { epochKeyHex: string; channelId: string; tag: string };
+type Chan = { foundedBy: string; channelId: string };
+type ChannelRefVec = Chan & { ref: string };
+type InviteeRefVec = Chan & { inviteeDid: string; ref: string };
+type ChannelTagVec = Chan & { epochKeyHex: string; tag: string };
 type MemberEntryVec = { did: string; role: string };
 type MemberSetVec = { members: MemberEntryVec[]; entries: MemberEntryVec[]; hash: string };
 type RatchetChainVec = {
@@ -139,6 +158,7 @@ type RatchetSealVec = RatchetChainVec & {
 
 const here = dirname(fileURLToPath(import.meta.url));
 const vectors = JSON.parse(readFileSync(join(here, 'protocol5.json'), 'utf8')) as {
+  channelRef: ChannelRefVec[]; inviteeRef: InviteeRefVec[];
   channelTag: ChannelTagVec[]; memberSet: MemberSetVec;
   ratchetChain: RatchetChainVec[]; ratchetSeal: RatchetSealVec[];
 };
@@ -151,9 +171,19 @@ function expect(what: string, got: string, want: string) {
   if (got !== want) failures.push(`${what}\n    engine:    ${want}\n    reference: ${got}`);
 }
 
+for (const c of vectors.channelRef) {
+  expect(`channelRef ${c.foundedBy}/${JSON.stringify(c.channelId)}`,
+    await deriveChannelRef(c.foundedBy, c.channelId), c.ref);
+}
+
+for (const c of vectors.inviteeRef) {
+  expect(`inviteeRef ${c.foundedBy}/${JSON.stringify(c.channelId)}/${c.inviteeDid}`,
+    await deriveInviteeRef(c.foundedBy, c.channelId, c.inviteeDid), c.ref);
+}
+
 for (const c of vectors.channelTag) {
-  expect(`channelTag ${JSON.stringify(c.channelId)}`,
-    await deriveChannelTag(fromHex(c.epochKeyHex), c.channelId), c.tag);
+  expect(`channelTag ${c.foundedBy}/${JSON.stringify(c.channelId)}`,
+    await deriveChannelTag(fromHex(c.epochKeyHex), c.foundedBy, c.channelId), c.tag);
 }
 
 expect('memberSet hash', await memberSetHash(vectors.memberSet.members), vectors.memberSet.hash);

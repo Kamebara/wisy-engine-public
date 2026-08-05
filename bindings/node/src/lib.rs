@@ -199,6 +199,15 @@ impl NodeEngine {
     /// own record; device coverage and the sequence ratchet against the floor the engine itself
     /// raised; and only then a root installed. Throws (fail-closed) on any of them. Re-presenting the
     /// accepted head returns what acceptance returned.
+    ///
+    /// ⚠⚠ **The one thing this call cannot check, and the host must: that each `resolved` record was
+    /// fetched FROM the repository of the DID it names.** A record binds a DID to its keys inside its
+    /// own signature — but the signature is made by the key the record itself publishes, so a stranger
+    /// can sign a well-formed record naming anybody. What makes it *that* DID's record is where it came
+    /// from, and where a thing came from is a fact about the fetch, which an engine with no network can
+    /// carry but never establish. ⇒ resolve the DID, read the record from that repository, and refuse a
+    /// response whose repository is not the one asked for. An index, a cache or a realtime feed is a
+    /// **locator**, never the authority. The `cid` is the same kind of fact, for the same reason.
     #[napi(js_name = "acceptEpoch")]
     pub fn accept_epoch(&mut self, env: Env, params: JsUnknown) -> Result<JsUnknown> {
         let params: engine::EngineAcceptParams = env.from_js_value(params)?;
@@ -208,18 +217,20 @@ impl NodeEngine {
 
     /// Where one channel's accepted chain currently ends, or `null` if this engine accepted none of it.
     #[napi(js_name = "channelHead")]
-    pub fn channel_head(&self, env: Env, channel_id: String) -> Result<JsUnknown> {
-        env.to_js_value(&self.inner.channel_head(&channel_id))
+    pub fn channel_head(&self, env: Env, channel: JsUnknown) -> Result<JsUnknown> {
+        let channel: engine::EngineChannelIdentity = env.from_js_value(channel)?;
+        env.to_js_value(&self.inner.channel_head(&channel))
     }
 
     /// Seal one channel's acceptance state to this identity, for reload after a restart. Only the same
     /// identity can load it back; an altered byte fails closed. ⚠ Authenticated, never fresh — a host
     /// that replays an older checkpoint rewinds only its own view.
     #[napi(js_name = "exportChannelCheckpoint")]
-    pub fn export_channel_checkpoint(&self, env: Env, channel_id: String) -> Result<JsUnknown> {
+    pub fn export_channel_checkpoint(&self, env: Env, channel: JsUnknown) -> Result<JsUnknown> {
+        let channel: engine::EngineChannelIdentity = env.from_js_value(channel)?;
         let sealed = self
             .inner
-            .export_channel_checkpoint(&channel_id)
+            .export_channel_checkpoint(&channel)
             .map_err(to_napi)?;
         env.to_js_value(&sealed)
     }
@@ -242,14 +253,17 @@ impl NodeEngine {
     /// ⚠⚠ An epoch is named by its channel **and** its id: an `epochId` is a string its minter chooses
     /// and nothing makes it unique across channels.
     #[napi(js_name = "holdsEpoch")]
-    pub fn holds_epoch(&self, channel_id: String, epoch_id: String) -> bool {
-        self.inner.holds_epoch(&channel_id, &epoch_id)
+    pub fn holds_epoch(&self, env: Env, channel: JsUnknown, epoch_id: String) -> Result<bool> {
+        let channel: engine::EngineChannelIdentity = env.from_js_value(channel)?;
+        Ok(self.inner.holds_epoch(&channel, &epoch_id))
     }
 
     /// Drop a single held epoch key (zeroized). No-op if not held.
     #[napi(js_name = "forgetEpoch")]
-    pub fn forget_epoch(&mut self, channel_id: String, epoch_id: String) {
-        self.inner.forget_epoch(&channel_id, &epoch_id);
+    pub fn forget_epoch(&mut self, env: Env, channel: JsUnknown, epoch_id: String) -> Result<()> {
+        let channel: engine::EngineChannelIdentity = env.from_js_value(channel)?;
+        self.inner.forget_epoch(&channel, &epoch_id);
+        Ok(())
     }
 
     /// Drop every held epoch key (each zeroized).
@@ -269,15 +283,16 @@ impl NodeEngine {
     pub fn seal_message(
         &self,
         env: Env,
-        channel_id: String,
+        channel: JsUnknown,
         epoch_id: String,
         device_id: String,
         pos: f64,
         plaintext: Buffer,
     ) -> Result<JsUnknown> {
+        let channel: engine::EngineChannelIdentity = env.from_js_value(channel)?;
         let sealed = self
             .inner
-            .seal_message(&channel_id, &epoch_id, &device_id, pos as u64, &plaintext)
+            .seal_message(&channel, &epoch_id, &device_id, pos as u64, &plaintext)
             .map_err(to_napi)?;
         env.to_js_value(&sealed)
     }
@@ -285,11 +300,12 @@ impl NodeEngine {
     /// Open a sealed message with the held epoch key. Throws if the key is not held or authentication
     /// fails. Returns the plaintext bytes.
     #[napi(js_name = "openMessage")]
-    pub fn open_message(&self, env: Env, channel_id: String, msg: JsUnknown) -> Result<Buffer> {
+    pub fn open_message(&self, env: Env, channel: JsUnknown, msg: JsUnknown) -> Result<Buffer> {
+        let channel: engine::EngineChannelIdentity = env.from_js_value(channel)?;
         let msg: engine::EngineSealedMessage = env.from_js_value(msg)?;
         Ok(self
             .inner
-            .open_message(&channel_id, &msg)
+            .open_message(&channel, &msg)
             .map_err(to_napi)?
             .into())
     }
@@ -298,10 +314,9 @@ impl NodeEngine {
 
     /// The per-epoch members-only channel pseudonym for a held epoch. Throws if the key is not held.
     #[napi(js_name = "channelTag")]
-    pub fn channel_tag(&self, channel_id: String, epoch_id: String) -> Result<String> {
-        self.inner
-            .channel_tag(&channel_id, &epoch_id)
-            .map_err(to_napi)
+    pub fn channel_tag(&self, env: Env, channel: JsUnknown, epoch_id: String) -> Result<String> {
+        let channel: engine::EngineChannelIdentity = env.from_js_value(channel)?;
+        self.inner.channel_tag(&channel, &epoch_id).map_err(to_napi)
     }
 
     /// Encrypt a channel reference under a held epoch key → opaque blob for a public record.
@@ -309,14 +324,15 @@ impl NodeEngine {
     pub fn encrypt_epoch_ref(
         &self,
         env: Env,
-        channel_id: String,
+        channel: JsUnknown,
         epoch_id: String,
         reference: JsUnknown,
     ) -> Result<JsUnknown> {
+        let channel: engine::EngineChannelIdentity = env.from_js_value(channel)?;
         let reference: engine::EngineEpochRef = env.from_js_value(reference)?;
         let out = self
             .inner
-            .encrypt_epoch_ref(&channel_id, &epoch_id, &reference)
+            .encrypt_epoch_ref(&channel, &epoch_id, &reference)
             .map_err(to_napi)?;
         env.to_js_value(&out)
     }
@@ -326,14 +342,15 @@ impl NodeEngine {
     pub fn decrypt_epoch_ref(
         &self,
         env: Env,
-        channel_id: String,
+        channel: JsUnknown,
         epoch_id: String,
         env_ref: JsUnknown,
     ) -> Result<JsUnknown> {
+        let channel: engine::EngineChannelIdentity = env.from_js_value(channel)?;
         let env_ref: engine::EngineEncryptedRef = env.from_js_value(env_ref)?;
         let out = self
             .inner
-            .decrypt_epoch_ref(&channel_id, &epoch_id, &env_ref)
+            .decrypt_epoch_ref(&channel, &epoch_id, &env_ref)
             .map_err(to_napi)?;
         env.to_js_value(&out)
     }
@@ -362,13 +379,14 @@ impl NodeEngine {
     pub fn build_epoch_code_gate(
         &self,
         env: Env,
-        channel_id: String,
+        channel: JsUnknown,
         epoch_id: String,
         code: String,
     ) -> Result<JsUnknown> {
+        let channel: engine::EngineChannelIdentity = env.from_js_value(channel)?;
         let out = self
             .inner
-            .build_epoch_code_gate(&channel_id, &epoch_id, &code)
+            .build_epoch_code_gate(&channel, &epoch_id, &code)
             .map_err(to_napi)?;
         env.to_js_value(&out)
     }
@@ -381,14 +399,15 @@ impl NodeEngine {
     pub fn redeem_epoch_code_gate(
         &mut self,
         env: Env,
-        channel_id: String,
+        channel: JsUnknown,
         epoch_id: String,
         envelope: JsUnknown,
         code: String,
     ) -> Result<()> {
+        let channel: engine::EngineChannelIdentity = env.from_js_value(channel)?;
         let envelope: engine::EnginePassphraseEnvelope = env.from_js_value(envelope)?;
         self.inner
-            .redeem_epoch_code_gate(&channel_id, &epoch_id, &envelope, &code)
+            .redeem_epoch_code_gate(&channel, &epoch_id, &envelope, &code)
             .map_err(to_napi)
     }
 
@@ -398,13 +417,14 @@ impl NodeEngine {
     pub fn wrap_epoch_for_gate(
         &self,
         env: Env,
-        channel_id: String,
+        channel: JsUnknown,
         epoch_id: String,
         gate_public: Buffer,
     ) -> Result<JsUnknown> {
+        let channel: engine::EngineChannelIdentity = env.from_js_value(channel)?;
         let out = self
             .inner
-            .wrap_epoch_for_gate(&channel_id, &epoch_id, &gate_public)
+            .wrap_epoch_for_gate(&channel, &epoch_id, &gate_public)
             .map_err(to_napi)?;
         env.to_js_value(&out)
     }
@@ -416,17 +436,18 @@ impl NodeEngine {
     pub fn redeem_question_gate(
         &mut self,
         env: Env,
-        channel_id: String,
+        channel: JsUnknown,
         epoch_id: String,
         envelope: JsUnknown,
         wrapped_private: JsUnknown,
         answer: String,
     ) -> Result<()> {
+        let channel: engine::EngineChannelIdentity = env.from_js_value(channel)?;
         let envelope: engine::EngineGateEnvelope = env.from_js_value(envelope)?;
         let wrapped_private: engine::EnginePassphraseEnvelope =
             env.from_js_value(wrapped_private)?;
         self.inner
-            .redeem_question_gate(&channel_id, &epoch_id, &envelope, &wrapped_private, &answer)
+            .redeem_question_gate(&channel, &epoch_id, &envelope, &wrapped_private, &answer)
             .map_err(to_napi)
     }
 }
@@ -515,12 +536,14 @@ pub fn open_channel_field(env: Env, channel_id: String, field: JsUnknown) -> Res
 
 /// The per-channel opaque reference derived from the channelId alone (participant-derivable, key-free).
 #[napi(js_name = "deriveChannelRef")]
-pub fn derive_channel_ref(channel_id: String) -> String {
-    engine::derive_channel_ref(&channel_id)
+pub fn derive_channel_ref(env: Env, channel: JsUnknown) -> Result<String> {
+    let channel: engine::EngineChannelIdentity = env.from_js_value(channel)?;
+    Ok(engine::derive_channel_ref(&channel))
 }
 
 /// The opaque per-(channel, invitee) reference (key-free).
 #[napi(js_name = "deriveInviteeRef")]
-pub fn derive_invitee_ref(channel_id: String, invitee_did: String) -> String {
-    engine::derive_invitee_ref(&channel_id, &invitee_did)
+pub fn derive_invitee_ref(env: Env, channel: JsUnknown, invitee_did: String) -> Result<String> {
+    let channel: engine::EngineChannelIdentity = env.from_js_value(channel)?;
+    Ok(engine::derive_invitee_ref(&channel, &invitee_did))
 }

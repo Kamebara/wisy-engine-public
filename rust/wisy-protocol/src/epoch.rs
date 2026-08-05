@@ -268,7 +268,7 @@ mod tests {
 
     fn commit_ctx<'a>(number: u64, previous: Option<&'a str>) -> EpochKeyCommitCtx<'a> {
         EpochKeyCommitCtx {
-            channel_id: "chan",
+            channel: crate::channel::ChannelIdentity::new("did:plc:alice", "chan"),
             epoch_number: number,
             previous_bundle_cid: previous,
             member_set_hash: "hash-of-the-members",
@@ -296,8 +296,14 @@ mod tests {
         );
 
         let mut elsewhere = commit_ctx(4, Some("bafy-three"));
-        elsewhere.channel_id = "another-channel";
+        elsewhere.channel.channel_id = "another-channel";
         assert_ne!(base, epoch_key_commitment(&root, &elsewhere).unwrap());
+
+        // ⚡⚡ D10: the same rkey in somebody else's repository is a different channel, and a
+        // commitment that could not tell them apart is one that is valid in both.
+        let mut hers = commit_ctx(4, Some("bafy-three"));
+        hers.channel.founded_by = "did:plc:mallory";
+        assert_ne!(base, epoch_key_commitment(&root, &hers).unwrap());
 
         let mut other_members = commit_ctx(4, Some("bafy-three"));
         other_members.member_set_hash = "hash-of-somebody-else";
@@ -341,7 +347,7 @@ mod tests {
         let honest = epoch_key_commitment(&root, &commit_ctx(4, Some("bafy-three"))).unwrap();
 
         let mut piped = commit_ctx(1, Some("bafy-three"));
-        piped.channel_id = "chan|4|bafy-three";
+        piped.channel.channel_id = "chan|4|bafy-three";
         assert_ne!(honest, epoch_key_commitment(&root, &piped).unwrap());
 
         let mut piped_cid = commit_ctx(4, Some("bafy|three"));

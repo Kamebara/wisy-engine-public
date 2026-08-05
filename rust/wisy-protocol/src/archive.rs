@@ -42,6 +42,7 @@
 //! ⚠ **No new cryptographic primitive.** The wrap is [`hybrid_wrapping_key`] over the same ECDH +
 //! ML-KEM path an epoch wrap uses. A new label and a new recipient, and nothing else.
 
+use crate::channel::ChannelIdentity;
 use crate::epoch::WrappedEpochKey;
 use crate::epoch::EPOCH_KEY_LEN;
 use crate::info::{
@@ -190,6 +191,8 @@ impl WriteOnlyVault {
 /// Which epoch an archive entry is: the statement sealed inside it, and what a restore hands back.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ArchivedEpoch {
+    /// The DID that minted the channel's genesis — half of which channel this is (D10).
+    pub founded_by: String,
     /// Channel identifier.
     pub channel_id: String,
     /// Epoch identifier.
@@ -253,13 +256,12 @@ pub struct RestoredEpoch {
 }
 
 /// One channel's opaque archive reference.
-pub fn archive_ref(ref_key: &ArchiveRefKey, channel_id: &str) -> String {
-    let bits = hkdf_sha256(
-        ref_key.as_bytes(),
-        &[],
-        &archive_ref_info(channel_id),
-        REF_LEN,
-    );
+///
+/// ⚠ Bound to the channel's founder as well as its rkey (D10): a prefix is what deletion lists by, and
+/// two same-rkey channels sharing one prefix makes *delete this channel's history* delete somebody
+/// else's — and their epoch numbers collide inside it while it stands.
+pub fn archive_ref(ref_key: &ArchiveRefKey, channel: &ChannelIdentity) -> String {
+    let bits = hkdf_sha256(ref_key.as_bytes(), &[], &archive_ref_info(channel), REF_LEN);
     b64url(&bits)
 }
 
@@ -268,15 +270,19 @@ pub fn archive_ref(ref_key: &ArchiveRefKey, channel_id: &str) -> String {
 /// ⚡ Handed out rather than left to the caller to assemble, because the separator between the ref and
 /// the number would otherwise live in two places, and a prefix that has drifted from the rkeys it is
 /// supposed to match is a deletion that silently removes nothing.
-pub fn archive_rkey_prefix(ref_key: &ArchiveRefKey, channel_id: &str) -> String {
-    format!("{}-", archive_ref(ref_key, channel_id))
+pub fn archive_rkey_prefix(ref_key: &ArchiveRefKey, channel: &ChannelIdentity) -> String {
+    format!("{}-", archive_ref(ref_key, channel))
 }
 
 /// The record key for one archived epoch.
-pub fn archive_rkey(ref_key: &ArchiveRefKey, channel_id: &str, epoch_number: u64) -> String {
+pub fn archive_rkey(
+    ref_key: &ArchiveRefKey,
+    channel: &ChannelIdentity,
+    epoch_number: u64,
+) -> String {
     format!(
         "{}{:0width$}",
-        archive_rkey_prefix(ref_key, channel_id),
+        archive_rkey_prefix(ref_key, channel),
         epoch_number,
         width = EPOCH_NUMBER_DIGITS
     )
@@ -326,7 +332,11 @@ pub fn archive_epoch(
     let signature = sign_archive_entry(identity_signing, &header);
 
     Ok(ArchiveRecord {
-        rkey: archive_rkey(&vault.ref_key, &epoch.channel_id, epoch.epoch_number),
+        rkey: archive_rkey(
+            &vault.ref_key,
+            &ChannelIdentity::new(&epoch.founded_by, &epoch.channel_id),
+            epoch.epoch_number,
+        ),
         entry: ArchiveEntry {
             protocol_version: crate::PROTOCOL_VERSION,
             wrap,
@@ -428,8 +438,13 @@ mod tests {
         Ed25519KeyPair::from_seed(&[seed; 32])
     }
 
+    fn chan<'a>(founder: &'a str, id: &'a str) -> ChannelIdentity<'a> {
+        ChannelIdentity::new(founder, id)
+    }
+
     fn epoch() -> ArchivedEpoch {
         ArchivedEpoch {
+            founded_by: "did:plc:alice".to_string(),
             channel_id: "nyjbadqeeirow".to_string(),
             epoch_id: "3kabcdefghij".to_string(),
             epoch_number: 7,
@@ -454,17 +469,28 @@ mod tests {
     #[test]
     fn the_record_key_is_a_per_channel_prefix_and_sorts_by_epoch() {
         let vault = vault(3).write_only();
-        let prefix = archive_rkey_prefix(vault.ref_key(), "chan-a");
+        let mine = chan("did:plc:alice", "chan-a");
+        let prefix = archive_rkey_prefix(vault.ref_key(), &mine);
 
-        let first = archive_rkey(vault.ref_key(), "chan-a", 9);
-        let later = archive_rkey(vault.ref_key(), "chan-a", 10);
+        let first = archive_rkey(vault.ref_key(), &mine, 9);
+        let later = archive_rkey(vault.ref_key(), &mine, 10);
         assert!(first.starts_with(&prefix) && later.starts_with(&prefix));
         // Zero padding is what makes the string order the epoch order; without it "10" < "9".
         assert!(first < later);
-        assert!(archive_rkey(vault.ref_key(), "chan-a", u64::MAX) > later);
+        assert!(archive_rkey(vault.ref_key(), &mine, u64::MAX) > later);
 
         // Another channel does not share the prefix, which is the whole of per-channel deletion.
-        assert!(!archive_rkey(vault.ref_key(), "chan-b", 9).starts_with(&prefix));
+        assert!(
+            !archive_rkey(vault.ref_key(), &chan("did:plc:alice", "chan-b"), 9)
+                .starts_with(&prefix)
+        );
+        // ⚠⚠ And so does the same rkey founded by somebody else (D10): sharing a prefix would make
+        // *delete this channel's history* delete a stranger's, and collide their epoch numbers with
+        // yours while it stood.
+        assert!(
+            !archive_rkey(vault.ref_key(), &chan("did:plc:mallory", "chan-a"), 9)
+                .starts_with(&prefix)
+        );
         // rkeys stay inside the AT Protocol record-key alphabet.
         assert!(first
             .chars()
@@ -477,11 +503,15 @@ mod tests {
         // same channel and their record keys have nothing in common.
         let mine = vault(4).write_only();
         let theirs = vault(5).write_only();
-        let r = archive_ref(mine.ref_key(), "chan-a");
+        let one = chan("did:plc:alice", "chan-a");
+        let r = archive_ref(mine.ref_key(), &one);
         assert_eq!(r.len(), 22);
-        assert_eq!(r, archive_ref(mine.ref_key(), "chan-a"));
-        assert_ne!(r, archive_ref(theirs.ref_key(), "chan-a"));
-        assert_ne!(r, archive_ref(mine.ref_key(), "chan-b"));
+        assert_eq!(r, archive_ref(mine.ref_key(), &one));
+        assert_ne!(r, archive_ref(theirs.ref_key(), &one));
+        assert_ne!(
+            r,
+            archive_ref(mine.ref_key(), &chan("did:plc:alice", "chan-b"))
+        );
     }
 
     #[test]
@@ -497,7 +527,11 @@ mod tests {
         // The write-only half can name the entry it just wrote...
         assert_eq!(
             record.rkey,
-            archive_rkey(working.ref_key(), "nyjbadqeeirow", 7)
+            archive_rkey(
+                working.ref_key(),
+                &chan("did:plc:alice", "nyjbadqeeirow"),
+                7
+            )
         );
         // ...and nothing in it opens the entry. Only the seed-derived pair does, and only the one whose
         // public half the entry was written to.

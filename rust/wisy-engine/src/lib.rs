@@ -20,12 +20,11 @@ mod error;
 pub mod types;
 
 pub use engine::{
-    create_question_gate, default_policy, open_channel_field, seal_channel_field,
-    verify_epoch_bundle, verify_epoch_genesis, verify_epoch_transition, verify_identity_record,
-    Engine,
+    create_question_gate, default_policy, derive_channel_ref, derive_invitee_ref,
+    open_channel_field, seal_channel_field, verify_epoch_bundle, verify_epoch_genesis,
+    verify_epoch_transition, verify_identity_record, Engine,
 };
 pub use error::{EngineError, Result};
 pub use types::*;
 
-pub use wisy_protocol::refs::{derive_channel_ref, derive_invitee_ref};
 pub use wisy_protocol::PROTOCOL_VERSION;

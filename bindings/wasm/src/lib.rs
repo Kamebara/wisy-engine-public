@@ -15,9 +15,10 @@
 use wasm_bindgen::prelude::*;
 
 use wisy_engine::{
-    self as engine, EngineAcceptParams, EngineBundle, EngineDeviceList, EngineEncryptedRef,
-    EngineEpochRef, EngineGateEnvelope, EngineIdentityRecord, EnginePassphraseEnvelope,
-    EngineProvisionParams, EngineRotationProof, EngineSealedField, EngineSealedMessage,
+    self as engine, EngineAcceptParams, EngineBundle, EngineChannelIdentity, EngineDeviceList,
+    EngineEncryptedRef, EngineEpochRef, EngineGateEnvelope, EngineIdentityRecord,
+    EnginePassphraseEnvelope, EngineProvisionParams, EngineRotationProof, EngineSealedField,
+    EngineSealedMessage,
 };
 
 fn to_js<T: serde::Serialize>(value: &T) -> Result<JsValue, JsError> {
@@ -193,6 +194,15 @@ impl WasmEngine {
     /// own record; device coverage and the sequence ratchet against the floor the engine itself
     /// raised; and only then a root installed. Throws (fail-closed) on any of them. Re-presenting the
     /// accepted head returns what acceptance returned.
+    ///
+    /// ⚠⚠ **The one thing this call cannot check, and the host must: that each `resolved` record was
+    /// fetched FROM the repository of the DID it names.** A record binds a DID to its keys inside its
+    /// own signature — but the signature is made by the key the record itself publishes, so a stranger
+    /// can sign a well-formed record naming anybody. What makes it *that* DID's record is where it came
+    /// from, and where a thing came from is a fact about the fetch, which an engine with no network can
+    /// carry but never establish. ⇒ resolve the DID, read the record from that repository, and refuse a
+    /// response whose repository is not the one asked for. An index, a cache or a realtime feed is a
+    /// **locator**, never the authority. The `cid` is the same kind of fact, for the same reason.
     #[wasm_bindgen(js_name = acceptEpoch)]
     pub fn accept_epoch(&mut self, params: JsValue) -> Result<JsValue, JsError> {
         let params: EngineAcceptParams = from_js(params)?;
@@ -202,16 +212,18 @@ impl WasmEngine {
     /// Where one channel's accepted chain currently ends, or `undefined` if this engine accepted none
     /// of it.
     #[wasm_bindgen(js_name = channelHead)]
-    pub fn channel_head(&self, channel_id: String) -> Result<JsValue, JsError> {
-        to_js(&self.inner.channel_head(&channel_id))
+    pub fn channel_head(&self, channel: JsValue) -> Result<JsValue, JsError> {
+        let channel: EngineChannelIdentity = from_js(channel)?;
+        to_js(&self.inner.channel_head(&channel))
     }
 
     /// Seal one channel's acceptance state to this identity, for reload after a restart. Only the same
     /// identity can load it back; an altered byte fails closed. ⚠ Authenticated, never fresh — a host
     /// that replays an older checkpoint rewinds only its own view.
     #[wasm_bindgen(js_name = exportChannelCheckpoint)]
-    pub fn export_channel_checkpoint(&self, channel_id: String) -> Result<JsValue, JsError> {
-        to_js(&self.inner.export_channel_checkpoint(&channel_id)?)
+    pub fn export_channel_checkpoint(&self, channel: JsValue) -> Result<JsValue, JsError> {
+        let channel: EngineChannelIdentity = from_js(channel)?;
+        to_js(&self.inner.export_channel_checkpoint(&channel)?)
     }
 
     /// Load a channel's acceptance state this identity sealed earlier; returns the resumed head.
@@ -228,14 +240,17 @@ impl WasmEngine {
     /// ⚠⚠ An epoch is named by its channel **and** its id: an `epochId` is a string its minter chooses
     /// and nothing makes it unique across channels.
     #[wasm_bindgen(js_name = holdsEpoch)]
-    pub fn holds_epoch(&self, channel_id: String, epoch_id: String) -> bool {
-        self.inner.holds_epoch(&channel_id, &epoch_id)
+    pub fn holds_epoch(&self, channel: JsValue, epoch_id: String) -> Result<bool, JsError> {
+        let channel: EngineChannelIdentity = from_js(channel)?;
+        Ok(self.inner.holds_epoch(&channel, &epoch_id))
     }
 
     /// Drop a single held epoch key (zeroized). No-op if not held.
     #[wasm_bindgen(js_name = forgetEpoch)]
-    pub fn forget_epoch(&mut self, channel_id: String, epoch_id: String) {
-        self.inner.forget_epoch(&channel_id, &epoch_id);
+    pub fn forget_epoch(&mut self, channel: JsValue, epoch_id: String) -> Result<(), JsError> {
+        let channel: EngineChannelIdentity = from_js(channel)?;
+        self.inner.forget_epoch(&channel, &epoch_id);
+        Ok(())
     }
 
     /// Drop every held epoch key (each zeroized).
@@ -254,50 +269,52 @@ impl WasmEngine {
     #[wasm_bindgen(js_name = sealMessage)]
     pub fn seal_message(
         &self,
-        channel_id: String,
+        channel: JsValue,
         epoch_id: String,
         device_id: String,
         pos: f64,
         plaintext: &[u8],
     ) -> Result<JsValue, JsError> {
-        to_js(&self.inner.seal_message(
-            &channel_id,
-            &epoch_id,
-            &device_id,
-            pos as u64,
-            plaintext,
-        )?)
+        let channel: EngineChannelIdentity = from_js(channel)?;
+        to_js(
+            &self
+                .inner
+                .seal_message(&channel, &epoch_id, &device_id, pos as u64, plaintext)?,
+        )
     }
 
     /// Open a sealed message with the held epoch key. Throws if the key is not held or authentication
     /// fails. Returns the plaintext bytes.
     #[wasm_bindgen(js_name = openMessage)]
-    pub fn open_message(&self, channel_id: String, msg: JsValue) -> Result<Vec<u8>, JsError> {
+    pub fn open_message(&self, channel: JsValue, msg: JsValue) -> Result<Vec<u8>, JsError> {
+        let channel: EngineChannelIdentity = from_js(channel)?;
         let msg: EngineSealedMessage = from_js(msg)?;
-        Ok(self.inner.open_message(&channel_id, &msg)?)
+        Ok(self.inner.open_message(&channel, &msg)?)
     }
 
     // --- metadata-privacy references --------------------------------------
 
     /// The per-epoch members-only channel pseudonym for a held epoch. Throws if the key is not held.
     #[wasm_bindgen(js_name = channelTag)]
-    pub fn channel_tag(&self, channel_id: String, epoch_id: String) -> Result<String, JsError> {
-        Ok(self.inner.channel_tag(&channel_id, &epoch_id)?)
+    pub fn channel_tag(&self, channel: JsValue, epoch_id: String) -> Result<String, JsError> {
+        let channel: EngineChannelIdentity = from_js(channel)?;
+        Ok(self.inner.channel_tag(&channel, &epoch_id)?)
     }
 
     /// Encrypt a channel reference under a held epoch key → opaque blob for a public record.
     #[wasm_bindgen(js_name = encryptEpochRef)]
     pub fn encrypt_epoch_ref(
         &self,
-        channel_id: String,
+        channel: JsValue,
         epoch_id: String,
         reference: JsValue,
     ) -> Result<JsValue, JsError> {
+        let channel: EngineChannelIdentity = from_js(channel)?;
         let reference: EngineEpochRef = from_js(reference)?;
         to_js(
             &self
                 .inner
-                .encrypt_epoch_ref(&channel_id, &epoch_id, &reference)?,
+                .encrypt_epoch_ref(&channel, &epoch_id, &reference)?,
         )
     }
 
@@ -305,12 +322,13 @@ impl WasmEngine {
     #[wasm_bindgen(js_name = decryptEpochRef)]
     pub fn decrypt_epoch_ref(
         &self,
-        channel_id: String,
+        channel: JsValue,
         epoch_id: String,
         env: JsValue,
     ) -> Result<JsValue, JsError> {
+        let channel: EngineChannelIdentity = from_js(channel)?;
         let env: EngineEncryptedRef = from_js(env)?;
-        to_js(&self.inner.decrypt_epoch_ref(&channel_id, &epoch_id, &env)?)
+        to_js(&self.inner.decrypt_epoch_ref(&channel, &epoch_id, &env)?)
     }
 
     /// Seal a short value — a channel address — so only this identity can read it back. Keyed on the
@@ -336,14 +354,15 @@ impl WasmEngine {
     #[wasm_bindgen(js_name = buildEpochCodeGate)]
     pub fn build_epoch_code_gate(
         &self,
-        channel_id: String,
+        channel: JsValue,
         epoch_id: String,
         code: String,
     ) -> Result<JsValue, JsError> {
+        let channel: EngineChannelIdentity = from_js(channel)?;
         to_js(
             &self
                 .inner
-                .build_epoch_code_gate(&channel_id, &epoch_id, &code)?,
+                .build_epoch_code_gate(&channel, &epoch_id, &code)?,
         )
     }
 
@@ -354,14 +373,15 @@ impl WasmEngine {
     #[wasm_bindgen(js_name = redeemEpochCodeGate)]
     pub fn redeem_epoch_code_gate(
         &mut self,
-        channel_id: String,
+        channel: JsValue,
         epoch_id: String,
         env: JsValue,
         code: String,
     ) -> Result<(), JsError> {
+        let channel: EngineChannelIdentity = from_js(channel)?;
         let env: EnginePassphraseEnvelope = from_js(env)?;
         self.inner
-            .redeem_epoch_code_gate(&channel_id, &epoch_id, &env, &code)?;
+            .redeem_epoch_code_gate(&channel, &epoch_id, &env, &code)?;
         Ok(())
     }
 
@@ -370,14 +390,15 @@ impl WasmEngine {
     #[wasm_bindgen(js_name = wrapEpochForGate)]
     pub fn wrap_epoch_for_gate(
         &self,
-        channel_id: String,
+        channel: JsValue,
         epoch_id: String,
         gate_public: &[u8],
     ) -> Result<JsValue, JsError> {
+        let channel: EngineChannelIdentity = from_js(channel)?;
         to_js(
             &self
                 .inner
-                .wrap_epoch_for_gate(&channel_id, &epoch_id, gate_public)?,
+                .wrap_epoch_for_gate(&channel, &epoch_id, gate_public)?,
         )
     }
 
@@ -387,16 +408,17 @@ impl WasmEngine {
     #[wasm_bindgen(js_name = redeemQuestionGate)]
     pub fn redeem_question_gate(
         &mut self,
-        channel_id: String,
+        channel: JsValue,
         epoch_id: String,
         env: JsValue,
         wrapped_private: JsValue,
         answer: String,
     ) -> Result<(), JsError> {
+        let channel: EngineChannelIdentity = from_js(channel)?;
         let env: EngineGateEnvelope = from_js(env)?;
         let wrapped_private: EnginePassphraseEnvelope = from_js(wrapped_private)?;
         self.inner
-            .redeem_question_gate(&channel_id, &epoch_id, &env, &wrapped_private, &answer)?;
+            .redeem_question_gate(&channel, &epoch_id, &env, &wrapped_private, &answer)?;
         Ok(())
     }
 }
@@ -489,16 +511,19 @@ pub fn open_channel_field(channel_id: String, field: JsValue) -> Result<String, 
     Ok(engine::open_channel_field(&channel_id, &field)?)
 }
 
-/// The per-channel opaque reference derived from the channelId alone (participant-derivable, key-free).
+/// The per-channel opaque reference (participant-derivable, key-free). Takes the channel's founder as
+/// well as its rkey — an rkey is unique in one repository and this is a global address (D10).
 #[wasm_bindgen(js_name = deriveChannelRef)]
-pub fn derive_channel_ref(channel_id: String) -> String {
-    engine::derive_channel_ref(&channel_id)
+pub fn derive_channel_ref(channel: JsValue) -> Result<String, JsError> {
+    let channel: EngineChannelIdentity = from_js(channel)?;
+    Ok(engine::derive_channel_ref(&channel))
 }
 
 /// The opaque per-(channel, invitee) reference (key-free).
 #[wasm_bindgen(js_name = deriveInviteeRef)]
-pub fn derive_invitee_ref(channel_id: String, invitee_did: String) -> String {
-    engine::derive_invitee_ref(&channel_id, &invitee_did)
+pub fn derive_invitee_ref(channel: JsValue, invitee_did: String) -> Result<String, JsError> {
+    let channel: EngineChannelIdentity = from_js(channel)?;
+    Ok(engine::derive_invitee_ref(&channel, &invitee_did))
 }
 
 // The binding is exercised on its real target (wasm) via `wasm-pack test --node`; these tests are
@@ -508,9 +533,19 @@ mod tests {
     use super::*;
     use wasm_bindgen_test::wasm_bindgen_test;
     use wisy_engine::{
-        EngineDeviceKeyMint, EngineLocatedBundle, EngineLocatedIdentity, EngineMember,
-        EngineProvisionParams,
+        EngineChannelIdentity, EngineDeviceKeyMint, EngineLocatedBundle, EngineLocatedIdentity,
+        EngineMember, EngineProvisionParams,
     };
+
+    /// The channel these tests are about: Alice's, at rkey `chan`. ⓘ A channel is the pair, so it
+    /// crosses as an object rather than a string (D10).
+    fn chan() -> JsValue {
+        to_js(&EngineChannelIdentity {
+            founded_by: "did:plc:alice".into(),
+            channel_id: "chan".into(),
+        })
+        .unwrap()
+    }
 
     const NOW: f64 = 1_721_800_000_000.0;
 
@@ -537,7 +572,10 @@ mod tests {
         members: Vec<EngineMember>,
     ) -> EngineProvisionParams {
         EngineProvisionParams {
-            channel_id: "chan".into(),
+            channel: EngineChannelIdentity {
+                founded_by: "did:plc:alice".into(),
+                channel_id: "chan".into(),
+            },
             epoch_id: format!("chan_epoch_{number}"),
             bundle_rkey: format!("3kbundle{number}"),
             epoch_number: number,
@@ -562,18 +600,18 @@ mod tests {
         alice
             .provision_epoch(serde_wasm_bindgen::to_value(&params(1, None, alone)).unwrap())
             .unwrap();
-        assert!(alice.holds_epoch("chan".into(), "chan_epoch_1".into()));
+        assert!(alice.holds_epoch(chan(), "chan_epoch_1".into()).unwrap());
 
         let msg = alice
             .seal_message(
-                "chan".into(),
+                chan(),
                 "chan_epoch_1".into(),
                 "devA".into(),
                 0.0,
                 b"through wasm",
             )
             .unwrap();
-        let opened = alice.open_message("chan".into(), msg).unwrap();
+        let opened = alice.open_message(chan(), msg).unwrap();
         assert_eq!(opened, b"through wasm");
     }
 
@@ -607,7 +645,7 @@ mod tests {
                 rkey: format!("3kbundle{}", bundle.epoch_number),
                 cid: format!("bafy-{}", bundle.epoch_id),
             },
-            creator_did: "did:plc:alice".into(),
+            founded_by: "did:plc:alice".into(),
             resolved,
         }
     }
@@ -657,11 +695,11 @@ mod tests {
         )
         .unwrap();
         assert!(accepted.held);
-        assert!(next.holds_epoch("chan".into(), "chan_epoch_1".into()));
+        assert!(next.holds_epoch(chan(), "chan_epoch_1".into()).unwrap());
 
         // And the acceptance state crosses a restart through the sealed checkpoint: a fresh engine
         // from the same scalar resumes at the head this one accepted.
-        let sealed = next.export_channel_checkpoint("chan".into()).unwrap();
+        let sealed = next.export_channel_checkpoint(chan()).unwrap();
         let mut restarted =
             WasmEngine::from_scalar_with_pq_root("did:plc:bob".into(), &scalar(8), &[8u8; 16])
                 .unwrap();

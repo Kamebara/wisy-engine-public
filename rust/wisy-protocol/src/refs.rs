@@ -8,7 +8,12 @@
 //! - [`derive_channel_ref`] — per-channel, participant-derivable (keyed on the channelId); for
 //!   records that must be found before a joiner holds any epoch key.
 //! - [`derive_invitee_ref`] — per-(channel, invitee); binds both so the invitation graph stays opaque.
+//!
+//! ⚠⚠ All three name a **channel**, which is `(foundedBy, channelId)` and never the rkey alone — see
+//! [`crate::channel`]. An rkey-only reference is one a stranger collides with by choosing a string,
+//! and for `channelRef` that collision lands on a membership record and an epoch copy (D10).
 
+use crate::channel::ChannelIdentity;
 use crate::info::{channel_ref_info, channel_tag_info, invitee_ref_info};
 use wisy_crypto::encoding::b64url;
 use wisy_crypto::kdf::hkdf_sha256;
@@ -20,23 +25,28 @@ const REF_LEN: usize = 16;
 ///
 /// ⓘ Infallible again since the labels became length-prefixed: a channel id carrying the label
 /// separator no longer has anything to be ambiguous with, so there is nothing left to refuse.
-pub fn derive_channel_tag(epoch_key: &[u8], channel_id: &str) -> String {
-    let bits = hkdf_sha256(epoch_key, &[], &channel_tag_info(channel_id), REF_LEN);
+pub fn derive_channel_tag(epoch_key: &[u8], channel: &ChannelIdentity) -> String {
+    let bits = hkdf_sha256(epoch_key, &[], &channel_tag_info(channel), REF_LEN);
     b64url(&bits)
 }
 
-/// Per-channel opaque reference, derived from the channelId alone (participant-derivable).
-pub fn derive_channel_ref(channel_id: &str) -> String {
-    let bits = hkdf_sha256(channel_id.as_bytes(), &[], &channel_ref_info(), REF_LEN);
+/// Per-channel opaque reference, derived from the channel alone (participant-derivable).
+pub fn derive_channel_ref(channel: &ChannelIdentity) -> String {
+    let bits = hkdf_sha256(
+        channel.channel_id.as_bytes(),
+        &[],
+        &channel_ref_info(channel),
+        REF_LEN,
+    );
     b64url(&bits)
 }
 
 /// Opaque per-(channel, invitee) reference: `ikm = inviteeDid`, `salt = channelId`.
-pub fn derive_invitee_ref(channel_id: &str, invitee_did: &str) -> String {
+pub fn derive_invitee_ref(channel: &ChannelIdentity, invitee_did: &str) -> String {
     let bits = hkdf_sha256(
         invitee_did.as_bytes(),
-        channel_id.as_bytes(),
-        &invitee_ref_info(),
+        channel.channel_id.as_bytes(),
+        &invitee_ref_info(channel),
         REF_LEN,
     );
     b64url(&bits)
@@ -53,24 +63,50 @@ mod tests {
                 .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
     }
 
+    fn chan<'a>(founder: &'a str, id: &'a str) -> ChannelIdentity<'a> {
+        ChannelIdentity::new(founder, id)
+    }
+
     #[test]
     fn channel_ref_is_deterministic_and_urlsafe() {
-        let a = derive_channel_ref("at://did:plc:x/app/chan");
-        let b = derive_channel_ref("at://did:plc:x/app/chan");
+        let a = derive_channel_ref(&chan("did:plc:x", "chan"));
+        let b = derive_channel_ref(&chan("did:plc:x", "chan"));
         assert_eq!(a, b);
         assert!(is_urlsafe_unpadded(&a));
-        assert_ne!(derive_channel_ref("other"), a);
+        assert_ne!(derive_channel_ref(&chan("did:plc:x", "other")), a);
+    }
+
+    #[test]
+    fn the_founder_is_half_of_every_reference() {
+        // ⚡⚡ D10, at the layer that names things. Mallory choosing your rkey in her own repository
+        // used to produce your membership address and your archive prefix; now it produces hers.
+        let key = [1u8; 32];
+        let mine = chan("did:plc:alice", "chan");
+        let hers = chan("did:plc:mallory", "chan");
+        assert_ne!(derive_channel_ref(&hers), derive_channel_ref(&mine));
+        assert_ne!(
+            derive_channel_tag(&key, &hers),
+            derive_channel_tag(&key, &mine)
+        );
+        assert_ne!(
+            derive_invitee_ref(&hers, "did:plc:bob"),
+            derive_invitee_ref(&mine, "did:plc:bob")
+        );
     }
 
     #[test]
     fn channel_tag_depends_on_epoch_key_and_channel() {
         let key1 = [1u8; 32];
         let key2 = [2u8; 32];
-        let tag = derive_channel_tag(&key1, "chan");
+        let one = chan("did:plc:alice", "chan");
+        let tag = derive_channel_tag(&key1, &one);
         assert!(is_urlsafe_unpadded(&tag));
-        assert_eq!(tag, derive_channel_tag(&key1, "chan"));
-        assert_ne!(derive_channel_tag(&key2, "chan"), tag); // different epoch key
-        assert_ne!(derive_channel_tag(&key1, "other"), tag); // different channel
+        assert_eq!(tag, derive_channel_tag(&key1, &one));
+        assert_ne!(derive_channel_tag(&key2, &one), tag); // different epoch key
+        assert_ne!(
+            derive_channel_tag(&key1, &chan("did:plc:alice", "other")),
+            tag
+        ); // different channel
     }
 
     #[test]
@@ -81,17 +117,27 @@ mod tests {
         // are two channels the way any other two ids are.
         let key = [1u8; 32];
         assert_ne!(
-            derive_channel_tag(&key, "chan|other"),
-            derive_channel_tag(&key, "chan")
+            derive_channel_tag(&key, &chan("did:plc:alice", "chan|other")),
+            derive_channel_tag(&key, &chan("did:plc:alice", "chan"))
+        );
+        // ⚡ And the same holds across the pair's own boundary: a founder ending where an id begins
+        // is two fields, not one string.
+        assert_ne!(
+            derive_channel_tag(&key, &chan("did:plc:a", "bchan")),
+            derive_channel_tag(&key, &chan("did:plc:ab", "chan"))
         );
     }
 
     #[test]
     fn invitee_ref_binds_channel_and_invitee() {
-        let base = derive_invitee_ref("chan", "did:plc:bob");
+        let one = chan("did:plc:alice", "chan");
+        let base = derive_invitee_ref(&one, "did:plc:bob");
         assert!(is_urlsafe_unpadded(&base));
-        assert_eq!(base, derive_invitee_ref("chan", "did:plc:bob"));
-        assert_ne!(derive_invitee_ref("other", "did:plc:bob"), base);
-        assert_ne!(derive_invitee_ref("chan", "did:plc:carol"), base);
+        assert_eq!(base, derive_invitee_ref(&one, "did:plc:bob"));
+        assert_ne!(
+            derive_invitee_ref(&chan("did:plc:alice", "other"), "did:plc:bob"),
+            base
+        );
+        assert_ne!(derive_invitee_ref(&one, "did:plc:carol"), base);
     }
 }

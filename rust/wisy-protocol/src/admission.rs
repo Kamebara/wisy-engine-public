@@ -20,6 +20,7 @@
 //! the two is part of the `wire` / KAT step, and both sides must agree before a web-created gate can
 //! be redeemed by this engine.
 
+use crate::channel::ChannelIdentity;
 use crate::info::gate_wrap_info;
 use crate::wrap::hybrid_wrapping_key;
 use wisy_crypto::aead::{self, NONCE_LEN};
@@ -137,12 +138,12 @@ pub fn recover_gate_private(wrapped: &PassphraseEnvelope, answer: &str) -> Resul
 pub fn wrap_epoch_for_gate(
     epoch_key: &[u8; EPOCH_KEY_LEN],
     gate_public: &[u8],
-    channel_id: &str,
+    channel: &ChannelIdentity,
     epoch_id: &str,
 ) -> Result<GateEnvelope> {
     let ephemeral = EcdhKeyPair::generate();
     let ecdh_shared = ephemeral.diffie_hellman(gate_public)?;
-    let info = gate_wrap_info(channel_id, epoch_id);
+    let info = gate_wrap_info(channel, epoch_id);
     let wrapping_key = hybrid_wrapping_key(ecdh_shared.as_slice(), None, &info);
 
     let mut iv = [0u8; NONCE_LEN];
@@ -161,11 +162,11 @@ pub fn wrap_epoch_for_gate(
 pub fn unwrap_epoch_with_gate(
     env: &GateEnvelope,
     gate: &EcdhKeyPair,
-    channel_id: &str,
+    channel: &ChannelIdentity,
     epoch_id: &str,
 ) -> Result<Zeroizing<[u8; EPOCH_KEY_LEN]>> {
     let ecdh_shared = gate.diffie_hellman(&env.ephemeral_public)?;
-    let info = gate_wrap_info(channel_id, epoch_id);
+    let info = gate_wrap_info(channel, epoch_id);
     let wrapping_key = hybrid_wrapping_key(ecdh_shared.as_slice(), None, &info);
     let raw = aead::open(&wrapping_key, &env.iv, &env.ciphertext, &[])?;
     into_epoch_key(&raw)
@@ -208,16 +209,24 @@ mod tests {
 
     #[test]
     fn question_gate_ecdh_roundtrip_and_context_binding() {
+        let mine = ChannelIdentity::new("did:plc:alice", "chan");
         let gate = generate_gate_keypair();
         let key = [0x7u8; EPOCH_KEY_LEN];
-        let env = wrap_epoch_for_gate(&key, &gate.public_raw(), "chan", "ep1").unwrap();
+        let env = wrap_epoch_for_gate(&key, &gate.public_raw(), &mine, "ep1").unwrap();
         assert_eq!(
-            *unwrap_epoch_with_gate(&env, &gate, "chan", "ep1").unwrap(),
+            *unwrap_epoch_with_gate(&env, &gate, &mine, "ep1").unwrap(),
             key
         );
         // A different channel/epoch changes the HKDF info -> auth failure.
         assert_eq!(
-            unwrap_epoch_with_gate(&env, &gate, "chan", "ep2").err(),
+            unwrap_epoch_with_gate(&env, &gate, &mine, "ep2").err(),
+            Some(CryptoError::Decryption)
+        );
+        // ⚡ Including a channel that differs only in who founded it (D10) — the same rkey in another
+        // repository is another channel, and the wrap says so.
+        let hers = ChannelIdentity::new("did:plc:mallory", "chan");
+        assert_eq!(
+            unwrap_epoch_with_gate(&env, &gate, &hers, "ep1").err(),
             Some(CryptoError::Decryption)
         );
     }
@@ -229,13 +238,14 @@ mod tests {
         let wrapped_priv = wrap_gate_private(&gate, "favorite color?blue");
 
         // Provision: wrap the epoch key for the gate public key (no answer needed).
+        let mine = ChannelIdentity::new("did:plc:alice", "chan");
         let key = [0x9u8; EPOCH_KEY_LEN];
-        let env = wrap_epoch_for_gate(&key, &gate.public_raw(), "chan", "ep1").unwrap();
+        let env = wrap_epoch_for_gate(&key, &gate.public_raw(), &mine, "ep1").unwrap();
 
         // Join: recover the gate private key with the answer, then unwrap the epoch key.
         let recovered = recover_gate_private(&wrapped_priv, "favorite color?blue").unwrap();
         assert_eq!(
-            *unwrap_epoch_with_gate(&env, &recovered, "chan", "ep1").unwrap(),
+            *unwrap_epoch_with_gate(&env, &recovered, &mine, "ep1").unwrap(),
             key
         );
         // A wrong answer never recovers the gate private key.

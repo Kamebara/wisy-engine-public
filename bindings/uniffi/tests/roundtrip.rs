@@ -6,9 +6,9 @@
 //! the mobile app exercises, minus the language bridge (which UniFFI generates and CI bindgen-checks).
 
 use wisy_engine::{
-    EngineAcceptParams, EngineAcceptedEpoch, EngineBundle, EngineChannelHead, EngineDeviceKey,
-    EngineDeviceKeyMint, EngineFingerprints, EngineLocatedBundle, EngineLocatedIdentity,
-    EngineMember, EngineProvisionParams,
+    EngineAcceptParams, EngineAcceptedEpoch, EngineBundle, EngineChannelHead,
+    EngineChannelIdentity, EngineDeviceKey, EngineDeviceKeyMint, EngineFingerprints,
+    EngineLocatedBundle, EngineLocatedIdentity, EngineMember, EngineProvisionParams,
 };
 use wisy_uniffi::{derive_channel_ref, verify_epoch_bundle, verify_identity_record, Engine};
 
@@ -24,6 +24,10 @@ fn pq_root(seed: u8) -> Vec<u8> {
 
 const NOW: u64 = 1_721_800_000_000;
 
+/// The founder of the channel these tests use. ⓘ A channel is `(foundedBy, channelId)` and crosses
+/// this bridge as its two strings — see the binding's `channel_of` for why not as JSON (D10).
+const ALICE: &str = "did:plc:alice";
+
 /// Build the single-member provision params for `engine` as JSON, ready for `provision_epoch`.
 ///
 /// ⓘ Minting the device key here is part of the path under test: the seed crosses the bridge as
@@ -33,7 +37,10 @@ fn provision_json(engine: &Engine) -> String {
     let mint: EngineDeviceKeyMint =
         serde_json::from_str(&engine.mint_device_key("dev".to_string(), NOW).unwrap()).unwrap();
     let params = EngineProvisionParams {
-        channel_id: "chan".to_string(),
+        channel: EngineChannelIdentity {
+            founded_by: ALICE.to_string(),
+            channel_id: "chan".to_string(),
+        },
         epoch_id: "ep1".to_string(),
         bundle_rkey: "3kbundleone".to_string(),
         epoch_number: 1,
@@ -66,10 +73,11 @@ fn provision_and_message_round_trip() {
     assert_eq!(bundle.epoch_id, "ep1");
     assert_eq!(bundle.created_by, alice.did());
     assert_eq!(bundle.signature.len(), 64, "signature crosses as raw bytes");
-    assert!(alice.holds_epoch("chan".to_string(), "ep1".to_string()));
+    assert!(alice.holds_epoch(ALICE.to_string(), "chan".to_string(), "ep1".to_string()));
 
     let sealed_json = alice
         .seal_message(
+            ALICE.to_string(),
             "chan".to_string(),
             "ep1".to_string(),
             "devA".to_string(),
@@ -77,7 +85,9 @@ fn provision_and_message_round_trip() {
             b"through uniffi".to_vec(),
         )
         .unwrap();
-    let opened = alice.open_message("chan".to_string(), sealed_json).unwrap();
+    let opened = alice
+        .open_message(ALICE.to_string(), "chan".to_string(), sealed_json)
+        .unwrap();
     assert_eq!(opened, b"through uniffi");
 }
 
@@ -136,6 +146,7 @@ fn non_member_cannot_open_foreign_epoch() {
     alice.provision_epoch(provision_json(&alice)).unwrap();
     let sealed_json = alice
         .seal_message(
+            ALICE.to_string(),
             "chan".to_string(),
             "ep1".to_string(),
             "devA".to_string(),
@@ -148,7 +159,7 @@ fn non_member_cannot_open_foreign_epoch() {
         Engine::from_scalar_with_pq_root("did:plc:mallory".to_string(), scalar(9), pq_root(9))
             .unwrap();
     assert!(mallory
-        .open_message("chan".to_string(), sealed_json)
+        .open_message(ALICE.to_string(), "chan".to_string(), sealed_json)
         .is_err());
 }
 
@@ -213,7 +224,7 @@ fn an_epoch_is_accepted_through_the_bridge_and_refused_when_the_minter_key_is_no
                 rkey: "3kbundleone".to_string(),
                 cid: "bafy-ep1".to_string(),
             },
-            creator_did: "did:plc:alice".to_string(),
+            founded_by: ALICE.to_string(),
             resolved,
         })
         .unwrap()
@@ -223,10 +234,12 @@ fn an_epoch_is_accepted_through_the_bridge_and_refused_when_the_minter_key_is_no
         serde_json::from_str(&bob.accept_epoch(accept(readings.clone())).unwrap()).unwrap();
     assert!(accepted.held);
     assert_eq!(accepted.epoch_id, "ep1");
-    assert!(bob.holds_epoch("chan".to_string(), "ep1".to_string()));
+    assert!(bob.holds_epoch(ALICE.to_string(), "chan".to_string(), "ep1".to_string()));
 
     // The chain's head crosses a restart through the sealed checkpoint, and only for this identity.
-    let sealed = bob.export_channel_checkpoint("chan".to_string()).unwrap();
+    let sealed = bob
+        .export_channel_checkpoint(ALICE.to_string(), "chan".to_string())
+        .unwrap();
     let restarted =
         Engine::from_scalar_with_pq_root("did:plc:bob".to_string(), scalar(6), pq_root(6)).unwrap();
     let head: EngineChannelHead =
@@ -270,12 +283,18 @@ fn malformed_json_is_rejected_generically() {
 #[test]
 fn derive_channel_ref_is_deterministic() {
     assert_eq!(
-        derive_channel_ref("chan".to_string()),
-        derive_channel_ref("chan".to_string())
+        derive_channel_ref(ALICE.into(), "chan".to_string()),
+        derive_channel_ref(ALICE.into(), "chan".to_string())
     );
     assert_ne!(
-        derive_channel_ref("chan".to_string()),
-        derive_channel_ref("other".to_string())
+        derive_channel_ref(ALICE.into(), "chan".to_string()),
+        derive_channel_ref(ALICE.into(), "other".to_string())
+    );
+    // ⚡ And the same rkey in somebody else's repository is a different channel (D10) — this address
+    // files a membership record and an epoch copy, so sharing it is a data collision.
+    assert_ne!(
+        derive_channel_ref(ALICE.into(), "chan".to_string()),
+        derive_channel_ref("did:plc:mallory".to_string(), "chan".to_string())
     );
 }
 

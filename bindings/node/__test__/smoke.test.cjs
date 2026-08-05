@@ -28,6 +28,11 @@ function pqRoot(seed) {
 
 const NOW = 1721800000000;
 
+// The channel these tests are about: Alice's, at rkey `chan`. ⓘ A channel is `(foundedBy, channelId)`
+// and crosses as an object — an rkey is unique in one repository, so it names a channel only with the
+// repository it sits in (D10).
+const CHAN = { foundedBy: 'did:plc:alice', channelId: 'chan' };
+
 // A member with one freshly minted device key, built the way a JS caller would.
 function member(e, isOperator) {
   const mint = e.mintDeviceKey('dev', BigInt(NOW));
@@ -67,7 +72,7 @@ function located(bundle) {
 // height an epoch was built on, so a helper that only knew the number could not express the case.
 function at(minter, epochNumber, previous, members) {
   return minter.provisionEpoch({
-    channelId: 'chan',
+    channel: CHAN,
     epochId: `chan_epoch_${epochNumber}`,
     bundleRkey: `3kbundle${epochNumber}`,
     epochNumber,
@@ -91,11 +96,11 @@ test('provision and message through the binding', () => {
   assert.equal(bundle.createdBy, alice.did);
   assert.ok(Buffer.isBuffer(bundle.signature), 'signature crosses as a Buffer');
   assert.equal(bundle.deviceWraps.length, 1);
-  assert.ok(alice.holdsEpoch('chan', 'chan_epoch_1'));
+  assert.ok(alice.holdsEpoch(CHAN, 'chan_epoch_1'));
 
-  const sealed = alice.sealMessage('chan', 'chan_epoch_1', 'devA', 0,Buffer.from('through napi'));
+  const sealed = alice.sealMessage(CHAN, 'chan_epoch_1', 'devA', 0,Buffer.from('through napi'));
   assert.ok(Buffer.isBuffer(sealed.ciphertext));
-  const opened = alice.openMessage('chan', sealed);
+  const opened = alice.openMessage(CHAN, sealed);
   assert.equal(Buffer.from(opened).toString('utf8'), 'through napi');
 });
 
@@ -123,20 +128,20 @@ test('a device key loaded from its stored seed opens the wrap', () => {
   next.loadDeviceKey(mint.key.keyId, mint.seed);
   const accepted = next.acceptEpoch({
     next: located(bundle),
-    creatorDid: 'did:plc:alice',
+    foundedBy: 'did:plc:alice',
     resolved: readings,
   });
   assert.equal(accepted.held, true);
   assert.equal(accepted.epochId, 'chan_epoch_1');
   assert.deepEqual(accepted.unverified, []);
-  assert.ok(next.holdsEpoch('chan', 'chan_epoch_1'));
+  assert.ok(next.holdsEpoch(CHAN, 'chan_epoch_1'));
 
   // The engine now holds the chain's head, and a sealed checkpoint carries it across a restart: the
   // fresh engine resumes at the head without re-walking, and only this identity's engine can.
-  const head = next.channelHead('chan');
+  const head = next.channelHead(CHAN);
   assert.equal(head.epochNumber, 1);
   assert.equal(head.cid, 'bafy-chan_epoch_1');
-  const sealed = next.exportChannelCheckpoint('chan');
+  const sealed = next.exportChannelCheckpoint(CHAN);
   const restarted = Engine.fromScalarWithPqRoot('did:plc:bob', scalar(12), pqRoot(12));
   assert.deepEqual(restarted.importChannelCheckpoint(sealed), head);
   const mallory = Engine.fromScalarWithPqRoot('did:plc:mallory', scalar(14), pqRoot(14));
@@ -148,7 +153,7 @@ test('a device key loaded from its stored seed opens the wrap', () => {
   assert.throws(() =>
     other.acceptEpoch({
       next: { ...located(bundle), rkey: '3kwrongrkey' },
-      creatorDid: 'did:plc:alice',
+      foundedBy: 'did:plc:alice',
       resolved: readings,
     }),
   );
@@ -163,7 +168,7 @@ test('a device key loaded from its stored seed opens the wrap', () => {
     () =>
       other.acceptEpoch({
         next: located(bundle),
-        creatorDid: 'did:plc:alice',
+        foundedBy: 'did:plc:alice',
         resolved: [{ record: impostorReading.record, cid: readings[0].cid }, readings[1]],
       }),
     /not the one its minter publishes/,
@@ -238,16 +243,19 @@ test('the transition verifier does not take the previous epoch on trust', () => 
 test('a non-member cannot open a foreign epoch', () => {
   const alice = Engine.fromScalarWithPqRoot('did:plc:alice', scalar(3), pqRoot(3));
   at(alice, 1, null, [member(alice, true)]);
-  const sealed = alice.sealMessage('chan', 'chan_epoch_1', 'devA', 0,Buffer.from('secret'));
+  const sealed = alice.sealMessage(CHAN, 'chan_epoch_1', 'devA', 0,Buffer.from('secret'));
 
   const mallory = Engine.fromScalarWithPqRoot('did:plc:mallory', scalar(9), pqRoot(9));
-  assert.throws(() => mallory.openMessage('chan', sealed));
+  assert.throws(() => mallory.openMessage(CHAN, sealed));
 });
 
 // The key-free channel reference is deterministic and independent of any identity.
 test('deriveChannelRef is deterministic', () => {
-  assert.equal(deriveChannelRef('chan'), deriveChannelRef('chan'));
-  assert.notEqual(deriveChannelRef('chan'), deriveChannelRef('other'));
+  assert.equal(deriveChannelRef(CHAN), deriveChannelRef(CHAN));
+  assert.notEqual(deriveChannelRef(CHAN), deriveChannelRef({ ...CHAN, channelId: 'other' }));
+  // ⚡ And the same rkey founded by somebody else is a different channel (D10): this address files a
+  // membership record and an epoch copy, so two channels sharing it is a data collision.
+  assert.notEqual(deriveChannelRef(CHAN), deriveChannelRef({ ...CHAN, foundedBy: 'did:plc:mallory' }));
 });
 
 // A sealed display field survives the JS marshalling both ways, and a wrong channelId fails closed

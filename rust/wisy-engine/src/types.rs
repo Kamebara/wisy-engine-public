@@ -225,6 +225,28 @@ pub struct EngineLocatedIdentity {
     pub cid: String,
 }
 
+/// Which channel, in the only form that identifies one (D10).
+///
+/// ⚡⚡ **A channel id is an rkey, and an rkey is unique inside one repository.** Everything derived
+/// from it was treated as global — an acceptance slot, a held root, a commitment domain, an archive
+/// prefix — so a stranger who creates a channel choosing your rkey does not impersonate you, they
+/// *collide* with you, and whichever arrives first takes the slot. Naming a channel by the pair costs
+/// a caller nothing: whoever is reading a conversation already knows whose repository the channel
+/// record was fetched from.
+///
+/// ⚠ `founded_by` is the DID that minted **epoch 1**, never the current holder. D6's transfer moves who
+/// governs a channel and never who founded it; deriving from the holder would turn every transfer into
+/// a migration of every derived identifier. Today the two are the same DID, which is why the
+/// distinction is in the type rather than in a comment.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineChannelIdentity {
+    /// The DID that minted the channel's genesis.
+    pub founded_by: String,
+    /// The channel record's own rkey.
+    pub channel_id: String,
+}
+
 /// One member's identity-sequence floor: the highest sequence the chain has already cited for them.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -248,13 +270,17 @@ pub struct EngineSeqFloor {
 pub struct EngineAcceptParams {
     /// The epoch being accepted, as read.
     pub next: EngineLocatedBundle,
-    /// The channel's creator, which `mayMint`/`mayAdmit: creator` are measured against.
+    /// The DID whose repository this channel's record was read from — its founder, and what
+    /// `mayMint`/`mayAdmit: creator` are measured against.
     ///
     /// ⚠ A trust input exactly once: at genesis, where it is the anchor — the channel id is the rkey
-    /// of a record in the creator's own repository, and which repository that was is a fact about the
+    /// of a record in the founder's own repository, and which repository that was is a fact about the
     /// caller's fetch. After genesis the engine's own state is the authority, and a call that names
     /// anybody else is refused rather than believed.
-    pub creator_did: String,
+    ///
+    /// ⓘ It is also half the channel's identity ([`EngineChannelIdentity`]), so no second field says
+    /// which channel this is: the pair is `founded_by` and the bundle's own `channel_id`.
+    pub founded_by: String,
     /// The identity records the reader resolved, each as read. A member absent from this was not
     /// resolved; a record here that does not verify refuses the whole acceptance — a corrupt exhibit
     /// is a fault, not an absence.
@@ -296,10 +322,8 @@ pub struct EngineAcceptedEpoch {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EngineChannelHead {
-    /// The channel this is the head of.
-    pub channel_id: String,
-    /// The creator the chain was anchored to at genesis.
-    pub creator_did: String,
+    /// The channel this is the head of, founder and all.
+    pub channel: EngineChannelIdentity,
     /// The accepted head's epoch identifier.
     pub epoch_id: String,
     /// The accepted head's height.
@@ -314,8 +338,12 @@ pub struct EngineChannelHead {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EngineProvisionParams {
-    /// Channel identifier.
-    pub channel_id: String,
+    /// Which channel this epoch belongs to (D10).
+    ///
+    /// ⓘ At genesis the founder is this engine's own DID and the caller states it anyway — the epoch
+    /// is refused if it disagrees, which keeps *who founded this* one answer rather than one the engine
+    /// supplies for the first epoch and the caller supplies for every later one.
+    pub channel: EngineChannelIdentity,
     /// Epoch identifier.
     pub epoch_id: String,
     /// The record key this bundle will be written at.
@@ -417,8 +445,9 @@ pub struct EngineSealedMessage {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EngineEpochRef {
-    /// Channel identifier.
-    pub channel_id: String,
+    /// Which channel, founder and all — this blob is what turns an opaque record back into a channel,
+    /// and half a name is one a reader has to complete from context (D10).
+    pub channel: EngineChannelIdentity,
     /// Epoch identifier.
     pub epoch_id: String,
     /// Monotonic epoch number.

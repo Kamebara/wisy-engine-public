@@ -461,6 +461,7 @@ pub fn archive_body_transcript(
 ) -> Zeroizing<Vec<u8>> {
     Zeroizing::new(
         transcript(ARCHIVE_BODY_DOMAIN)
+            .text(&epoch.founded_by)
             .text(&epoch.channel_id)
             .text(&epoch.epoch_id)
             .u64(epoch.epoch_number)
@@ -478,6 +479,7 @@ pub fn read_archive_body(
     if r.text()? != ARCHIVE_BODY_DOMAIN {
         return Err(CryptoError::InvalidEncoding);
     }
+    let founded_by = r.text()?;
     let channel_id = r.text()?;
     let epoch_id = r.text()?;
     let epoch_number = r.u64()?;
@@ -490,6 +492,7 @@ pub fn read_archive_body(
     root.copy_from_slice(raw);
     Ok((
         crate::archive::ArchivedEpoch {
+            founded_by,
             channel_id,
             epoch_id,
             epoch_number,
@@ -559,6 +562,12 @@ pub fn verify_archive_entry(
 /// repo's epoch collection reveals no channel identity. Members-only: recovered only with the epoch key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EpochRef {
+    /// The DID that minted the channel's genesis.
+    ///
+    /// ⚠ Here because this blob is what turns an opaque record back into a channel, and a channel is
+    /// the pair ([`crate::channel`]). Naming only the rkey would hand a reader an answer they have to
+    /// complete from context — which is where the wrong channel gets named.
+    pub founded_by: String,
     /// Channel identifier.
     pub channel_id: String,
     /// Epoch identifier.
@@ -590,6 +599,7 @@ fn epoch_ref_key(epoch_key: &[u8; 32]) -> Zeroizing<[u8; 32]> {
 pub fn encrypt_epoch_ref(epoch_key: &[u8; 32], r: &EpochRef) -> EpochRefEnvelope {
     let key = epoch_ref_key(epoch_key);
     let body = transcript(EPOCH_REF_DOMAIN)
+        .text(&r.founded_by)
         .text(&r.channel_id)
         .text(&r.epoch_id)
         .u64(r.epoch_number)
@@ -610,12 +620,14 @@ pub fn decrypt_epoch_ref(epoch_key: &[u8; 32], env: &EpochRefEnvelope) -> Result
     if r.text()? != EPOCH_REF_DOMAIN {
         return Err(CryptoError::InvalidEncoding);
     }
+    let founded_by = r.text()?;
     let channel_id = r.text()?;
     let epoch_id = r.text()?;
     let epoch_number = r.u64()?;
     let previous_epoch_id = r.opt_text()?;
     r.end()?;
     Ok(EpochRef {
+        founded_by,
         channel_id,
         epoch_id,
         epoch_number,
@@ -1091,6 +1103,7 @@ mod tests {
     fn epoch_ref_roundtrip_and_wrong_key() {
         let key = [0x33u8; 32];
         let reference = EpochRef {
+            founded_by: "did:plc:alice".into(),
             channel_id: "chan".into(),
             epoch_id: "ep2".into(),
             epoch_number: 2,
@@ -1111,6 +1124,7 @@ mod tests {
     fn epoch_ref_genesis_has_no_previous() {
         let key = [0x55u8; 32];
         let reference = EpochRef {
+            founded_by: "did:plc:alice".into(),
             channel_id: "chan".into(),
             epoch_id: "ep1".into(),
             epoch_number: 1,

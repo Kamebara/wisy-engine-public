@@ -18,6 +18,16 @@
 //! opens a sealed one — which is exactly why sealing costs nothing and is therefore not a choice.
 //!
 //! The domain label is a **wire constant**: a value sealed by one client must open on every other.
+//!
+//! ⚠⚠ **D10 does not reach this key, and that is a decision rather than an omission.** Every other
+//! channel-naming derivation gained the founder ([`crate::channel`]) because an rkey collision there is
+//! a collision of an *address* or of a *domain* — two channels landing on one membership record, one
+//! archive prefix, one commitment context. Here the key is derived from a value that is **public and is
+//! itself the capability**: anyone who knows the channelId can already open these fields, so two
+//! same-rkey channels sharing one field key grants nobody anything they did not already have. ⇒ adding
+//! the founder would buy no separation and would cost the byte-parity vector below, which is the only
+//! thing standing between this primitive and a silent drift from the client that wrote every field
+//! already published.
 
 use crate::info::channel_name_key_info;
 use wisy_crypto::aead::{self, KEY_LEN, NONCE_LEN};

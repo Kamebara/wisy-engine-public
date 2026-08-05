@@ -53,6 +53,19 @@ fn parse<T: DeserializeOwned>(json: &str) -> Result<T, WisyError> {
     })
 }
 
+/// A channel's identity, which crosses as its two strings rather than as JSON.
+///
+/// ⓘ The exception to this binding's *compound values cross as JSON* rule, and it earns itself: JSON
+/// is here to carry a NESTED shape across a boundary with no serde bridge, and a pair of strings is not
+/// one. Two native parameters name a channel on nearly every call, cost nothing, and cannot fail to
+/// parse — where a JSON object would add a failure mode to `holds_epoch`, which has none.
+fn channel_of(founded_by: String, channel_id: String) -> engine::EngineChannelIdentity {
+    engine::EngineChannelIdentity {
+        founded_by,
+        channel_id,
+    }
+}
+
 /// Serialize an engine DTO to JSON for the return. The engine's own owned-data types never fail to
 /// serialize; a failure is still reported rather than panicked.
 fn dump<T: Serialize>(value: &T) -> Result<String, WisyError> {
@@ -222,6 +235,15 @@ impl Engine {
     /// record; device coverage and the sequence ratchet against the floor the engine itself raised;
     /// and only then a root installed. Fails closed on any of them. Re-presenting the accepted head
     /// returns what acceptance returned.
+    ///
+    /// ⚠⚠ **The one thing this call cannot check, and the host must: that each `resolved` record was
+    /// fetched FROM the repository of the DID it names.** A record binds a DID to its keys inside its
+    /// own signature — but the signature is made by the key the record itself publishes, so a stranger
+    /// can sign a well-formed record naming anybody. What makes it *that* DID's record is where it came
+    /// from, and where a thing came from is a fact about the fetch, which an engine with no network can
+    /// carry but never establish. ⇒ resolve the DID, read the record from that repository, and refuse a
+    /// response whose repository is not the one asked for. An index, a cache or a realtime feed is a
+    /// **locator**, never the authority. The `cid` is the same kind of fact, for the same reason.
     pub fn accept_epoch(&self, params_json: String) -> Result<String, WisyError> {
         let params: engine::EngineAcceptParams = parse(&params_json)?;
         let accepted = self.inner.lock().accept_epoch(params)?;
@@ -230,10 +252,15 @@ impl Engine {
 
     /// Where one channel's accepted chain currently ends, as an `EngineChannelHead` (JSON), or `None`
     /// if this engine accepted none of it.
-    pub fn channel_head(&self, channel_id: String) -> Result<Option<String>, WisyError> {
+    pub fn channel_head(
+        &self,
+        founded_by: String,
+        channel_id: String,
+    ) -> Result<Option<String>, WisyError> {
+        let channel = channel_of(founded_by, channel_id);
         self.inner
             .lock()
-            .channel_head(&channel_id)
+            .channel_head(&channel)
             .map(|head| dump(&head))
             .transpose()
     }
@@ -242,8 +269,13 @@ impl Engine {
     /// `EngineSealedField` (JSON). Only the same identity can load it back; an altered byte fails
     /// closed. ⚠ Authenticated, never fresh — a host replaying an older checkpoint rewinds only its
     /// own view.
-    pub fn export_channel_checkpoint(&self, channel_id: String) -> Result<String, WisyError> {
-        let sealed = self.inner.lock().export_channel_checkpoint(&channel_id)?;
+    pub fn export_channel_checkpoint(
+        &self,
+        founded_by: String,
+        channel_id: String,
+    ) -> Result<String, WisyError> {
+        let channel = channel_of(founded_by, channel_id);
+        let sealed = self.inner.lock().export_channel_checkpoint(&channel)?;
         dump(&sealed)
     }
 
@@ -260,13 +292,15 @@ impl Engine {
     ///
     /// ⚠⚠ An epoch is named by its channel **and** its id: an `epoch_id` is a string its minter
     /// chooses and nothing makes it unique across channels.
-    pub fn holds_epoch(&self, channel_id: String, epoch_id: String) -> bool {
-        self.inner.lock().holds_epoch(&channel_id, &epoch_id)
+    pub fn holds_epoch(&self, founded_by: String, channel_id: String, epoch_id: String) -> bool {
+        let channel = channel_of(founded_by, channel_id);
+        self.inner.lock().holds_epoch(&channel, &epoch_id)
     }
 
     /// Drop a single held epoch key (zeroized). No-op if not held.
-    pub fn forget_epoch(&self, channel_id: String, epoch_id: String) {
-        self.inner.lock().forget_epoch(&channel_id, &epoch_id);
+    pub fn forget_epoch(&self, founded_by: String, channel_id: String, epoch_id: String) {
+        let channel = channel_of(founded_by, channel_id);
+        self.inner.lock().forget_epoch(&channel, &epoch_id);
     }
 
     /// Drop every held epoch key (each zeroized).
@@ -283,46 +317,62 @@ impl Engine {
     /// channel id beside a ciphertext is the identifier `channel_tag` exists to keep off a record.
     pub fn seal_message(
         &self,
+        founded_by: String,
         channel_id: String,
         epoch_id: String,
         device_id: String,
         pos: u64,
         plaintext: Vec<u8>,
     ) -> Result<String, WisyError> {
-        let sealed =
-            self.inner
-                .lock()
-                .seal_message(&channel_id, &epoch_id, &device_id, pos, &plaintext)?;
+        let channel = channel_of(founded_by, channel_id);
+        let sealed = self
+            .inner
+            .lock()
+            .seal_message(&channel, &epoch_id, &device_id, pos, &plaintext)?;
         dump(&sealed)
     }
 
     /// Open a sealed message with the held epoch key. `msg_json` is an `EngineSealedMessage`. Returns
     /// the plaintext bytes. Fails if the key is not held or authentication fails.
-    pub fn open_message(&self, channel_id: String, msg_json: String) -> Result<Vec<u8>, WisyError> {
+    pub fn open_message(
+        &self,
+        founded_by: String,
+        channel_id: String,
+        msg_json: String,
+    ) -> Result<Vec<u8>, WisyError> {
+        let channel = channel_of(founded_by, channel_id);
         let msg: engine::EngineSealedMessage = parse(&msg_json)?;
-        Ok(self.inner.lock().open_message(&channel_id, &msg)?)
+        Ok(self.inner.lock().open_message(&channel, &msg)?)
     }
 
     // --- metadata-privacy references --------------------------------------
 
     /// The per-epoch members-only channel pseudonym for a held epoch. Fails if the key is not held.
-    pub fn channel_tag(&self, channel_id: String, epoch_id: String) -> Result<String, WisyError> {
-        Ok(self.inner.lock().channel_tag(&channel_id, &epoch_id)?)
+    pub fn channel_tag(
+        &self,
+        founded_by: String,
+        channel_id: String,
+        epoch_id: String,
+    ) -> Result<String, WisyError> {
+        let channel = channel_of(founded_by, channel_id);
+        Ok(self.inner.lock().channel_tag(&channel, &epoch_id)?)
     }
 
     /// Encrypt a channel reference under a held epoch key → opaque blob for a public record.
     /// `reference_json` is an `EngineEpochRef`; returns an `EngineEncryptedRef` (JSON).
     pub fn encrypt_epoch_ref(
         &self,
+        founded_by: String,
         channel_id: String,
         epoch_id: String,
         reference_json: String,
     ) -> Result<String, WisyError> {
+        let channel = channel_of(founded_by, channel_id);
         let reference: engine::EngineEpochRef = parse(&reference_json)?;
         let out = self
             .inner
             .lock()
-            .encrypt_epoch_ref(&channel_id, &epoch_id, &reference)?;
+            .encrypt_epoch_ref(&channel, &epoch_id, &reference)?;
         dump(&out)
     }
 
@@ -330,15 +380,17 @@ impl Engine {
     /// returns an `EngineEpochRef` (JSON). Fails if not held or the blob is malformed.
     pub fn decrypt_epoch_ref(
         &self,
+        founded_by: String,
         channel_id: String,
         epoch_id: String,
         env_json: String,
     ) -> Result<String, WisyError> {
+        let channel = channel_of(founded_by, channel_id);
         let env_ref: engine::EngineEncryptedRef = parse(&env_json)?;
         let out = self
             .inner
             .lock()
-            .decrypt_epoch_ref(&channel_id, &epoch_id, &env_ref)?;
+            .decrypt_epoch_ref(&channel, &epoch_id, &env_ref)?;
         dump(&out)
     }
 
@@ -365,14 +417,16 @@ impl Engine {
     /// `EnginePassphraseEnvelope` (JSON). Fails if the key is not held.
     pub fn build_epoch_code_gate(
         &self,
+        founded_by: String,
         channel_id: String,
         epoch_id: String,
         code: String,
     ) -> Result<String, WisyError> {
+        let channel = channel_of(founded_by, channel_id);
         let out = self
             .inner
             .lock()
-            .build_epoch_code_gate(&channel_id, &epoch_id, &code)?;
+            .build_epoch_code_gate(&channel, &epoch_id, &code)?;
         dump(&out)
     }
 
@@ -383,15 +437,17 @@ impl Engine {
     /// epoch and holds none.
     pub fn redeem_epoch_code_gate(
         &self,
+        founded_by: String,
         channel_id: String,
         epoch_id: String,
         envelope_json: String,
         code: String,
     ) -> Result<(), WisyError> {
+        let channel = channel_of(founded_by, channel_id);
         let envelope: engine::EnginePassphraseEnvelope = parse(&envelope_json)?;
         self.inner
             .lock()
-            .redeem_epoch_code_gate(&channel_id, &epoch_id, &envelope, &code)?;
+            .redeem_epoch_code_gate(&channel, &epoch_id, &envelope, &code)?;
         Ok(())
     }
 
@@ -399,14 +455,16 @@ impl Engine {
     /// `EngineGateEnvelope` (JSON). Fails if the key is not held.
     pub fn wrap_epoch_for_gate(
         &self,
+        founded_by: String,
         channel_id: String,
         epoch_id: String,
         gate_public: Vec<u8>,
     ) -> Result<String, WisyError> {
+        let channel = channel_of(founded_by, channel_id);
         let out = self
             .inner
             .lock()
-            .wrap_epoch_for_gate(&channel_id, &epoch_id, &gate_public)?;
+            .wrap_epoch_for_gate(&channel, &epoch_id, &gate_public)?;
         dump(&out)
     }
 
@@ -416,16 +474,18 @@ impl Engine {
     /// answer or mismatched context fails closed.
     pub fn redeem_question_gate(
         &self,
+        founded_by: String,
         channel_id: String,
         epoch_id: String,
         envelope_json: String,
         wrapped_private_json: String,
         answer: String,
     ) -> Result<(), WisyError> {
+        let channel = channel_of(founded_by, channel_id);
         let envelope: engine::EngineGateEnvelope = parse(&envelope_json)?;
         let wrapped_private: engine::EnginePassphraseEnvelope = parse(&wrapped_private_json)?;
         self.inner.lock().redeem_question_gate(
-            &channel_id,
+            &channel,
             &epoch_id,
             &envelope,
             &wrapped_private,
@@ -525,14 +585,15 @@ pub fn open_channel_field(channel_id: String, field_json: String) -> Result<Stri
     Ok(engine::open_channel_field(&channel_id, &field)?)
 }
 
-/// The per-channel opaque reference derived from the channelId alone (participant-derivable, key-free).
+/// The per-channel opaque reference (participant-derivable, key-free). Takes the channel's founder as
+/// well as its rkey — an rkey is unique in one repository and this is a global address (D10).
 #[uniffi::export]
-pub fn derive_channel_ref(channel_id: String) -> String {
-    engine::derive_channel_ref(&channel_id)
+pub fn derive_channel_ref(founded_by: String, channel_id: String) -> String {
+    engine::derive_channel_ref(&channel_of(founded_by, channel_id))
 }
 
 /// The opaque per-(channel, invitee) reference (key-free).
 #[uniffi::export]
-pub fn derive_invitee_ref(channel_id: String, invitee_did: String) -> String {
-    engine::derive_invitee_ref(&channel_id, &invitee_did)
+pub fn derive_invitee_ref(founded_by: String, channel_id: String, invitee_did: String) -> String {
+    engine::derive_invitee_ref(&channel_of(founded_by, channel_id), &invitee_did)
 }

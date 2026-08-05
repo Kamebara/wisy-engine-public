@@ -1,5 +1,5 @@
 {
-  "note": "Cross-client KAT vectors. Generated from the WEB engine reference (WEB/src/engine/*) by tests/kat/generate.mts. Byte fields are lowercase hex. Every engine binding must reproduce these byte-for-byte. Do not hand-edit; regenerate with the command in generate.mts. Derivations that protocol 5 redefines have moved to protocol5.json, which the reference cannot generate.",
+  "note": "Cross-client KAT vectors. Generated from the WEB engine reference (WEB/src/engine/*) by tests/kat/generate.mts. Byte fields are lowercase hex. Every engine binding must reproduce these byte-for-byte. Do not hand-edit; regenerate with the command in generate.mts. Derivations that protocol 5 redefines have moved to protocol5.json, which the reference cannot generate - channelRef and inviteeRef left here when D10 made a channel (foundedBy, channelId).",
   "base32Crockford": [
     {
       "bytesHex": "",
@@ -24,45 +24,6 @@
     {
       "bytesHex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
       "out": "000G40R40M30E209185GR38E1W8124GK2GAHC5RR34D1P70X3RFG"
-    }
-  ],
-  "channelRef": [
-    {
-      "channelId": "chan",
-      "ref": "TqJJK-IKCJHJ-yEzNF9PUw"
-    },
-    {
-      "channelId": "space-1/room-2",
-      "ref": "n7hTUiwkcjgpR-ThRrv4fQ"
-    },
-    {
-      "channelId": "",
-      "ref": "vJK5nPg5F22hGQl3DzMUvg"
-    },
-    {
-      "channelId": "ge.shadowcaster.wsync.channel/3labc",
-      "ref": "wiURMdjk0azmRkuI4zqi3Q"
-    },
-    {
-      "channelId": "🔒-secret",
-      "ref": "eN7k19CGC-Hxb-LJZHvzFA"
-    }
-  ],
-  "inviteeRef": [
-    {
-      "channelId": "chan",
-      "inviteeDid": "did:plc:alice",
-      "ref": "_p51wjHs1zRO8qf6cy6ztQ"
-    },
-    {
-      "channelId": "space-1",
-      "inviteeDid": "did:plc:bob2345",
-      "ref": "UYiEtqLbzzBce0uDmXvhWw"
-    },
-    {
-      "channelId": "🔒-secret",
-      "inviteeDid": "did:web:example.com",
-      "ref": "in032ZQSw9RCnSlIKrfdWA"
     }
   ],
   "mlkemSeedFromRoot": [

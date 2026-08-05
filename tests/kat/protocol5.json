@@ -1,25 +1,105 @@
 {
-  "note": "Protocol-5 KAT vectors for the derivations whose bytes the label framing moved. These are ENGINE-DEFINED and cannot be regenerated from the frozen WEB reference client, which will never produce them - see README.md. Byte fields are lowercase hex. Every binding must reproduce these byte-for-byte.",
+  "note": "Protocol-5 KAT vectors for the derivations whose bytes the label framing moved, and for the three a channel's founder moved (D10). These are ENGINE-DEFINED and cannot be regenerated from the frozen WEB reference client, which will never produce them - see README.md. Byte fields are lowercase hex. Every binding must reproduce these byte-for-byte.",
+  "channelRef": [
+    {
+      "foundedBy": "did:plc:alice",
+      "channelId": "chan",
+      "ref": "SdhPfHXVYG5OsVWTbVO5sQ"
+    },
+    {
+      "foundedBy": "did:plc:mallory",
+      "channelId": "chan",
+      "ref": "M31nigMVj-DbZN6VWUA9kw"
+    },
+    {
+      "foundedBy": "did:plc:alice",
+      "channelId": "space-1/room-2",
+      "ref": "zThDm-HqL78dh_AmMC0CVw"
+    },
+    {
+      "foundedBy": "did:plc:alice",
+      "channelId": "",
+      "ref": "8XiQLqfzfSgBEsdRISwTfA"
+    },
+    {
+      "foundedBy": "did:plc:alice",
+      "channelId": "ge.shadowcaster.wsync.channel/3labc",
+      "ref": "S-w4SpJa0LW8evl6MiHTNg"
+    },
+    {
+      "foundedBy": "did:web:example.com",
+      "channelId": "🔒-secret",
+      "ref": "6SMGg_kO-5Qpg-pT8qpddA"
+    }
+  ],
+  "inviteeRef": [
+    {
+      "foundedBy": "did:plc:alice",
+      "channelId": "chan",
+      "inviteeDid": "did:plc:alice",
+      "ref": "qPjiqCm2GN5oTIfFJClolg"
+    },
+    {
+      "foundedBy": "did:plc:mallory",
+      "channelId": "chan",
+      "inviteeDid": "did:plc:alice",
+      "ref": "Ka_DwktaLh-DmGtWdQaOEQ"
+    },
+    {
+      "foundedBy": "did:plc:alice",
+      "channelId": "space-1",
+      "inviteeDid": "did:plc:bob2345",
+      "ref": "EcB8ELH8HIVmQlKNPSHIpw"
+    },
+    {
+      "foundedBy": "did:web:example.com",
+      "channelId": "🔒-secret",
+      "inviteeDid": "did:web:example.com",
+      "ref": "fMM_Qovrzn7Iru7AdywFhA"
+    }
+  ],
   "channelTag": [
     {
       "epochKeyHex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+      "foundedBy": "did:plc:alice",
       "channelId": "chan",
-      "tag": "ihJtkrttGyvHT4C7E2imaA"
-    },
-    {
-      "epochKeyHex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "channelId": "space-1/room-2",
-      "tag": "6RkL1gfPh8ZyMQXo6-AqeA"
-    },
-    {
-      "epochKeyHex": "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
-      "channelId": "ge.shadowcaster.wsync.channel/3labc",
-      "tag": "JuwDdmFrBVk9MzQfKuey5w"
+      "tag": "tUQkdXaqyYviJVoKbhRlcQ"
     },
     {
       "epochKeyHex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+      "foundedBy": "did:plc:mallory",
+      "channelId": "chan",
+      "tag": "y4_5g0bKWTx-AjdJcJbDDA"
+    },
+    {
+      "epochKeyHex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "foundedBy": "did:plc:alice",
+      "channelId": "space-1/room-2",
+      "tag": "inS2AVN5j9l9MAwJQWzcyA"
+    },
+    {
+      "epochKeyHex": "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+      "foundedBy": "did:plc:alice",
+      "channelId": "ge.shadowcaster.wsync.channel/3labc",
+      "tag": "3PSP9RXSQAoH2TH2iBk44w"
+    },
+    {
+      "epochKeyHex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+      "foundedBy": "did:plc:alice",
       "channelId": "chan|other",
-      "tag": "LVg3Dhrxw09WPLPVy7efLQ"
+      "tag": "j6E2mqomD1HMe0ptiJQPzQ"
+    },
+    {
+      "epochKeyHex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+      "foundedBy": "did:plc:a",
+      "channelId": "bchan",
+      "tag": "78H3MjgyWbsQLD_XNZ5WWg"
+    },
+    {
+      "epochKeyHex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+      "foundedBy": "did:plc:ab",
+      "channelId": "chan",
+      "tag": "Zd5Z1IBeJk6q2fJfifXkHw"
     }
   ],
   "memberSet": {

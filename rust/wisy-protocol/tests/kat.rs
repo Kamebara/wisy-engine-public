@@ -27,6 +27,7 @@ use wisy_crypto::encoding::base32_crockford;
 use wisy_crypto::kdf::hkdf_sha256;
 use wisy_crypto::mlkem::MlKemKeyPair;
 use wisy_crypto::sign::Ed25519KeyPair;
+use wisy_protocol::channel::ChannelIdentity;
 use wisy_protocol::identity::{fingerprints_from_public, shadow_seal, Identity};
 use wisy_protocol::info::mlkem_independent_seed_info;
 use wisy_protocol::member_set::{compute_member_set, MemberSetEntry, Role};
@@ -40,10 +41,6 @@ const PROTOCOL5_JSON: &str = include_str!("../../../tests/kat/protocol5.json");
 struct Vectors {
     #[serde(rename = "base32Crockford")]
     base32_crockford: Vec<Base32Vec>,
-    #[serde(rename = "channelRef")]
-    channel_ref: Vec<ChannelRefVec>,
-    #[serde(rename = "inviteeRef")]
-    invitee_ref: Vec<InviteeRefVec>,
     #[serde(rename = "mlkemSeedFromRoot")]
     mlkem_seed_from_root: Vec<MlkemSeedVec>,
     #[serde(rename = "ecdhPointFromScalar")]
@@ -63,6 +60,10 @@ struct Vectors {
 /// The engine-defined half: the derivations protocol 5's label framing moved.
 #[derive(Deserialize)]
 struct Protocol5 {
+    #[serde(rename = "channelRef")]
+    channel_ref: Vec<ChannelRefVec>,
+    #[serde(rename = "inviteeRef")]
+    invitee_ref: Vec<InviteeRefVec>,
     #[serde(rename = "channelTag")]
     channel_tag: Vec<ChannelTagVec>,
     #[serde(rename = "memberSet")]
@@ -80,18 +81,33 @@ struct Base32Vec {
     out: String,
 }
 
+/// The two strings that name a channel, in every vector that names one (D10).
 #[derive(Deserialize)]
-struct ChannelRefVec {
+struct ChannelVec {
+    #[serde(rename = "foundedBy")]
+    founded_by: String,
     #[serde(rename = "channelId")]
     channel_id: String,
+}
+
+impl ChannelVec {
+    fn id(&self) -> ChannelIdentity<'_> {
+        ChannelIdentity::new(&self.founded_by, &self.channel_id)
+    }
+}
+
+#[derive(Deserialize)]
+struct ChannelRefVec {
+    #[serde(flatten)]
+    channel: ChannelVec,
     #[serde(rename = "ref")]
     reference: String,
 }
 
 #[derive(Deserialize)]
 struct InviteeRefVec {
-    #[serde(rename = "channelId")]
-    channel_id: String,
+    #[serde(flatten)]
+    channel: ChannelVec,
     #[serde(rename = "inviteeDid")]
     invitee_did: String,
     #[serde(rename = "ref")]
@@ -102,8 +118,8 @@ struct InviteeRefVec {
 struct ChannelTagVec {
     #[serde(rename = "epochKeyHex")]
     epoch_key_hex: String,
-    #[serde(rename = "channelId")]
-    channel_id: String,
+    #[serde(flatten)]
+    channel: ChannelVec,
     tag: String,
 }
 
@@ -294,30 +310,33 @@ fn base32_crockford_matches_reference() {
     }
 }
 
+/// ⚡ These three moved out of the frozen client's `vectors.json` when D10 gave a channel its founder:
+/// the reference client will never produce them again, so they are pinned here and reproduced by the
+/// independent oracle instead — which is a stronger check than the parity they left behind.
 #[test]
-fn channel_ref_matches_reference() {
-    let v = vectors();
+fn channel_ref_is_pinned() {
+    let v = protocol5();
     assert!(!v.channel_ref.is_empty());
     for c in &v.channel_ref {
         assert_eq!(
-            derive_channel_ref(&c.channel_id),
+            derive_channel_ref(&c.channel.id()),
             c.reference,
             "channelRef of {:?}",
-            c.channel_id
+            c.channel.channel_id
         );
     }
 }
 
 #[test]
-fn invitee_ref_matches_reference() {
-    let v = vectors();
+fn invitee_ref_is_pinned() {
+    let v = protocol5();
     assert!(!v.invitee_ref.is_empty());
     for c in &v.invitee_ref {
         assert_eq!(
-            derive_invitee_ref(&c.channel_id, &c.invitee_did),
+            derive_invitee_ref(&c.channel.id(), &c.invitee_did),
             c.reference,
             "inviteeRef of {:?}/{:?}",
-            c.channel_id,
+            c.channel.channel_id,
             c.invitee_did,
         );
     }
@@ -329,10 +348,10 @@ fn channel_tag_is_pinned() {
     assert!(!v.channel_tag.is_empty());
     for c in &v.channel_tag {
         assert_eq!(
-            derive_channel_tag(&from_hex(&c.epoch_key_hex), &c.channel_id),
+            derive_channel_tag(&from_hex(&c.epoch_key_hex), &c.channel.id()),
             c.tag,
             "channelTag of {:?}",
-            c.channel_id,
+            c.channel.channel_id,
         );
     }
 }
