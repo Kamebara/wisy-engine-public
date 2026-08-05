@@ -9,6 +9,7 @@
 //! counter and any receive-side de-duplication. The engine is a pure function of `(held key,
 //! coordinates, plaintext)`, so it stays reload-safe and has nothing to persist itself.
 
+use core::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 
 use subtle::ConstantTimeEq;
@@ -97,6 +98,18 @@ pub struct Engine {
     /// from, or reset the ratchet by passing an empty floor. Both facts are things this engine
     /// established by accepting, and neither is anybody's to state.
     channels: BTreeMap<EngineChannelIdentity, ChannelState>,
+    /// Who each DID this engine has established an identity for **is**, across every channel.
+    ///
+    /// ⚡⚡ **A person is not a person once per place.** Held per channel, the same reader met the same
+    /// DID a second time in a second channel and called it first contact — so an attacker who could
+    /// not get past the anchor in the channel where the real identity was established only had to open
+    /// a channel of their own, name that DID a member, and be believed. The identity layer answers
+    /// *who* and the channel answers *where*, and the first question has no second answer.
+    ///
+    /// ⚠ Which is also why the sequence rollback rule is **not** here: an old chain cites old records,
+    /// and a walk of a second channel's history from its genesis would refuse every one of them. What a
+    /// chain cited is [`ChannelState::floor`], per channel, shared with every reader of it.
+    identities: BTreeMap<String, IdentityAnchor>,
 }
 
 /// What this engine has established about one channel's chain.
@@ -105,14 +118,13 @@ struct ChannelState {
     /// transition needs the predecessor's member set, policy and height, not a digest of them.
     head: EngineLocatedBundle,
     /// The identity-sequence floor the chain's acceptances have raised (D43).
-    floor: BTreeMap<String, u64>,
-    /// The identity this engine has established for each member it has resolved, by DID.
     ///
-    /// ⚠⚠ **Not the floor with more fields, and the two must not be merged.** The floor is what the
-    /// *chain* cited and every reader of it agrees on; this is what *this* reader fetched, and only it
-    /// knows. Ratcheting the shared number on a private fetch would have one reader refusing an epoch
-    /// another accepts, which is a chain split dressed as a security check.
-    anchors: BTreeMap<String, IdentityAnchor>,
+    /// ⚠⚠ **Not [`Engine::identities`] with fewer fields, and the two must not be merged.** This is
+    /// what the *chain* cited and every reader of it agrees on; that is what *this* reader fetched, and
+    /// only it knows. Ratcheting the shared number on a private fetch would have one reader refusing an
+    /// epoch another accepts, which is a chain split dressed as a security check — and reading the
+    /// private one as a floor would refuse every honest older citation in the next channel along.
+    floor: BTreeMap<String, u64>,
     /// The result the head's acceptance produced, so re-accepting the head is idempotent: a re-walked
     /// chain or an at-least-once delivery re-presents records, and a refusal would make every caller
     /// keep its own bookkeeping of what it already handed in.
@@ -145,7 +157,7 @@ struct AcceptedRecord {
 /// local blob it wrote itself. They move for different reasons and at different times — a checkpoint
 /// whose layout changed under an unchanged protocol would otherwise be read as the old shape, which is
 /// the failure a version exists to make impossible.
-const CHECKPOINT_FORMAT: u32 = 2;
+const CHECKPOINT_FORMAT: u32 = 3;
 
 /// The stable outside of a sealed checkpoint: a number, and bytes that are nobody's business until the
 /// number has been read.
@@ -198,6 +210,7 @@ impl Engine {
             device_keys: HashMap::new(),
             epoch_keys: HashMap::new(),
             channels: BTreeMap::new(),
+            identities: BTreeMap::new(),
         }
     }
 
@@ -733,18 +746,12 @@ impl Engine {
             }
         };
 
-        // 3 · Evidence: every record verified, continued from what this chain already established
-        // about that member's identity, and every fact derived from what survived.
-        let established = self
-            .channels
-            .get(&channel)
-            .map(|s| s.anchors.clone())
-            .unwrap_or_default();
+        // 3 · Evidence: every record verified, continued from the identity this engine has already
+        // established for that member, and every fact derived from what survived.
         let Evidence {
             readings,
-            mut anchors,
-            first_contact,
-        } = verify_readings(&resolved, bundle.created_at, &established)?;
+            established,
+        } = verify_readings(&resolved, bundle.created_at, &self.identities)?;
 
         // 4 · ⚡⚡ The join the chain rule cannot make. `createdBy` is a name the bundle writes about
         // itself; the identity record binds that name to a signing key inside one signature.
@@ -792,13 +799,46 @@ impl Engine {
         let entries = entries_of(bundle);
         let verified = check_coverage(bundle, &entries, &resolved_view, &floor)?;
 
-        // 6 · Last of the checks, because nothing above it depends on this engine being a member at
+        // 6 · ⚠⚠ **And the join above was only worth the record it was made against.** The minter's
+        // key was joined to whatever the reader resolved for that DID; the rule that has just run says
+        // whether that was the record this epoch *cites*. Resolving something else answers a different
+        // question — coverage says so by returning the member as `unverified` — so accepting on it
+        // would credit an exhibit the same acceptance had already declined to credit, which is exactly
+        // what a server able to serve one record in place of another needs.
+        if !verified
+            .confirmed()
+            .contains_key(bundle.created_by.as_str())
+        {
+            return Err(EngineError::Invalid(
+                "the record resolved for the minter is not the one this epoch cites, so who signed it is unestablished",
+            ));
+        }
+
+        // 7 · Last of the checks, because nothing above it depends on this engine being a member at
         // all: a reader walking a chain for a channel it is not in accepts every epoch and holds none.
         if let Some(key) = self.open_epoch(&founded_by, bundle, &next.rkey)? {
             self.hold(&channel, &bundle.epoch_id, key)?;
         }
 
         coverage::raise_seq_floor(&mut floor, &verified);
+        // ⚡⚡ **Only what coverage confirmed is established.** A record resolved at some other address
+        // than the one this epoch cites, and a record about somebody this epoch never names, are both
+        // exhibits for a question nobody asked — and adopting either would let a server that cannot
+        // beat the anchor simply write it, once, from a record no rule ever looked at. ⓘ The map is
+        // DID-keyed, so `firstContact` comes out sorted without being sorted.
+        let mut first_contact = Vec::new();
+        for (did, e) in established {
+            if !verified.confirmed().contains_key(&did) {
+                continue;
+            }
+            if e.first_contact {
+                first_contact.push(did.clone());
+            }
+            // ⚡ Only the members this epoch confirmed move; a member it said nothing about keeps the
+            // identity this engine last established for them. An acceptance is not an occasion to
+            // forget.
+            self.identities.insert(did, e.anchor);
+        }
         let last = AcceptedRecord {
             epoch_id: bundle.epoch_id.clone(),
             delta,
@@ -811,16 +851,11 @@ impl Engine {
         // happened to do: a joiner who redeemed a gate holds the root without any wrap addressing them,
         // and *did this bundle carry a wrap for me* is not the question the caller asked.
         let accepted = self.answer(&channel, &last);
-        // ⚡ Only the members this epoch resolved move; a member it said nothing about keeps the
-        // identity the chain last established for them. An acceptance is not an occasion to forget.
-        let mut established = established;
-        established.append(&mut anchors);
         self.channels.insert(
             channel,
             ChannelState {
                 head: next,
                 floor,
-                anchors: established,
                 last,
             },
         );
@@ -1063,7 +1098,15 @@ impl Engine {
             channel: channel.clone(),
             head: state.head.clone(),
             floor: seq_floor(&state.floor),
-            anchors: state.anchors.values().cloned().collect(),
+            // ⓘ Derived rather than tracked: an anchor is only ever established for a member coverage
+            // confirmed, and confirming a member is what raises their floor — so the floor's DIDs are
+            // exactly the people this channel taught this engine about.
+            anchors: state
+                .floor
+                .keys()
+                .filter_map(|did| self.identities.get(did))
+                .cloned()
+                .collect(),
             last: state.last.clone(),
         };
         let envelope = CheckpointEnvelope {
@@ -1133,16 +1176,28 @@ impl Engine {
         // ⚡ And the head's root comes back with it where this session can open it — the wrap is inside
         // the state being loaded, so a restore that left it shut would have made `holdsEpoch` false
         // about an epoch this engine had accepted and could read.
+        // ⚠ Folded into a copy first: a checkpoint that disagrees with this session about who somebody
+        // is refuses the whole import, and a refusal that had already rewritten half the address book
+        // would be a refusal in name only.
+        let mut identities = self.identities.clone();
+        for incoming in anchors {
+            match identities.get_mut(&incoming.did) {
+                Some(mine) => mine.merge(incoming)?,
+                None => {
+                    identities.insert(incoming.did.clone(), incoming);
+                }
+            }
+        }
         if let Some(key) = self.open_epoch(&channel.founded_by, &head.bundle, &head.rkey)? {
             self.hold(&channel, &head.bundle.epoch_id, key)?;
         }
         let state = ChannelState {
             head,
             floor: floor.iter().map(|f| (f.did.clone(), f.seq)).collect(),
-            anchors: anchors.into_iter().map(|a| (a.did.clone(), a)).collect(),
             last,
         };
         let summary = head_of(&channel, &state);
+        self.identities = identities;
         self.channels.insert(channel, state);
         Ok(summary)
     }
@@ -1564,97 +1619,207 @@ pub fn verify_identity_record(record: &EngineIdentityRecord) -> Result<EngineFin
     Ok(record.fingerprints.clone())
 }
 
-/// One DID's identity as this engine has established it: the link the next record it is handed for
-/// that DID must attach to.
+/// One identity a DID has been: the public values a succession is judged against, and where this
+/// engine last read it.
 ///
-/// ⚡⚡ **The public values a succession is judged against, and nothing else.** Keeping the whole
-/// predecessor record would be keeping a document to re-read the same four fields out of; keeping a
-/// bare sequence number — which is what D43's floor is — cannot tell one identity from another at all.
+/// ⚡⚡ **The values, and nothing else.** Keeping the whole predecessor record would be keeping a
+/// document to re-read the same four fields out of; keeping a bare sequence number — which is what
+/// D43's floor is — cannot tell one identity from another at all.
 /// ⓘ The signing key is here *as well as* the fingerprint because the fingerprint hashes two keys and
 /// a rotation proof names one of them, so a verifier holding only the hash can compare neither.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct IdentityAnchor {
-    did: String,
+struct IdentityLink {
     identity_fp: String,
     #[serde(with = "serde_bytes")]
     signing_public: Vec<u8>,
     identity_seq: u64,
+    /// Where the record carrying this sequence was read.
+    ///
+    /// ⚠ `None` is *this reader never said*, which is what an intermediate record of a rotation chain
+    /// is: a rotation is proved by signatures, and a link in it is evidence rather than an address. A
+    /// walk always ends at the record the caller located, so what is kept is always an address.
+    cid: Option<String>,
 }
 
-impl IdentityAnchor {
-    /// The anchor a verified record leaves behind. ⓘ Private, and takes the fingerprints
-    /// [`verify_identity_record`] returned rather than the ones the record claims — a value built from
-    /// an unverified record is the one thing this type must not be constructible from.
-    fn of(record: &EngineIdentityRecord, fingerprints: &EngineFingerprints) -> Self {
+impl IdentityLink {
+    fn of(
+        record: &EngineIdentityRecord,
+        fingerprints: &EngineFingerprints,
+        cid: Option<&str>,
+    ) -> Self {
         Self {
-            did: record.did.clone(),
             identity_fp: fingerprints.identity.clone(),
             signing_public: record.signing_public.clone(),
             identity_seq: record.identity_seq,
+            cid: cid.map(str::to_string),
         }
     }
 }
 
-/// Whether `next` is the identity `anchor` names, or the identity that anchor provably handed over to.
+/// Every identity one DID has been, as this engine established them.
 ///
-/// ⚡⚡ **The one place the succession rule is written.** It has two callers — the two-record
-/// [`verify_identity_successor`] and the acceptance boundary's walk from what a chain established —
-/// and they ask the same question of different evidence. Two copies of it would be two rules, and the
-/// second one is always the lenient one.
-///
-/// ⓘ The proof's *signature* is not verified here and does not need to be: [`verify_identity_record`]
-/// already verified it against the `prevSigningPublicKey` and `prevIdentityFp` written beside it. What
-/// is missing there, and supplied here, is that those two values are the anchor's own — which is what
-/// turns *somebody signed this handover* into *the previous identity signed it*.
-fn verify_identity_continuity(
-    anchor: &IdentityAnchor,
-    next: &EngineIdentityRecord,
-    next_fp: &EngineFingerprints,
-) -> Result<()> {
-    if next.did != anchor.did {
-        return Err(EngineError::Invalid(
-            "a continuing identity record must carry the same DID",
-        ));
+/// ⚡⚡ **An identity is a chain, so an anchor is a chain too.** Holding only the current link, a reader
+/// that had followed Alice across a re-keying could no longer read any chain that cites her *older*
+/// record — which is every chain older than the rotation, walked from its genesis. A record of an
+/// identity this engine watched retire is one it knows the owner of; what it must never do is treat it
+/// as the identity to continue *from*.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct IdentityAnchor {
+    did: String,
+    /// The identity this DID is now.
+    head: IdentityLink,
+    /// The fingerprints it had before that, oldest first. ⓘ Fingerprints alone: a retired identity is
+    /// only ever *recognised*, and every value a succession is judged against belongs to the head.
+    retired: Vec<String>,
+}
+
+impl IdentityAnchor {
+    /// The anchor a first contact leaves behind. ⓘ Private, and takes the fingerprints
+    /// [`verify_identity_record`] returned rather than the ones the record claims — a value built from
+    /// an unverified record is the one thing this type must not be constructible from.
+    fn adopt(
+        record: &EngineIdentityRecord,
+        fingerprints: &EngineFingerprints,
+        cid: Option<&str>,
+    ) -> Self {
+        Self {
+            did: record.did.clone(),
+            head: IdentityLink::of(record, fingerprints, cid),
+            retired: Vec::new(),
+        }
     }
-    // ⚠ A record below what is already established is a rollback whichever branch follows: an old
-    // record of the same identity is a device list its owner has since replaced, and an old record of
-    // a different one is a key they have since retired.
-    if next.identity_seq < anchor.identity_seq {
-        return Err(EngineError::Invalid(
-            "this identity record is older than the one the chain already established for them",
-        ));
+
+    /// Every identity this DID has been, oldest first.
+    fn history(&self) -> Vec<&str> {
+        self.retired
+            .iter()
+            .map(String::as_str)
+            .chain(core::iter::once(self.head.identity_fp.as_str()))
+            .collect()
     }
-    // ⓘ The fingerprint hashes the DID and both public keys, so *the same fingerprint* is the same
-    // identity restated — a new device list, a new sequence, the same keys. Nothing to prove.
-    if next_fp.identity == anchor.identity_fp {
-        return Ok(());
+
+    /// Admit `next` under this anchor, moving it if the record says more than the anchor holds.
+    ///
+    /// ⚡⚡ **The one place the succession rule is written.** It has two callers — the two-record
+    /// [`verify_identity_successor`] and the acceptance boundary's walk from what this engine
+    /// established — and they ask the same question of different evidence. Two copies of it would be
+    /// two rules, and the second one is always the lenient one.
+    ///
+    /// ⓘ A rotation proof's *signature* is not verified here and does not need to be:
+    /// [`verify_identity_record`] already verified it against the `prevSigningPublicKey` and
+    /// `prevIdentityFp` written beside it. What is missing there, and supplied here, is that those two
+    /// values are the anchor's own — which is what turns *somebody signed this handover* into *the
+    /// previous identity signed it*.
+    fn admit(
+        &mut self,
+        next: &EngineIdentityRecord,
+        next_fp: &EngineFingerprints,
+        next_cid: Option<&str>,
+    ) -> Result<()> {
+        if next.did != self.did {
+            return Err(EngineError::Invalid(
+                "a continuing identity record must carry the same DID",
+            ));
+        }
+        // ⓘ The fingerprint hashes the DID and both public keys, so *the same fingerprint* is the same
+        // identity restated — a new device list, a new sequence, the same keys. Nothing to prove.
+        if next_fp.identity == self.head.identity_fp {
+            match next.identity_seq.cmp(&self.head.identity_seq) {
+                // ⚠⚠ **One sequence, one record.** Two device lists numbered alike are a contradiction
+                // by their own author, and the floor cannot see it: the floor bars a *lower* sequence,
+                // and this is the same one. Readers served one each then wrap to different device sets
+                // and agree on every check they can run.
+                Ordering::Equal => match (next_cid, self.head.cid.as_deref()) {
+                    (Some(next_cid), Some(known)) if next_cid != known => {
+                        return Err(EngineError::Invalid(
+                            "this is a second identity record at a sequence this identity already used",
+                        ))
+                    }
+                    (Some(next_cid), None) => self.head.cid = Some(next_cid.to_string()),
+                    _ => {}
+                },
+                Ordering::Greater => {
+                    self.head.identity_seq = next.identity_seq;
+                    self.head.cid = next_cid.map(str::to_string);
+                }
+                // ⚠ An earlier revision of the identity that is already established. Admissible on
+                // purpose: an epoch is entitled to cite an older record (D43), and refusing it here
+                // would make every chain this reader has not been following unwalkable. How fresh a
+                // *cited* record must be is the channel's floor, which is the number every reader of
+                // that chain shares.
+                Ordering::Less => {}
+            }
+            return Ok(());
+        }
+        // An identity this DID has since replaced: recognised, and never the one to continue from.
+        if self.retired.contains(&next_fp.identity) {
+            return Ok(());
+        }
+        let Some(rotation) = &next.rotation else {
+            // ⓘ *Claims nothing* must not read as *continues whatever it is presented beside*.
+            return Err(EngineError::Invalid(
+                "this record is a different identity, and claims no handover from the one it continues",
+            ));
+        };
+        // ⚠⚠ A handover is a step, so it cannot happen at a standstill or backwards. Without this, a
+        // compromised key and the identity it belongs to sit at one sequence and D43's ratchet can
+        // never tell which of the two a later snapshot is citing.
+        if next.identity_seq <= self.head.identity_seq {
+            return Err(EngineError::Invalid(
+                "a successor identity must carry a higher identitySeq than the identity it continues",
+            ));
+        }
+        if rotation.prev_identity_fp != self.head.identity_fp {
+            return Err(EngineError::Invalid(
+                "the successor names a previous identity fingerprint that is not the one it continues",
+            ));
+        }
+        if rotation.prev_signing_public_key != b64(&self.head.signing_public) {
+            return Err(EngineError::Invalid(
+                "the rotation proof was not made by the previous identity's key",
+            ));
+        }
+        self.retired.push(self.head.identity_fp.clone());
+        self.head = IdentityLink::of(next, next_fp, next_cid);
+        Ok(())
     }
-    let Some(rotation) = &next.rotation else {
-        // ⓘ *Claims nothing* must not read as *continues whatever it is presented beside*.
-        return Err(EngineError::Invalid(
-            "this record is a different identity, and claims no handover from the one it continues",
-        ));
-    };
-    // ⚠⚠ A handover is a step, so it cannot happen at a standstill. Without this, a compromised key
-    // and the identity it belongs to sit at one sequence and D43's ratchet can never tell which of the
-    // two a later snapshot is citing.
-    if next.identity_seq == anchor.identity_seq {
-        return Err(EngineError::Invalid(
-            "a successor identity must carry a higher identitySeq than the identity it continues",
-        ));
+
+    /// Fold a checkpoint's anchor for this DID into the one this session holds.
+    ///
+    /// ⚡ **Both were written by this identity's own acceptances, so neither outranks the other — but
+    /// an identity chain is append-only, so one history must be a prefix of the other.** That makes
+    /// *which is later* a question with an answer, and a divergence a contradiction worth naming
+    /// rather than a tie to break by arrival order.
+    fn merge(&mut self, other: IdentityAnchor) -> Result<()> {
+        let (mine, theirs) = (self.history(), other.history());
+        let shared = mine.len().min(theirs.len());
+        if mine[..shared] != theirs[..shared] {
+            return Err(EngineError::Invalid(
+                "a checkpoint and this session disagree about which identities a member's DID has been",
+            ));
+        }
+        match theirs.len().cmp(&mine.len()) {
+            Ordering::Greater => *self = other,
+            Ordering::Less => {}
+            Ordering::Equal => match other.head.identity_seq.cmp(&self.head.identity_seq) {
+                Ordering::Greater => self.head = other.head,
+                Ordering::Less => {}
+                Ordering::Equal => {
+                    if let (Some(a), Some(b)) = (&self.head.cid, &other.head.cid) {
+                        if a != b {
+                            return Err(EngineError::Invalid(
+                                "this is a second identity record at a sequence this identity already used",
+                            ));
+                        }
+                    }
+                    self.head.cid = self.head.cid.take().or(other.head.cid);
+                }
+            },
+        }
+        Ok(())
     }
-    if rotation.prev_identity_fp != anchor.identity_fp {
-        return Err(EngineError::Invalid(
-            "the successor names a previous identity fingerprint that is not the one it continues",
-        ));
-    }
-    if rotation.prev_signing_public_key != b64(&anchor.signing_public) {
-        return Err(EngineError::Invalid(
-            "the rotation proof was not made by the previous identity's key",
-        ));
-    }
-    Ok(())
 }
 
 /// Verify that `next` really is the identity `previous` handed over to: both records are valid, they
@@ -1686,7 +1851,7 @@ pub fn verify_identity_successor(
             "a successor identity must not be the identity it continues",
         ));
     }
-    verify_identity_continuity(&IdentityAnchor::of(previous, &previous_fp), next, &next_fp)?;
+    IdentityAnchor::adopt(previous, &previous_fp, None).admit(next, &next_fp, None)?;
     Ok(next_fp)
 }
 
@@ -1867,12 +2032,19 @@ struct Reading {
     signing: [u8; 32],
 }
 
+/// What one DID's records would establish — pending the coverage verdict that decides whether this
+/// acceptance may credit them at all.
+struct Established {
+    anchor: IdentityAnchor,
+    /// Whether this engine had never established an identity for that DID before.
+    first_contact: bool,
+}
+
 /// Everything the resolved records established, including what the *next* acceptance will judge
 /// against — kept together because the anchors are only true of a walk that finished.
 struct Evidence {
     readings: BTreeMap<String, Reading>,
-    anchors: BTreeMap<String, IdentityAnchor>,
-    first_contact: Vec<String>,
+    established: BTreeMap<String, Established>,
 }
 
 /// Verify every resolved record and derive the acceptance facts from what survived.
@@ -1901,37 +2073,46 @@ struct Evidence {
 /// fact about the fetch, which an engine with no network can carry but never establish. That is the
 /// one oath the boundary still administers instead of checking, and the anchor is what bounds it to
 /// **one** moment per DID instead of every epoch for ever.
+///
+/// ⚠⚠ **And nothing here is committed.** Whether the record answered the question this epoch asked is
+/// the coverage rule's verdict, and it has not been reached yet — so what a walk arrives at is handed
+/// back for the caller to credit or drop, never written where the next acceptance will read it.
 fn verify_readings(
     resolved: &[EngineLocatedIdentity],
     created_at: u64,
-    established: &BTreeMap<String, IdentityAnchor>,
+    identities: &BTreeMap<String, IdentityAnchor>,
 ) -> Result<Evidence> {
     let mut readings = BTreeMap::new();
-    let mut anchors = BTreeMap::new();
-    let mut first_contact = Vec::new();
+    let mut established: BTreeMap<String, Established> = BTreeMap::new();
     for located in resolved {
-        // The links this record must attach to, oldest first.
-        let mut walk: Vec<&EngineIdentityRecord> = located.chain.iter().collect();
-        walk.push(&located.record);
-        let mut anchor = match established.get(&located.record.did) {
-            Some(established) => established.clone(),
+        // The links this record must attach to, oldest first. ⓘ Only the last carries an address:
+        // the rest are a rotation's intermediate records, which are proved by their signatures.
+        let mut walk: Vec<(&EngineIdentityRecord, Option<&str>)> =
+            located.chain.iter().map(|r| (r, None)).collect();
+        walk.push((&located.record, Some(located.cid.as_str())));
+        let (mut anchor, first_contact) = match identities.get(&located.record.did) {
+            Some(known) => (known.clone(), false),
             None => {
                 // ⚠⚠ **First contact, named as its own case because it is one.** There is nothing
                 // behind the oldest record handed in, so it is *adopted* rather than checked — and
                 // the caller is told, because a client that cannot tell this moment from the others
                 // is one that can never know when to ask for a Shadow Seal.
-                let oldest = walk.remove(0);
+                let (oldest, cid) = walk.remove(0);
                 let fp = verify_identity_record(oldest)?;
-                first_contact.push(oldest.did.clone());
-                IdentityAnchor::of(oldest, &fp)
+                (IdentityAnchor::adopt(oldest, &fp, cid), true)
             }
         };
-        for next in walk {
+        for (next, cid) in walk {
             let fp = verify_identity_record(next)?;
-            verify_identity_continuity(&anchor, next, &fp)?;
-            anchor = IdentityAnchor::of(next, &fp);
+            anchor.admit(next, &fp, cid)?;
         }
-        anchors.insert(located.record.did.clone(), anchor);
+        established.insert(
+            located.record.did.clone(),
+            Established {
+                anchor,
+                first_contact,
+            },
+        );
 
         let packages = to_device_packages(&located.record.device_keys)?;
         let live = packages
@@ -1959,11 +2140,9 @@ fn verify_readings(
             ));
         }
     }
-    first_contact.sort();
     Ok(Evidence {
         readings,
-        anchors,
-        first_contact,
+        established,
     })
 }
 
@@ -3180,6 +3359,12 @@ mod tests {
         // ⚠ A rollback needs no forgery at all: Alice's own earlier record is genuine, signed by her,
         // and lists a device she has since replaced. What makes it inadmissible is only that this
         // chain has already moved past it.
+        //
+        // ⚡⚡ **And the rule that says so is the chain's floor, not the identity anchor.** The floor is
+        // what *this chain* cited and every reader of it agrees on; the anchor is what *this reader*
+        // fetched, in every channel at once. Reading the private one as a freshness bar would refuse
+        // the next channel's genesis for citing an older record of the same person, which D43 permits
+        // and an honest history is made of.
         let mut alice = engine("did:plc:alice", 1);
         let mut bob = engine("did:plc:bob", 2);
         let am = EngineMember {
@@ -3204,7 +3389,7 @@ mod tests {
         assert_eq!(
             accept(&mut bob, &second, vec![reading_of(&alice, &older), bobs]).err(),
             Some(EngineError::Invalid(
-                "this identity record is older than the one the chain already established for them"
+                "it cites an identity record older than one the chain already cited"
             ))
         );
     }
@@ -3242,6 +3427,336 @@ mod tests {
             accept(&mut next_session, &second, vec![forged_reading, bobs]).err(),
             Some(EngineError::Invalid(
                 "this record is a different identity, and claims no handover from the one it continues"
+            ))
+        );
+    }
+
+    #[test]
+    fn an_identity_this_engine_anchored_holds_in_every_channel() {
+        // ⚡⚡ **A person is not a person once per place.** Bob establishes Alice in Alice's channel.
+        // Mallory — who can write into Alice's repository, which is the whole premise — founds a
+        // channel of her own, names Alice a member with a forged identity, and adds Bob so he walks
+        // it. With the anchor kept per channel, that second place is a **first contact**: the same
+        // reader, the same DID, the same session, and the forgery is adopted anyway.
+        let mut alice = engine("did:plc:alice", 1);
+        let mut bob = engine("did:plc:bob", 2);
+        let mut mallory = engine("did:plc:mallory", 9);
+        let (am, bm) = (member_of(&mut alice, true), member_of(&mut bob, false));
+        let mm = member_of(&mut mallory, true);
+        let bobs = reading_of(&bob, &bm);
+        let real = provision(&mut alice, vec![am.clone(), bm.clone()]);
+        accept(&mut bob, &real, vec![reading_of(&alice, &am), bobs.clone()]).unwrap();
+
+        let mut forger = engine("did:plc:alice", 9);
+        let forged = EngineMember {
+            identity_cid: "bafy-alice-forged".into(),
+            identity_seq: 2,
+            ..member_of(&mut forger, true)
+        };
+        let forged_reading = reading_of(&forger, &forged);
+        let hers = mallory
+            .provision_epoch(EngineProvisionParams {
+                channel: founded("did:plc:mallory", "hers"),
+                epoch_id: "hers_epoch_1".into(),
+                bundle_rkey: "3kbundle1".into(),
+                epoch_number: 1,
+                previous_epoch_id: None,
+                previous_member_set_hash: None,
+                previous_bundle_cid: None,
+                created_at: NOW,
+                policy: default_policy(),
+                members: vec![mm.clone(), forged, bm],
+            })
+            .unwrap();
+        assert_eq!(
+            bob.accept_epoch(EngineAcceptParams {
+                next: EngineLocatedBundle {
+                    bundle: hers,
+                    rkey: "3kbundle1".into(),
+                    cid: "bafy-hers-1".into(),
+                },
+                founded_by: "did:plc:mallory".into(),
+                resolved: vec![reading_of(&mallory, &mm), forged_reading, bobs],
+            })
+            .err(),
+            Some(EngineError::Invalid(
+                "this record is a different identity, and claims no handover from the one it continues"
+            ))
+        );
+    }
+
+    /// A genesis in a channel somebody else founded, as a reader would have located it.
+    fn accept_elsewhere(
+        reader: &mut Engine,
+        founder: &str,
+        bundle: &EngineBundle,
+        resolved: Vec<EngineLocatedIdentity>,
+    ) -> Result<EngineAcceptedEpoch> {
+        reader.accept_epoch(EngineAcceptParams {
+            next: EngineLocatedBundle {
+                bundle: bundle.clone(),
+                rkey: "3kbundle1".into(),
+                cid: format!("bafy-{}-1", bundle.epoch_id),
+            },
+            founded_by: founder.into(),
+            resolved,
+        })
+    }
+
+    #[test]
+    fn an_identity_established_in_one_channel_is_not_met_again_in_the_next() {
+        // ⚡ The positive control the refusal above needs. *Refuse a DID that turns up somewhere else*
+        // is easy and wrong: the ordinary case is meeting the same people in the next channel, and it
+        // must arrive as somebody already known rather than as a second first contact.
+        let mut alice = engine("did:plc:alice", 1);
+        let mut bob = engine("did:plc:bob", 2);
+        let mut mallory = engine("did:plc:mallory", 9);
+        let (am, bm) = (member_of(&mut alice, true), member_of(&mut bob, false));
+        let mm = member_of(&mut mallory, true);
+        let (alices, bobs) = (reading_of(&alice, &am), reading_of(&bob, &bm));
+        let real = provision(&mut alice, vec![am.clone(), bm.clone()]);
+        accept(&mut bob, &real, vec![alices.clone(), bobs.clone()]).unwrap();
+
+        let hers = provision_naming(
+            &mut mallory,
+            founded("did:plc:mallory", "hers"),
+            1,
+            None,
+            None,
+            vec![mm.clone(), am, bm],
+        );
+        let accepted = accept_elsewhere(
+            &mut bob,
+            "did:plc:mallory",
+            &hers,
+            vec![reading_of(&mallory, &mm), alices, bobs],
+        )
+        .unwrap();
+        assert_eq!(accepted.first_contact, vec!["did:plc:mallory".to_string()]);
+    }
+
+    #[test]
+    fn a_record_of_an_identity_this_did_has_retired_is_still_recognised() {
+        // ⚡⚡ **The other half of holding the identity globally, and the half that is liveness.** Bob
+        // follows Alice through a re-keying in her channel; every chain older than that rotation cites
+        // her *previous* record, and walking one from its genesis is the ordinary way to join. An
+        // anchor that kept only the current link would call each of those records a stranger and make
+        // every such channel unreachable for ever. ⇒ an identity this engine watched retire is one it
+        // knows the owner of — and never the one a successor may be continued from.
+        let mut alice = engine("did:plc:alice", 1);
+        let mut bob = engine("did:plc:bob", 2);
+        let mut mallory = engine("did:plc:mallory", 9);
+        let (am, bm) = (member_of(&mut alice, true), member_of(&mut bob, false));
+        let mm = member_of(&mut mallory, true);
+        let bobs = reading_of(&bob, &bm);
+        let first = provision(&mut alice, vec![am.clone(), bm.clone()]);
+        accept(
+            &mut bob,
+            &first,
+            vec![reading_of(&alice, &am), bobs.clone()],
+        )
+        .unwrap();
+
+        let mut alice2 = engine("did:plc:alice", 5);
+        let (am2, alices2) = rotate(&alice, &mut alice2, 2, "2026-07-26T00:00:00.000Z");
+        let second = provision_at(&mut alice2, 2, Some(&first), vec![am2, bm.clone()]);
+        accept(&mut bob, &second, vec![alices2, bobs.clone()]).unwrap();
+
+        // An older channel, minted before the rotation, citing the record Alice has since replaced.
+        let older = provision_naming(
+            &mut mallory,
+            founded("did:plc:mallory", "hers"),
+            1,
+            None,
+            None,
+            vec![mm.clone(), am.clone(), bm],
+        );
+        let accepted = accept_elsewhere(
+            &mut bob,
+            "did:plc:mallory",
+            &older,
+            vec![reading_of(&mallory, &mm), reading_of(&alice, &am), bobs],
+        )
+        .unwrap();
+        assert_eq!(accepted.first_contact, vec!["did:plc:mallory".to_string()]);
+    }
+
+    #[test]
+    fn a_checkpoint_that_disagrees_about_who_a_member_is_refuses_the_import() {
+        // ⚠⚠ Two states this identity sealed itself, and they cannot both be right. An identity chain
+        // is append-only, so one history is a prefix of the other or somebody's first contact was a
+        // forgery — and *arrived second* is not a reason to believe either.
+        let mut alice = engine("did:plc:alice", 1);
+        let mut bob = engine("did:plc:bob", 2);
+        let mut mallory = engine("did:plc:mallory", 9);
+        let (am, bm) = (member_of(&mut alice, true), member_of(&mut bob, false));
+        let mm = member_of(&mut mallory, true);
+        let bobs = reading_of(&bob, &bm);
+        let real = provision(&mut alice, vec![am.clone(), bm.clone()]);
+        accept(&mut bob, &real, vec![reading_of(&alice, &am), bobs.clone()]).unwrap();
+        let sealed = bob.export_channel_checkpoint(&chan()).unwrap();
+
+        // A second session of the same identity, which met Alice in Mallory's channel first — and was
+        // served a forgery there, where nothing it held could yet contradict it.
+        let mut other_session = engine("did:plc:bob", 2);
+        let mut forger = engine("did:plc:alice", 7);
+        let forged = EngineMember {
+            identity_cid: "bafy-alice-forged".into(),
+            ..member_of(&mut forger, false)
+        };
+        let hers = provision_naming(
+            &mut mallory,
+            founded("did:plc:mallory", "hers"),
+            1,
+            None,
+            None,
+            vec![mm.clone(), forged.clone(), bm],
+        );
+        accept_elsewhere(
+            &mut other_session,
+            "did:plc:mallory",
+            &hers,
+            vec![
+                reading_of(&mallory, &mm),
+                reading_of(&forger, &forged),
+                bobs,
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            other_session.import_channel_checkpoint(&sealed).err(),
+            Some(EngineError::Invalid(
+                "a checkpoint and this session disagree about which identities a member's DID has been"
+            ))
+        );
+        // ⚠ And the refusal leaves the session as it was rather than half-loaded.
+        assert!(other_session.channel_head(&chan()).is_none());
+    }
+
+    #[test]
+    fn a_second_identity_record_at_one_sequence_is_refused() {
+        // ⚠⚠ **One sequence, one record.** The anchor asked only *is this the same identity*, so
+        // Alice's own key could sign two different device lists and number them both `1`: the floor
+        // bars a *lower* sequence and has nothing to say about a second record at the same one. The
+        // second list adds a device — and every reader that saw the other one wraps to a different
+        // set, which is a split the chain cannot see.
+        let mut alice = engine("did:plc:alice", 1);
+        let mut bob = engine("did:plc:bob", 2);
+        let (am, bm) = (member_of(&mut alice, true), member_of(&mut bob, false));
+        let bobs = reading_of(&bob, &bm);
+        let first = provision(&mut alice, vec![am.clone(), bm.clone()]);
+        accept(
+            &mut bob,
+            &first,
+            vec![reading_of(&alice, &am), bobs.clone()],
+        )
+        .unwrap();
+
+        let extra = alice.mint_device_key("dev2", NOW).unwrap();
+        let equivocal = EngineMember {
+            identity_cid: "bafy-alice-also-one".into(),
+            device_keys: vec![am.device_keys[0].clone(), extra.key.clone()],
+            ..am
+        };
+        let second = provision_at(&mut alice, 2, Some(&first), vec![equivocal.clone(), bm]);
+        assert_eq!(
+            accept(
+                &mut bob,
+                &second,
+                vec![reading_of(&alice, &equivocal), bobs]
+            )
+            .err(),
+            Some(EngineError::Invalid(
+                "this is a second identity record at a sequence this identity already used"
+            ))
+        );
+    }
+
+    #[test]
+    fn a_record_the_epoch_does_not_cite_establishes_nothing() {
+        // ⚡⚡ **Coverage's verdict and the anchor's were two different answers to one question.** The
+        // epoch cites Alice's real record; the reader is served a forgery at another address.
+        // Coverage says so honestly — a record at a different CID answered a different question, so
+        // Alice comes back `unverified` — and the forgery was adopted as who Alice is anyway. ⇒ the
+        // real Alice is then locked out of her own DID for as long as this engine lives, which is the
+        // denial an unchecked exhibit buys without ever passing a check.
+        let mut alice = engine("did:plc:alice", 1);
+        let mut bob = engine("did:plc:bob", 2);
+        let mut carol = engine("did:plc:carol", 3);
+        let (am, bm) = (member_of(&mut alice, true), member_of(&mut bob, false));
+        let cm = member_of(&mut carol, false);
+        let (alices, bobs) = (reading_of(&alice, &am), reading_of(&bob, &bm));
+        let first = provision(&mut alice, vec![am.clone(), bm.clone(), cm.clone()]);
+
+        let mut forger = engine("did:plc:carol", 9);
+        let forged = EngineMember {
+            identity_cid: "bafy-carol-forged".into(),
+            ..member_of(&mut forger, false)
+        };
+        let accepted = accept(
+            &mut bob,
+            &first,
+            vec![alices.clone(), bobs.clone(), reading_of(&forger, &forged)],
+        )
+        .unwrap();
+        assert_eq!(accepted.unverified, vec!["did:plc:carol".to_string()]);
+        assert_eq!(
+            accepted.first_contact,
+            vec!["did:plc:alice".to_string(), "did:plc:bob".to_string()]
+        );
+
+        // And Carol's real record, cited and resolved, is still the first thing established about her.
+        let second = provision_at(&mut alice, 2, Some(&first), vec![am, bm, cm.clone()]);
+        let accepted = accept(
+            &mut bob,
+            &second,
+            vec![alices, bobs, reading_of(&carol, &cm)],
+        )
+        .unwrap();
+        assert_eq!(accepted.first_contact, vec!["did:plc:carol".to_string()]);
+    }
+
+    #[test]
+    fn a_record_about_somebody_the_epoch_does_not_name_establishes_nothing() {
+        // ⓘ The same rule from the cheapest direction: an exhibit for a question nobody asked. The
+        // epoch says nothing about Mallory, so nothing about her was checked against anything — and
+        // she was being anchored, and reported as somebody this acceptance met.
+        let (_, mut bob, bundle, mut readings) = genesis();
+        let mut mallory = engine("did:plc:mallory", 9);
+        let mm = member_of(&mut mallory, true);
+        readings.push(reading_of(&mallory, &mm));
+        let accepted = accept(&mut bob, &bundle, readings).unwrap();
+        assert_eq!(
+            accepted.first_contact,
+            vec!["did:plc:alice".to_string(), "did:plc:bob".to_string()]
+        );
+    }
+
+    #[test]
+    fn the_minters_key_is_read_off_the_record_this_epoch_cites() {
+        // ⚡⚡ **The join is only worth the record it is made against.** The epoch names Alice as its
+        // minter and cites her real record; it is signed with a forged key, and the reader is served
+        // the forgery at an address of its own. Coverage answers *nobody checked the record this
+        // epoch cites* — and the minter join was made against the record nobody checked, so the
+        // epoch is accepted in Alice's name on the strength of an exhibit the same acceptance had
+        // just declined to credit.
+        let mut forger = engine("did:plc:alice", 9);
+        let mut bob = engine("did:plc:bob", 2);
+        let bm = member_of(&mut bob, false);
+        let bobs = reading_of(&bob, &bm);
+        let am = EngineMember {
+            identity_cid: "bafy-alice-real".into(),
+            ..member_of(&mut forger, true)
+        };
+        let forged_reading = EngineLocatedIdentity {
+            cid: "bafy-alice-forged".into(),
+            ..reading_of(&forger, &am)
+        };
+        let bundle = provision(&mut forger, vec![am, bm]);
+        assert_eq!(
+            accept(&mut bob, &bundle, vec![forged_reading, bobs]).err(),
+            Some(EngineError::Invalid(
+                "the record resolved for the minter is not the one this epoch cites, so who signed it is unestablished"
             ))
         );
     }
@@ -4162,7 +4677,7 @@ mod tests {
         assert_eq!(
             verify_identity_successor(&previous, &at(3)).err(),
             Some(EngineError::Invalid(
-                "this identity record is older than the one the chain already established for them"
+                "a successor identity must carry a higher identitySeq than the identity it continues"
             ))
         );
         // ⓘ The positive control: one higher is a step, and the same records pass.

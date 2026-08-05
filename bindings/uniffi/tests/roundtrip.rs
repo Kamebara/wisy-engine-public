@@ -399,12 +399,74 @@ fn an_epoch_is_accepted_through_the_bridge_and_refused_when_the_minter_key_is_no
         },
         founded_by: ALICE.to_string(),
         resolved: vec![
-            forged_reading,
+            forged_reading.clone(),
             reading(&bob, "bafy-bob", &params.members[1].device_keys),
         ],
     })
     .unwrap();
     assert!(bob.accept_epoch(refused).is_err());
+
+    // ⚡⚡ And the same forgery in a channel the attacker founded. A phone runs one engine for every
+    // conversation it is in, so an anchor kept per channel would meet Alice as a stranger again the
+    // moment somebody opened a new one — *first contact* is the first time this engine met that DID
+    // anywhere, and a person is not a person once per place.
+    let mallorys_mint: EngineDeviceKeyMint =
+        serde_json::from_str(&mallory.mint_device_key("dev".to_string(), NOW).unwrap()).unwrap();
+    let hers_params = EngineProvisionParams {
+        channel: EngineChannelIdentity {
+            founded_by: "did:plc:mallory".to_string(),
+            channel_id: "hers".to_string(),
+        },
+        epoch_id: "hers1".to_string(),
+        bundle_rkey: "3kbundlehers".to_string(),
+        epoch_number: 1,
+        previous_epoch_id: None,
+        previous_member_set_hash: None,
+        previous_bundle_cid: None,
+        members: vec![
+            EngineMember {
+                did: mallory.did(),
+                is_operator: true,
+                identity_cid: "bafy-mallory".to_string(),
+                identity_seq: 1,
+                device_keys: vec![mallorys_mint.key.clone()],
+            },
+            EngineMember {
+                did: forger.did(),
+                is_operator: false,
+                identity_cid: "bafy-alice-forged".to_string(),
+                identity_seq: 2,
+                device_keys: vec![forgers_mint.key.clone()],
+            },
+            params.members[1].clone(),
+        ],
+        ..params.clone()
+    };
+    let hers: EngineBundle = serde_json::from_str(
+        &mallory
+            .provision_epoch(serde_json::to_string(&hers_params).unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    let elsewhere = serde_json::to_string(&EngineAcceptParams {
+        next: EngineLocatedBundle {
+            bundle: hers,
+            rkey: "3kbundlehers".to_string(),
+            cid: "bafy-hers1".to_string(),
+        },
+        founded_by: "did:plc:mallory".to_string(),
+        resolved: vec![
+            reading(
+                &mallory,
+                "bafy-mallory",
+                std::slice::from_ref(&mallorys_mint.key),
+            ),
+            forged_reading,
+            reading(&bob, "bafy-bob", &params.members[1].device_keys),
+        ],
+    })
+    .unwrap();
+    assert!(bob.accept_epoch(elsewhere).is_err());
 }
 
 // Malformed JSON is rejected with a generic, secret-free message — the offending input is not echoed.

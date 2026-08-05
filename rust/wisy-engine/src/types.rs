@@ -381,6 +381,15 @@ pub struct EngineAcceptedEpoch {
     /// *checked* needs no lie to happen, only a caller that was never told. This is where a client
     /// shows a Shadow Seal — first contact is the one moment an out-of-band comparison is worth
     /// anything, and the only moment a client can know to ask for it.
+    ///
+    /// ⚠⚠ **Once per DID, for the whole engine and not for this channel.** The identity layer answers
+    /// *who* and a channel answers *where*, so a DID established anywhere is established everywhere:
+    /// otherwise an attacker who cannot get past what one channel taught this reader only has to open
+    /// a channel of their own and be met as a stranger again.
+    ///
+    /// ⓘ And only members this epoch's coverage **confirmed** appear here. A record resolved at some
+    /// other address than the one the epoch cites, or one about somebody the epoch never names, is an
+    /// exhibit for a question nobody asked — it establishes nothing, so there is nothing to report.
     pub first_contact: Vec<String>,
     /// Whether this engine now holds this epoch's root.
     ///

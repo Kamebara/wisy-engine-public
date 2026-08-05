@@ -246,6 +246,33 @@ test('a second identity under a DID the chain already anchored is refused', () =
       }),
     /claims no handover from the one it continues/,
   );
+
+  // ⚡⚡ And the same forgery in a channel the attacker founded, which is the way past an anchor kept
+  // per channel. A host runs one engine and walks every channel through it, so *first contact* has to
+  // mean the first time this engine met that DID anywhere — a person is not a person once per place.
+  const mallory = Engine.fromIdentitySeed('did:plc:mallory', identitySeed(24));
+  const mm = member(mallory, true);
+  const hers = mallory.provisionEpoch({
+    channel: { foundedBy: 'did:plc:mallory', channelId: 'hers' },
+    epochId: 'hers_epoch_1',
+    bundleRkey: '3kbundle1',
+    epochNumber: 1,
+    previousEpochId: null,
+    previousMemberSetHash: null,
+    previousBundleCid: null,
+    createdAt: NOW,
+    policy: defaultPolicy(),
+    members: [mm, forged, bobMember],
+  });
+  assert.throws(
+    () =>
+      bob.acceptEpoch({
+        next: located(hers),
+        foundedBy: 'did:plc:mallory',
+        resolved: [resolved(mallory, mm), forgedReading, readings[1]],
+      }),
+    /claims no handover from the one it continues/,
+  );
 });
 
 // The identity record round-trips through JS and verifies; the returned fingerprints match the engine.

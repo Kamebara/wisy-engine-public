@@ -796,8 +796,12 @@ mod tests {
         let second: EngineBundle = serde_wasm_bindgen::from_value(
             forger
                 .provision_epoch(
-                    serde_wasm_bindgen::to_value(&params(2, Some(&first), vec![forged, bm]))
-                        .unwrap(),
+                    serde_wasm_bindgen::to_value(&params(
+                        2,
+                        Some(&first),
+                        vec![forged, bm.clone()],
+                    ))
+                    .unwrap(),
                 )
                 .unwrap(),
         )
@@ -805,8 +809,44 @@ mod tests {
         let refused = bob.accept_epoch(
             serde_wasm_bindgen::to_value(&accept_params(
                 &second,
-                vec![forged_reading, readings[1].clone()],
+                vec![forged_reading.clone(), readings[1].clone()],
             ))
+            .unwrap(),
+        );
+        assert!(refused.is_err());
+
+        // ⚡⚡ And the same forgery in a channel of the attacker's own, which is the way past an anchor
+        // that is kept per channel: a browser tab holds one engine and walks every channel through it,
+        // so *first contact* has to mean the first time this engine met that DID anywhere.
+        let mut mallory =
+            WasmEngine::from_identity_seed("did:plc:mallory".into(), &identity_seed(24)).unwrap();
+        let mm = member(&mut mallory, true);
+        let forged = EngineMember {
+            identity_cid: "bafy-alice-forged".into(),
+            identity_seq: 2,
+            ..member(&mut forger, true)
+        };
+        let hers: EngineBundle = serde_wasm_bindgen::from_value(
+            mallory
+                .provision_epoch(
+                    serde_wasm_bindgen::to_value(&EngineProvisionParams {
+                        channel: EngineChannelIdentity {
+                            founded_by: "did:plc:mallory".into(),
+                            channel_id: "hers".into(),
+                        },
+                        ..params(1, None, vec![mm.clone(), forged, bm])
+                    })
+                    .unwrap(),
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        let refused = bob.accept_epoch(
+            serde_wasm_bindgen::to_value(&EngineAcceptParams {
+                founded_by: "did:plc:mallory".into(),
+                resolved: vec![resolved(&mallory, &mm), forged_reading, readings[1].clone()],
+                ..accept_params(&hers, Vec::new())
+            })
             .unwrap(),
         );
         assert!(refused.is_err());
