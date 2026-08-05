@@ -143,10 +143,15 @@ impl Engine {
         dump(&self.inner.lock().mint_device_key(&device_id, created_at))
     }
 
-    /// Reproduce a device key from the seed the host stored, and hold it under `key_id`.
-    pub fn load_device_key(&self, key_id: String, seed: String) -> Result<(), WisyError> {
-        self.inner.lock().load_device_key(&key_id, &seed)?;
-        Ok(())
+    /// Reproduce a device key from the seed the host stored, and hold it under `key_id`, and answer
+    /// with the channels where a wrap addressed to it would not open (JSON array).
+    ///
+    /// ⚠⚠ **Do not drop the answer.** An epoch accepted before the key arrived unwraps here, with no
+    /// call of its own to fail, so a minter who wrote this device a ciphertext that decrypts to nothing
+    /// looks exactly like one who never addressed it. Each entry is `{ channel, epochId, reason }`; an
+    /// empty array is the ordinary case.
+    pub fn load_device_key(&self, key_id: String, seed: String) -> Result<String, WisyError> {
+        dump(&self.inner.lock().load_device_key(&key_id, &seed)?)
     }
 
     /// Whether this engine can open a wrap addressed to `key_id`.

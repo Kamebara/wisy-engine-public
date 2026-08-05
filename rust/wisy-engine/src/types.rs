@@ -307,11 +307,38 @@ pub struct EngineAcceptedEpoch {
     /// caller re-supplies is one it can reset. Reported here so a client can display it, never so it
     /// can hand it back.
     pub seq_floor: Vec<EngineSeqFloor>,
-    /// Whether this epoch addressed a device key this engine holds, and its root is now held.
+    /// Whether this engine now holds this epoch's root.
+    ///
+    /// ⚡⚡ **Read off the key store when this value is built, and stored nowhere.** It is a fact about
+    /// one session's keys and everything else here is a fact about a chain; recorded alongside them it
+    /// became a stale claim that survived a restart. ⓘ So it answers *do I hold it*, not *did this
+    /// bundle carry a wrap for me* — a joiner who redeemed a gate holds the root with no wrap addressing
+    /// them at all.
     ///
     /// ⓘ `false` is an ordinary outcome, not a fault: a reader walking a chain for a channel it is not
-    /// in accepts every epoch and holds none of them.
+    /// in accepts every epoch and holds none of them. A wrap that *was* addressed to this device and did
+    /// not open is not this — that is an error, and [`EngineRecoveryFault`] is where it surfaces late.
     pub held: bool,
+}
+
+/// One channel where a device key that has just arrived was addressed by the accepted head, and the
+/// wrap did not open.
+///
+/// ⚠⚠ **The one fault nobody would otherwise ever see.** An epoch a key arrives too late for is
+/// accepted, keyless, long before the key is loaded — so the unwrap happens with no call of its own to
+/// fail, and reported as *not held* it is indistinguishable from an epoch that never addressed this
+/// device. A minter can then write one member a ciphertext that decrypts to nothing, pass coverage
+/// (the wrap is there), and have it read as an ordinary absence for ever.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineRecoveryFault {
+    /// The channel whose accepted head could not be taken up.
+    pub channel: EngineChannelIdentity,
+    /// The head epoch whose root stayed shut.
+    pub epoch_id: String,
+    /// Why, in the engine's own words — a wrap that would not decrypt, a root that does not commit to
+    /// this epoch, or a slot already holding a different key.
+    pub reason: String,
 }
 
 /// Where one channel's accepted chain currently ends, as this engine holds it.

@@ -108,9 +108,19 @@ impl NodeEngine {
     }
 
     /// Reproduce a device key from the seed the host stored, and hold it under `keyId`.
+    ///
+    /// ⚠⚠ **Returns the channels where a wrap addressed to this key would not open — do not drop it.**
+    /// An epoch accepted before the key arrived unwraps here, with no call of its own to fail, so a
+    /// minter who wrote this device a ciphertext that decrypts to nothing looks exactly like one who
+    /// never addressed it. Each entry is `{ channel, epochId, reason }`; an empty array is ordinary.
     #[napi(js_name = "loadDeviceKey")]
-    pub fn load_device_key(&mut self, key_id: String, seed: String) -> Result<()> {
-        self.inner.load_device_key(&key_id, &seed).map_err(to_napi)
+    pub fn load_device_key(&mut self, env: Env, key_id: String, seed: String) -> Result<JsUnknown> {
+        env.to_js_value(
+            &self
+                .inner
+                .load_device_key(&key_id, &seed)
+                .map_err(to_napi)?,
+        )
     }
 
     /// Whether this engine can open a wrap addressed to `keyId`.

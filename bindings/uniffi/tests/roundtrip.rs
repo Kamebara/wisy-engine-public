@@ -9,6 +9,7 @@ use wisy_engine::{
     EngineAcceptParams, EngineAcceptedEpoch, EngineBundle, EngineChannelHead,
     EngineChannelIdentity, EngineDeviceKey, EngineDeviceKeyMint, EngineFingerprints,
     EngineLocatedBundle, EngineLocatedIdentity, EngineMember, EngineProvisionParams,
+    EngineRecoveryFault,
 };
 use wisy_uniffi::{derive_channel_ref, verify_epoch_bundle, verify_identity_record, Engine};
 
@@ -233,6 +234,17 @@ fn an_epoch_is_accepted_through_the_bridge_and_refused_when_the_minter_key_is_no
     let accepted: EngineAcceptedEpoch =
         serde_json::from_str(&bob.accept_epoch(accept(readings.clone())).unwrap()).unwrap();
     assert!(accepted.held);
+    // ⓘ Reloading the same key answers with the channels where it was addressed and could not open —
+    // empty here, and a host that drops the answer is one where a faulty wrap reads as an absence.
+    let faults: Vec<EngineRecoveryFault> = serde_json::from_str(
+        &bob.load_device_key(
+            params.members[1].device_keys[0].key_id.clone(),
+            bobs_mint.seed.clone(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(faults.is_empty());
     assert_eq!(accepted.epoch_id, "ep1");
     assert!(bob.holds_epoch(ALICE.to_string(), "chan".to_string(), "ep1".to_string()));
 

@@ -106,10 +106,14 @@ impl WasmEngine {
     }
 
     /// Reproduce a device key from the seed the host stored, and hold it under `keyId`.
+    ///
+    /// ⚠⚠ **Returns the channels where a wrap addressed to this key would not open — do not drop it.**
+    /// An epoch accepted before the key arrived unwraps here, with no call of its own to fail, so a
+    /// minter who wrote this device a ciphertext that decrypts to nothing looks exactly like one who
+    /// never addressed it. Each entry is `{ channel, epochId, reason }`; an empty array is ordinary.
     #[wasm_bindgen(js_name = loadDeviceKey)]
-    pub fn load_device_key(&mut self, key_id: String, seed: String) -> Result<(), JsError> {
-        self.inner.load_device_key(&key_id, &seed)?;
-        Ok(())
+    pub fn load_device_key(&mut self, key_id: String, seed: String) -> Result<JsValue, JsError> {
+        to_js(&self.inner.load_device_key(&key_id, &seed)?)
     }
 
     /// Whether this engine can open a wrap addressed to `keyId`.
@@ -685,8 +689,14 @@ mod tests {
         let mut next =
             WasmEngine::from_scalar_with_pq_root("did:plc:bob".into(), &scalar(8), &[8u8; 16])
                 .unwrap();
-        next.load_device_key(mint.key.key_id.clone(), mint.seed)
-            .unwrap();
+        // ⓘ The answer is the channels where this key was addressed and could not open — empty here,
+        // and a host that drops it is one where a minter's faulty wrap reads as an ordinary absence.
+        let faults: Vec<wisy_engine::EngineRecoveryFault> = serde_wasm_bindgen::from_value(
+            next.load_device_key(mint.key.key_id.clone(), mint.seed)
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(faults.is_empty());
         let accepted: wisy_engine::EngineAcceptedEpoch = serde_wasm_bindgen::from_value(
             next.accept_epoch(
                 serde_wasm_bindgen::to_value(&accept_params(&bundle, readings)).unwrap(),

@@ -125,7 +125,9 @@ test('a device key loaded from its stored seed opens the wrap', () => {
 
   const next = Engine.fromScalarWithPqRoot('did:plc:bob', scalar(12), pqRoot(12));
   assert.equal(next.holdsDeviceKey(mint.key.keyId), false);
-  next.loadDeviceKey(mint.key.keyId, mint.seed);
+  // ⓘ The answer is the channels where this key was addressed and could not open — empty here, and a
+  // host that drops it is a host where a minter's faulty wrap reads as an ordinary absence.
+  assert.deepEqual(next.loadDeviceKey(mint.key.keyId, mint.seed), []);
   const accepted = next.acceptEpoch({
     next: located(bundle),
     foundedBy: 'did:plc:alice',

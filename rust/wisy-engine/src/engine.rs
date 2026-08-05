@@ -56,8 +56,9 @@ use crate::types::{
     EngineDeviceSnapshot, EngineEncryptedRef, EngineEpochRef, EngineFingerprints,
     EngineGateEnvelope, EngineIdentityRecord, EngineLocatedBundle, EngineLocatedIdentity,
     EngineMemberSetEntry, EngineNotWrapped, EnginePassphraseEnvelope, EnginePolicy,
-    EngineProvisionParams, EngineQuestionGate, EngineRotationProof, EngineSealedField,
-    EngineSealedMessage, EngineSeqFloor, EngineShadowSeal, EngineTransitionDelta, EngineWrappedKey,
+    EngineProvisionParams, EngineQuestionGate, EngineRecoveryFault, EngineRotationProof,
+    EngineSealedField, EngineSealedMessage, EngineSeqFloor, EngineShadowSeal,
+    EngineTransitionDelta, EngineWrappedKey,
 };
 
 /// A session identity, the device keys it can open wraps with, and the epoch keys it holds.
@@ -106,10 +107,28 @@ struct ChannelState {
     /// The result the head's acceptance produced, so re-accepting the head is idempotent: a re-walked
     /// chain or an at-least-once delivery re-presents records, and a refusal would make every caller
     /// keep its own bookkeeping of what it already handed in.
-    last: EngineAcceptedEpoch,
+    last: AcceptedRecord,
 }
 
-/// The shape [`CheckpointPayload`] is written and read at.
+/// What one acceptance established, as the engine keeps and seals it.
+///
+/// ⚡⚡ **[`EngineAcceptedEpoch`] minus `held`, and that is the whole point of the type.** Whether a
+/// root is in hand is a fact about *this session's key store*, and everything here is a fact about a
+/// chain. Keeping the two together meant a stale answer sat in memory and in the durable bytes, waiting
+/// for some later code path to read it — and a field that has to be overwritten on the way out is one
+/// the record should never have carried. ⇒ `held` exists in exactly one place, the value handed to the
+/// caller, computed there from the store ([`Engine::answer`]).
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AcceptedRecord {
+    epoch_id: String,
+    delta: EngineTransitionDelta,
+    confirmed: Vec<EngineSeqFloor>,
+    unverified: Vec<String>,
+    seq_floor: Vec<EngineSeqFloor>,
+}
+
+/// The shape a [`CheckpointEnvelope`]'s payload is written and read at.
 ///
 /// ⚠⚠ **Its own number, and `PROTOCOL_VERSION` cannot stand in for it.** The protocol version governs
 /// the public chain arithmetic every party must agree on; this governs how one host decodes a durable
@@ -118,19 +137,30 @@ struct ChannelState {
 /// the failure a version exists to make impossible.
 const CHECKPOINT_FORMAT: u32 = 1;
 
+/// The stable outside of a sealed checkpoint: a number, and bytes that are nobody's business until the
+/// number has been read.
+///
+/// ⚡⚡ **A version inside the thing it versions is not a version.** With `formatVersion` as one field
+/// of the payload, reading it meant parsing the whole payload first — so a later format that moved or
+/// dropped a field failed as *does not parse*, and the number only ever worked when it was not needed.
+/// ⓘ Which is why `payload` is a [`serde_json::Value`] here: this struct has to keep parsing across
+/// every format there will ever be, and it can only do that by not knowing what is inside.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CheckpointEnvelope {
+    format_version: u32,
+    payload: serde_json::Value,
+}
+
 /// A channel's acceptance state as it is sealed to the identity (D48). Private on purpose: the sealed
 /// bytes cross the boundary, their shape does not.
-///
-/// ⓘ No `held` anywhere in it. Whether a root is in hand is a fact about *this session's* key store,
-/// not about what was accepted — see [`Engine::take_up`].
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CheckpointPayload {
-    format_version: u32,
     channel: EngineChannelIdentity,
     head: EngineLocatedBundle,
     floor: Vec<EngineSeqFloor>,
-    last: EngineAcceptedEpoch,
+    last: AcceptedRecord,
 }
 
 impl Engine {
@@ -227,15 +257,36 @@ impl Engine {
     /// ⓘ Loading a key also takes up whatever it can now open among the channel heads this engine has
     /// already accepted ([`Engine::take_up`]) — the arrival of the key *is* the event, so a restored
     /// session needs no ordering rule and no second call.
-    pub fn load_device_key(&mut self, key_id: &str, seed: &str) -> Result<()> {
+    ///
+    /// ⚡⚡ **The returned list is every channel where that sweep hit a fault, and it is the news.** A
+    /// wrap addressed to this key that does not open is somebody's fault — a minter who wrote a bad
+    /// ciphertext, a root that does not commit to its own epoch, a seed loaded under a key id that is
+    /// not its own, a slot already holding a different key. Reported as *not held*, all four are
+    /// indistinguishable from *this epoch never addressed me*, and a faulty distribution stays invisible
+    /// for ever. ⓘ Empty is the ordinary answer, and a channel's absence from it says nothing about
+    /// whether the root came up — that is [`Engine::holds_epoch`], which is a question and not an event.
+    /// ⚡ One channel's fault does not stop the sweep: this call is about a key, and the other channels'
+    /// roots are owed to it regardless.
+    pub fn load_device_key(
+        &mut self,
+        key_id: &str,
+        seed: &str,
+    ) -> Result<Vec<EngineRecoveryFault>> {
         let raw = b64_decode(seed).map_err(EngineError::from)?;
         let seed = to_array::<{ device::DEVICE_SEED_LEN }>(&raw, "device seed must be 32 bytes")?;
         self.device_keys
             .insert(key_id.to_string(), DeviceKeyPair::from_seed(&seed));
+        let mut faults = Vec::new();
         for channel in self.channels.keys().cloned().collect::<Vec<_>>() {
-            self.take_up(&channel);
+            if let Err(reason) = self.take_up(&channel) {
+                faults.push(EngineRecoveryFault {
+                    epoch_id: self.channels[&channel].head.bundle.epoch_id.clone(),
+                    channel,
+                    reason: reason.to_string(),
+                });
+            }
         }
-        Ok(())
+        Ok(faults)
     }
 
     /// Whether this engine can open a wrap addressed to `key_id`.
@@ -615,10 +666,11 @@ impl Engine {
                 if bundle.epoch_number == head.bundle.epoch_number && next.cid == head.cid {
                     // ⚡ Re-presenting the head re-derives access rather than replaying it: a fresh
                     // session that loaded a checkpoint has the acceptance and none of the keys, and
-                    // `held` is a fact about this key store at this moment.
-                    let last = state.last.clone();
-                    self.take_up(&channel);
-                    return Ok(self.answer(&channel, last));
+                    // `held` is a fact about this key store at this moment. ⓘ A fault taking the root
+                    // up is refused here exactly as it would be on a first acceptance — the record
+                    // being one this engine has seen before does not make its wrap any less broken.
+                    self.take_up(&channel)?;
+                    return Ok(self.answer(&channel, &self.channels[&channel].last));
                 }
                 if bundle.epoch_number <= head.bundle.epoch_number {
                     // ⚡⚡ A rival. At a contested height every field the two records can state about
@@ -700,29 +752,28 @@ impl Engine {
 
         // 6 · Last of the checks, because nothing above it depends on this engine being a member at
         // all: a reader walking a chain for a channel it is not in accepts every epoch and holds none.
-        let held = match self.open_epoch(&founded_by, bundle, &next.rkey)? {
-            Some(key) => {
-                self.hold(&channel, &bundle.epoch_id, key)?;
-                true
-            }
-            None => false,
-        };
+        if let Some(key) = self.open_epoch(&founded_by, bundle, &next.rkey)? {
+            self.hold(&channel, &bundle.epoch_id, key)?;
+        }
 
         coverage::raise_seq_floor(&mut floor, &verified);
-        let accepted = EngineAcceptedEpoch {
+        let last = AcceptedRecord {
             epoch_id: bundle.epoch_id.clone(),
             delta,
             confirmed: seq_floor(verified.confirmed()),
             unverified: verified.unverified().to_vec(),
             seq_floor: seq_floor(&floor),
-            held,
         };
+        // ⓘ Answered from the key store like every other acceptance, rather than from what this call
+        // happened to do: a joiner who redeemed a gate holds the root without any wrap addressing them,
+        // and *did this bundle carry a wrap for me* is not the question the caller asked.
+        let accepted = self.answer(&channel, &last);
         self.channels.insert(
             channel,
             ChannelState {
                 head: next,
                 floor,
-                last: accepted.clone(),
+                last,
             },
         );
         Ok(accepted)
@@ -822,33 +873,43 @@ impl Engine {
     /// ([`Engine::import_channel_checkpoint`]), and both run this. ⇒ neither order of the two leaves a
     /// session that accepted an epoch unable to read it.
     ///
-    /// ⓘ A wrap that will not open is left to the acceptance path, which owns that question and reports
-    /// it: here it means *not held*, the same as no wrap at all. Sweeping every channel is not the place
-    /// to fail a call about one of them.
-    fn take_up(&mut self, channel: &EngineChannelIdentity) -> bool {
+    /// ⚠⚠ **`Ok(false)` is *not addressed*, and a fault is an `Err`.** The two are one answer only if a
+    /// bad wrap is as ordinary as no wrap, and it is the opposite: *no wrap for this device* is what
+    /// every non-member sees, while *a wrap for this device that will not open* is somebody's fault and
+    /// the only place it can ever be noticed. Collapsed into `false`, a minter who addressed a member
+    /// with a ciphertext that decrypts to nothing looks exactly like a minter who left them out —
+    /// deliberately, and undetectably, for as long as nobody re-walks the chain.
+    fn take_up(&mut self, channel: &EngineChannelIdentity) -> Result<bool> {
         let Some(state) = self.channels.get(channel) else {
-            return false;
+            return Ok(false);
         };
         let epoch_id = state.head.bundle.epoch_id.clone();
         if self.holds_epoch(channel, &epoch_id) {
-            return true;
+            return Ok(true);
         }
         let (bundle, rkey) = (state.head.bundle.clone(), state.head.rkey.clone());
-        let Ok(Some(key)) = self.open_epoch(&channel.founded_by, &bundle, &rkey) else {
-            return false;
-        };
-        self.hold(channel, &epoch_id, key).is_ok()
+        match self.open_epoch(&channel.founded_by, &bundle, &rkey)? {
+            Some(key) => {
+                self.hold(channel, &epoch_id, key)?;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
     }
 
     /// One acceptance's result with `held` read off the key store rather than off what was recorded.
     fn answer(
         &self,
         channel: &EngineChannelIdentity,
-        last: EngineAcceptedEpoch,
+        last: &AcceptedRecord,
     ) -> EngineAcceptedEpoch {
         EngineAcceptedEpoch {
+            epoch_id: last.epoch_id.clone(),
+            delta: last.delta.clone(),
+            confirmed: last.confirmed.clone(),
+            unverified: last.unverified.clone(),
+            seq_floor: last.seq_floor.clone(),
             held: self.holds_epoch(channel, &last.epoch_id),
-            ..last
         }
     }
 
@@ -923,13 +984,17 @@ impl Engine {
             "no acceptance state is held for this channel",
         ))?;
         let payload = CheckpointPayload {
-            format_version: CHECKPOINT_FORMAT,
             channel: channel.clone(),
             head: state.head.clone(),
             floor: seq_floor(&state.floor),
             last: state.last.clone(),
         };
-        let bytes = serde_json::to_vec(&payload)
+        let envelope = CheckpointEnvelope {
+            format_version: CHECKPOINT_FORMAT,
+            payload: serde_json::to_value(&payload)
+                .map_err(|_| EngineError::Invalid("checkpoint does not serialize"))?,
+        };
+        let bytes = serde_json::to_vec(&envelope)
             .map_err(|_| EngineError::Invalid("checkpoint does not serialize"))?;
         let scalar = self.identity.ecdh().scalar_bytes();
         let sealed = checkpoint::seal_checkpoint(&scalar, &bytes);
@@ -944,6 +1009,12 @@ impl Engine {
     /// Refused when the engine already holds state for the channel: a live chain is not rolled back
     /// by an import, whatever the import says. An engine that should prefer a checkpoint over what it
     /// has accepted since is a fresh engine.
+    ///
+    /// ⚡ **Nothing is installed unless the whole import succeeds, access included.** The head's root is
+    /// taken up *before* the state goes in, so a checkpoint whose head carries a broken wrap for this
+    /// device is refused entire and can be handed in again once the fault is fixed — rather than half
+    /// applied, with a second attempt answered *acceptance state for this channel is already held*. ⓘ
+    /// The same head walked from genesis refuses for the same reason, so neither route is the lucky one.
     pub fn import_channel_checkpoint(
         &mut self,
         field: &EngineSealedField,
@@ -956,27 +1027,36 @@ impl Engine {
         };
         let scalar = self.identity.ecdh().scalar_bytes();
         let bytes = checkpoint::open_checkpoint(&scalar, &sealed)?;
-        let payload: CheckpointPayload = serde_json::from_slice(&bytes)
+        // ⚡⚡ The version is read off the envelope, which is the only shape this engine promises to be
+        // able to parse for ever. Reading it out of the payload would mean parsing a format this build
+        // does not know before it is allowed to say it does not know it.
+        let envelope: CheckpointEnvelope = serde_json::from_slice(&bytes)
             .map_err(|_| EngineError::Invalid("checkpoint does not parse"))?;
-        let CheckpointPayload {
-            format_version,
-            channel,
-            head,
-            floor,
-            last,
-        } = payload;
         // ⚠ Refused rather than read hopefully. The seal proves this identity wrote it; it says
         // nothing about which shape was written, and a newer host's layout decoded as this one is a
         // silently wrong chain position.
-        if format_version != CHECKPOINT_FORMAT {
+        if envelope.format_version != CHECKPOINT_FORMAT {
             return Err(EngineError::Invalid(
                 "this checkpoint was written in a format this engine does not know",
             ));
         }
+        let CheckpointPayload {
+            channel,
+            head,
+            floor,
+            last,
+        } = serde_json::from_value(envelope.payload)
+            .map_err(|_| EngineError::Invalid("checkpoint does not parse"))?;
         if self.channels.contains_key(&channel) {
             return Err(EngineError::Invalid(
                 "acceptance state for this channel is already held",
             ));
+        }
+        // ⚡ And the head's root comes back with it where this session can open it — the wrap is inside
+        // the state being loaded, so a restore that left it shut would have made `holdsEpoch` false
+        // about an epoch this engine had accepted and could read.
+        if let Some(key) = self.open_epoch(&channel.founded_by, &head.bundle, &head.rkey)? {
+            self.hold(&channel, &head.bundle.epoch_id, key)?;
         }
         let state = ChannelState {
             head,
@@ -984,11 +1064,7 @@ impl Engine {
             last,
         };
         let summary = head_of(&channel, &state);
-        self.channels.insert(channel.clone(), state);
-        // ⚡ And the head's root comes back with it where this session can open it — the wrap is inside
-        // the state just loaded, so a restore that left it shut would have made `holdsEpoch` false about
-        // an epoch this engine had accepted and could read.
-        self.take_up(&channel);
+        self.channels.insert(channel, state);
         Ok(summary)
     }
 
@@ -3946,6 +4022,144 @@ mod tests {
         );
     }
 
+    /// A minter who addressed a member and wrote them a ciphertext that decrypts to nothing.
+    ///
+    /// ⚡ Not tampering after the fact: the digests and the signature are recomputed over the bad wrap
+    /// with the minter's **own** signing key, so every check between the record and the unwrap passes.
+    /// That is the only shape this fault can take — a wrap edited under an unchanged signature is caught
+    /// by the bundle's own digest one gate earlier, and would prove nothing about the gate being tested.
+    fn with_a_broken_wrap_for(
+        minter: &Engine,
+        mut bundle: EngineBundle,
+        did: &str,
+    ) -> EngineBundle {
+        for w in bundle
+            .device_wraps
+            .iter_mut()
+            .filter(|w| w.member_did == did)
+        {
+            w.encrypted_key = vec![9u8; w.encrypted_key.len()];
+        }
+        let (wraps_digest, claims_digest) = digests(
+            &bundle.device_wraps,
+            &bundle.device_snapshot,
+            &bundle.not_wrapped,
+        )
+        .unwrap();
+        bundle.device_wraps_digest = wraps_digest;
+        bundle.device_claims_digest = claims_digest;
+
+        let policy = to_policy(&bundle.policy).unwrap();
+        let signature = wire::sign_device_bundle(
+            minter.identity.signing(),
+            &DeviceBundleHeader {
+                protocol_version: bundle.protocol_version,
+                channel_id: &bundle.channel_id,
+                epoch_id: &bundle.epoch_id,
+                epoch_number: bundle.epoch_number,
+                previous_epoch_id: bundle.previous_epoch_id.as_deref(),
+                created_by: &bundle.created_by,
+                created_at: bundle.created_at,
+                member_set_hash: &bundle.member_set_hash,
+                previous_member_set_hash: bundle.previous_member_set_hash.as_deref(),
+                previous_bundle_cid: bundle.previous_bundle_cid.as_deref(),
+                epoch_key_commitment: &bundle.epoch_key_commitment,
+                policy: &policy,
+                device_wraps_digest: &bundle.device_wraps_digest,
+                device_claims_digest: &bundle.device_claims_digest,
+            },
+        )
+        .to_vec();
+        EngineBundle {
+            signature,
+            ..bundle
+        }
+    }
+
+    #[test]
+    fn a_wrap_written_for_this_device_that_does_not_open_is_a_fault_and_never_an_absence() {
+        // ⚠⚠ The fault with no call of its own to fail. Bob is addressed while his key is elsewhere, so
+        // the epoch is accepted keyless and correctly holds nothing; the unwrap only happens later, in a
+        // sweep. Answered there as *not held*, a minter who wrote him a ciphertext that decrypts to
+        // nothing is indistinguishable from a minter who never listed him — and coverage passes either
+        // way, because the wrap is there. So a faulty distribution would be invisible for ever.
+        let mut alice = engine("did:plc:alice", 1);
+        let mut bob = engine("did:plc:bob", 2);
+        let am = member_of(&mut alice, true);
+        let mint = bob.mint_device_key("dev", NOW);
+        let bm = EngineMember {
+            did: bob.did().to_string(),
+            is_operator: false,
+            identity_cid: format!("bafy-{}", bob.did()),
+            identity_seq: 1,
+            device_keys: vec![mint.key.clone()],
+        };
+        let readings = vec![reading_of(&alice, &am), reading_of(&bob, &bm)];
+        let honest = provision(&mut alice, vec![am, bm]);
+        let broken = with_a_broken_wrap_for(&alice, honest, "did:plc:bob");
+        verify_epoch_bundle(&broken).unwrap();
+
+        // Keyless, it is an ordinary acceptance — nothing here can tell yet.
+        let mut keyless = engine("did:plc:bob", 2);
+        assert!(
+            !accept(&mut keyless, &broken, readings.clone())
+                .unwrap()
+                .held
+        );
+        let sealed = keyless.export_channel_checkpoint(&chan()).unwrap();
+
+        // The key arrives, and the sweep names the channel, the epoch and the reason.
+        let mut restored = engine("did:plc:bob", 2);
+        restored.import_channel_checkpoint(&sealed).unwrap();
+        let faults = restored
+            .load_device_key(&mint.key.key_id, &mint.seed)
+            .unwrap();
+        assert_eq!(
+            faults,
+            vec![EngineRecoveryFault {
+                channel: chan(),
+                epoch_id: "chan_epoch_1".into(),
+                reason: "crypto error: decryption failed".into(),
+            }]
+        );
+        assert!(!restored.holds_epoch(&chan(), "chan_epoch_1"));
+
+        // ⓘ And the other three routes to the same head refuse rather than shrug: re-presenting it,
+        // importing the checkpoint into a session that already has the key...
+        assert_eq!(
+            accept(&mut restored, &broken, readings.clone()).err(),
+            Some(EngineError::Crypto("decryption failed"))
+        );
+        let mut with_key = engine("did:plc:bob", 2);
+        with_key
+            .load_device_key(&mint.key.key_id, &mint.seed)
+            .unwrap();
+        assert_eq!(
+            with_key.import_channel_checkpoint(&sealed).err(),
+            Some(EngineError::Crypto("decryption failed"))
+        );
+        // ...which installs nothing at all, so the same checkpoint can be handed in again once the
+        // fault is fixed rather than being answered *already held*.
+        assert!(with_key.channel_head(&chan()).is_none());
+        // ...and walking the chain from genesis with the key in hand.
+        assert_eq!(
+            accept(&mut with_key, &broken, readings.clone()).err(),
+            Some(EngineError::Crypto("decryption failed"))
+        );
+
+        // ⚡ The control that makes the distinction a distinction: a reader the epoch never addressed
+        // sweeps the very same bundle and reports nothing, because nothing is wrong.
+        let mut carol = engine("did:plc:carol", 5);
+        let hers = carol.mint_device_key("dev", NOW);
+        let mut reader = engine("did:plc:carol", 5);
+        accept(&mut reader, &broken, readings).unwrap();
+        assert!(reader
+            .load_device_key(&hers.key.key_id, &hers.seed)
+            .unwrap()
+            .is_empty());
+        assert!(!reader.holds_epoch(&chan(), "chan_epoch_1"));
+    }
+
     #[test]
     fn a_checkpoint_written_in_a_shape_this_engine_does_not_know_is_refused() {
         // ⚠⚠ The seal proves who wrote it and says nothing about what shape they wrote. Without its own
@@ -3955,22 +4169,16 @@ mod tests {
         let (_alice, mut bob, bundle, readings) = genesis();
         accept(&mut bob, &bundle, readings).unwrap();
 
-        let payload = serde_json::json!({
+        // ⚡⚡ And the payload is nothing this build has ever been able to read — which is the whole
+        // test. A version field inside the payload is read only after the payload parses, so it answers
+        // exactly when the shape did not change and goes quiet the moment it does: the later format
+        // would come back as *does not parse*, and a host would be told its own checkpoint was corrupt.
+        let unknown = serde_json::json!({
             "formatVersion": CHECKPOINT_FORMAT + 1,
-            "channel": chan(),
-            "head": located(&bundle),
-            "floor": Vec::<EngineSeqFloor>::new(),
-            "last": {
-                "epochId": "chan_epoch_1",
-                "delta": {"added": [], "removed": []},
-                "confirmed": [],
-                "unverified": [],
-                "seqFloor": [],
-                "held": true,
-            },
+            "payload": {"chain": ["a shape this build has never seen"], "at": 3},
         });
         let scalar = bob.identity.ecdh().scalar_bytes();
-        let sealed = checkpoint::seal_checkpoint(&scalar, &serde_json::to_vec(&payload).unwrap());
+        let sealed = checkpoint::seal_checkpoint(&scalar, &serde_json::to_vec(&unknown).unwrap());
 
         let mut next_session = engine("did:plc:bob", 2);
         assert_eq!(
@@ -3984,5 +4192,44 @@ mod tests {
                 "this checkpoint was written in a format this engine does not know"
             ))
         );
+
+        // ⓘ The other half of the promise: at a version it does know, the payload is this engine's own
+        // business again, and a payload that is not one is a parse failure and says so.
+        let mine = serde_json::json!({
+            "formatVersion": CHECKPOINT_FORMAT,
+            "payload": {"chain": ["a shape this build has never seen"], "at": 3},
+        });
+        let sealed = checkpoint::seal_checkpoint(&scalar, &serde_json::to_vec(&mine).unwrap());
+        assert_eq!(
+            next_session
+                .import_channel_checkpoint(&EngineSealedField {
+                    iv: b64(&sealed.iv),
+                    ciphertext: b64(&sealed.ciphertext),
+                })
+                .err(),
+            Some(EngineError::Invalid("checkpoint does not parse"))
+        );
+    }
+
+    #[test]
+    fn a_checkpoints_bytes_do_not_carry_whether_a_key_was_held() {
+        // ⚡⚡ The design statement, checked against the bytes rather than against the doc comment: what
+        // is sealed is what was accepted, and `held` is a fact about a key store. Written down it is a
+        // claim about a session that has ended, waiting for a later code path to read it — and one did.
+        let (_alice, mut bob, bundle, readings) = genesis();
+        assert!(accept(&mut bob, &bundle, readings).unwrap().held);
+
+        let sealed = bob.export_channel_checkpoint(&chan()).unwrap();
+        let scalar = bob.identity.ecdh().scalar_bytes();
+        let bytes = checkpoint::open_checkpoint(
+            &scalar,
+            &sealing::SealedField {
+                iv: to_array::<12>(&b64_decode(&sealed.iv).unwrap(), "iv").unwrap(),
+                ciphertext: b64_decode(&sealed.ciphertext).unwrap(),
+            },
+        )
+        .unwrap();
+
+        assert!(!String::from_utf8(bytes).unwrap().contains("held"));
     }
 }
