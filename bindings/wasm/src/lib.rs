@@ -671,6 +671,7 @@ mod tests {
         EngineLocatedIdentity {
             record: serde_wasm_bindgen::from_value(record).unwrap(),
             cid: m.identity_cid.clone(),
+            chain: Vec::new(),
         }
     }
 
@@ -749,6 +750,66 @@ mod tests {
                 .unwrap();
         assert_eq!(head.epoch_number, 1);
         assert_eq!(head.cid, "bafy-chan_epoch_1");
+    }
+
+    // ⚡⚡ The identity a chain established, through the browser boundary. A record proves things about
+    // its own author and nothing about who that author is, so a server that can write into Alice's
+    // repository publishes a whole new identity under her DID and mints in her name — every
+    // one-record check passes. What refuses it is the engine remembering what it accepted, and that
+    // memory has to survive the marshalling: `firstContact` and the continuity chain are both new
+    // fields, and a field that does not cross turns this refusal back into an acceptance.
+    #[wasm_bindgen_test]
+    fn a_second_identity_under_a_did_the_chain_anchored_is_refused_through_the_binding() {
+        let mut alice =
+            WasmEngine::from_identity_seed("did:plc:alice".into(), &identity_seed(21)).unwrap();
+        let mut bob =
+            WasmEngine::from_identity_seed("did:plc:bob".into(), &identity_seed(22)).unwrap();
+        let (am, bm) = (member(&mut alice, true), member(&mut bob, false));
+        let readings = vec![resolved(&alice, &am), resolved(&bob, &bm)];
+        let first: EngineBundle = serde_wasm_bindgen::from_value(
+            alice
+                .provision_epoch(
+                    serde_wasm_bindgen::to_value(&params(1, None, vec![am, bm.clone()])).unwrap(),
+                )
+                .unwrap(),
+        )
+        .unwrap();
+
+        let accepted: wisy_engine::EngineAcceptedEpoch = serde_wasm_bindgen::from_value(
+            bob.accept_epoch(
+                serde_wasm_bindgen::to_value(&accept_params(&first, readings.clone())).unwrap(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        // ⚠ First contact is anchored, not verified, and the caller is told which members it was.
+        assert_eq!(accepted.first_contact, vec!["did:plc:alice", "did:plc:bob"]);
+
+        let mut forger =
+            WasmEngine::from_identity_seed("did:plc:alice".into(), &identity_seed(23)).unwrap();
+        let forged = EngineMember {
+            identity_cid: "bafy-alice-forged".into(),
+            identity_seq: 2,
+            ..member(&mut forger, true)
+        };
+        let forged_reading = resolved(&forger, &forged);
+        let second: EngineBundle = serde_wasm_bindgen::from_value(
+            forger
+                .provision_epoch(
+                    serde_wasm_bindgen::to_value(&params(2, Some(&first), vec![forged, bm]))
+                        .unwrap(),
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        let refused = bob.accept_epoch(
+            serde_wasm_bindgen::to_value(&accept_params(
+                &second,
+                vec![forged_reading, readings[1].clone()],
+            ))
+            .unwrap(),
+        );
+        assert!(refused.is_err());
     }
 
     // A bundle survives the crossing into JS intact and verifies; a member set edited on the JS side

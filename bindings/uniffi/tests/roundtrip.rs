@@ -252,6 +252,7 @@ fn reading(engine: &Engine, cid: &str, keys: &[EngineDeviceKey]) -> EngineLocate
     EngineLocatedIdentity {
         record: serde_json::from_str(&record_json).unwrap(),
         cid: cid.to_string(),
+        chain: Vec::new(),
     }
 }
 
@@ -346,6 +347,64 @@ fn an_epoch_is_accepted_through_the_bridge_and_refused_when_the_minter_key_is_no
     let elsewhere =
         Engine::from_identity_seed("did:plc:bob".to_string(), identity_seed(6)).unwrap();
     assert!(elsewhere.accept_epoch(accept(lied_about)).is_err());
+
+    // ⚠⚠ And the identity this acceptance *established* crosses back, because a phone that cannot
+    // tell first contact from every contact after it can never know when to show a Shadow Seal — the
+    // one moment an out-of-band comparison is worth anything. ⓘ Anchored is not verified: nothing sat
+    // behind these two records, and everything handed in for them afterwards is checked against them.
+    assert_eq!(
+        accepted.first_contact,
+        vec!["did:plc:alice".to_string(), "did:plc:bob".to_string()]
+    );
+
+    // The same forgery one epoch later, where the chain has an answer: a whole new identity under
+    // Alice's DID, faultless on its own, refused because this engine remembers what it accepted.
+    let forger =
+        Engine::from_identity_seed("did:plc:alice".to_string(), identity_seed(11)).unwrap();
+    let forgers_mint: EngineDeviceKeyMint =
+        serde_json::from_str(&forger.mint_device_key("dev".to_string(), NOW).unwrap()).unwrap();
+    let forged = EngineMember {
+        did: forger.did(),
+        is_operator: true,
+        identity_cid: "bafy-alice-forged".to_string(),
+        identity_seq: 2,
+        device_keys: vec![forgers_mint.key.clone()],
+    };
+    let second_params = EngineProvisionParams {
+        epoch_id: "ep2".to_string(),
+        bundle_rkey: "3kbundletwo".to_string(),
+        epoch_number: 2,
+        previous_epoch_id: Some(bundle.epoch_id.clone()),
+        previous_member_set_hash: Some(bundle.member_set_hash.clone()),
+        previous_bundle_cid: Some("bafy-ep1".to_string()),
+        members: vec![forged, params.members[1].clone()],
+        ..params.clone()
+    };
+    let second: EngineBundle = serde_json::from_str(
+        &forger
+            .provision_epoch(serde_json::to_string(&second_params).unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    let forged_reading = reading(
+        &forger,
+        "bafy-alice-forged",
+        std::slice::from_ref(&forgers_mint.key),
+    );
+    let refused = serde_json::to_string(&EngineAcceptParams {
+        next: EngineLocatedBundle {
+            bundle: second,
+            rkey: "3kbundletwo".to_string(),
+            cid: "bafy-ep2".to_string(),
+        },
+        founded_by: ALICE.to_string(),
+        resolved: vec![
+            forged_reading,
+            reading(&bob, "bafy-bob", &params.members[1].device_keys),
+        ],
+    })
+    .unwrap();
+    assert!(bob.accept_epoch(refused).is_err());
 }
 
 // Malformed JSON is rejected with a generic, secret-free message — the offending input is not echoed.

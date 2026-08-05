@@ -272,6 +272,19 @@ pub struct EngineLocatedIdentity {
     pub record: EngineIdentityRecord,
     /// The content address it was read at.
     pub cid: String,
+    /// The records between the identity this engine last established for that DID and `record`,
+    /// oldest first — the evidence a rotation the reader was away for actually happened.
+    ///
+    /// ⚡⚡ **Evidence, and never a verdict.** Empty is the ordinary case and means *nothing has
+    /// changed since*; it is not a way to say *take my word for it*, because an unexplained change of
+    /// identity is exactly what the acceptance refuses. A caller with no idea what the engine
+    /// anchored can simply hand over everything it has: each link is verified against the one before
+    /// it, so extra history costs a signature check and proves more, while a missing link refuses.
+    ///
+    /// ⓘ On **first contact** there is nothing behind the oldest record here, and the engine anchors
+    /// on it rather than checking it — see [`EngineAcceptedEpoch::first_contact`].
+    #[serde(default)]
+    pub chain: Vec<EngineIdentityRecord>,
 }
 
 /// Which channel, in the only form that identifies one (D10).
@@ -356,6 +369,19 @@ pub struct EngineAcceptedEpoch {
     /// caller re-supplies is one it can reset. Reported here so a client can display it, never so it
     /// can hand it back.
     pub seq_floor: Vec<EngineSeqFloor>,
+    /// Members whose identity this acceptance anchored for the first time, DID-sorted.
+    ///
+    /// ⚠⚠ **Anchored is not verified, and the difference is the whole of this field.** The first
+    /// record this engine ever sees for a DID has nothing behind it to be checked against — a
+    /// verifier's reach is exactly the public values in front of it (D56) — so it is adopted as the
+    /// link every later record for that DID must attach to. Everything after it is *checked*: the
+    /// same identity, or one the anchored key provably handed over to.
+    ///
+    /// ⇒ reported rather than silent, for [`Self::unverified`]'s reason: *cannot check* becoming
+    /// *checked* needs no lie to happen, only a caller that was never told. This is where a client
+    /// shows a Shadow Seal — first contact is the one moment an out-of-band comparison is worth
+    /// anything, and the only moment a client can know to ask for it.
+    pub first_contact: Vec<String>,
     /// Whether this engine now holds this epoch's root.
     ///
     /// ⚡⚡ **Read off the key store when this value is built, and stored nowhere.** It is a fact about

@@ -106,6 +106,13 @@ struct ChannelState {
     head: EngineLocatedBundle,
     /// The identity-sequence floor the chain's acceptances have raised (D43).
     floor: BTreeMap<String, u64>,
+    /// The identity this engine has established for each member it has resolved, by DID.
+    ///
+    /// ⚠⚠ **Not the floor with more fields, and the two must not be merged.** The floor is what the
+    /// *chain* cited and every reader of it agrees on; this is what *this* reader fetched, and only it
+    /// knows. Ratcheting the shared number on a private fetch would have one reader refusing an epoch
+    /// another accepts, which is a chain split dressed as a security check.
+    anchors: BTreeMap<String, IdentityAnchor>,
     /// The result the head's acceptance produced, so re-accepting the head is idempotent: a re-walked
     /// chain or an at-least-once delivery re-presents records, and a refusal would make every caller
     /// keep its own bookkeeping of what it already handed in.
@@ -128,6 +135,7 @@ struct AcceptedRecord {
     confirmed: Vec<EngineSeqFloor>,
     unverified: Vec<String>,
     seq_floor: Vec<EngineSeqFloor>,
+    first_contact: Vec<String>,
 }
 
 /// The shape a [`CheckpointEnvelope`]'s payload is written and read at.
@@ -137,7 +145,7 @@ struct AcceptedRecord {
 /// local blob it wrote itself. They move for different reasons and at different times — a checkpoint
 /// whose layout changed under an unchanged protocol would otherwise be read as the old shape, which is
 /// the failure a version exists to make impossible.
-const CHECKPOINT_FORMAT: u32 = 1;
+const CHECKPOINT_FORMAT: u32 = 2;
 
 /// The stable outside of a sealed checkpoint: a number, and bytes that are nobody's business until the
 /// number has been read.
@@ -162,6 +170,11 @@ struct CheckpointPayload {
     channel: EngineChannelIdentity,
     head: EngineLocatedBundle,
     floor: Vec<EngineSeqFloor>,
+    /// ⚠⚠ **Restored with the head, and the restart is worthless without it.** A checkpoint that
+    /// carried the chain position and forgot whose keys the chain had established would come back
+    /// treating every member as first contact — so a compromised repository's answer is to wait for a
+    /// restart, and the ratchet reopens exactly where it cannot be watched.
+    anchors: Vec<IdentityAnchor>,
     last: AcceptedRecord,
 }
 
@@ -720,8 +733,18 @@ impl Engine {
             }
         };
 
-        // 3 · Evidence: every record verified, every fact derived from what survived.
-        let readings = verify_readings(&resolved, bundle.created_at)?;
+        // 3 · Evidence: every record verified, continued from what this chain already established
+        // about that member's identity, and every fact derived from what survived.
+        let established = self
+            .channels
+            .get(&channel)
+            .map(|s| s.anchors.clone())
+            .unwrap_or_default();
+        let Evidence {
+            readings,
+            mut anchors,
+            first_contact,
+        } = verify_readings(&resolved, bundle.created_at, &established)?;
 
         // 4 · ⚡⚡ The join the chain rule cannot make. `createdBy` is a name the bundle writes about
         // itself; the identity record binds that name to a signing key inside one signature.
@@ -782,16 +805,22 @@ impl Engine {
             confirmed: seq_floor(verified.confirmed()),
             unverified: verified.unverified().to_vec(),
             seq_floor: seq_floor(&floor),
+            first_contact,
         };
         // ⓘ Answered from the key store like every other acceptance, rather than from what this call
         // happened to do: a joiner who redeemed a gate holds the root without any wrap addressing them,
         // and *did this bundle carry a wrap for me* is not the question the caller asked.
         let accepted = self.answer(&channel, &last);
+        // ⚡ Only the members this epoch resolved move; a member it said nothing about keeps the
+        // identity the chain last established for them. An acceptance is not an occasion to forget.
+        let mut established = established;
+        established.append(&mut anchors);
         self.channels.insert(
             channel,
             ChannelState {
                 head: next,
                 floor,
+                anchors: established,
                 last,
             },
         );
@@ -955,6 +984,7 @@ impl Engine {
             confirmed: last.confirmed.clone(),
             unverified: last.unverified.clone(),
             seq_floor: last.seq_floor.clone(),
+            first_contact: last.first_contact.clone(),
             held: self.holds_epoch(channel, &last.epoch_id),
         }
     }
@@ -1033,6 +1063,7 @@ impl Engine {
             channel: channel.clone(),
             head: state.head.clone(),
             floor: seq_floor(&state.floor),
+            anchors: state.anchors.values().cloned().collect(),
             last: state.last.clone(),
         };
         let envelope = CheckpointEnvelope {
@@ -1090,6 +1121,7 @@ impl Engine {
             channel,
             head,
             floor,
+            anchors,
             last,
         } = serde_json::from_value(envelope.payload)
             .map_err(|_| EngineError::Invalid("checkpoint does not parse"))?;
@@ -1107,6 +1139,7 @@ impl Engine {
         let state = ChannelState {
             head,
             floor: floor.iter().map(|f| (f.did.clone(), f.seq)).collect(),
+            anchors: anchors.into_iter().map(|a| (a.did.clone(), a)).collect(),
             last,
         };
         let summary = head_of(&channel, &state);
@@ -1531,6 +1564,99 @@ pub fn verify_identity_record(record: &EngineIdentityRecord) -> Result<EngineFin
     Ok(record.fingerprints.clone())
 }
 
+/// One DID's identity as this engine has established it: the link the next record it is handed for
+/// that DID must attach to.
+///
+/// ⚡⚡ **The public values a succession is judged against, and nothing else.** Keeping the whole
+/// predecessor record would be keeping a document to re-read the same four fields out of; keeping a
+/// bare sequence number — which is what D43's floor is — cannot tell one identity from another at all.
+/// ⓘ The signing key is here *as well as* the fingerprint because the fingerprint hashes two keys and
+/// a rotation proof names one of them, so a verifier holding only the hash can compare neither.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct IdentityAnchor {
+    did: String,
+    identity_fp: String,
+    #[serde(with = "serde_bytes")]
+    signing_public: Vec<u8>,
+    identity_seq: u64,
+}
+
+impl IdentityAnchor {
+    /// The anchor a verified record leaves behind. ⓘ Private, and takes the fingerprints
+    /// [`verify_identity_record`] returned rather than the ones the record claims — a value built from
+    /// an unverified record is the one thing this type must not be constructible from.
+    fn of(record: &EngineIdentityRecord, fingerprints: &EngineFingerprints) -> Self {
+        Self {
+            did: record.did.clone(),
+            identity_fp: fingerprints.identity.clone(),
+            signing_public: record.signing_public.clone(),
+            identity_seq: record.identity_seq,
+        }
+    }
+}
+
+/// Whether `next` is the identity `anchor` names, or the identity that anchor provably handed over to.
+///
+/// ⚡⚡ **The one place the succession rule is written.** It has two callers — the two-record
+/// [`verify_identity_successor`] and the acceptance boundary's walk from what a chain established —
+/// and they ask the same question of different evidence. Two copies of it would be two rules, and the
+/// second one is always the lenient one.
+///
+/// ⓘ The proof's *signature* is not verified here and does not need to be: [`verify_identity_record`]
+/// already verified it against the `prevSigningPublicKey` and `prevIdentityFp` written beside it. What
+/// is missing there, and supplied here, is that those two values are the anchor's own — which is what
+/// turns *somebody signed this handover* into *the previous identity signed it*.
+fn verify_identity_continuity(
+    anchor: &IdentityAnchor,
+    next: &EngineIdentityRecord,
+    next_fp: &EngineFingerprints,
+) -> Result<()> {
+    if next.did != anchor.did {
+        return Err(EngineError::Invalid(
+            "a continuing identity record must carry the same DID",
+        ));
+    }
+    // ⚠ A record below what is already established is a rollback whichever branch follows: an old
+    // record of the same identity is a device list its owner has since replaced, and an old record of
+    // a different one is a key they have since retired.
+    if next.identity_seq < anchor.identity_seq {
+        return Err(EngineError::Invalid(
+            "this identity record is older than the one the chain already established for them",
+        ));
+    }
+    // ⓘ The fingerprint hashes the DID and both public keys, so *the same fingerprint* is the same
+    // identity restated — a new device list, a new sequence, the same keys. Nothing to prove.
+    if next_fp.identity == anchor.identity_fp {
+        return Ok(());
+    }
+    let Some(rotation) = &next.rotation else {
+        // ⓘ *Claims nothing* must not read as *continues whatever it is presented beside*.
+        return Err(EngineError::Invalid(
+            "this record is a different identity, and claims no handover from the one it continues",
+        ));
+    };
+    // ⚠⚠ A handover is a step, so it cannot happen at a standstill. Without this, a compromised key
+    // and the identity it belongs to sit at one sequence and D43's ratchet can never tell which of the
+    // two a later snapshot is citing.
+    if next.identity_seq == anchor.identity_seq {
+        return Err(EngineError::Invalid(
+            "a successor identity must carry a higher identitySeq than the identity it continues",
+        ));
+    }
+    if rotation.prev_identity_fp != anchor.identity_fp {
+        return Err(EngineError::Invalid(
+            "the successor names a previous identity fingerprint that is not the one it continues",
+        ));
+    }
+    if rotation.prev_signing_public_key != b64(&anchor.signing_public) {
+        return Err(EngineError::Invalid(
+            "the rotation proof was not made by the previous identity's key",
+        ));
+    }
+    Ok(())
+}
+
 /// Verify that `next` really is the identity `previous` handed over to: both records are valid, they
 /// are one account, and the previous identity's own key attested to exactly this succession.
 ///
@@ -1541,8 +1667,8 @@ pub fn verify_identity_record(record: &EngineIdentityRecord) -> Result<EngineFin
 /// out. What closes it is the predecessor's record: it carries the public keys the fingerprint is
 /// computed from, so the two claims can be compared instead of believed.
 ///
-/// ⇒ **clients must not assemble this themselves.** Four checks, four chances to keep three of them,
-/// on every implementation — which is the same argument that moved the DNA codec in here.
+/// ⇒ **clients must not assemble this themselves.** Five checks, five chances to keep four of them, on
+/// every implementation — which is the same argument that moved the DNA codec in here.
 ///
 /// ⚠ Still cryptography, not trust: this proves the handover happened. Whether `previous` was ever the
 /// person you meant is the Shadow Seal's question, out of band, exactly as before.
@@ -1552,31 +1678,15 @@ pub fn verify_identity_successor(
 ) -> Result<EngineFingerprints> {
     let previous_fp = verify_identity_record(previous)?;
     let next_fp = verify_identity_record(next)?;
-
-    if previous.did != next.did {
+    // ⓘ The continuity rule accepts an identity restating itself, which is right where it is asked
+    // *may this record follow that one*. Here the question is *did a handover happen*, and a record
+    // that is the same identity is an answer of no.
+    if next_fp.identity == previous_fp.identity {
         return Err(EngineError::Invalid(
-            "a successor identity must carry the same DID",
+            "a successor identity must not be the identity it continues",
         ));
     }
-    let Some(rotation) = &next.rotation else {
-        // ⓘ *Claims nothing* must not read as *continues whatever you pass beside it*.
-        return Err(EngineError::Invalid(
-            "the successor record claims no previous identity",
-        ));
-    };
-    if rotation.prev_identity_fp != previous_fp.identity {
-        return Err(EngineError::Invalid(
-            "the successor names a previous identity fingerprint that is not this record's",
-        ));
-    }
-    // ⚡ The check the whole function exists for. `verify_identity_record` already proved the proof was
-    // made by *this key*; here that key is proved to be the previous record's own.
-    if b64_decode(&rotation.prev_signing_public_key)? != previous.signing_public {
-        return Err(EngineError::Invalid(
-            "the rotation proof was not made by the previous identity's key",
-        ));
-    }
-
+    verify_identity_continuity(&IdentityAnchor::of(previous, &previous_fp), next, &next_fp)?;
     Ok(next_fp)
 }
 
@@ -1757,6 +1867,14 @@ struct Reading {
     signing: [u8; 32],
 }
 
+/// Everything the resolved records established, including what the *next* acceptance will judge
+/// against — kept together because the anchors are only true of a walk that finished.
+struct Evidence {
+    readings: BTreeMap<String, Reading>,
+    anchors: BTreeMap<String, IdentityAnchor>,
+    first_contact: Vec<String>,
+}
+
 /// Verify every resolved record and derive the acceptance facts from what survived.
 ///
 /// ⚡⚡ **Nothing here is taken from an argument that a record can answer.** The signing key, the
@@ -1770,17 +1888,51 @@ struct Reading {
 /// exhibit, another kept the last — so one "evidence" could answer the minter rule with one key and
 /// the coverage rule with another. Two exhibits for one question is a refusal, not a choice.
 ///
+/// ⚠⚠ **And a record is judged against the identity this chain already established for that DID, not
+/// on its own.** A record proves things about its own author and nothing about who that author is
+/// (D56), so a server that can write into somebody's repository publishes a whole new identity under
+/// their DID — new signing key, new device set — and every one-record check passes. What that buys is
+/// not academic: the new key then satisfies the minter join, so the epoch it mints is accepted **in
+/// that member's name**, and the device set it publishes is who the next epoch is wrapped for. ⇒ the
+/// anchor, and a rotation is the one way past it — proved, not asserted.
+///
 /// ⓘ The `cid` stays the caller's statement, exactly as a bundle's is: a record cannot carry its own
 /// hash, and *where it was fetched from* — the fact that makes it **that DID's** record at all — is a
 /// fact about the fetch, which an engine with no network can carry but never establish. That is the
-/// one oath the boundary still administers instead of checking.
+/// one oath the boundary still administers instead of checking, and the anchor is what bounds it to
+/// **one** moment per DID instead of every epoch for ever.
 fn verify_readings(
     resolved: &[EngineLocatedIdentity],
     created_at: u64,
-) -> Result<BTreeMap<String, Reading>> {
+    established: &BTreeMap<String, IdentityAnchor>,
+) -> Result<Evidence> {
     let mut readings = BTreeMap::new();
+    let mut anchors = BTreeMap::new();
+    let mut first_contact = Vec::new();
     for located in resolved {
-        verify_identity_record(&located.record)?;
+        // The links this record must attach to, oldest first.
+        let mut walk: Vec<&EngineIdentityRecord> = located.chain.iter().collect();
+        walk.push(&located.record);
+        let mut anchor = match established.get(&located.record.did) {
+            Some(established) => established.clone(),
+            None => {
+                // ⚠⚠ **First contact, named as its own case because it is one.** There is nothing
+                // behind the oldest record handed in, so it is *adopted* rather than checked — and
+                // the caller is told, because a client that cannot tell this moment from the others
+                // is one that can never know when to ask for a Shadow Seal.
+                let oldest = walk.remove(0);
+                let fp = verify_identity_record(oldest)?;
+                first_contact.push(oldest.did.clone());
+                IdentityAnchor::of(oldest, &fp)
+            }
+        };
+        for next in walk {
+            let fp = verify_identity_record(next)?;
+            verify_identity_continuity(&anchor, next, &fp)?;
+            anchor = IdentityAnchor::of(next, &fp);
+        }
+        anchors.insert(located.record.did.clone(), anchor);
+
         let packages = to_device_packages(&located.record.device_keys)?;
         let live = packages
             .iter()
@@ -1807,7 +1959,12 @@ fn verify_readings(
             ));
         }
     }
-    Ok(readings)
+    first_contact.sort();
+    Ok(Evidence {
+        readings,
+        anchors,
+        first_contact,
+    })
 }
 
 /// Whether a key reproduces this epoch's published root commitment (manifest item 11).
@@ -2436,6 +2593,7 @@ mod tests {
                 },
             ),
             cid: m.identity_cid.clone(),
+            chain: Vec::new(),
         }
     }
 
@@ -2863,6 +3021,229 @@ mod tests {
         // impostor's own self-consistent record. The reading's cid is the caller's oath, and here the
         // caller has sworn falsely.
         assert!(accept(&mut bob, &bundle, readings).unwrap().held);
+    }
+
+    #[test]
+    fn a_second_identity_under_a_did_the_chain_already_anchored_is_refused() {
+        // ⚡⚡ The other half of the oath above, and the half a compromised PDS attacks. First contact
+        // has nothing behind it and is anchored rather than verified; **every contact after it does**.
+        // A server that can write into Alice's repository publishes a whole new identity under her
+        // DID — new signing key, new device set, no rotation claim at all — and mints the next epoch
+        // with it. Each record verifies alone (D56), so nothing but the anchor can tell the two apart.
+        let mut alice = engine("did:plc:alice", 1);
+        let mut bob = engine("did:plc:bob", 2);
+        let (am, bm) = (member_of(&mut alice, true), member_of(&mut bob, false));
+        let bobs = reading_of(&bob, &bm);
+        let first = provision(&mut alice, vec![am.clone(), bm.clone()]);
+        accept(
+            &mut bob,
+            &first,
+            vec![reading_of(&alice, &am), bobs.clone()],
+        )
+        .unwrap();
+
+        let mut forger = engine("did:plc:alice", 9);
+        let forged = EngineMember {
+            identity_cid: "bafy-alice-forged".into(),
+            identity_seq: 2,
+            ..member_of(&mut forger, true)
+        };
+        let forged_reading = reading_of(&forger, &forged);
+        // ⓘ It is a faultless record on its own, and the test says so out loud: the one-record
+        // verifier is not what is being fixed, and a reader holding only this cannot see anything.
+        verify_identity_record(&forged_reading.record).unwrap();
+        assert_ne!(forged_reading.record.signing_public, alice.signing_public());
+
+        let second = provision_at(&mut forger, 2, Some(&first), vec![forged, bm]);
+        assert_eq!(
+            accept(&mut bob, &second, vec![forged_reading, bobs]).err(),
+            Some(EngineError::Invalid(
+                "this record is a different identity, and claims no handover from the one it continues"
+            ))
+        );
+        // ⚠ And the refusal leaves the chain where it was rather than half-moved.
+        assert_eq!(bob.channel_head(&chan()).unwrap().epoch_number, 1);
+    }
+
+    /// A re-keyed identity's record: the new identity's own device list, carrying the previous
+    /// identity's attestation to exactly this handover.
+    fn rotate(
+        previous: &Engine,
+        next: &mut Engine,
+        seq: u64,
+        at: &str,
+    ) -> (EngineMember, EngineLocatedIdentity) {
+        let cid = format!("bafy-alice-{seq}");
+        let member = EngineMember {
+            identity_cid: cid.clone(),
+            identity_seq: seq,
+            ..member_of(next, true)
+        };
+        let record = next.sign_rotated_identity_record(
+            "2026-07-26T00:00:00.000Z",
+            None,
+            at,
+            previous.attest_successor(&next.fingerprints().identity, at),
+            EngineDeviceList {
+                identity_seq: seq,
+                keys: member.device_keys.clone(),
+            },
+        );
+        (
+            member,
+            EngineLocatedIdentity {
+                record,
+                cid,
+                chain: Vec::new(),
+            },
+        )
+    }
+
+    #[test]
+    fn a_rotation_the_reader_can_see_carries_the_member_across() {
+        // ⚡ The positive control the refusal above needs. *Refuse a key that changed* is easy and
+        // wrong — an identity that re-keys is the case the whole rotation proof exists for, and a fix
+        // that broke it would be indistinguishable from this one on the attack test alone.
+        let mut alice = engine("did:plc:alice", 1);
+        let mut bob = engine("did:plc:bob", 2);
+        let (am, bm) = (member_of(&mut alice, true), member_of(&mut bob, false));
+        let bobs = reading_of(&bob, &bm);
+        let first = provision(&mut alice, vec![am.clone(), bm.clone()]);
+        let genesis = accept(
+            &mut bob,
+            &first,
+            vec![reading_of(&alice, &am), bobs.clone()],
+        )
+        .unwrap();
+        assert_eq!(
+            genesis.first_contact,
+            vec!["did:plc:alice".to_string(), "did:plc:bob".to_string()]
+        );
+
+        let mut alice2 = engine("did:plc:alice", 5);
+        let (am2, alices) = rotate(&alice, &mut alice2, 2, "2026-07-26T00:00:00.000Z");
+        let second = provision_at(&mut alice2, 2, Some(&first), vec![am2, bm]);
+        let accepted = accept(&mut bob, &second, vec![alices, bobs]).unwrap();
+        // ⚠ And nobody is first contact twice. A member the chain has established is established.
+        assert!(accepted.first_contact.is_empty());
+        assert_eq!(bob.channel_head(&chan()).unwrap().epoch_number, 2);
+    }
+
+    #[test]
+    fn a_rotation_the_reader_was_away_for_needs_the_records_in_between() {
+        // ⚡⚡ Two re-keyings while this reader was not looking. The newest record attests to the one
+        // before it and knows nothing of the anchor, so *the handover happened* is a claim about a
+        // sequence of records — and the caller hands over the sequence rather than being believed.
+        let mut alice = engine("did:plc:alice", 1);
+        let mut bob = engine("did:plc:bob", 2);
+        let (am, bm) = (member_of(&mut alice, true), member_of(&mut bob, false));
+        let bobs = reading_of(&bob, &bm);
+        let first = provision(&mut alice, vec![am.clone(), bm.clone()]);
+        accept(
+            &mut bob,
+            &first,
+            vec![reading_of(&alice, &am), bobs.clone()],
+        )
+        .unwrap();
+
+        let mut alice2 = engine("did:plc:alice", 5);
+        let mut alice3 = engine("did:plc:alice", 6);
+        let (_, second_identity) = rotate(&alice, &mut alice2, 2, "2026-07-26T00:00:00.000Z");
+        let (am3, third_identity) = rotate(&alice2, &mut alice3, 3, "2026-07-27T00:00:00.000Z");
+        let second = provision_at(&mut alice3, 2, Some(&first), vec![am3, bm]);
+
+        // Handed only the newest record, the engine sees a stranger — and says so rather than
+        // assuming the gap was innocent.
+        assert_eq!(
+            accept(
+                &mut bob,
+                &second,
+                vec![third_identity.clone(), bobs.clone()]
+            )
+            .err(),
+            Some(EngineError::Invalid(
+                "the successor names a previous identity fingerprint that is not the one it continues"
+            ))
+        );
+
+        // With the record in between, every link is checked and the walk arrives.
+        let with_chain = EngineLocatedIdentity {
+            chain: vec![second_identity.record],
+            ..third_identity
+        };
+        let accepted = accept(&mut bob, &second, vec![with_chain, bobs]).unwrap();
+        assert!(accepted.first_contact.is_empty());
+    }
+
+    #[test]
+    fn an_identity_record_older_than_the_one_established_is_refused() {
+        // ⚠ A rollback needs no forgery at all: Alice's own earlier record is genuine, signed by her,
+        // and lists a device she has since replaced. What makes it inadmissible is only that this
+        // chain has already moved past it.
+        let mut alice = engine("did:plc:alice", 1);
+        let mut bob = engine("did:plc:bob", 2);
+        let am = EngineMember {
+            identity_seq: 4,
+            ..member_of(&mut alice, true)
+        };
+        let bm = member_of(&mut bob, false);
+        let bobs = reading_of(&bob, &bm);
+        let first = provision(&mut alice, vec![am.clone(), bm.clone()]);
+        accept(
+            &mut bob,
+            &first,
+            vec![reading_of(&alice, &am), bobs.clone()],
+        )
+        .unwrap();
+
+        let older = EngineMember {
+            identity_seq: 2,
+            ..am
+        };
+        let second = provision_at(&mut alice, 2, Some(&first), vec![older.clone(), bm]);
+        assert_eq!(
+            accept(&mut bob, &second, vec![reading_of(&alice, &older), bobs]).err(),
+            Some(EngineError::Invalid(
+                "this identity record is older than the one the chain already established for them"
+            ))
+        );
+    }
+
+    #[test]
+    fn a_restart_does_not_reopen_the_identity_a_chain_established() {
+        // ⚠⚠ Otherwise the answer to the anchor is *wait*: a checkpoint that carried the chain
+        // position and forgot whose keys the chain had established would come back treating every
+        // member as first contact, and a compromised repository would only have to outlast a restart.
+        let mut alice = engine("did:plc:alice", 1);
+        let mut bob = engine("did:plc:bob", 2);
+        let (am, bm) = (member_of(&mut alice, true), member_of(&mut bob, false));
+        let bobs = reading_of(&bob, &bm);
+        let first = provision(&mut alice, vec![am.clone(), bm.clone()]);
+        accept(
+            &mut bob,
+            &first,
+            vec![reading_of(&alice, &am), bobs.clone()],
+        )
+        .unwrap();
+        let sealed = bob.export_channel_checkpoint(&chan()).unwrap();
+
+        let mut next_session = engine("did:plc:bob", 2);
+        next_session.import_channel_checkpoint(&sealed).unwrap();
+
+        let mut forger = engine("did:plc:alice", 9);
+        let forged = EngineMember {
+            identity_cid: "bafy-alice-forged".into(),
+            identity_seq: 2,
+            ..member_of(&mut forger, true)
+        };
+        let forged_reading = reading_of(&forger, &forged);
+        let second = provision_at(&mut forger, 2, Some(&first), vec![forged, bm]);
+        assert_eq!(
+            accept(&mut next_session, &second, vec![forged_reading, bobs]).err(),
+            Some(EngineError::Invalid(
+                "this record is a different identity, and claims no handover from the one it continues"
+            ))
+        );
     }
 
     // --- acceptance state across a restart ----------------------------------
@@ -3700,16 +4081,27 @@ mod tests {
         assert_eq!(
             verify_identity_successor(&bobs, &next).err(),
             Some(EngineError::Invalid(
-                "a successor identity must carry the same DID"
+                "a continuing identity record must carry the same DID"
             ))
         );
 
         // ⚠ A record with no rotation block claims no predecessor, and *claims nothing* must not read
         // as *continues whatever you pass beside it*.
+        let unrotated =
+            new.sign_identity_record("2026-07-25T01:00:00.000Z", None, devices(2, vec![]));
+        assert_eq!(
+            verify_identity_successor(&previous, &unrotated).err(),
+            Some(EngineError::Invalid(
+                "this record is a different identity, and claims no handover from the one it continues"
+            ))
+        );
+
+        // ⓘ And a record is not its own successor. The continuity rule accepts an identity restating
+        // itself — asked *did a handover happen*, the same identity is an answer of no.
         assert_eq!(
             verify_identity_successor(&previous, &previous).err(),
             Some(EngineError::Invalid(
-                "the successor record claims no previous identity"
+                "a successor identity must not be the identity it continues"
             ))
         );
     }
@@ -3736,9 +4128,45 @@ mod tests {
         assert_eq!(
             verify_identity_successor(&previous, &next).err(),
             Some(EngineError::Invalid(
-                "the successor names a previous identity fingerprint that is not this record's"
+                "the successor names a previous identity fingerprint that is not the one it continues"
             ))
         );
+    }
+
+    #[test]
+    fn a_succession_must_be_a_step_and_not_a_standstill() {
+        // ⚠⚠ A handover that does not move `identitySeq` leaves the retired key and its successor at
+        // one number, and D43's ratchet — which is a rule about numbers — can then never tell which of
+        // the two a later snapshot is citing. ⓘ Both directions are the same rule: a successor below
+        // its predecessor is the same claim with the sign flipped.
+        let old = engine("did:plc:alice", 1);
+        let new = engine("did:plc:alice", 5);
+        let rotated_at = "2026-07-25T01:00:00.000Z";
+        let previous =
+            old.sign_identity_record("2026-07-25T00:00:00.000Z", None, devices(4, vec![]));
+        let at = |seq: u64| {
+            new.sign_rotated_identity_record(
+                "2026-07-25T01:00:00.000Z",
+                None,
+                rotated_at,
+                old.attest_successor(&new.fingerprints().identity, rotated_at),
+                devices(seq, vec![]),
+            )
+        };
+        assert_eq!(
+            verify_identity_successor(&previous, &at(4)).err(),
+            Some(EngineError::Invalid(
+                "a successor identity must carry a higher identitySeq than the identity it continues"
+            ))
+        );
+        assert_eq!(
+            verify_identity_successor(&previous, &at(3)).err(),
+            Some(EngineError::Invalid(
+                "this identity record is older than the one the chain already established for them"
+            ))
+        );
+        // ⓘ The positive control: one higher is a step, and the same records pass.
+        verify_identity_successor(&previous, &at(5)).unwrap();
     }
 
     // --- admission gates ----------------------------------------------------

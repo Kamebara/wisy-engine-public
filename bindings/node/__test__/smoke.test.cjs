@@ -208,6 +208,46 @@ test('a device key loaded from its stored seed opens the wrap', () => {
   );
 });
 
+// ⚡⚡ The identity a chain established, across N-API. A record proves things about its own author and
+// nothing about who that author is, so a server that can write into Alice's repository publishes a
+// whole new identity under her DID and mints in her name — and every one-record check passes. The
+// engine refuses it because it remembers what it accepted, and the memory has to survive the
+// marshalling: `firstContact` and the continuity chain are both new fields, and a field that does not
+// cross turns this refusal back into an acceptance.
+test('a second identity under a DID the chain already anchored is refused', () => {
+  const alice = Engine.fromIdentitySeed('did:plc:alice', identitySeed(21));
+  const bob = Engine.fromIdentitySeed('did:plc:bob', identitySeed(22));
+  const aliceMember = member(alice, true);
+  const bobMember = member(bob, false);
+  const readings = [resolved(alice, aliceMember), resolved(bob, bobMember)];
+  const first = at(alice, 1, null, [aliceMember, bobMember]);
+
+  const accepted = bob.acceptEpoch({
+    next: located(first),
+    foundedBy: 'did:plc:alice',
+    resolved: readings,
+  });
+  // ⚠ First contact is anchored, not verified — and the caller is told, because this is the one
+  // moment a Shadow Seal is worth asking for and the only moment a client can know to ask.
+  assert.deepEqual(accepted.firstContact, ['did:plc:alice', 'did:plc:bob']);
+
+  const forger = Engine.fromIdentitySeed('did:plc:alice', identitySeed(23));
+  const forged = { ...member(forger, true), identityCid: 'bafy-alice-forged', identitySeq: 2 };
+  const forgedReading = { ...resolved(forger, forged), cid: 'bafy-alice-forged' };
+  // ⓘ Faultless on its own, which is the whole of the problem: the one-record verifier takes it.
+  verifyIdentityRecord(forgedReading.record);
+  const second = at(forger, 2, first, [forged, bobMember]);
+  assert.throws(
+    () =>
+      bob.acceptEpoch({
+        next: located(second),
+        foundedBy: 'did:plc:alice',
+        resolved: [forgedReading, readings[1]],
+      }),
+    /claims no handover from the one it continues/,
+  );
+});
+
 // The identity record round-trips through JS and verifies; the returned fingerprints match the engine.
 test('identity record signs and verifies through the binding', () => {
   const alice = Engine.fromIdentitySeed('did:plc:alice', identitySeed(2));
