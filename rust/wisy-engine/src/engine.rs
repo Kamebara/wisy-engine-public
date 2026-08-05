@@ -71,7 +71,15 @@ pub struct Engine {
     /// device. ⇒ a device that dropped its predecessor the moment it minted a successor would lock
     /// itself out of exactly the epochs handshake-free delivery exists to deliver.
     device_keys: HashMap<String, DeviceKeyPair>,
-    epoch_keys: HashMap<String, Zeroizing<[u8; EPOCH_KEY_LEN]>>,
+    /// Held epoch roots, by the channel they belong to and the epoch inside it.
+    ///
+    /// ⚠⚠ **The channel is half the key, because an `epochId` is a string its minter chooses and
+    /// nothing makes it unique.** Keyed on the epoch id alone, a stranger mints a channel of their
+    /// own, names its genesis with the id of an epoch in *your* channel, and adds you — they can, your
+    /// device key is published. You walk their chain, hold their root under that name, and the rule
+    /// that an epoch has one key then refuses your real channel's root **for ever**. ⇒ an epoch is
+    /// identified by the pair, which is what it always was: an epoch belongs to a channel.
+    epoch_keys: HashMap<(String, String), Zeroizing<[u8; EPOCH_KEY_LEN]>>,
     /// Per-channel acceptance state: which genesis the chain started from, where its head was read,
     /// and how high each member's identity sequence has ratcheted.
     ///
@@ -81,14 +89,6 @@ pub struct Engine {
     /// from, or reset the ratchet by passing an empty floor. Both facts are things this engine
     /// established by accepting, and neither is anybody's to state.
     channels: BTreeMap<String, ChannelState>,
-    /// Epoch keys redeemed from a gate and not yet proven to be their epoch's.
-    ///
-    /// ⚠⚠ A gate wrap carries no commitment of its own, so at redemption the engine holds *a* key and
-    /// no proof of *which* epoch it opens. Holding it as the epoch's root on the redeemer's say-so was
-    /// the lockout: [`Engine::hold`] refuses a second answer, so a wrong candidate first would bar the
-    /// right root for ever. A candidate parks here until the epoch's own signed commitment vouches for
-    /// it — see [`Engine::offer_candidate`].
-    pending_gate_keys: HashMap<String, Zeroizing<[u8; EPOCH_KEY_LEN]>>,
 }
 
 /// What this engine has established about one channel's chain.
@@ -143,7 +143,6 @@ impl Engine {
             device_keys: HashMap::new(),
             epoch_keys: HashMap::new(),
             channels: BTreeMap::new(),
-            pending_gate_keys: HashMap::new(),
         }
     }
 
@@ -488,7 +487,7 @@ impl Engine {
         };
         let signature = wire::sign_device_bundle(self.identity.signing(), &header).to_vec();
 
-        self.hold(&params.epoch_id, epoch_key)?;
+        self.hold(&params.channel_id, &params.epoch_id, epoch_key)?;
 
         Ok(EngineBundle {
             channel_id: params.channel_id,
@@ -521,8 +520,8 @@ impl Engine {
     /// engine that exposes *open this wrap* and *check this epoch* as two calls is an engine whose
     /// safety depends on four clients making the second call, in the right order, on every path — which
     /// is the divergence this crate exists to end. So opening is not public: a root enters the engine
-    /// through this function, or through a gate candidate this function's commitment check vouches
-    /// for, and never otherwise.
+    /// through this function, or through a gate redemption it has already vouched for
+    /// ([`Engine::hold_redeemed`]), and never otherwise.
     ///
     /// What it establishes, in order:
     ///
@@ -545,8 +544,7 @@ impl Engine {
     /// 5. Device coverage against what the reader resolved, and the sequence ratchet (D43) — against
     ///    the floor this engine's own acceptances raised, which no argument can lower.
     /// 6. The wrap addressed to a device key this engine holds, if there is one, opened and checked
-    ///    against the epoch's commitment; failing that, a parked gate candidate is promoted the same
-    ///    way ([`Engine::offer_candidate`]).
+    ///    against the epoch's commitment.
     ///
     /// ⓘ A member the reader could not resolve is simply absent from `resolved` — except the minter,
     /// whose record is not optional. An epoch nobody can attribute is one this function refuses rather
@@ -667,10 +665,10 @@ impl Engine {
         // all: a reader walking a chain for a channel it is not in accepts every epoch and holds none.
         let held = match self.open_epoch(bundle, &next.rkey)? {
             Some(key) => {
-                self.hold(&bundle.epoch_id, key)?;
+                self.hold(&bundle.channel_id, &bundle.epoch_id, key)?;
                 true
             }
-            None => self.promote_candidate(bundle)?,
+            None => false,
         };
 
         coverage::raise_seq_floor(&mut floor, &verified);
@@ -740,73 +738,60 @@ impl Engine {
         Ok(Some(key))
     }
 
-    /// Promote a parked gate candidate for this epoch into a held root, if there is one.
+    /// Hold a root a gate redemption produced, against the epoch's own signed commitment.
     ///
-    /// ⚡⚡ The commitment is the vouching: the epoch's signed `epochKeyCommitment` is a KDF over the
-    /// real root and the epoch's own coordinates, so a candidate that reproduces it *is* that root,
-    /// and one that does not is some other epoch's key — or nobody's. ⚠ A candidate proven wrong is
-    /// discarded before the refusal, so the retry that follows is not barred by it: the lockout this
-    /// closes was a wrong key arriving first and [`Engine::hold`] then refusing the right one for
-    /// ever.
-    fn promote_candidate(&mut self, bundle: &EngineBundle) -> Result<bool> {
-        let Some(key) = self.pending_gate_keys.remove(&bundle.epoch_id) else {
-            return Ok(false);
-        };
-        if !commits_to(bundle, &key)? {
+    /// ⚡⚡ **A gate proves the code, and says nothing about which epoch the key inside belongs to.**
+    /// The envelope names an `epochId` nobody signed, so holding what it hands over on its own say-so
+    /// let a forgery take the slot: an epoch has one key, so a wrong key arriving first would refuse
+    /// the right one for ever, for the price of one record. The epoch's `epochKeyCommitment` is a KDF
+    /// over the real root and that epoch's own coordinates ⇒ a key that reproduces it **is** the root.
+    ///
+    /// ⚡ **So the epoch has to be accepted first, and that ordering removes the problem rather than
+    /// reporting it.** An earlier draft parked an unvouched key until an acceptance could judge it —
+    /// and a parked forgery then made an *honest* epoch's acceptance fail, which is the wrong party
+    /// punished and a refusal a stranger can steer. ⓘ Nothing is lost: the gate envelope comes off a
+    /// channel record the joiner has already read, and accepting that channel's epoch needs no key at
+    /// all — a non-member accepts every epoch and holds none.
+    fn hold_redeemed(
+        &mut self,
+        channel_id: &str,
+        epoch_id: &str,
+        key: Zeroizing<[u8; EPOCH_KEY_LEN]>,
+    ) -> Result<()> {
+        let head = self
+            .channels
+            .get(channel_id)
+            .map(|s| &s.head.bundle)
+            .filter(|b| b.epoch_id == epoch_id)
+            .ok_or(EngineError::Invalid(
+                "this epoch is not the accepted head of that channel, so nothing can vouch for the key",
+            ))?;
+        if !commits_to(head, &key)? {
             return Err(EngineError::Invalid(
                 "a redeemed gate key does not commit to this epoch",
             ));
         }
-        self.hold(&bundle.epoch_id, key)?;
-        Ok(true)
+        self.hold(channel_id, epoch_id, key)
     }
 
-    /// Take custody of a key a gate redemption produced, and hold it only once an epoch vouches for
-    /// it.
+    /// Hold a root under one channel's epoch, refusing a second and different answer.
     ///
-    /// ⚡⚡ **A gate yields a candidate, never a root.** The redemption proved the code or the answer;
-    /// it proved nothing about *which* epoch the key inside belongs to, and holding it on the
-    /// wrapper's say-so was the lockout — a forged gate's key arriving first would bar the real root
-    /// for ever, because [`Engine::hold`] rightly refuses a second answer. So the candidate is
-    /// checked against the epoch's signed commitment: now, if the epoch is already an accepted head,
-    /// and at acceptance otherwise, parked in between.
+    /// ⚡⚡ **An epoch has one key, so a second one is a fault and never an update.** Every path that
+    /// installs a root comes through here — acceptance, a vouched gate redemption, minting — and the
+    /// rule is the same for all of them: re-holding what is already held is a no-op, and holding
+    /// something else under a name already taken is refused. ⚠ Without it, a root arriving by any
+    /// route at all silently replaces one that arrived by a checked one.
     ///
-    /// ⓘ A candidate for an epoch the chain has already moved past parks until the engine drops —
-    /// the epoch it could be checked against is no longer any channel's head, and gates ride the
-    /// current epoch, so the case is a stale invitation.
-    fn offer_candidate(
+    /// ⚠⚠ The name is **the channel and the epoch**, never the epoch alone — see [`Engine::epoch_keys`]
+    /// for the denial that keying on a minter-chosen string invites.
+    fn hold(
         &mut self,
+        channel_id: &str,
         epoch_id: &str,
         key: Zeroizing<[u8; EPOCH_KEY_LEN]>,
     ) -> Result<()> {
-        let vouched = self
-            .channels
-            .values()
-            .find(|s| s.head.bundle.epoch_id == epoch_id)
-            .map(|s| commits_to(&s.head.bundle, &key))
-            .transpose()?;
-        match vouched {
-            Some(true) => self.hold(epoch_id, key),
-            Some(false) => Err(EngineError::Invalid(
-                "a redeemed gate key does not commit to this epoch",
-            )),
-            None => {
-                self.pending_gate_keys.insert(epoch_id.to_string(), key);
-                Ok(())
-            }
-        }
-    }
-
-    /// Hold a root under an epoch id, refusing a second and different answer.
-    ///
-    /// ⚡⚡ **An epoch has one key, so a second one is a fault and never an update.** Every path that
-    /// installs a root comes through here — acceptance, a vouched gate candidate, minting — and the
-    /// rule is the same for all of them: re-holding what is already held is a no-op, and holding
-    /// something else under a name already taken is refused. ⚠ Without it, a root arriving by any
-    /// route at all silently replaces one that arrived by a checked one, and the epoch id is the only
-    /// thing the two have to agree on.
-    fn hold(&mut self, epoch_id: &str, key: Zeroizing<[u8; EPOCH_KEY_LEN]>) -> Result<()> {
-        if let Some(existing) = self.epoch_keys.get(epoch_id) {
+        let slot = (channel_id.to_string(), epoch_id.to_string());
+        if let Some(existing) = self.epoch_keys.get(&slot) {
             return if bool::from(existing.as_slice().ct_eq(key.as_slice())) {
                 Ok(())
             } else {
@@ -815,18 +800,20 @@ impl Engine {
                 ))
             };
         }
-        self.epoch_keys.insert(epoch_id.to_string(), key);
+        self.epoch_keys.insert(slot, key);
         Ok(())
     }
 
-    /// Whether this engine currently holds the key for `epoch_id`.
-    pub fn holds_epoch(&self, epoch_id: &str) -> bool {
-        self.epoch_keys.contains_key(epoch_id)
+    /// Whether this engine currently holds the key for one channel's epoch.
+    pub fn holds_epoch(&self, channel_id: &str, epoch_id: &str) -> bool {
+        self.epoch_keys
+            .contains_key(&(channel_id.to_string(), epoch_id.to_string()))
     }
 
     /// Drop a single held epoch key (zeroized on drop). No-op if not held.
-    pub fn forget_epoch(&mut self, epoch_id: &str) {
-        self.epoch_keys.remove(epoch_id);
+    pub fn forget_epoch(&mut self, channel_id: &str, epoch_id: &str) {
+        self.epoch_keys
+            .remove(&(channel_id.to_string(), epoch_id.to_string()));
     }
 
     /// Drop every held epoch key (each zeroized on drop).
@@ -918,14 +905,21 @@ impl Engine {
     /// Seal a message under a held epoch key using the v2 ratchet. `device_id` and `pos` are the
     /// caller's send coordinates (the app owns the counter); the sender is this identity. Errors if
     /// the epoch key is not held or `pos` exceeds the chain cap.
+    ///
+    /// ⚠⚠ **`channel_id` names the key and never travels with the message.** It is how the engine
+    /// finds the root — an epoch is identified by its channel and its id — and it deliberately stays
+    /// out of [`EngineSealedMessage`], because a channel id beside a ciphertext is the identifier
+    /// `channelTag` and `channelUriEnc` exist to keep off a public record. The caller reading a
+    /// conversation already knows which one it is in.
     pub fn seal_message(
         &self,
+        channel_id: &str,
         epoch_id: &str,
         device_id: &str,
         pos: u64,
         plaintext: &[u8],
     ) -> Result<EngineSealedMessage> {
-        let key = self.epoch_key(epoch_id)?;
+        let key = self.epoch_key(channel_id, epoch_id)?;
         let mut iv = [0u8; NONCE_LEN];
         getrandom::fill(&mut iv).map_err(|_| EngineError::Crypto("randomness unavailable"))?;
         let coord = RatchetPos {
@@ -946,9 +940,10 @@ impl Engine {
     }
 
     /// Open a sealed message with the held epoch key. Errors if the key is not held, the coordinates
-    /// don't match, or authentication fails.
-    pub fn open_message(&self, msg: &EngineSealedMessage) -> Result<Vec<u8>> {
-        let key = self.epoch_key(&msg.epoch_id)?;
+    /// don't match, or authentication fails. `channel_id` names the key, as it does for
+    /// [`Engine::seal_message`], and for the same reason is not carried on the message.
+    pub fn open_message(&self, channel_id: &str, msg: &EngineSealedMessage) -> Result<Vec<u8>> {
+        let key = self.epoch_key(channel_id, &msg.epoch_id)?;
         let iv = to_array::<NONCE_LEN>(&msg.iv, "message iv must be 12 bytes")?;
         let coord = RatchetPos {
             epoch_id: &msg.epoch_id,
@@ -963,18 +958,19 @@ impl Engine {
 
     /// The per-epoch opaque channel pseudonym ("channelTag") for a held epoch. Members-only: rotates
     /// each epoch, and only a holder of the epoch key can compute it. Errors if the key is not held.
-    pub fn channel_tag(&self, epoch_id: &str, channel_id: &str) -> Result<String> {
-        let key = self.epoch_key(epoch_id)?;
+    pub fn channel_tag(&self, channel_id: &str, epoch_id: &str) -> Result<String> {
+        let key = self.epoch_key(channel_id, epoch_id)?;
         Ok(derive_channel_tag(key.as_slice(), channel_id))
     }
 
     /// Encrypt the channel reference under a held epoch key → opaque blob for a public record.
     pub fn encrypt_epoch_ref(
         &self,
+        channel_id: &str,
         epoch_id: &str,
         reference: &EngineEpochRef,
     ) -> Result<EngineEncryptedRef> {
-        let key = self.epoch_key(epoch_id)?;
+        let key = self.epoch_key(channel_id, epoch_id)?;
         let env = wire::encrypt_epoch_ref(key, &to_epoch_ref(reference));
         Ok(EngineEncryptedRef {
             iv: env.iv.to_vec(),
@@ -986,10 +982,11 @@ impl Engine {
     /// malformed / not for this epoch.
     pub fn decrypt_epoch_ref(
         &self,
+        channel_id: &str,
         epoch_id: &str,
         env: &EngineEncryptedRef,
     ) -> Result<EngineEpochRef> {
-        let key = self.epoch_key(epoch_id)?;
+        let key = self.epoch_key(channel_id, epoch_id)?;
         let iv = to_array::<NONCE_LEN>(&env.iv, "epoch-ref iv must be 12 bytes")?;
         let reference = wire::decrypt_epoch_ref(
             key,
@@ -1007,40 +1004,41 @@ impl Engine {
     /// PBKDF2, so the low-entropy code stays costly to guess offline. Errors if the key is not held.
     pub fn build_epoch_code_gate(
         &self,
+        channel_id: &str,
         epoch_id: &str,
         code: &str,
     ) -> Result<EnginePassphraseEnvelope> {
-        let key = self.epoch_key(epoch_id)?;
+        let key = self.epoch_key(channel_id, epoch_id)?;
         Ok(to_engine_env(admission::build_epoch_code_gate(key, code)))
     }
 
-    /// Joiner side: recover an epoch key from an epoch-code gate, as a CANDIDATE. A wrong code fails
-    /// closed.
+    /// Joiner side: recover an epoch key from an epoch-code gate and hold it — **once that epoch has
+    /// been accepted**, whose own signed commitment is what vouches for the key. A wrong code fails
+    /// closed, and so does an epoch that is not this channel's accepted head.
     ///
-    /// ⚡⚡ Redeeming proves the code, never the key: the envelope names an `epoch_id` nothing signed,
-    /// so what comes out is a candidate the epoch itself must vouch for before it is held — see
-    /// [`Engine::offer_candidate`]. If the epoch is already this engine's accepted head the vouching
-    /// happens here and a match is held at once; otherwise the candidate parks until the epoch is
-    /// accepted. [`Engine::holds_epoch`] answers which of the two happened.
+    /// ⚡⚡ Redeeming proves the code and never the key: the envelope names an `epoch_id` nothing
+    /// signed. See [`Engine::hold_redeemed`] for why the answer is an ordering rather than a parked
+    /// candidate.
     pub fn redeem_epoch_code_gate(
         &mut self,
+        channel_id: &str,
         epoch_id: &str,
         env: &EnginePassphraseEnvelope,
         code: &str,
     ) -> Result<()> {
         let key = admission::redeem_epoch_code_gate(&from_engine_env(env), code)?;
-        self.offer_candidate(epoch_id, key)
+        self.hold_redeemed(channel_id, epoch_id, key)
     }
 
     /// Provisioner side: ECDH-wrap a held epoch key for a channel's question-gate public key (needs no
     /// answer). Rides the epoch upload so rotation keeps the gate live. Errors if the key is not held.
     pub fn wrap_epoch_for_gate(
         &self,
-        epoch_id: &str,
         channel_id: &str,
+        epoch_id: &str,
         gate_public: &[u8],
     ) -> Result<EngineGateEnvelope> {
-        let key = self.epoch_key(epoch_id)?;
+        let key = self.epoch_key(channel_id, epoch_id)?;
         let env = admission::wrap_epoch_for_gate(key, gate_public, channel_id, epoch_id)?;
         Ok(EngineGateEnvelope {
             ephemeral_public: env.ephemeral_public.to_vec(),
@@ -1049,14 +1047,13 @@ impl Engine {
         })
     }
 
-    /// Joiner side: recover the gate private key with the answer and ECDH-unwrap the epoch key, as a
-    /// CANDIDATE — held only once the epoch's own commitment vouches for it, exactly as
-    /// [`Engine::redeem_epoch_code_gate`] describes. A wrong answer or a mismatched channel/epoch
-    /// context fails closed.
+    /// Joiner side: recover the gate private key with the answer, ECDH-unwrap the epoch key, and hold
+    /// it — **once that epoch has been accepted**, exactly as [`Engine::redeem_epoch_code_gate`]
+    /// describes. A wrong answer or a mismatched channel/epoch context fails closed.
     pub fn redeem_question_gate(
         &mut self,
-        epoch_id: &str,
         channel_id: &str,
+        epoch_id: &str,
         env: &EngineGateEnvelope,
         wrapped_private: &EnginePassphraseEnvelope,
         answer: &str,
@@ -1071,14 +1068,18 @@ impl Engine {
             ciphertext: env.ciphertext.clone(),
         };
         let key = admission::unwrap_epoch_with_gate(&gate_env, &gate, channel_id, epoch_id)?;
-        self.offer_candidate(epoch_id, key)
+        self.hold_redeemed(channel_id, epoch_id, key)
     }
 
     // --- internals ---------------------------------------------------------
 
-    fn epoch_key(&self, epoch_id: &str) -> Result<&Zeroizing<[u8; EPOCH_KEY_LEN]>> {
+    fn epoch_key(
+        &self,
+        channel_id: &str,
+        epoch_id: &str,
+    ) -> Result<&Zeroizing<[u8; EPOCH_KEY_LEN]>> {
         self.epoch_keys
-            .get(epoch_id)
+            .get(&(channel_id.to_string(), epoch_id.to_string()))
             .ok_or(EngineError::Invalid("epoch key not held"))
     }
 }
@@ -2079,8 +2080,8 @@ mod tests {
         assert_eq!(accepted.epoch_id, "chan_epoch_1");
         assert!(accepted.unverified.is_empty());
         assert_eq!(accepted.seq_floor.len(), 2);
-        assert!(bob.holds_epoch("chan_epoch_1"));
-        assert!(alice.holds_epoch("chan_epoch_1"));
+        assert!(bob.holds_epoch("chan", "chan_epoch_1"));
+        assert!(alice.holds_epoch("chan", "chan_epoch_1"));
         let head = bob.channel_head("chan").unwrap();
         assert_eq!(head.epoch_number, 1);
         assert_eq!(head.cid, "bafy-chan_epoch_1");
@@ -2088,14 +2089,14 @@ mod tests {
 
         // Alice sends, Bob reads.
         let msg = alice
-            .seal_message("chan_epoch_1", "devA", 0, b"hello bob")
+            .seal_message("chan", "chan_epoch_1", "devA", 0, b"hello bob")
             .unwrap();
-        assert_eq!(bob.open_message(&msg).unwrap(), b"hello bob");
+        assert_eq!(bob.open_message("chan", &msg).unwrap(), b"hello bob");
 
         // Both derive the same members-only channel tag.
         assert_eq!(
-            alice.channel_tag("chan_epoch_1", "chan").unwrap(),
-            bob.channel_tag("chan_epoch_1", "chan").unwrap()
+            alice.channel_tag("chan", "chan_epoch_1").unwrap(),
+            bob.channel_tag("chan", "chan_epoch_1").unwrap()
         );
     }
 
@@ -2110,7 +2111,7 @@ mod tests {
 
         let accepted = accept(&mut mallory, &bundle, readings).unwrap();
         assert!(!accepted.held);
-        assert!(!mallory.holds_epoch("chan_epoch_1"));
+        assert!(!mallory.holds_epoch("chan", "chan_epoch_1"));
     }
 
     #[test]
@@ -2132,7 +2133,7 @@ mod tests {
             Some(EngineError::Crypto("decryption failed"))
         );
         // ⓘ And a refused acceptance advanced nothing: no key, no state, and the honest retry works.
-        assert!(!bob.holds_epoch("chan_epoch_1"));
+        assert!(!bob.holds_epoch("chan", "chan_epoch_1"));
         assert!(bob.channel_head("chan").is_none());
         assert!(accept(&mut bob, &bundle, readings).unwrap().held);
     }
@@ -2161,21 +2162,21 @@ mod tests {
     fn a_second_and_different_root_never_replaces_one_already_held() {
         // ⚡⚡ The overwrite this closes. Mallory wraps a root of her own choosing to Bob's *published*
         // device key — she can, it is public — and hands him a bundle naming the epoch he already
-        // holds. Every route into the engine goes through one hold, and the epoch id is the only thing
-        // the two roots have to agree on.
+        // holds. Every route into the engine goes through one hold, and the channel and the epoch are
+        // the only things the two roots have to agree on.
         let (_alice, mut bob, real, readings) = genesis();
         assert!(accept(&mut bob, &real, readings).unwrap().held);
 
         assert_eq!(
-            bob.hold("chan_epoch_1", generate_epoch_key()).err(),
+            bob.hold("chan", "chan_epoch_1", generate_epoch_key()).err(),
             Some(EngineError::Invalid(
                 "a different key is already held for this epoch"
             ))
         );
         // ⓘ And re-holding what is already held is a no-op, so re-walking a chain is not a fault.
         let same = bob.open_epoch(&real, "3kbundle1").unwrap().unwrap();
-        bob.hold("chan_epoch_1", same).unwrap();
-        assert!(bob.holds_epoch("chan_epoch_1"));
+        bob.hold("chan", "chan_epoch_1", same).unwrap();
+        assert!(bob.holds_epoch("chan", "chan_epoch_1"));
     }
 
     #[test]
@@ -2196,7 +2197,7 @@ mod tests {
                 "the bundle's signing key is not the one its minter publishes"
             ))
         );
-        assert!(!bob.holds_epoch("chan_epoch_1"));
+        assert!(!bob.holds_epoch("chan", "chan_epoch_1"));
     }
 
     #[test]
@@ -2247,7 +2248,7 @@ mod tests {
         // And on the record the chain really continues from, the next height is accepted. ⓘ The
         // forget in between is the one-key rule reaching the minter herself: an engine that just
         // minted one epoch 2 refuses to hold a second, different root under the same name.
-        alice.forget_epoch("chan_epoch_2");
+        alice.forget_epoch("chan", "chan_epoch_2");
         let second = provision_at(&mut alice, 2, Some(&first), vec![am, bm]);
         assert!(accept(&mut bob, &second, readings).unwrap().held);
     }
@@ -2395,7 +2396,7 @@ mod tests {
             accept(&mut bob, &bundle, readings).err(),
             Some(EngineError::Crypto("bad signature"))
         );
-        assert!(!bob.holds_epoch("chan_epoch_1"));
+        assert!(!bob.holds_epoch("chan", "chan_epoch_1"));
     }
 
     #[test]
@@ -2526,6 +2527,92 @@ mod tests {
     }
 
     #[test]
+    fn a_stranger_cannot_take_the_slot_of_an_epoch_in_somebody_elses_channel() {
+        // ⚡⚡ The denial that keying on `epochId` alone invites. An epoch id is a string its minter
+        // chooses and nothing makes it unique, so Mallory mints a channel of her own, names its
+        // genesis with the id of an epoch in Bob's REAL channel, and adds Bob — she can, his device
+        // key is published. Bob walks her chain and holds her root. Under a map keyed on the id alone
+        // the one-key rule then refuses his real channel's root **for ever**, for the price of one
+        // record. ⇒ the slot is the pair, and the two roots never meet.
+        let mut alice = engine("did:plc:alice", 1);
+        let mut bob = engine("did:plc:bob", 2);
+        let mut mallory = engine("did:plc:mallory", 9);
+        let (am, bm) = (member_of(&mut alice, true), member_of(&mut bob, false));
+        let mm = member_of(&mut mallory, true);
+        let real = provision(&mut alice, vec![am.clone(), bm.clone()]);
+        let readings = vec![reading_of(&alice, &am), reading_of(&bob, &bm)];
+
+        let hers = mallory
+            .provision_epoch(EngineProvisionParams {
+                channel_id: "hers".into(),
+                epoch_id: "chan_epoch_1".into(), // ⚠ Bob's real channel's epoch id, chosen freely.
+                bundle_rkey: "3kbundle1".into(),
+                epoch_number: 1,
+                previous_epoch_id: None,
+                previous_member_set_hash: None,
+                previous_bundle_cid: None,
+                created_at: NOW,
+                policy: default_policy(),
+                members: vec![mm.clone(), bm.clone()],
+            })
+            .unwrap();
+        let her_readings = vec![reading_of(&mallory, &mm), reading_of(&bob, &bm)];
+        assert!(
+            bob.accept_epoch(EngineAcceptParams {
+                next: EngineLocatedBundle {
+                    bundle: hers,
+                    rkey: "3kbundle1".into(),
+                    cid: "bafy-hers-1".into(),
+                },
+                creator_did: "did:plc:mallory".into(),
+                resolved: her_readings,
+            })
+            .unwrap()
+            .held
+        );
+
+        // Bob's real channel is untouched, and both roots are held side by side.
+        assert!(accept(&mut bob, &real, readings).unwrap().held);
+        assert!(bob.holds_epoch("chan", "chan_epoch_1"));
+        assert!(bob.holds_epoch("hers", "chan_epoch_1"));
+        let msg = alice
+            .seal_message("chan", "chan_epoch_1", "devA", 0, b"still reachable")
+            .unwrap();
+        assert_eq!(bob.open_message("chan", &msg).unwrap(), b"still reachable");
+        // ⓘ And the key is found by the pair, not by the name: the other channel's root does not open
+        // this message, and asking under the wrong channel is *not held* rather than a wrong answer.
+        assert!(bob.open_message("hers", &msg).is_err());
+    }
+
+    #[test]
+    fn minting_a_second_channel_is_not_blocked_by_an_epoch_id_already_in_use() {
+        // ⓘ The same collision from the minter's side: before the slot was a pair, an honest second
+        // channel that happened to name its genesis the same way could not be minted at all.
+        let mut alice = engine("did:plc:alice", 1);
+        let mut bob = engine("did:plc:bob", 2);
+        let (am, bm) = (member_of(&mut alice, true), member_of(&mut bob, false));
+        provision(&mut alice, vec![am.clone(), bm.clone()]);
+
+        let elsewhere = alice
+            .provision_epoch(EngineProvisionParams {
+                channel_id: "other".into(),
+                epoch_id: "chan_epoch_1".into(),
+                bundle_rkey: "3kbundle1".into(),
+                epoch_number: 1,
+                previous_epoch_id: None,
+                previous_member_set_hash: None,
+                previous_bundle_cid: None,
+                created_at: NOW,
+                policy: default_policy(),
+                members: vec![am, bm],
+            })
+            .unwrap();
+        assert_eq!(elsewhere.channel_id, "other");
+        assert!(alice.holds_epoch("chan", "chan_epoch_1"));
+        assert!(alice.holds_epoch("other", "chan_epoch_1"));
+    }
+
+    #[test]
     fn a_member_with_no_live_device_key_is_stated_rather_than_skipped() {
         // ⚡⚡ The difference D35 rests on. Bob published a key that expired before this epoch: he is
         // not wrapped for, and the epoch *says so* under its own signature. A minter that quietly
@@ -2619,7 +2706,7 @@ mod tests {
         // No epoch provisioned/unwrapped yet.
         assert_eq!(
             alice
-                .seal_message("chan_epoch_1", "devA", 0, b"x")
+                .seal_message("chan", "chan_epoch_1", "devA", 0, b"x")
                 .unwrap_err(),
             EngineError::Invalid("epoch key not held")
         );
@@ -2636,9 +2723,13 @@ mod tests {
             epoch_number: 1,
             previous_epoch_id: None,
         };
-        let env = alice.encrypt_epoch_ref("chan_epoch_1", &reference).unwrap();
+        let env = alice
+            .encrypt_epoch_ref("chan", "chan_epoch_1", &reference)
+            .unwrap();
         assert_eq!(
-            alice.decrypt_epoch_ref("chan_epoch_1", &env).unwrap(),
+            alice
+                .decrypt_epoch_ref("chan", "chan_epoch_1", &env)
+                .unwrap(),
             reference
         );
     }
@@ -2648,12 +2739,12 @@ mod tests {
         let mut alice = engine("did:plc:alice", 1);
         let members = vec![member_of(&mut alice, true)];
         provision(&mut alice, members);
-        assert!(alice.holds_epoch("chan_epoch_1"));
-        alice.forget_epoch("chan_epoch_1");
-        assert!(!alice.holds_epoch("chan_epoch_1"));
+        assert!(alice.holds_epoch("chan", "chan_epoch_1"));
+        alice.forget_epoch("chan", "chan_epoch_1");
+        assert!(!alice.holds_epoch("chan", "chan_epoch_1"));
         assert_eq!(
             alice
-                .seal_message("chan_epoch_1", "devA", 0, b"x")
+                .seal_message("chan", "chan_epoch_1", "devA", 0, b"x")
                 .unwrap_err(),
             EngineError::Invalid("epoch key not held")
         );
@@ -2860,36 +2951,42 @@ mod tests {
         let bundle = provision(&mut alice, vec![am]);
 
         // Alice mints a one-time code gate from the held epoch; Bob redeems it — and holds nothing
-        // yet. ⚡⚡ The redemption proved the code; nothing has vouched for the key inside.
+        // yet — the redemption proved the code, and nothing has vouched for the key inside.
         let gate = alice
-            .build_epoch_code_gate("chan_epoch_1", "J4K7-Q2ZP")
+            .build_epoch_code_gate("chan", "chan_epoch_1", "J4K7-Q2ZP")
             .unwrap();
         let mut bob = engine("did:plc:bob", 2);
-        bob.redeem_epoch_code_gate("chan_epoch_1", &gate, "J4K7-Q2ZP")
-            .unwrap();
-        assert!(!bob.holds_epoch("chan_epoch_1"));
+        assert_eq!(
+            bob.redeem_epoch_code_gate("chan", "chan_epoch_1", &gate, "J4K7-Q2ZP")
+                .err(),
+            Some(EngineError::Invalid(
+                "this epoch is not the accepted head of that channel, so nothing can vouch for the key"
+            ))
+        );
 
-        // Accepting the epoch is what vouches: the candidate reproduces the signed commitment, and
-        // only then is it a root.
-        let accepted = accept(&mut bob, &bundle, readings).unwrap();
-        assert!(accepted.held);
-        assert!(bob.holds_epoch("chan_epoch_1"));
+        // ⚡ Accepting the epoch first is the whole of it, and it costs a joiner nothing: a non-member
+        // accepts every epoch and holds none. Now the epoch's own commitment can vouch, and does.
+        assert!(!accept(&mut bob, &bundle, readings).unwrap().held);
+        bob.redeem_epoch_code_gate("chan", "chan_epoch_1", &gate, "J4K7-Q2ZP")
+            .unwrap();
+        assert!(bob.holds_epoch("chan", "chan_epoch_1"));
 
         // Proof the key is right: Alice's message opens for Bob.
         let msg = alice
-            .seal_message("chan_epoch_1", "devA", 0, b"code-gate hi")
+            .seal_message("chan", "chan_epoch_1", "devA", 0, b"code-gate hi")
             .unwrap();
-        assert_eq!(bob.open_message(&msg).unwrap(), b"code-gate hi");
+        assert_eq!(bob.open_message("chan", &msg).unwrap(), b"code-gate hi");
 
-        // A wrong code fails closed.
+        // A wrong code fails closed — ⓘ before the epoch is even consulted, so a joiner who mistypes
+        // learns that and not "accept the chain first".
         let mut mallory = engine("did:plc:mallory", 9);
         assert_eq!(
             mallory
-                .redeem_epoch_code_gate("chan_epoch_1", &gate, "WRONG")
+                .redeem_epoch_code_gate("chan", "chan_epoch_1", &gate, "WRONG")
                 .err(),
             Some(EngineError::Crypto("decryption failed"))
         );
-        assert!(!mallory.holds_epoch("chan_epoch_1"));
+        assert!(!mallory.holds_epoch("chan", "chan_epoch_1"));
     }
 
     #[test]
@@ -2902,58 +2999,58 @@ mod tests {
         // Channel mints a question-gate; Alice wraps the held epoch for its public key (no answer).
         let q = create_question_gate("favorite color?blue");
         let env = alice
-            .wrap_epoch_for_gate("chan_epoch_1", "chan", &q.gate_public)
+            .wrap_epoch_for_gate("chan", "chan_epoch_1", &q.gate_public)
             .unwrap();
 
-        // Bob walked the chain first, so the epoch is already his accepted head — and the candidate
-        // is vouched for at the redemption itself, in whichever order the two happen.
+        // Bob walks the chain first, so the epoch is his accepted head and its commitment can vouch.
         let mut bob = engine("did:plc:bob", 2);
         assert!(!accept(&mut bob, &bundle, readings).unwrap().held);
         bob.redeem_question_gate(
-            "chan_epoch_1",
             "chan",
+            "chan_epoch_1",
             &env,
             &q.wrapped_private,
             "favorite color?blue",
         )
         .unwrap();
-        assert!(bob.holds_epoch("chan_epoch_1"));
+        assert!(bob.holds_epoch("chan", "chan_epoch_1"));
         let msg = alice
-            .seal_message("chan_epoch_1", "devA", 0, b"answer-gate hi")
+            .seal_message("chan", "chan_epoch_1", "devA", 0, b"answer-gate hi")
             .unwrap();
-        assert_eq!(bob.open_message(&msg).unwrap(), b"answer-gate hi");
+        assert_eq!(bob.open_message("chan", &msg).unwrap(), b"answer-gate hi");
 
         // A wrong answer never recovers the gate key.
         let mut mallory = engine("did:plc:mallory", 9);
         assert_eq!(
             mallory
-                .redeem_question_gate("chan_epoch_1", "chan", &env, &q.wrapped_private, "red")
+                .redeem_question_gate("chan", "chan_epoch_1", &env, &q.wrapped_private, "red")
                 .err(),
             Some(EngineError::Crypto("decryption failed"))
         );
-        assert!(!mallory.holds_epoch("chan_epoch_1"));
+        assert!(!mallory.holds_epoch("chan", "chan_epoch_1"));
     }
 
     #[test]
     fn a_forged_gate_key_cannot_bar_the_real_one() {
-        // ⚡⚡ The lockout this phase closes. A gate envelope is signed by nobody, so Mallory can wrap
-        // a key of her own choosing under a code and name a real epoch id — here by minting an epoch
-        // of that id in a channel of her own. Under hold-on-redemption her key would land first and
-        // the one-key rule would then refuse the real root for ever.
+        // ⚡⚡ The lockout this closes. A gate envelope is signed by nobody, so Mallory wraps a key of
+        // her own choosing under a code and points it at Alice's channel and epoch — nothing in the
+        // envelope stops her naming them. Held on the redeemer's say-so, her key takes the slot and
+        // the one-key rule then refuses the real root **for ever**, for the price of one record.
         let mut alice = engine("did:plc:alice", 1);
         let am = member_of(&mut alice, true);
         let readings = vec![reading_of(&alice, &am)];
         let bundle = provision(&mut alice, vec![am]);
         let real = alice
-            .build_epoch_code_gate("chan_epoch_1", "J4K7-Q2ZP")
+            .build_epoch_code_gate("chan", "chan_epoch_1", "J4K7-Q2ZP")
             .unwrap();
 
+        // Mallory's own channel, her own root, offered under Alice's coordinates.
         let mut mallory = engine("did:plc:mallory", 9);
         let hers = member_of(&mut mallory, true);
         mallory
             .provision_epoch(EngineProvisionParams {
                 channel_id: "hers".into(),
-                epoch_id: "chan_epoch_1".into(),
+                epoch_id: "hers_epoch_1".into(),
                 bundle_rkey: RKEY.into(),
                 epoch_number: 1,
                 previous_epoch_id: None,
@@ -2965,43 +3062,48 @@ mod tests {
             })
             .unwrap();
         let trap = mallory
-            .build_epoch_code_gate("chan_epoch_1", "COME-ON-IN")
+            .build_epoch_code_gate("hers", "hers_epoch_1", "COME-ON-IN")
             .unwrap();
 
-        // Bob falls for the trap first: the candidate parks, and acceptance refuses it — discarding
-        // it in the same breath, which is what makes the retry clean.
+        // Bob accepts the honest chain, then falls for the trap. The epoch's own commitment is what
+        // answers, so the forgery is refused where it is offered — it never reaches the slot.
         let mut bob = engine("did:plc:bob", 2);
-        bob.redeem_epoch_code_gate("chan_epoch_1", &trap, "COME-ON-IN")
-            .unwrap();
-        assert_eq!(
-            accept(&mut bob, &bundle, readings.clone()).err(),
-            Some(EngineError::Invalid(
-                "a redeemed gate key does not commit to this epoch"
-            ))
-        );
-        assert!(!bob.holds_epoch("chan_epoch_1"));
-
-        // The same call again, with the forgery gone, accepts the epoch; the real gate then vouches
-        // against the accepted head and the real root is held. Nothing was barred.
         assert!(!accept(&mut bob, &bundle, readings).unwrap().held);
-        bob.redeem_epoch_code_gate("chan_epoch_1", &real, "J4K7-Q2ZP")
-            .unwrap();
-        assert!(bob.holds_epoch("chan_epoch_1"));
-        let msg = alice
-            .seal_message("chan_epoch_1", "devA", 0, b"still here")
-            .unwrap();
-        assert_eq!(bob.open_message(&msg).unwrap(), b"still here");
-
-        // And a trap redeemed against an already-accepted head is refused on the spot — parked
-        // nowhere, barring nothing, and the held root stands.
         assert_eq!(
-            bob.redeem_epoch_code_gate("chan_epoch_1", &trap, "COME-ON-IN")
+            bob.redeem_epoch_code_gate("chan", "chan_epoch_1", &trap, "COME-ON-IN")
                 .err(),
             Some(EngineError::Invalid(
                 "a redeemed gate key does not commit to this epoch"
             ))
         );
-        assert!(bob.holds_epoch("chan_epoch_1"));
+        assert!(!bob.holds_epoch("chan", "chan_epoch_1"));
+
+        // ⚡⚡ And nothing was barred: the real code still works afterwards. ⓘ The order matters as a
+        // test — under hold-on-redemption this line is where the lockout showed itself.
+        bob.redeem_epoch_code_gate("chan", "chan_epoch_1", &real, "J4K7-Q2ZP")
+            .unwrap();
+        assert!(bob.holds_epoch("chan", "chan_epoch_1"));
+        let msg = alice
+            .seal_message("chan", "chan_epoch_1", "devA", 0, b"still here")
+            .unwrap();
+        assert_eq!(bob.open_message("chan", &msg).unwrap(), b"still here");
+
+        // ⚠ And a forgery cannot make an honest epoch's *acceptance* fail either, which an earlier
+        // draft allowed: a refused gate is the gate's fault, and the chain never hears about it.
+        let mut carol = engine("did:plc:carol", 4);
+        assert_eq!(
+            carol
+                .redeem_epoch_code_gate("chan", "chan_epoch_1", &trap, "COME-ON-IN")
+                .err(),
+            Some(EngineError::Invalid(
+                "this epoch is not the accepted head of that channel, so nothing can vouch for the key"
+            ))
+        );
+        let mut alice_again = engine("did:plc:alice", 1);
+        let am2 = member_of(&mut alice_again, true);
+        let readings2 = vec![reading_of(&alice_again, &am2)];
+        let bundle2 = provision(&mut alice_again, vec![am2]);
+        assert!(!accept(&mut carol, &bundle2, readings2).unwrap().held);
     }
 
     // --- verify_epoch_bundle ------------------------------------------------

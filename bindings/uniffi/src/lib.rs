@@ -256,14 +256,17 @@ impl Engine {
         dump(&head)
     }
 
-    /// Whether this engine currently holds the key for `epoch_id`.
-    pub fn holds_epoch(&self, epoch_id: String) -> bool {
-        self.inner.lock().holds_epoch(&epoch_id)
+    /// Whether this engine currently holds the key for one channel's epoch.
+    ///
+    /// ⚠⚠ An epoch is named by its channel **and** its id: an `epoch_id` is a string its minter
+    /// chooses and nothing makes it unique across channels.
+    pub fn holds_epoch(&self, channel_id: String, epoch_id: String) -> bool {
+        self.inner.lock().holds_epoch(&channel_id, &epoch_id)
     }
 
     /// Drop a single held epoch key (zeroized). No-op if not held.
-    pub fn forget_epoch(&self, epoch_id: String) {
-        self.inner.lock().forget_epoch(&epoch_id);
+    pub fn forget_epoch(&self, channel_id: String, epoch_id: String) {
+        self.inner.lock().forget_epoch(&channel_id, &epoch_id);
     }
 
     /// Drop every held epoch key (each zeroized).
@@ -275,43 +278,51 @@ impl Engine {
 
     /// Seal a message under a held epoch key. `device_id`/`pos` are the caller's send coordinates.
     /// Returns the `EngineSealedMessage` (JSON). Fails if the key is not held or `pos` exceeds the cap.
+    ///
+    /// ⚠⚠ `channel_id` names the key and is deliberately **not** carried on the returned message: a
+    /// channel id beside a ciphertext is the identifier `channel_tag` exists to keep off a record.
     pub fn seal_message(
         &self,
+        channel_id: String,
         epoch_id: String,
         device_id: String,
         pos: u64,
         plaintext: Vec<u8>,
     ) -> Result<String, WisyError> {
-        let sealed = self
-            .inner
-            .lock()
-            .seal_message(&epoch_id, &device_id, pos, &plaintext)?;
+        let sealed =
+            self.inner
+                .lock()
+                .seal_message(&channel_id, &epoch_id, &device_id, pos, &plaintext)?;
         dump(&sealed)
     }
 
     /// Open a sealed message with the held epoch key. `msg_json` is an `EngineSealedMessage`. Returns
     /// the plaintext bytes. Fails if the key is not held or authentication fails.
-    pub fn open_message(&self, msg_json: String) -> Result<Vec<u8>, WisyError> {
+    pub fn open_message(&self, channel_id: String, msg_json: String) -> Result<Vec<u8>, WisyError> {
         let msg: engine::EngineSealedMessage = parse(&msg_json)?;
-        Ok(self.inner.lock().open_message(&msg)?)
+        Ok(self.inner.lock().open_message(&channel_id, &msg)?)
     }
 
     // --- metadata-privacy references --------------------------------------
 
     /// The per-epoch members-only channel pseudonym for a held epoch. Fails if the key is not held.
-    pub fn channel_tag(&self, epoch_id: String, channel_id: String) -> Result<String, WisyError> {
-        Ok(self.inner.lock().channel_tag(&epoch_id, &channel_id)?)
+    pub fn channel_tag(&self, channel_id: String, epoch_id: String) -> Result<String, WisyError> {
+        Ok(self.inner.lock().channel_tag(&channel_id, &epoch_id)?)
     }
 
     /// Encrypt a channel reference under a held epoch key → opaque blob for a public record.
     /// `reference_json` is an `EngineEpochRef`; returns an `EngineEncryptedRef` (JSON).
     pub fn encrypt_epoch_ref(
         &self,
+        channel_id: String,
         epoch_id: String,
         reference_json: String,
     ) -> Result<String, WisyError> {
         let reference: engine::EngineEpochRef = parse(&reference_json)?;
-        let out = self.inner.lock().encrypt_epoch_ref(&epoch_id, &reference)?;
+        let out = self
+            .inner
+            .lock()
+            .encrypt_epoch_ref(&channel_id, &epoch_id, &reference)?;
         dump(&out)
     }
 
@@ -319,11 +330,15 @@ impl Engine {
     /// returns an `EngineEpochRef` (JSON). Fails if not held or the blob is malformed.
     pub fn decrypt_epoch_ref(
         &self,
+        channel_id: String,
         epoch_id: String,
         env_json: String,
     ) -> Result<String, WisyError> {
         let env_ref: engine::EngineEncryptedRef = parse(&env_json)?;
-        let out = self.inner.lock().decrypt_epoch_ref(&epoch_id, &env_ref)?;
+        let out = self
+            .inner
+            .lock()
+            .decrypt_epoch_ref(&channel_id, &epoch_id, &env_ref)?;
         dump(&out)
     }
 
@@ -350,19 +365,25 @@ impl Engine {
     /// `EnginePassphraseEnvelope` (JSON). Fails if the key is not held.
     pub fn build_epoch_code_gate(
         &self,
+        channel_id: String,
         epoch_id: String,
         code: String,
     ) -> Result<String, WisyError> {
-        let out = self.inner.lock().build_epoch_code_gate(&epoch_id, &code)?;
+        let out = self
+            .inner
+            .lock()
+            .build_epoch_code_gate(&channel_id, &epoch_id, &code)?;
         dump(&out)
     }
 
-    /// Joiner: recover an epoch key from an epoch-code gate as a CANDIDATE — held only once the
-    /// epoch's own signed commitment vouches for it (at once if the epoch is this engine's accepted
-    /// head, at `accept_epoch` otherwise; `holds_epoch` answers which). `envelope_json` is an
-    /// `EnginePassphraseEnvelope`. A wrong code fails closed.
+    /// Joiner: recover an epoch key from an epoch-code gate and hold it — **once that epoch has been
+    /// accepted**, whose own signed commitment is what vouches for the key. `envelope_json` is an
+    /// `EnginePassphraseEnvelope`. A wrong code fails closed, and so does an epoch that is not this
+    /// channel's accepted head. ⓘ Accepting first costs a joiner nothing: a non-member accepts every
+    /// epoch and holds none.
     pub fn redeem_epoch_code_gate(
         &self,
+        channel_id: String,
         epoch_id: String,
         envelope_json: String,
         code: String,
@@ -370,7 +391,7 @@ impl Engine {
         let envelope: engine::EnginePassphraseEnvelope = parse(&envelope_json)?;
         self.inner
             .lock()
-            .redeem_epoch_code_gate(&epoch_id, &envelope, &code)?;
+            .redeem_epoch_code_gate(&channel_id, &epoch_id, &envelope, &code)?;
         Ok(())
     }
 
@@ -378,25 +399,25 @@ impl Engine {
     /// `EngineGateEnvelope` (JSON). Fails if the key is not held.
     pub fn wrap_epoch_for_gate(
         &self,
-        epoch_id: String,
         channel_id: String,
+        epoch_id: String,
         gate_public: Vec<u8>,
     ) -> Result<String, WisyError> {
         let out = self
             .inner
             .lock()
-            .wrap_epoch_for_gate(&epoch_id, &channel_id, &gate_public)?;
+            .wrap_epoch_for_gate(&channel_id, &epoch_id, &gate_public)?;
         dump(&out)
     }
 
-    /// Joiner: recover the gate private key with the answer and unwrap the epoch key as a CANDIDATE —
-    /// held only once the epoch's own commitment vouches for it, as `redeem_epoch_code_gate`
-    /// describes. `envelope_json` is an `EngineGateEnvelope`, `wrapped_private_json` an
-    /// `EnginePassphraseEnvelope`. A wrong answer or mismatched context fails closed.
+    /// Joiner: recover the gate private key with the answer, unwrap the epoch key, and hold it —
+    /// **once that epoch has been accepted**, as `redeem_epoch_code_gate` describes. `envelope_json`
+    /// is an `EngineGateEnvelope`, `wrapped_private_json` an `EnginePassphraseEnvelope`. A wrong
+    /// answer or mismatched context fails closed.
     pub fn redeem_question_gate(
         &self,
-        epoch_id: String,
         channel_id: String,
+        epoch_id: String,
         envelope_json: String,
         wrapped_private_json: String,
         answer: String,
@@ -404,8 +425,8 @@ impl Engine {
         let envelope: engine::EngineGateEnvelope = parse(&envelope_json)?;
         let wrapped_private: engine::EnginePassphraseEnvelope = parse(&wrapped_private_json)?;
         self.inner.lock().redeem_question_gate(
-            &epoch_id,
             &channel_id,
+            &epoch_id,
             &envelope,
             &wrapped_private,
             &answer,

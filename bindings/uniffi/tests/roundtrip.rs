@@ -66,17 +66,18 @@ fn provision_and_message_round_trip() {
     assert_eq!(bundle.epoch_id, "ep1");
     assert_eq!(bundle.created_by, alice.did());
     assert_eq!(bundle.signature.len(), 64, "signature crosses as raw bytes");
-    assert!(alice.holds_epoch("ep1".to_string()));
+    assert!(alice.holds_epoch("chan".to_string(), "ep1".to_string()));
 
     let sealed_json = alice
         .seal_message(
+            "chan".to_string(),
             "ep1".to_string(),
             "devA".to_string(),
             0,
             b"through uniffi".to_vec(),
         )
         .unwrap();
-    let opened = alice.open_message(sealed_json).unwrap();
+    let opened = alice.open_message("chan".to_string(), sealed_json).unwrap();
     assert_eq!(opened, b"through uniffi");
 }
 
@@ -134,13 +135,21 @@ fn non_member_cannot_open_foreign_epoch() {
             .unwrap();
     alice.provision_epoch(provision_json(&alice)).unwrap();
     let sealed_json = alice
-        .seal_message("ep1".to_string(), "devA".to_string(), 0, b"secret".to_vec())
+        .seal_message(
+            "chan".to_string(),
+            "ep1".to_string(),
+            "devA".to_string(),
+            0,
+            b"secret".to_vec(),
+        )
         .unwrap();
 
     let mallory =
         Engine::from_scalar_with_pq_root("did:plc:mallory".to_string(), scalar(9), pq_root(9))
             .unwrap();
-    assert!(mallory.open_message(sealed_json).is_err());
+    assert!(mallory
+        .open_message("chan".to_string(), sealed_json)
+        .is_err());
 }
 
 /// This identity's record as a reader would have fetched it — the record itself crosses the bridge,
@@ -214,7 +223,7 @@ fn an_epoch_is_accepted_through_the_bridge_and_refused_when_the_minter_key_is_no
         serde_json::from_str(&bob.accept_epoch(accept(readings.clone())).unwrap()).unwrap();
     assert!(accepted.held);
     assert_eq!(accepted.epoch_id, "ep1");
-    assert!(bob.holds_epoch("ep1".to_string()));
+    assert!(bob.holds_epoch("chan".to_string(), "ep1".to_string()));
 
     // The chain's head crosses a restart through the sealed checkpoint, and only for this identity.
     let sealed = bob.export_channel_checkpoint("chan".to_string()).unwrap();

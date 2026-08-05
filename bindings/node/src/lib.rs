@@ -237,16 +237,19 @@ impl NodeEngine {
         env.to_js_value(&head)
     }
 
-    /// Whether this engine currently holds the key for `epochId`.
+    /// Whether this engine currently holds the key for one channel's epoch.
+    ///
+    /// ⚠⚠ An epoch is named by its channel **and** its id: an `epochId` is a string its minter chooses
+    /// and nothing makes it unique across channels.
     #[napi(js_name = "holdsEpoch")]
-    pub fn holds_epoch(&self, epoch_id: String) -> bool {
-        self.inner.holds_epoch(&epoch_id)
+    pub fn holds_epoch(&self, channel_id: String, epoch_id: String) -> bool {
+        self.inner.holds_epoch(&channel_id, &epoch_id)
     }
 
     /// Drop a single held epoch key (zeroized). No-op if not held.
     #[napi(js_name = "forgetEpoch")]
-    pub fn forget_epoch(&mut self, epoch_id: String) {
-        self.inner.forget_epoch(&epoch_id);
+    pub fn forget_epoch(&mut self, channel_id: String, epoch_id: String) {
+        self.inner.forget_epoch(&channel_id, &epoch_id);
     }
 
     /// Drop every held epoch key (each zeroized).
@@ -259,10 +262,14 @@ impl NodeEngine {
 
     /// Seal a message under a held epoch key. `deviceId`/`pos` are the caller's send coordinates.
     /// Throws if the key is not held or `pos` exceeds the chain cap.
+    ///
+    /// ⚠⚠ `channelId` names the key and is deliberately **not** carried on the returned message: a
+    /// channel id beside a ciphertext is the identifier `channelTag` exists to keep off a record.
     #[napi(js_name = "sealMessage")]
     pub fn seal_message(
         &self,
         env: Env,
+        channel_id: String,
         epoch_id: String,
         device_id: String,
         pos: f64,
@@ -270,7 +277,7 @@ impl NodeEngine {
     ) -> Result<JsUnknown> {
         let sealed = self
             .inner
-            .seal_message(&epoch_id, &device_id, pos as u64, &plaintext)
+            .seal_message(&channel_id, &epoch_id, &device_id, pos as u64, &plaintext)
             .map_err(to_napi)?;
         env.to_js_value(&sealed)
     }
@@ -278,18 +285,22 @@ impl NodeEngine {
     /// Open a sealed message with the held epoch key. Throws if the key is not held or authentication
     /// fails. Returns the plaintext bytes.
     #[napi(js_name = "openMessage")]
-    pub fn open_message(&self, env: Env, msg: JsUnknown) -> Result<Buffer> {
+    pub fn open_message(&self, env: Env, channel_id: String, msg: JsUnknown) -> Result<Buffer> {
         let msg: engine::EngineSealedMessage = env.from_js_value(msg)?;
-        Ok(self.inner.open_message(&msg).map_err(to_napi)?.into())
+        Ok(self
+            .inner
+            .open_message(&channel_id, &msg)
+            .map_err(to_napi)?
+            .into())
     }
 
     // --- metadata-privacy references --------------------------------------
 
     /// The per-epoch members-only channel pseudonym for a held epoch. Throws if the key is not held.
     #[napi(js_name = "channelTag")]
-    pub fn channel_tag(&self, epoch_id: String, channel_id: String) -> Result<String> {
+    pub fn channel_tag(&self, channel_id: String, epoch_id: String) -> Result<String> {
         self.inner
-            .channel_tag(&epoch_id, &channel_id)
+            .channel_tag(&channel_id, &epoch_id)
             .map_err(to_napi)
     }
 
@@ -298,13 +309,14 @@ impl NodeEngine {
     pub fn encrypt_epoch_ref(
         &self,
         env: Env,
+        channel_id: String,
         epoch_id: String,
         reference: JsUnknown,
     ) -> Result<JsUnknown> {
         let reference: engine::EngineEpochRef = env.from_js_value(reference)?;
         let out = self
             .inner
-            .encrypt_epoch_ref(&epoch_id, &reference)
+            .encrypt_epoch_ref(&channel_id, &epoch_id, &reference)
             .map_err(to_napi)?;
         env.to_js_value(&out)
     }
@@ -314,13 +326,14 @@ impl NodeEngine {
     pub fn decrypt_epoch_ref(
         &self,
         env: Env,
+        channel_id: String,
         epoch_id: String,
         env_ref: JsUnknown,
     ) -> Result<JsUnknown> {
         let env_ref: engine::EngineEncryptedRef = env.from_js_value(env_ref)?;
         let out = self
             .inner
-            .decrypt_epoch_ref(&epoch_id, &env_ref)
+            .decrypt_epoch_ref(&channel_id, &epoch_id, &env_ref)
             .map_err(to_napi)?;
         env.to_js_value(&out)
     }
@@ -349,30 +362,33 @@ impl NodeEngine {
     pub fn build_epoch_code_gate(
         &self,
         env: Env,
+        channel_id: String,
         epoch_id: String,
         code: String,
     ) -> Result<JsUnknown> {
         let out = self
             .inner
-            .build_epoch_code_gate(&epoch_id, &code)
+            .build_epoch_code_gate(&channel_id, &epoch_id, &code)
             .map_err(to_napi)?;
         env.to_js_value(&out)
     }
 
-    /// Joiner: recover an epoch key from an epoch-code gate as a CANDIDATE — held only once the
-    /// epoch's own signed commitment vouches for it (at once if the epoch is this engine's accepted
-    /// head, at `acceptEpoch` otherwise; `holdsEpoch` answers which). A wrong code throws.
+    /// Joiner: recover an epoch key from an epoch-code gate and hold it — **once that epoch has been
+    /// accepted**, whose own signed commitment is what vouches for the key. A wrong code throws, and
+    /// so does an epoch that is not this channel's accepted head. ⓘ Accepting first costs a joiner
+    /// nothing: a non-member accepts every epoch and holds none.
     #[napi(js_name = "redeemEpochCodeGate")]
     pub fn redeem_epoch_code_gate(
         &mut self,
         env: Env,
+        channel_id: String,
         epoch_id: String,
         envelope: JsUnknown,
         code: String,
     ) -> Result<()> {
         let envelope: engine::EnginePassphraseEnvelope = env.from_js_value(envelope)?;
         self.inner
-            .redeem_epoch_code_gate(&epoch_id, &envelope, &code)
+            .redeem_epoch_code_gate(&channel_id, &epoch_id, &envelope, &code)
             .map_err(to_napi)
     }
 
@@ -382,26 +398,26 @@ impl NodeEngine {
     pub fn wrap_epoch_for_gate(
         &self,
         env: Env,
-        epoch_id: String,
         channel_id: String,
+        epoch_id: String,
         gate_public: Buffer,
     ) -> Result<JsUnknown> {
         let out = self
             .inner
-            .wrap_epoch_for_gate(&epoch_id, &channel_id, &gate_public)
+            .wrap_epoch_for_gate(&channel_id, &epoch_id, &gate_public)
             .map_err(to_napi)?;
         env.to_js_value(&out)
     }
 
-    /// Joiner: recover the gate private key with the answer and unwrap the epoch key as a CANDIDATE —
-    /// held only once the epoch's own commitment vouches for it, as `redeemEpochCodeGate` describes. A
-    /// wrong answer or mismatched context throws.
+    /// Joiner: recover the gate private key with the answer, unwrap the epoch key, and hold it —
+    /// **once that epoch has been accepted**, as `redeemEpochCodeGate` describes. A wrong answer or
+    /// mismatched context throws.
     #[napi(js_name = "redeemQuestionGate")]
     pub fn redeem_question_gate(
         &mut self,
         env: Env,
-        epoch_id: String,
         channel_id: String,
+        epoch_id: String,
         envelope: JsUnknown,
         wrapped_private: JsUnknown,
         answer: String,
@@ -410,7 +426,7 @@ impl NodeEngine {
         let wrapped_private: engine::EnginePassphraseEnvelope =
             env.from_js_value(wrapped_private)?;
         self.inner
-            .redeem_question_gate(&epoch_id, &channel_id, &envelope, &wrapped_private, &answer)
+            .redeem_question_gate(&channel_id, &epoch_id, &envelope, &wrapped_private, &answer)
             .map_err(to_napi)
     }
 }

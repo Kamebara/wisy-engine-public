@@ -223,16 +223,19 @@ impl WasmEngine {
         to_js(&self.inner.import_channel_checkpoint(&sealed)?)
     }
 
-    /// Whether this engine currently holds the key for `epochId`.
+    /// Whether this engine currently holds the key for one channel's epoch.
+    ///
+    /// ⚠⚠ An epoch is named by its channel **and** its id: an `epochId` is a string its minter chooses
+    /// and nothing makes it unique across channels.
     #[wasm_bindgen(js_name = holdsEpoch)]
-    pub fn holds_epoch(&self, epoch_id: String) -> bool {
-        self.inner.holds_epoch(&epoch_id)
+    pub fn holds_epoch(&self, channel_id: String, epoch_id: String) -> bool {
+        self.inner.holds_epoch(&channel_id, &epoch_id)
     }
 
     /// Drop a single held epoch key (zeroized). No-op if not held.
     #[wasm_bindgen(js_name = forgetEpoch)]
-    pub fn forget_epoch(&mut self, epoch_id: String) {
-        self.inner.forget_epoch(&epoch_id);
+    pub fn forget_epoch(&mut self, channel_id: String, epoch_id: String) {
+        self.inner.forget_epoch(&channel_id, &epoch_id);
     }
 
     /// Drop every held epoch key (each zeroized).
@@ -245,53 +248,69 @@ impl WasmEngine {
 
     /// Seal a message under a held epoch key. `deviceId`/`pos` are the caller's send coordinates.
     /// Throws if the key is not held or `pos` exceeds the chain cap.
+    ///
+    /// ⚠⚠ `channelId` names the key and is deliberately **not** carried on the returned message: a
+    /// channel id beside a ciphertext is the identifier `channelTag` exists to keep off a record.
     #[wasm_bindgen(js_name = sealMessage)]
     pub fn seal_message(
         &self,
+        channel_id: String,
         epoch_id: String,
         device_id: String,
         pos: f64,
         plaintext: &[u8],
     ) -> Result<JsValue, JsError> {
-        to_js(
-            &self
-                .inner
-                .seal_message(&epoch_id, &device_id, pos as u64, plaintext)?,
-        )
+        to_js(&self.inner.seal_message(
+            &channel_id,
+            &epoch_id,
+            &device_id,
+            pos as u64,
+            plaintext,
+        )?)
     }
 
     /// Open a sealed message with the held epoch key. Throws if the key is not held or authentication
     /// fails. Returns the plaintext bytes.
     #[wasm_bindgen(js_name = openMessage)]
-    pub fn open_message(&self, msg: JsValue) -> Result<Vec<u8>, JsError> {
+    pub fn open_message(&self, channel_id: String, msg: JsValue) -> Result<Vec<u8>, JsError> {
         let msg: EngineSealedMessage = from_js(msg)?;
-        Ok(self.inner.open_message(&msg)?)
+        Ok(self.inner.open_message(&channel_id, &msg)?)
     }
 
     // --- metadata-privacy references --------------------------------------
 
     /// The per-epoch members-only channel pseudonym for a held epoch. Throws if the key is not held.
     #[wasm_bindgen(js_name = channelTag)]
-    pub fn channel_tag(&self, epoch_id: String, channel_id: String) -> Result<String, JsError> {
-        Ok(self.inner.channel_tag(&epoch_id, &channel_id)?)
+    pub fn channel_tag(&self, channel_id: String, epoch_id: String) -> Result<String, JsError> {
+        Ok(self.inner.channel_tag(&channel_id, &epoch_id)?)
     }
 
     /// Encrypt a channel reference under a held epoch key → opaque blob for a public record.
     #[wasm_bindgen(js_name = encryptEpochRef)]
     pub fn encrypt_epoch_ref(
         &self,
+        channel_id: String,
         epoch_id: String,
         reference: JsValue,
     ) -> Result<JsValue, JsError> {
         let reference: EngineEpochRef = from_js(reference)?;
-        to_js(&self.inner.encrypt_epoch_ref(&epoch_id, &reference)?)
+        to_js(
+            &self
+                .inner
+                .encrypt_epoch_ref(&channel_id, &epoch_id, &reference)?,
+        )
     }
 
     /// Recover a channel reference from a held epoch key. Throws if not held or the blob is malformed.
     #[wasm_bindgen(js_name = decryptEpochRef)]
-    pub fn decrypt_epoch_ref(&self, epoch_id: String, env: JsValue) -> Result<JsValue, JsError> {
+    pub fn decrypt_epoch_ref(
+        &self,
+        channel_id: String,
+        epoch_id: String,
+        env: JsValue,
+    ) -> Result<JsValue, JsError> {
         let env: EngineEncryptedRef = from_js(env)?;
-        to_js(&self.inner.decrypt_epoch_ref(&epoch_id, &env)?)
+        to_js(&self.inner.decrypt_epoch_ref(&channel_id, &epoch_id, &env)?)
     }
 
     /// Seal a short value — a channel address — so only this identity can read it back. Keyed on the
@@ -317,24 +336,32 @@ impl WasmEngine {
     #[wasm_bindgen(js_name = buildEpochCodeGate)]
     pub fn build_epoch_code_gate(
         &self,
+        channel_id: String,
         epoch_id: String,
         code: String,
     ) -> Result<JsValue, JsError> {
-        to_js(&self.inner.build_epoch_code_gate(&epoch_id, &code)?)
+        to_js(
+            &self
+                .inner
+                .build_epoch_code_gate(&channel_id, &epoch_id, &code)?,
+        )
     }
 
-    /// Joiner: recover an epoch key from an epoch-code gate as a CANDIDATE — held only once the
-    /// epoch's own signed commitment vouches for it (at once if the epoch is this engine's accepted
-    /// head, at `acceptEpoch` otherwise; `holdsEpoch` answers which). A wrong code throws.
+    /// Joiner: recover an epoch key from an epoch-code gate and hold it — **once that epoch has been
+    /// accepted**, whose own signed commitment is what vouches for the key. A wrong code throws, and
+    /// so does an epoch that is not this channel's accepted head. ⓘ Accepting first costs a joiner
+    /// nothing: a non-member accepts every epoch and holds none.
     #[wasm_bindgen(js_name = redeemEpochCodeGate)]
     pub fn redeem_epoch_code_gate(
         &mut self,
+        channel_id: String,
         epoch_id: String,
         env: JsValue,
         code: String,
     ) -> Result<(), JsError> {
         let env: EnginePassphraseEnvelope = from_js(env)?;
-        self.inner.redeem_epoch_code_gate(&epoch_id, &env, &code)?;
+        self.inner
+            .redeem_epoch_code_gate(&channel_id, &epoch_id, &env, &code)?;
         Ok(())
     }
 
@@ -343,25 +370,25 @@ impl WasmEngine {
     #[wasm_bindgen(js_name = wrapEpochForGate)]
     pub fn wrap_epoch_for_gate(
         &self,
-        epoch_id: String,
         channel_id: String,
+        epoch_id: String,
         gate_public: &[u8],
     ) -> Result<JsValue, JsError> {
         to_js(
             &self
                 .inner
-                .wrap_epoch_for_gate(&epoch_id, &channel_id, gate_public)?,
+                .wrap_epoch_for_gate(&channel_id, &epoch_id, gate_public)?,
         )
     }
 
-    /// Joiner: recover the gate private key with the answer and unwrap the epoch key as a CANDIDATE —
-    /// held only once the epoch's own commitment vouches for it, as `redeemEpochCodeGate` describes. A
-    /// wrong answer or mismatched context throws.
+    /// Joiner: recover the gate private key with the answer, unwrap the epoch key, and hold it —
+    /// **once that epoch has been accepted**, as `redeemEpochCodeGate` describes. A wrong answer or
+    /// mismatched context throws.
     #[wasm_bindgen(js_name = redeemQuestionGate)]
     pub fn redeem_question_gate(
         &mut self,
-        epoch_id: String,
         channel_id: String,
+        epoch_id: String,
         env: JsValue,
         wrapped_private: JsValue,
         answer: String,
@@ -369,7 +396,7 @@ impl WasmEngine {
         let env: EngineGateEnvelope = from_js(env)?;
         let wrapped_private: EnginePassphraseEnvelope = from_js(wrapped_private)?;
         self.inner
-            .redeem_question_gate(&epoch_id, &channel_id, &env, &wrapped_private, &answer)?;
+            .redeem_question_gate(&channel_id, &epoch_id, &env, &wrapped_private, &answer)?;
         Ok(())
     }
 }
@@ -535,12 +562,18 @@ mod tests {
         alice
             .provision_epoch(serde_wasm_bindgen::to_value(&params(1, None, alone)).unwrap())
             .unwrap();
-        assert!(alice.holds_epoch("chan_epoch_1".into()));
+        assert!(alice.holds_epoch("chan".into(), "chan_epoch_1".into()));
 
         let msg = alice
-            .seal_message("chan_epoch_1".into(), "devA".into(), 0.0, b"through wasm")
+            .seal_message(
+                "chan".into(),
+                "chan_epoch_1".into(),
+                "devA".into(),
+                0.0,
+                b"through wasm",
+            )
             .unwrap();
-        let opened = alice.open_message(msg).unwrap();
+        let opened = alice.open_message("chan".into(), msg).unwrap();
         assert_eq!(opened, b"through wasm");
     }
 
@@ -624,7 +657,7 @@ mod tests {
         )
         .unwrap();
         assert!(accepted.held);
-        assert!(next.holds_epoch("chan_epoch_1".into()));
+        assert!(next.holds_epoch("chan".into(), "chan_epoch_1".into()));
 
         // And the acceptance state crosses a restart through the sealed checkpoint: a fresh engine
         // from the same scalar resumes at the head this one accepted.

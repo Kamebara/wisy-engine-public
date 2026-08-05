@@ -91,11 +91,11 @@ test('provision and message through the binding', () => {
   assert.equal(bundle.createdBy, alice.did);
   assert.ok(Buffer.isBuffer(bundle.signature), 'signature crosses as a Buffer');
   assert.equal(bundle.deviceWraps.length, 1);
-  assert.ok(alice.holdsEpoch('chan_epoch_1'));
+  assert.ok(alice.holdsEpoch('chan', 'chan_epoch_1'));
 
-  const sealed = alice.sealMessage('chan_epoch_1', 'devA', 0, Buffer.from('through napi'));
+  const sealed = alice.sealMessage('chan', 'chan_epoch_1', 'devA', 0,Buffer.from('through napi'));
   assert.ok(Buffer.isBuffer(sealed.ciphertext));
-  const opened = alice.openMessage(sealed);
+  const opened = alice.openMessage('chan', sealed);
   assert.equal(Buffer.from(opened).toString('utf8'), 'through napi');
 });
 
@@ -129,7 +129,7 @@ test('a device key loaded from its stored seed opens the wrap', () => {
   assert.equal(accepted.held, true);
   assert.equal(accepted.epochId, 'chan_epoch_1');
   assert.deepEqual(accepted.unverified, []);
-  assert.ok(next.holdsEpoch('chan_epoch_1'));
+  assert.ok(next.holdsEpoch('chan', 'chan_epoch_1'));
 
   // The engine now holds the chain's head, and a sealed checkpoint carries it across a restart: the
   // fresh engine resumes at the head without re-walking, and only this identity's engine can.
@@ -238,10 +238,10 @@ test('the transition verifier does not take the previous epoch on trust', () => 
 test('a non-member cannot open a foreign epoch', () => {
   const alice = Engine.fromScalarWithPqRoot('did:plc:alice', scalar(3), pqRoot(3));
   at(alice, 1, null, [member(alice, true)]);
-  const sealed = alice.sealMessage('chan_epoch_1', 'devA', 0, Buffer.from('secret'));
+  const sealed = alice.sealMessage('chan', 'chan_epoch_1', 'devA', 0,Buffer.from('secret'));
 
   const mallory = Engine.fromScalarWithPqRoot('did:plc:mallory', scalar(9), pqRoot(9));
-  assert.throws(() => mallory.openMessage(sealed));
+  assert.throws(() => mallory.openMessage('chan', sealed));
 });
 
 // The key-free channel reference is deterministic and independent of any identity.
