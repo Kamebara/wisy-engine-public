@@ -33,6 +33,8 @@ use wisy_protocol::identity::{fingerprints_from_public, Identity};
 use wisy_protocol::member_set::{compute_member_set, MemberSetEntry, Role};
 use wisy_protocol::message::{advance_chain_key, derive_chain_root, seal_v2, RatchetPos};
 use wisy_protocol::refs::{derive_channel_ref, derive_channel_tag, derive_invitee_ref};
+use wisy_protocol::sealing::{open_channel_field, SealedField};
+use wisy_protocol::self_index::open_self_index;
 
 const VECTORS_JSON: &str = include_str!("../../../tests/kat/vectors.json");
 const PROTOCOL5_JSON: &str = include_str!("../../../tests/kat/protocol5.json");
@@ -67,6 +69,8 @@ struct Protocol5 {
     #[serde(rename = "ratchetSeal")]
     ratchet_seal: Vec<RatchetSealVec>,
     identity: Vec<IdentityVec>,
+    #[serde(rename = "sealedField")]
+    sealed_field: Vec<SealedFieldVec>,
 }
 
 #[derive(Deserialize)]
@@ -132,6 +136,18 @@ struct KeygenVec {
     seed_hex: String,
     #[serde(rename = "publicHex")]
     public_hex: String,
+}
+
+#[derive(Deserialize)]
+struct SealedFieldVec {
+    purpose: String,
+    #[serde(rename = "ikmHex")]
+    ikm_hex: String,
+    #[serde(rename = "nonceHex")]
+    nonce_hex: String,
+    plaintext: String,
+    #[serde(rename = "ciphertextHex")]
+    ciphertext_hex: String,
 }
 
 #[derive(Deserialize)]
@@ -370,6 +386,35 @@ fn ed25519_keygen_matches_tweetnacl() {
 ///
 /// ⓘ One vector's DID contains a `|` on purpose. Under the retired `did|signing|ecdh|mlkem|suite`
 /// source that DID moved every boundary after it; here it is simply a longer first field.
+/// ⚠⚠ **These replaced two ciphertexts pinned from the frozen client**, in `sealing.rs` and
+/// `self_index.rs`. The sealing did not change — the KDF, the empty salt and the nonce placement are
+/// untouched — but the `channel-name` and `self-index` labels moved to `wisy|v5|`, so nothing that
+/// client wrote opens under these keys. What the old pins proved is proved here instead, and by a
+/// second author rather than a frozen one.
+///
+/// ⓘ Asserted through `open`, not `seal`: the nonce is drawn fresh on every seal, so the direction
+/// that can be pinned at all is the one a reader actually runs.
+#[test]
+fn a_sealed_field_matches_the_independent_oracle() {
+    let v = protocol5();
+    assert!(!v.sealed_field.is_empty());
+    for c in &v.sealed_field {
+        let iv: [u8; 12] = arr::<12>(&c.nonce_hex);
+        let field = SealedField {
+            iv,
+            ciphertext: from_hex(&c.ciphertext_hex),
+        };
+        let opened = match c.purpose.as_str() {
+            "channel-name" => {
+                open_channel_field(std::str::from_utf8(&from_hex(&c.ikm_hex)).unwrap(), &field)
+            }
+            "self-index" => open_self_index(&arr::<32>(&c.ikm_hex), &field),
+            other => panic!("unknown sealed-field purpose {other:?}"),
+        };
+        assert_eq!(opened.expect("the oracle's ciphertext opens"), c.plaintext);
+    }
+}
+
 #[test]
 fn identity_from_seed_matches_the_independent_oracle() {
     let v = protocol5();

@@ -1,14 +1,18 @@
 // Known-Answer Test vector generator — cross-client parity.
 //
-// WHAT THIS FILE NO LONGER EMITS, and why it is a boundary rather than a gap: protocol 5 frames a
-// parameterised HKDF label as a length-prefixed transcript instead of `head|seg|seg`, so channel-tag
-// and the whole message ratchet derive different bytes — and it dropped the identity key fingerprints
-// from a member-set entry, which is a different shape rather than a different value. The reference
-// client is frozen and will never produce any of them, so pretending this generator still owns them
-// would make `vectors.json` claim an agreement that no longer exists. They moved to `protocol5.json`,
-// which the ENGINE defines — and which is vouched for by `reference.mts`, an implementation sharing no
-// code with the engine. ⚠⚠ NOT by wasm/node/uniffi: those three call the same Rust core, so they cover
-// the binding layer and can say nothing about whether a second author reading the spec gets these bytes.
+// WHAT THIS FILE NO LONGER EMITS, and why it is a boundary rather than a gap. Protocol 5 took every
+// COMPOSITION out of the frozen client's reach, in three steps: it framed parameterised HKDF labels as
+// length-prefixed transcripts instead of `head|seg|seg`; it renamed every remaining head to `wisy|v5|`;
+// and it reshaped the identity, which lost its ML-KEM key and moved its fingerprint source. The
+// reference client is frozen and will never produce any of it, so pretending this generator still owns
+// those values would make `vectors.json` claim an agreement that no longer exists.
+//
+// ⇒ What is left here is the PRIMITIVES layer, where the frozen client is still a meaningful second
+// author: Crockford Base32, P-256 scalar→point, ML-KEM-768 and Ed25519 keygen, AES-256-GCM. Everything
+// else lives in `protocol5.json`, which the ENGINE defines and which is vouched for by `reference.mts`,
+// an implementation sharing no code with the engine. ⚠⚠ NOT by wasm/node/uniffi: those three call the
+// same Rust core, so they cover the binding layer and can say nothing about whether a second author
+// reading the spec gets these bytes.
 //
 // Emits `vectors.json` by running the ACTUAL reference client crypto (the WEB engine modules under
 // `WEB/src/engine/*`) on fixed inputs. Every engine binding must reproduce these outputs byte-for-byte,
@@ -18,12 +22,10 @@
 // the two third-party keygens the Rust engine re-implements against different libraries.
 //
 // Two increments live here:
-//   1. deterministic, keypair-free surface (no npm deps): Crockford base32, the three opaque
-//      references (channel-tag / channel-ref / invitee-ref), and the v2 independent ML-KEM seed.
-//   2. identity keygen + compositions: ML-KEM-768 (@noble) and Ed25519 (tweetnacl) public keys from a
-//      seed, the identity fingerprints + Shadow Seal, and AES-256-GCM. These drive the reference
-//      through the `@engine/*` alias so the outputs are the reference's own — a divergence cannot hide
-//      in a re-implementation here.
+//   1. deterministic, keypair-free surface (no npm deps): Crockford base32.
+//   2. keygen and AEAD: ML-KEM-768 (@noble) and Ed25519 (tweetnacl) public keys from a seed, and
+//      AES-256-GCM. These drive the reference through the `@engine/*` alias so the outputs are the
+//      reference's own — a divergence cannot hide in a re-implementation here.
 //
 // ECDH note: the reference never derives a P-256 point from a scalar (it keeps the WebCrypto-generated
 // JWK), so there is no reference output for scalar->point. OpenSSL (Node's `crypto.createECDH`) is used
@@ -253,19 +255,6 @@ const vectors = {
 
   // increment 1
   base32Crockford: base32Inputs.map((bytes) => ({ bytesHex: hex(bytes), out: base32Crockford(bytes) })),
-  channelRef: await Promise.all(
-    channelIds.map(async (channelId) => ({ channelId, ref: await deriveChannelRef(channelId) })),
-  ),
-  inviteeRef: await Promise.all(
-    inviteePairs.map(async ([channelId, inviteeDid]) => ({
-      channelId, inviteeDid, ref: await deriveInviteeRef(channelId, inviteeDid),
-    })),
-  ),
-  mlkemSeedFromRoot: await Promise.all(
-    rootSeeds.map(async (rootSeed) => ({
-      rootSeedHex: hex(rootSeed), seedHex: hex(await deriveMlkemSeedFromRoot(rootSeed)),
-    })),
-  ),
 
   // increment 2
   ecdhPointFromScalar: ecdhScalars.map((scalar) => ({
@@ -277,8 +266,6 @@ const vectors = {
   ed25519Keygen: keygenSeeds.map((s, i) => ({
     seedHex: hex(s.sign), publicHex: hex(b64ToBytes(keygenResults[i].signingPublicB64)),
   })),
-  identityFingerprints,
-  identityV2,
   aeadGcm: await Promise.all(
     gcmCases.map(async (c) => ({
       keyHex: hex(c.key), nonceHex: hex(c.nonce), aadHex: hex(c.aad), plaintextHex: hex(c.pt),

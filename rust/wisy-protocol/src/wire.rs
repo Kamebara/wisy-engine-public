@@ -20,16 +20,20 @@
 //! decision. This module defines only the security-critical bytes: the signed transcripts, the digest,
 //! and the encrypted ref.
 //!
-//! **Provisional brand token.** The domain strings below begin with `shadowcaster` to match the rest
-//! of the protocol. Renaming that token to the `wisy` namespace is a deliberate break made together
-//! with the namespace decision — do not change it piecemeal. See `crate::info` and
-//! `Plans/opensource-split-and-rust-engine.md`.
+//! ⓘ **No domain string is written in this file.** Every transcript head is a row in
+//! [`crate::info`], reached through a named accessor exactly like an HKDF label — they are the same
+//! class of thing (a constant two implementations must agree on byte for byte) and since protocol 5
+//! both go through [`crate::framing`], so the only difference is which function consumes the bytes.
 
 use crate::coverage::{DeviceRecipient, DeviceSnapshot, NotWrapped, NOT_WRAPPED_REASON};
 use crate::epoch::WrappedEpochKey;
 use crate::framing::{transcript, Reader, Writer};
 use crate::identity::Fingerprints;
-use crate::info::epoch_ref_info;
+use crate::info::{
+    archive_body_domain, archive_entry_domain, device_claims_domain, device_key_domain,
+    device_key_id_domain, device_wraps_domain, epoch_bundle_domain, epoch_ref_body_domain,
+    epoch_ref_key_info, identity_domain, identity_rotation_domain,
+};
 use crate::policy::Policy;
 use wisy_crypto::aead::{self, NONCE_LEN};
 use wisy_crypto::error::{CryptoError, Result};
@@ -38,17 +42,8 @@ use wisy_crypto::kdf::hkdf_sha256;
 use wisy_crypto::sign::{verify, Ed25519KeyPair};
 use zeroize::Zeroizing;
 
-// Already `wisy|v5|`: there is no v4 form of either transcript to stay compatible with, so writing
-// them under the old token would mean renaming a label that never shipped.
-const DEVICE_BUNDLE_DOMAIN: &str = "wisy|v5|epoch-bundle";
-const DEVICE_WRAPS_DOMAIN: &str = "wisy|v5|device-wraps";
-const DEVICE_CLAIMS_DOMAIN: &str = "wisy|v5|device-claims";
-// ⓘ Renamed here rather than in the one rename move, because the identity transcript's *shape* changed
-// with protocol 5 (it lost the ML-KEM public key and a fingerprint) — a v4 head over v5 fields would
-// name a record no v4 reader can parse.
-const IDENTITY_DOMAIN: &str = "wisy|v5|identity";
-const IDENTITY_ROTATION_DOMAIN: &str = "wisy|v5|identity-rotation";
-const EPOCH_REF_DOMAIN: &str = "shadowcaster|v4|epoch-ref";
+// ⓘ The domains this file writes are registry rows now, reached through named accessors exactly like
+// the HKDF labels — see [`crate::info`] for why the two kinds live in one list.
 
 // --- wrapped-keys digest ----------------------------------------------------
 
@@ -72,7 +67,7 @@ pub fn device_wraps_digest(entries: &[DeviceWrapDigestEntry]) -> String {
     let mut sorted: Vec<&DeviceWrapDigestEntry> = entries.iter().collect();
     sorted.sort_by(|a, b| a.recipient.key_id.cmp(b.recipient.key_id));
 
-    let mut w = transcript(DEVICE_WRAPS_DOMAIN).u64(sorted.len() as u64);
+    let mut w = transcript(device_wraps_domain()).u64(sorted.len() as u64);
     for e in sorted {
         w = w
             .text(e.recipient.key_id)
@@ -99,7 +94,7 @@ pub fn device_claims_digest(snapshots: &[DeviceSnapshot], not_wrapped: &[NotWrap
     let mut missed: Vec<&NotWrapped> = not_wrapped.iter().collect();
     missed.sort_by(|a, b| a.did.cmp(b.did));
 
-    let mut w = transcript(DEVICE_CLAIMS_DOMAIN).u64(seen.len() as u64);
+    let mut w = transcript(device_claims_domain()).u64(seen.len() as u64);
     for s in seen {
         let mut ids: Vec<&str> = s.key_ids.to_vec();
         ids.sort_unstable();
@@ -182,7 +177,7 @@ pub struct DeviceBundleHeader<'a> {
 /// their lists are large and variable; a policy is six small fixed fields, so a digest would add an
 /// indirection with nothing behind it — and one more place two implementations can hash differently.
 pub fn device_bundle_signing_transcript(h: &DeviceBundleHeader) -> Vec<u8> {
-    let w = transcript(DEVICE_BUNDLE_DOMAIN)
+    let w = transcript(epoch_bundle_domain())
         .u64(h.protocol_version as u64)
         .text(h.channel_id)
         .text(h.epoch_id)
@@ -305,7 +300,7 @@ pub struct DeviceListEntry<'a> {
 
 /// The canonical bytes an identity-record signature covers.
 pub fn identity_signing_transcript(h: &IdentityHeader) -> Vec<u8> {
-    let mut w = transcript(IDENTITY_DOMAIN)
+    let mut w = transcript(identity_domain())
         .text(h.did)
         .opt_text(h.handle)
         .u64(h.version as u64)
@@ -363,7 +358,7 @@ pub fn verify_identity(
 /// compatibility reason, *it interoperates with a v3 client unchanged*, and the identity it attests to
 /// no longer has a v3 form to interoperate with.
 pub fn rotation_proof_payload(did: &str, new_identity_fp: &str, rotated_at: &str) -> Vec<u8> {
-    transcript(IDENTITY_ROTATION_DOMAIN)
+    transcript(identity_rotation_domain())
         .text(did)
         .text(new_identity_fp)
         .text(rotated_at)
@@ -371,16 +366,6 @@ pub fn rotation_proof_payload(did: &str, new_identity_fp: &str, rotated_at: &str
 }
 
 // --- signed device key package (protocol 5, D33/D37) ------------------------
-
-/// Domain for a device key package's own signature.
-///
-/// ⚠ **Already `wisy|v5|`, unlike the four domains above.** Device keys arrive with protocol 5, so
-/// there is no v4 form of this transcript to stay byte-compatible with; writing it as `shadowcaster|v4|`
-/// today would mean renaming a label that never shipped. The rest of the file is renamed in one move
-/// with the KAT re-pin (D39 item 10).
-const DEVICE_KEY_DOMAIN: &str = "wisy|v5|device-key";
-/// Domain for the derivation of a key id from a package's own contents.
-const DEVICE_KEY_ID_DOMAIN: &str = "wisy|v5|device-key-id";
 
 /// The signed fields of one device key package. The `key_id` is deliberately **not** here: it is a
 /// function of these bytes (see [`device_key_id`]), so signing it would be signing a hash of the
@@ -404,7 +389,7 @@ pub struct DeviceKeyHeader<'a> {
 
 /// The canonical bytes a device key package's signature covers.
 pub fn device_key_signing_transcript(h: &DeviceKeyHeader) -> Vec<u8> {
-    transcript(DEVICE_KEY_DOMAIN)
+    transcript(device_key_domain())
         .text(h.did)
         .text(h.device_id)
         .field(h.ecdh_public)
@@ -422,7 +407,7 @@ pub fn device_key_signing_transcript(h: &DeviceKeyHeader) -> Vec<u8> {
 /// to this key id"* would then be a check about a name instead of about a key. Deriving it means a
 /// package cannot be rewritten while keeping its id, and any party can recompute it from public bytes.
 pub fn device_key_id(h: &DeviceKeyHeader) -> String {
-    let mut w = transcript(DEVICE_KEY_ID_DOMAIN);
+    let mut w = transcript(device_key_id_domain());
     w = w.field(&device_key_signing_transcript(h));
     sha256_b64(&w.into_bytes())
 }
@@ -451,11 +436,6 @@ pub fn verify_device_key(
 
 // --- the History Vault's two transcripts (protocol 5, D34/D38) --------------
 
-/// Domain for an archive entry's identity signature.
-const ARCHIVE_ENTRY_DOMAIN: &str = "wisy|v5|archive-entry";
-/// Domain for the sealed body inside one.
-const ARCHIVE_BODY_DOMAIN: &str = "wisy|v5|archive-body";
-
 /// The sealed contents of one archive entry: **which epoch this is, and the root itself, as one
 /// plaintext**.
 ///
@@ -472,7 +452,7 @@ pub fn archive_body_transcript(
     root: &[u8; 32],
 ) -> Zeroizing<Vec<u8>> {
     Zeroizing::new(
-        transcript(ARCHIVE_BODY_DOMAIN)
+        transcript(archive_body_domain())
             .text(&epoch.founded_by)
             .text(&epoch.channel_id)
             .text(&epoch.epoch_id)
@@ -488,7 +468,7 @@ pub fn read_archive_body(
     bytes: &[u8],
 ) -> Result<(crate::archive::ArchivedEpoch, Zeroizing<[u8; 32]>)> {
     let mut r = Reader::new(bytes);
-    if r.text()? != ARCHIVE_BODY_DOMAIN {
+    if r.text()? != archive_body_domain() {
         return Err(CryptoError::InvalidEncoding);
     }
     let founded_by = r.text()?;
@@ -534,7 +514,7 @@ pub struct ArchiveEntryHeader<'a> {
 
 /// The canonical bytes an archive entry's signature covers.
 pub fn archive_entry_signing_transcript(h: &ArchiveEntryHeader) -> Vec<u8> {
-    transcript(ARCHIVE_ENTRY_DOMAIN)
+    transcript(archive_entry_domain())
         .u64(h.protocol_version as u64)
         .field(&h.wrap.ephemeral_public)
         .field(&h.wrap.iv)
@@ -601,7 +581,7 @@ pub struct EpochRefEnvelope {
 
 /// AES-256-GCM subkey for the channel reference, domain-separated from message encryption.
 fn epoch_ref_key(epoch_key: &[u8; 32]) -> Zeroizing<[u8; 32]> {
-    let sub = hkdf_sha256(epoch_key, &[], &epoch_ref_info(), 32);
+    let sub = hkdf_sha256(epoch_key, &[], &epoch_ref_key_info(), 32);
     let mut key = Zeroizing::new([0u8; 32]);
     key.copy_from_slice(sub.as_slice());
     key
@@ -610,7 +590,7 @@ fn epoch_ref_key(epoch_key: &[u8; 32]) -> Zeroizing<[u8; 32]> {
 /// Encrypt the channel reference under the epoch key → opaque blob for the public record.
 pub fn encrypt_epoch_ref(epoch_key: &[u8; 32], r: &EpochRef) -> EpochRefEnvelope {
     let key = epoch_ref_key(epoch_key);
-    let body = transcript(EPOCH_REF_DOMAIN)
+    let body = transcript(epoch_ref_body_domain())
         .text(&r.founded_by)
         .text(&r.channel_id)
         .text(&r.epoch_id)
@@ -629,7 +609,7 @@ pub fn decrypt_epoch_ref(epoch_key: &[u8; 32], env: &EpochRefEnvelope) -> Result
     let key = epoch_ref_key(epoch_key);
     let body = aead::open(&key, &env.iv, &env.ciphertext, &[])?;
     let mut r = Reader::new(&body);
-    if r.text()? != EPOCH_REF_DOMAIN {
+    if r.text()? != epoch_ref_body_domain() {
         return Err(CryptoError::InvalidEncoding);
     }
     let founded_by = r.text()?;
@@ -1111,7 +1091,7 @@ mod tests {
         assert_eq!(
             rotation_proof_payload("did:plc:alice", "newfp", "2026-07-24T01:00:00.000Z"),
             [
-                f(IDENTITY_ROTATION_DOMAIN),
+                f(identity_rotation_domain()),
                 f("did:plc:alice"),
                 f("newfp"),
                 f("2026-07-24T01:00:00.000Z"),

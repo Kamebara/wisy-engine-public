@@ -1,35 +1,35 @@
 {
-  "note": "Protocol-5 KAT vectors for the derivations whose bytes the label framing moved, and for the three a channel's founder moved (D10). These are ENGINE-DEFINED and cannot be regenerated from the frozen WEB reference client, which will never produce them - see README.md. Byte fields are lowercase hex. Every binding must reproduce these byte-for-byte.",
+  "note": "Protocol-5 KAT vectors for every composition the break moved: the label framing (D39.1), the founder a channel is named by (D10), the reshaped identity, and the wisy|v5| rename of every remaining head. These are ENGINE-DEFINED and cannot be regenerated from the frozen WEB reference client, which will never produce them - see README.md. What vouches for them is reference.mts, a second implementation sharing no code with the engine; the identity and sealedField sections were COMPUTED BY IT FIRST and pinned from there. Byte fields are lowercase hex. Every binding must reproduce these byte-for-byte.",
   "channelRef": [
     {
       "foundedBy": "did:plc:alice",
       "channelId": "chan",
-      "ref": "SdhPfHXVYG5OsVWTbVO5sQ"
+      "ref": "62-PqIUBTyRWw1k4CYuZWA"
     },
     {
       "foundedBy": "did:plc:mallory",
       "channelId": "chan",
-      "ref": "M31nigMVj-DbZN6VWUA9kw"
+      "ref": "PRzHnSmzJiJLnpVGFqQ3sA"
     },
     {
       "foundedBy": "did:plc:alice",
       "channelId": "space-1/room-2",
-      "ref": "zThDm-HqL78dh_AmMC0CVw"
+      "ref": "143XX5RRbA0BXcN9KuSrpg"
     },
     {
       "foundedBy": "did:plc:alice",
       "channelId": "",
-      "ref": "8XiQLqfzfSgBEsdRISwTfA"
+      "ref": "feqQm06TInbbgmOeM0PmXQ"
     },
     {
       "foundedBy": "did:plc:alice",
       "channelId": "ge.shadowcaster.wsync.channel/3labc",
-      "ref": "S-w4SpJa0LW8evl6MiHTNg"
+      "ref": "wmirX7ebaIQBQlT712uMcQ"
     },
     {
       "foundedBy": "did:web:example.com",
       "channelId": "🔒-secret",
-      "ref": "6SMGg_kO-5Qpg-pT8qpddA"
+      "ref": "ZMKY2Iid4s2fL4sA5uDZFA"
     }
   ],
   "inviteeRef": [
@@ -37,25 +37,25 @@
       "foundedBy": "did:plc:alice",
       "channelId": "chan",
       "inviteeDid": "did:plc:alice",
-      "ref": "qPjiqCm2GN5oTIfFJClolg"
+      "ref": "cXgWC15odRArp_LVvO-kcw"
     },
     {
       "foundedBy": "did:plc:mallory",
       "channelId": "chan",
       "inviteeDid": "did:plc:alice",
-      "ref": "Ka_DwktaLh-DmGtWdQaOEQ"
+      "ref": "4rgD5NNuHu-u_RAPk-UCZg"
     },
     {
       "foundedBy": "did:plc:alice",
       "channelId": "space-1",
       "inviteeDid": "did:plc:bob2345",
-      "ref": "EcB8ELH8HIVmQlKNPSHIpw"
+      "ref": "Xspz9SNvc1HmpqMgN-RTwA"
     },
     {
       "foundedBy": "did:web:example.com",
       "channelId": "🔒-secret",
       "inviteeDid": "did:web:example.com",
-      "ref": "fMM_Qovrzn7Iru7AdywFhA"
+      "ref": "dLcF3NceD5jRS1cvu2x6hg"
     }
   ],
   "channelTag": [
@@ -63,43 +63,43 @@
       "epochKeyHex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
       "foundedBy": "did:plc:alice",
       "channelId": "chan",
-      "tag": "tUQkdXaqyYviJVoKbhRlcQ"
+      "tag": "T7avXn_pOWNZxSXyv_-WdQ"
     },
     {
       "epochKeyHex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
       "foundedBy": "did:plc:mallory",
       "channelId": "chan",
-      "tag": "y4_5g0bKWTx-AjdJcJbDDA"
+      "tag": "7HlyseQ8GMUmuTWaOWY9vQ"
     },
     {
       "epochKeyHex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "foundedBy": "did:plc:alice",
       "channelId": "space-1/room-2",
-      "tag": "inS2AVN5j9l9MAwJQWzcyA"
+      "tag": "GKsmrFT-KbN01mn52Af6OA"
     },
     {
       "epochKeyHex": "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
       "foundedBy": "did:plc:alice",
       "channelId": "ge.shadowcaster.wsync.channel/3labc",
-      "tag": "3PSP9RXSQAoH2TH2iBk44w"
+      "tag": "UOSk27O1_cQiN3DTPc0UWw"
     },
     {
       "epochKeyHex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
       "foundedBy": "did:plc:alice",
       "channelId": "chan|other",
-      "tag": "j6E2mqomD1HMe0ptiJQPzQ"
+      "tag": "mBM4T0ylApix-b9RnDOGUg"
     },
     {
       "epochKeyHex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
       "foundedBy": "did:plc:a",
       "channelId": "bchan",
-      "tag": "78H3MjgyWbsQLD_XNZ5WWg"
+      "tag": "m5Ai824UBXW1r4fo4ZoYQg"
     },
     {
       "epochKeyHex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
       "foundedBy": "did:plc:ab",
       "channelId": "chan",
-      "tag": "Zd5Z1IBeJk6q2fJfifXkHw"
+      "tag": "FXp0egFFBvg7dqorVWkStQ"
     }
   ],
   "memberSet": {
@@ -122,9 +122,9 @@
       "senderDid": "did:plc:bob",
       "deviceId": "dev1",
       "chainKeysHex": [
-        "c86c4cb76997ed145910cee428e23ecbc973e5376b5e487c4cc4392b0cbc8b00",
-        "5cebec5e9632e6ca9f3b1128ce8b6adb4a84997987d96f9aa07de9c482faf59d",
-        "babb5613bfbb63fdede09c9fc07d1059de159788cf894180bba78a454968b2da"
+        "8a25fd6420ebee532d10f4f53c0d49209f407b50a61e964b237f224aaeebfe9b",
+        "bf54426d5d5538a2d39c8f0b4b1945a7b6b0d022771bd2ecd1da19eb343f388d",
+        "81603b067a0c5e11278ace05dd2becd0be5a490e221f4e71f713c5b722e1332d"
       ]
     },
     {
@@ -133,9 +133,9 @@
       "senderDid": "did:plc:alice",
       "deviceId": "dev-2",
       "chainKeysHex": [
-        "ed03446290762aaf24e9d76f43856de02031b8ab0910033e3da9d6510a7e9aef",
-        "bc0dbff07d7a2e4c1f3870fe484f3d4a00ae5f5a5fa0475503079940933cc121",
-        "c546aed42010c1f7b0adff2f58427ba4e96d08d040d83c51879007c238578628"
+        "fd526c383e495d55b7d8c1904f93b26d3cdbbecf51e6feb84bba0bad7a4a1942",
+        "430a22c0341ba9b07a8889db4386b8579fb761f838890e153bfa5cfe81d471ec",
+        "f976bf7529a86e6ad7464ddd78ac4d25f483350a1e20ba24a7ed7253d3ea96f3"
       ]
     }
   ],
@@ -148,7 +148,7 @@
       "pos": 0,
       "nonceHex": "000102030405060708090a0b",
       "plaintextHex": "6669727374",
-      "ciphertextHex": "e384a0c9cfbe3d0e6028044a418f1fbbd563b64f73"
+      "ciphertextHex": "782fa58bf505e4a4e2437b45d66f730accd4db7c9f"
     },
     {
       "rawEpochKeyHex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
@@ -158,7 +158,23 @@
       "pos": 5,
       "nonceHex": "aaaaaaaaaaaaaaaaaaaaaaaa",
       "plaintextHex": "736563726574206d657373616765",
-      "ciphertextHex": "4153d38bfa924e94328671ae73945859a4382b12bb701fc62652b56e70e9"
+      "ciphertextHex": "1ae01a31cb26e03a76b3a5d2566682d6cdd649d72e091827d9d6ac66b456"
+    }
+  ],
+  "sealedField": [
+    {
+      "purpose": "channel-name",
+      "ikmHex": "6e796a62616471656569726f77",
+      "nonceHex": "98b58bd334655482d02112a7",
+      "plaintext": "Ghost Market",
+      "ciphertextHex": "a2be9bea01f77855ec5882861d82f354858eb5a49c00509cbb952571"
+    },
+    {
+      "purpose": "self-index",
+      "ikmHex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+      "nonceHex": "538ea664ab2113425ee4998f",
+      "plaintext": "at://did:plc:z72i7hdynmk6r22z27h6tvur/ge.shadowcaster.wsync.channel/nyjbadqeeirow",
+      "ciphertextHex": "990c9f9b485bba6ec9b0eb09a2d0b9fca223f846cdbfca2050c14d34337f937c03a9704685fc48543f6c057464de9247e6b8102b61b425f3ccc0fb72ebf3f00075839b2673d54d1a3f938a423ffeee272b401f5880fc916cb902bb31abd17a50ee"
     }
   ],
   "identity": [

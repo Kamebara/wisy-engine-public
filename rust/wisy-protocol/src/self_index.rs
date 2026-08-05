@@ -120,24 +120,19 @@ mod tests {
         assert!(open_channel_field("nyjbadqeeirow", &sealed).is_err());
     }
 
-    /// Byte-parity with the deployed TypeScript client, which is what makes this worth putting in the
-    /// engine rather than writing twice. Produced by `WEB/src/engine/cryptoPrimitives.ts`
-    /// (`deriveSelfIndexKey` + `encryptToSelfIndex`) run verbatim over the scalar below, and pasted:
-    /// if the KDF, the label, the empty salt or the nonce placement ever drift, this stops opening —
-    /// and with it, every membership record that client already wrote.
+    /// ⚠⚠ **A ciphertext from the frozen client stood here and protocol 5 ended it** — twice over. The
+    /// `self-index` label moved to `wisy|v5|`, and the scalar it is keyed on is no longer a stored DNA
+    /// value but a draw from the `identitySeed`. Nothing that client sealed opens under this key.
+    ///
+    /// ⓘ What it proved is not dropped, it changed hands: the same composition is pinned in
+    /// `tests/kat/protocol5.json` and reproduced by `tests/kat/reference.mts`, which is a second
+    /// author rather than a frozen one — see `tests/kat/README.md`.
     #[test]
-    fn opens_a_value_sealed_by_the_reference_client() {
-        use wisy_crypto::encoding::b64_decode;
-
-        let iv = b64_decode("U46mZKshE0Je5kmP").unwrap();
-        let ciphertext = b64_decode(
-            "Ym4yE/JFIBL9zTVmAyxE7q2vD5XGwt9LRj/28cvbgS2eCPKj+tcwOXrMgvV3niUwpkb2aH7NZpGim7TSFhNWzESC5jX8ZkEWXGuyn9ObPqjq5m+w9isCT3Y66pKqOkG+SA==",
-        )
-        .unwrap();
-        let field = SealedField {
-            iv: iv.try_into().expect("a 12-byte nonce"),
-            ciphertext,
-        };
-        assert_eq!(open_self_index(&scalar(1), &field).unwrap(), URI);
+    fn a_value_survives_a_restore_and_nothing_else_about_the_machine() {
+        // ⓘ The claim the primitive exists for, with nothing left over: the key is a function of the
+        // scalar alone, so a fresh engine on a machine that has never seen the channel reads it.
+        let sealed = seal_self_index(&scalar(1), URI);
+        assert_eq!(open_self_index(&scalar(1), &sealed).unwrap(), URI);
+        assert!(open_self_index(&scalar(2), &sealed).is_err());
     }
 }

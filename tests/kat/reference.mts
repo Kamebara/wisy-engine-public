@@ -76,15 +76,17 @@ const parameterised = (head: string, ...segs: Uint8Array[]): Uint8Array => conca
 // Written out at each label rather than through a shared helper: a helper here would be one place for
 // this file and the engine to be wrong together.
 const channelTagInfo = (foundedBy: string, channelId: string) =>
-  parameterised('shadowcaster|v1|channel-tag', text(foundedBy), text(channelId));
+  parameterised('wisy|v5|channel-tag', text(foundedBy), text(channelId));
 const channelRefInfo = (foundedBy: string, channelId: string) =>
-  parameterised('shadowcaster|v1|channel-ref', text(foundedBy), text(channelId));
+  parameterised('wisy|v5|channel-ref', text(foundedBy), text(channelId));
 const inviteeRefInfo = (foundedBy: string, channelId: string) =>
-  parameterised('shadowcaster|v1|invitee-ref', text(foundedBy), text(channelId));
+  parameterised('wisy|v5|invitee-ref', text(foundedBy), text(channelId));
 const msgChainInfo = (epochId: string, senderDid: string, deviceId: string) =>
-  parameterised('shadowcaster|v2|msgchain', text(epochId), text(senderDid), text(deviceId));
-const msgKeyInfo = () => fixed('shadowcaster|v2|msgkey');
-const msgNextInfo = () => fixed('shadowcaster|v2|msgnext');
+  parameterised('wisy|v5|msg-chain', text(epochId), text(senderDid), text(deviceId));
+const msgKeyInfo = () => fixed('wisy|v5|msg-key');
+const msgNextInfo = () => fixed('wisy|v5|msg-next');
+const channelNameKeyInfo = () => fixed('wisy|v5|channel-name');
+const selfIndexKeyInfo = () => fixed('wisy|v5|self-index');
 const identitySigningSeedInfo = () => fixed('wisy|v5|identity-signing-seed');
 const identityEcdhScalarInfo = (counter: number) =>
   parameterised('wisy|v5|identity-ecdh-scalar', u64(counter));
@@ -102,9 +104,10 @@ const identityFpTranscript = (did: string, ecdhPublic: Uint8Array, signingPublic
     field(signingPublic),
   );
 
-// The v2 ratchet AAD is not a label: it is bound by AES-GCM, not read as fields by a KDF.
+// The ratchet AAD is not a label — it is bound by AES-GCM rather than read as fields by a KDF — but it
+// is written with the same encoder, and since protocol 5 it is framed like everything else.
 const ratchetAad = (epochId: string, senderDid: string, deviceId: string, pos: number) =>
-  utf8(`sc|v2|${epochId}|${senderDid}|${deviceId}|${pos}`);
+  concat(text('wisy|v5|msg-aad'), text(epochId), text(senderDid), text(deviceId), u64(pos));
 
 // The member-set snapshot is not a label either — it is a signing transcript, hashed rather than fed to
 // a KDF — but it is built with the same encoder: the domain, the count, then a did and a role per entry.
@@ -209,6 +212,15 @@ async function identityFromSeed(did: string, identitySeed: Uint8Array) {
   };
 }
 
+// One channel display field, and one self-index value: the same composition — HKDF(ikm, no salt,
+// fixed label) then AES-GCM with no AAD — under the two labels that name it. ⓘ These two replaced
+// ciphertexts pinned from the frozen client, whose labels protocol 5 renamed.
+async function sealedField(purpose: string, ikm: Uint8Array, nonce: Uint8Array, plaintext: string) {
+  const info = purpose === 'channel-name' ? channelNameKeyInfo() : selfIndexKeyInfo();
+  const key = await hkdf(ikm, EMPTY, info, 32);
+  return toHex(await aesGcmSeal(key, nonce, EMPTY, utf8(plaintext)));
+}
+
 // ⓘ Sorted here, because this is the minter's side. A verifier hashes what arrived, so an unsorted list
 // is refused rather than repaired — a distinction this file can only honour by not hiding it in a helper.
 async function memberSetHash(members: { did: string; role: string }[]) {
@@ -223,6 +235,9 @@ type ChannelRefVec = Chan & { ref: string };
 type InviteeRefVec = Chan & { inviteeDid: string; ref: string };
 type ChannelTagVec = Chan & { epochKeyHex: string; tag: string };
 type MemberEntryVec = { did: string; role: string };
+type SealedFieldVec = {
+  purpose: string; ikmHex: string; nonceHex: string; plaintext: string; ciphertextHex: string;
+};
 type IdentityVec = {
   did: string; identitySeedHex: string;
   ecdhPublicHex: string; signingPublicHex: string;
@@ -242,6 +257,7 @@ const vectors = JSON.parse(readFileSync(join(here, 'protocol5.json'), 'utf8')) a
   channelTag: ChannelTagVec[]; memberSet: MemberSetVec;
   ratchetChain: RatchetChainVec[]; ratchetSeal: RatchetSealVec[];
   identity: IdentityVec[];
+  sealedField: SealedFieldVec[];
 };
 
 let checked = 0;
@@ -290,6 +306,12 @@ for (const c of vectors.identity) {
   expect(`identity identityFp ${c.did}`, id.identityFp, c.identityFp);
   expect(`shadow seal code ${c.did}`, id.sealCode, c.sealCode);
   expect(`shadow seal qr ${c.did}`, id.sealQr, c.sealQr);
+}
+
+for (const c of vectors.sealedField) {
+  expect(`sealedField ${c.purpose}`,
+    await sealedField(c.purpose, fromHex(c.ikmHex), fromHex(c.nonceHex), c.plaintext),
+    c.ciphertextHex);
 }
 
 for (const c of vectors.ratchetSeal) {

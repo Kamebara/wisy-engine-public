@@ -292,17 +292,10 @@ test('a channel field seals and opens through the binding', () => {
   assert.throws(() => openChannelField('other', sealed));
 });
 
-// Byte parity with the deployed TypeScript client — the reason this primitive moved into the engine
-// at all. These bytes came out of `WEB/src/engine/cryptoPrimitives.ts` (`encryptChannelName`).
-test('opens a field sealed by the reference client', () => {
-  assert.equal(
-    openChannelField('nyjbadqeeirow', {
-      iv: 'mLWL0zRlVILQIRKn',
-      ciphertext: 'lSyTqQxoteBxXE6ZvyHF7sQcdug=',
-    }),
-    'nika',
-  );
-});
+// ⚠⚠ A ciphertext from the retired client stood here and protocol 5 ended it: the sealing is
+// untouched, but the `channel-name` label moved from `shadowcaster|v1|` to `wisy|v5|`, so nothing that
+// client wrote opens under this key. What it proved is pinned in `tests/kat/protocol5.json` now and
+// reproduced by `tests/kat/reference.mts` — a second author rather than a frozen one.
 
 // A value sealed to an identity comes back on a SECOND engine built from the same scalar — which is
 // the claim the primitive exists for, since the scalar is what a DNA backup restores. And it does not

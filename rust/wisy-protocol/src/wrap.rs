@@ -45,7 +45,9 @@ mod tests {
     fn deterministic_and_hybrid_differs_from_ecdh_only() {
         let ecdh = [7u8; 32];
         let kem = [9u8; 32];
-        let info = b"shadowcaster|v3|epoch-wrap|c|e|1|did:bob|did:alice|hybrid";
+        // ⓘ Any bytes at all: this function takes `info` as an opaque argument, so the test does not
+        // reach into the registry for a real label — it asserts the mixing, not the label.
+        let info = b"test|wrap-info";
 
         let ecdh_only = hybrid_wrapping_key(&ecdh, None, info);
         assert_eq!(ecdh_only, hybrid_wrapping_key(&ecdh, Some(&[]), info)); // empty == absent

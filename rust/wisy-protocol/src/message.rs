@@ -16,15 +16,20 @@
 //! chainKey0     = HKDF(rawEpochKey, msg-chain(epochId, senderDid, deviceId))
 //! msgKey[i]     = HKDF(chainKey[i], msg-key)    -> AES-256-GCM key
 //! chainKey[i+1] = HKDF(chainKey[i], msg-next)
-//! AAD           = utf8("sc|v2|<epochId>|<sdid>|<dev>|<pos>")
+//! AAD           = transcript(msg-aad) ‖ epochId ‖ senderDid ‖ deviceId ‖ pos
 //! ```
 //!
-//! ⚠ The three labels are registry rows ([`crate::info`]), not strings written here — and since
-//! protocol 5 the parameterised one is a **length-prefixed transcript**, not `head|seg|seg`. ⓘ The AAD
-//! above is still a pipe-joined string: it is not a label, it is bound by AES-GCM rather than
-//! separating fields for a KDF, and its coordinates are the same ones the chain already derives from.
+//! ⚠ All four strings are registry rows ([`crate::info`]), not text written here, and since protocol 5
+//! every one of them is a **length-prefixed transcript** rather than `head|seg|seg`.
+//!
+//! ⓘ **The AAD was the last pipe-joined interpolation in the protocol**, `sc|v2|…`, and it went with
+//! the rest. It was not exploitable: `("a|b", "c")` and `("a", "b|c")` did render one AAD, but the
+//! message key is derived from `msg-chain` over the same coordinates and that label has been framed
+//! since D39.1 — so the two cases already had different keys and neither could open the other's
+//! ciphertext. What is gone is the second rule: *the AAD is unambiguous because the key beside it is*.
 
-use crate::info::{message_chain_info, message_key_info, message_next_info};
+use crate::framing::transcript;
+use crate::info::{message_aad_domain, message_chain_info, message_key_info, message_next_info};
 use wisy_crypto::aead::{self, KEY_LEN, NONCE_LEN};
 use wisy_crypto::error::{CryptoError, Result};
 use wisy_crypto::kdf::hkdf_sha256;
@@ -33,9 +38,14 @@ use zeroize::Zeroizing;
 /// Hard cap on how far a chain may be advanced for one message (hostile-position DoS bound).
 pub const MAX_CHAIN_POSITION: u64 = 100_000;
 
-/// AAD binding the wire coordinates to a v2 ciphertext (splice protection).
+/// AAD binding the wire coordinates to a ciphertext (splice protection).
 pub fn ratchet_aad(epoch_id: &str, sender_did: &str, device_id: &str, pos: u64) -> Vec<u8> {
-    format!("sc|v2|{epoch_id}|{sender_did}|{device_id}|{pos}").into_bytes()
+    transcript(message_aad_domain())
+        .text(epoch_id)
+        .text(sender_did)
+        .text(device_id)
+        .u64(pos)
+        .into_bytes()
 }
 
 fn hkdf32(ikm: &[u8], info: &[u8]) -> Zeroizing<[u8; KEY_LEN]> {
@@ -139,9 +149,33 @@ mod tests {
 
     #[test]
     fn aad_is_byte_exact() {
+        let f = |s: &str| {
+            let mut out = (s.len() as u32).to_le_bytes().to_vec();
+            out.extend_from_slice(s.as_bytes());
+            out
+        };
         assert_eq!(
-            String::from_utf8(ratchet_aad("ep", "did:bob", "dev1", 3)).unwrap(),
-            "sc|v2|ep|did:bob|dev1|3"
+            ratchet_aad("ep", "did:bob", "dev1", 3),
+            [
+                f("wisy|v5|msg-aad"),
+                f("ep"),
+                f("did:bob"),
+                f("dev1"),
+                3u64.to_le_bytes().to_vec(),
+            ]
+            .concat()
+        );
+    }
+
+    #[test]
+    fn an_aad_boundary_can_no_longer_be_moved() {
+        // ⓘ Under `sc|v2|<epochId>|<sdid>|<dev>|<pos>` these two produced one AAD. It was never
+        // exploitable — `msg-chain` has been framed since D39.1, so the two cases had different keys
+        // and neither could open the other's ciphertext — but it left the AAD relying on the label
+        // beside it rather than on its own bytes.
+        assert_ne!(
+            ratchet_aad("a|b", "c", "dev1", 0),
+            ratchet_aad("a", "b|c", "dev1", 0)
         );
     }
 

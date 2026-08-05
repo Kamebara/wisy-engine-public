@@ -50,7 +50,7 @@ pub const CRYPTO_IDENTITY_VERSION: u16 = 2;
 /// construction D39.1 abolished everywhere else and the last one left in the protocol. It was never
 /// ambiguous in practice (a DID contains no `|`), which is precisely the argument that kept it: the
 /// rule held *by being remembered*, on every implementation, forever. Framing discharges it.
-const IDENTITY_FP_DOMAIN: &str = "wisy|v5|identity-fingerprint";
+use crate::info::identity_fingerprint_domain;
 
 /// The three identity fingerprints; `identity` is the Shadow Seal source.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -140,7 +140,7 @@ pub fn identity_fingerprint_transcript(
     ecdh_public: &[u8],
     signing_public: &[u8; 32],
 ) -> Vec<u8> {
-    transcript(IDENTITY_FP_DOMAIN)
+    transcript(identity_fingerprint_domain())
         .text(did)
         .text(CRYPTO_SUITE)
         .u64(CRYPTO_IDENTITY_VERSION as u64)
@@ -256,7 +256,7 @@ mod tests {
             out
         };
         let want: Vec<u8> = [
-            f(IDENTITY_FP_DOMAIN.as_bytes()),
+            f(identity_fingerprint_domain().as_bytes()),
             f(b"did:plc:x"),
             f(CRYPTO_SUITE.as_bytes()),
             2u64.to_le_bytes().to_vec(),

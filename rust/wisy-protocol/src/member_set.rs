@@ -26,7 +26,7 @@ use wisy_crypto::hash::sha256_b64;
 ///
 /// ⬜ Already `wisy|v5|`, and it joins [`crate::info::LABELS`] with the other signing-transcript
 /// domains — same class of thing, and since D39.1 the same encoder.
-const MEMBER_SET_DOMAIN: &str = "wisy|v5|member-set";
+use crate::info::member_set_domain;
 
 /// A member's role within a channel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,7 +98,7 @@ pub fn is_canonical(entries: &[MemberSetEntry]) -> bool {
 /// quietly repaired. ⚠ That is the only unsorted list this catches — see [`is_canonical`] for the one
 /// it cannot.
 pub fn member_set_hash(entries: &[MemberSetEntry]) -> String {
-    let mut w = transcript(MEMBER_SET_DOMAIN).u64(entries.len() as u64);
+    let mut w = transcript(member_set_domain()).u64(entries.len() as u64);
     for e in entries {
         w = w.text(&e.did).text(e.role.as_wire());
     }

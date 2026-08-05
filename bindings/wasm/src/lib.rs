@@ -856,18 +856,8 @@ mod tests {
         assert!(open_channel_field("other".into(), sealed).is_err());
     }
 
-    // Byte parity with the deployed TypeScript client, which is why this primitive moved into the
-    // engine. These bytes came out of `WEB/src/engine/cryptoPrimitives.ts` (`encryptChannelName`).
-    #[wasm_bindgen_test]
-    fn opens_a_field_sealed_by_the_reference_client() {
-        let field = serde_wasm_bindgen::to_value(&EngineSealedField {
-            iv: "mLWL0zRlVILQIRKn".into(),
-            ciphertext: "lSyTqQxoteBxXE6ZvyHF7sQcdug=".into(),
-        })
-        .unwrap();
-        assert_eq!(
-            open_channel_field("nyjbadqeeirow".into(), field).unwrap(),
-            "nika"
-        );
-    }
+    // ⚠⚠ A ciphertext from the retired client stood here and protocol 5 ended it: the sealing is
+    // untouched, but the `channel-name` label moved from `shadowcaster|v1|` to `wisy|v5|`, so nothing
+    // that client wrote opens under this key. What it proved is pinned in `tests/kat/protocol5.json`
+    // now and reproduced by `tests/kat/reference.mts` — a second author rather than a frozen one.
 }

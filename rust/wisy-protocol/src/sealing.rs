@@ -135,18 +135,23 @@ mod tests {
 
     /// Byte-parity with the deployed TypeScript client, which is the whole point of moving this
     /// primitive into the engine. Produced by `WEB/src/engine/cryptoPrimitives.ts`
-    /// (`encryptChannelName`) and pasted verbatim: if the KDF, the label, the empty salt or the
-    /// nonce placement ever drift, this stops opening.
+    /// ⚠⚠ **A ciphertext from the frozen client stood here and protocol 5 ended it** — the KDF, the
+    /// empty salt and the nonce placement are all untouched, but the `channel-name` label moved from
+    /// `shadowcaster|v1|` to `wisy|v5|`, so nothing that client sealed opens under this key.
+    ///
+    /// ⓘ What it proved is not dropped, it changed hands: the same composition is pinned in
+    /// `tests/kat/protocol5.json` and reproduced by `tests/kat/reference.mts`, which is a second
+    /// author rather than a frozen one — see `tests/kat/README.md`.
     #[test]
-    fn opens_a_field_sealed_by_the_reference_client() {
-        use wisy_crypto::encoding::b64_decode;
-
-        let iv = b64_decode("mLWL0zRlVILQIRKn").unwrap();
-        let ciphertext = b64_decode("lSyTqQxoteBxXE6ZvyHF7sQcdug=").unwrap();
-        let field = SealedField {
-            iv: iv.try_into().expect("a 12-byte nonce"),
-            ciphertext,
-        };
-        assert_eq!(open_channel_field("nyjbadqeeirow", &field).unwrap(), "nika");
+    fn a_wrong_channel_id_is_the_same_answer_as_a_tampered_field() {
+        // ⓘ The property left to assert here: the two failures are indistinguishable, which is what
+        // lets a sweep over a world-readable repository drop what it cannot name without saying why.
+        let sealed = seal_channel_field("nyjbadqeeirow", "Ghost Market");
+        let mut tampered = sealed.clone();
+        tampered.ciphertext[0] ^= 0xff;
+        assert_eq!(
+            open_channel_field("someotherchannel", &sealed),
+            open_channel_field("nyjbadqeeirow", &tampered)
+        );
     }
 }

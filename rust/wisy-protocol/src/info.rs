@@ -1,4 +1,4 @@
-//! Domain-separated HKDF `info` labels, and the registry that is the only place they exist.
+//! Every domain-separating string in the protocol, and the registry that is the only place they exist.
 //!
 //! Every derived key in the protocol is bound to a distinct context so that a key produced for one
 //! purpose can never be replayed for another (a member wrap can't become a gate wrap, a channel tag
@@ -34,20 +34,24 @@
 //! i.e. on one of five implementations a key nobody else derives. It is asserted at the render, tested
 //! over the whole registry, and pinned per label by a known-answer test.
 //!
-//! ⚠ **Provisional brand token.** The literals below still begin with `shadowcaster` where they
-//! shipped that way. Renaming that token to the `wisy` namespace is part of the protocol-5 break and
-//! is made in **one move** with the KAT re-pin — never piecemeal, and never one label at a time.
-//! ⓘ The registry is what makes that move a diff in one column instead of a search across six files.
+//! ⚡⚡ **The brand rename happened here, in one move, with the KAT re-pin.** Every head reads
+//! `wisy|v5|` — the `shadowcaster|v1|`, `|v2|`, `|v3|`, `|v4|` and `shadowcaster-signing-seed-v1`
+//! spellings are gone, and with them the last case where a row carried protocol-5 *inputs* under a
+//! head that said `v1`. The registry is what made that a diff in one column instead of a search across
+//! six files. ⚠ It is the **protocol** token that moved: `ge.shadowcaster.*` NSIDs are published record
+//! names and are unchanged (see [`crate::identity::CRYPTO_IDENTITY_TYPE`]).
 //!
-//! ⓘ So a row may already carry protocol-5 **inputs** under a head that still reads `v1` or `v3` — the
-//! channel-naming labels gained `foundedBy` with D10. A row is its head *and* its inputs, both
-//! published; nothing here has ever claimed that a version token in a head implies the shape beside it.
-//! The heads and the `introduced_in` column are corrected together, in that one move.
+//! ## Two kinds of string, one list
 //!
-//! ⬜ **Not yet in the registry:** the signing-transcript domains in [`crate::wire`]. They are the same
-//! class of thing — a constant string two implementations must agree on byte for byte — and since both
-//! now go through [`crate::framing`] the difference is only which function consumes the bytes. They
-//! join the registry with the KATs, in this phase.
+//! A row is HKDF `info` or the head of a canonical transcript — [`Label::feeds`] says which, because it
+//! is the one thing a fifth binding cannot read off the string itself. They live in one list because
+//! the property that matters spans both: ⚠⚠ **a head belongs to exactly one purpose.** The same text
+//! used as a fixed HKDF label and as a transcript head produces *different* bytes (one is written
+//! verbatim, the other length-prefixed), so nothing would have collided — and two purposes sharing a
+//! name is still a mistake waiting for the day one of them changes how it is written. It happened
+//! once already: `epoch-ref` named both the sub-key that seals a public epoch record's channel
+//! reference and the transcript of the record itself, and the two are now `epoch-ref-key` and
+//! `epoch-ref-body`.
 
 use crate::channel::ChannelIdentity;
 use crate::framing::transcript;
@@ -108,18 +112,37 @@ pub(crate) enum Seg<'a> {
     OptText(Option<&'a str>),
 }
 
-/// One row of the label registry: what the string is, what it is for, and what goes into it.
+/// What consumes a row's bytes.
+///
+/// ⚡ The one property of a registry row that cannot be read off the string. Two rows with the same
+/// text would not collide — a fixed HKDF label is written verbatim and a transcript head is written
+/// length-prefixed — but they would be one name for two purposes, which is a mistake waiting for the
+/// day either changes how it is written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Feeds {
+    /// HKDF `info`. Rendered by [`Label::render`] through the accessors below.
+    Hkdf,
+    /// The head of a canonical [`crate::framing`] transcript whose fields are written at the call
+    /// site — a signature's input, or a hash's. `inputs` is empty on these rows: the fields are lists
+    /// and nested counts rather than a flat sequence, so `purpose` names the function that writes them.
+    Transcript,
+}
+
+/// One row of the registry: what the string is, what reads it, what it is for, and what goes into it.
 #[derive(Clone, Copy, Debug)]
 pub struct Label {
     /// Stable name, for looking the row up and for naming its known-answer test.
     pub name: &'static str,
     /// The literal head — the whole label when `inputs` is empty, otherwise the first framed field.
     pub head: &'static str,
-    /// One line on what the derived key is for.
+    /// Whether these bytes are HKDF `info` or a transcript head.
+    pub feeds: Feeds,
+    /// One line on what the derived key, signature or digest is for.
     pub purpose: &'static str,
-    /// The interpolated segments, in order, named and typed. Empty for a fixed label.
+    /// The interpolated segments, in order, named and typed. Empty for a fixed label, and for every
+    /// [`Feeds::Transcript`] row.
     pub inputs: &'static [InputSpec],
-    /// The protocol version this label was introduced in.
+    /// The protocol version this row's byte shape was introduced in.
     pub introduced_in: u16,
 }
 
@@ -165,14 +188,15 @@ impl Label {
     }
 }
 
-/// Every HKDF `info` label in the protocol, in one list.
+/// Every domain-separating string in the protocol, in one list.
 ///
-/// ⚠⚠ **A label added anywhere else is a label no binding can be written from and no KAT covers.** The
+/// ⚠⚠ **A string added anywhere else is one no binding can be written from and no KAT covers.** The
 /// accessors below are the public surface; this is the source they render from.
 pub const LABELS: &[Label] = &[
     Label {
         name: "epoch-wrap-v5",
         head: "wisy|v5|epoch-wrap",
+        feeds: Feeds::Hkdf,
         purpose: "epoch-key wrap addressed to a device key",
         inputs: &[
             text("bundleRkey"),
@@ -185,6 +209,7 @@ pub const LABELS: &[Label] = &[
     Label {
         name: "epoch-key-commit",
         head: "wisy|v5|epoch-key-commit",
+        feeds: Feeds::Hkdf,
         purpose: "published commitment to an epoch root, bound to the place it belongs to",
         inputs: &[
             text("foundedBy"),
@@ -197,56 +222,64 @@ pub const LABELS: &[Label] = &[
     },
     Label {
         name: "gate-wrap",
-        head: "shadowcaster|v3|gate-wrap",
+        head: "wisy|v5|gate-wrap",
+        feeds: Feeds::Hkdf,
         purpose: "epoch-key wrap addressed to a channel's join-policy gate",
         inputs: &[text("foundedBy"), text("channelId"), text("epochId")],
-        introduced_in: 3,
+        introduced_in: 5,
     },
     Label {
         name: "channel-tag",
-        head: "shadowcaster|v1|channel-tag",
+        head: "wisy|v5|channel-tag",
+        feeds: Feeds::Hkdf,
         purpose: "per-epoch opaque channel pseudonym, keyed on the epoch key (members only)",
         inputs: &[text("foundedBy"), text("channelId")],
-        introduced_in: 1,
+        introduced_in: 5,
     },
     Label {
         name: "channel-ref",
-        head: "shadowcaster|v1|channel-ref",
+        head: "wisy|v5|channel-ref",
+        feeds: Feeds::Hkdf,
         purpose: "per-channel opaque reference, derivable by anyone who knows the channel",
         inputs: &[text("foundedBy"), text("channelId")],
-        introduced_in: 1,
+        introduced_in: 5,
     },
     Label {
         name: "invitee-ref",
-        head: "shadowcaster|v1|invitee-ref",
+        head: "wisy|v5|invitee-ref",
+        feeds: Feeds::Hkdf,
         purpose: "opaque per-(channel, invitee) reference keeping the invitation graph closed",
         inputs: &[text("foundedBy"), text("channelId")],
-        introduced_in: 1,
+        introduced_in: 5,
     },
     Label {
         name: "channel-name",
-        head: "shadowcaster|v1|channel-name",
+        head: "wisy|v5|channel-name",
+        feeds: Feeds::Hkdf,
         purpose: "key that seals a channel's display fields, derived from the channel id",
         inputs: &[],
-        introduced_in: 1,
+        introduced_in: 5,
     },
     Label {
         name: "self-index",
-        head: "shadowcaster|v1|self-index",
+        head: "wisy|v5|self-index",
+        feeds: Feeds::Hkdf,
         purpose: "identity-derived key that seals a member's own channel index",
         inputs: &[],
-        introduced_in: 1,
+        introduced_in: 5,
     },
     Label {
-        name: "epoch-ref",
-        head: "shadowcaster|v1|epoch-ref",
+        name: "epoch-ref-key",
+        head: "wisy|v5|epoch-ref-key",
+        feeds: Feeds::Hkdf,
         purpose: "epoch-key subkey that seals the channel reference on a public epoch record",
         inputs: &[],
-        introduced_in: 1,
+        introduced_in: 5,
     },
     Label {
         name: "identity-signing-seed",
         head: "wisy|v5|identity-signing-seed",
+        feeds: Feeds::Hkdf,
         purpose: "identity Ed25519 signing seed, from the DNA's identitySeed",
         inputs: &[],
         introduced_in: 5,
@@ -254,6 +287,7 @@ pub const LABELS: &[Label] = &[
     Label {
         name: "identity-ecdh-scalar",
         head: "wisy|v5|identity-ecdh-scalar",
+        feeds: Feeds::Hkdf,
         purpose: "P-256 self-seal half of the identity, with the same rejection counter",
         inputs: &[num("counter")],
         introduced_in: 5,
@@ -261,6 +295,7 @@ pub const LABELS: &[Label] = &[
     Label {
         name: "device-mlkem-seed",
         head: "wisy|v5|device-mlkem-seed",
+        feeds: Feeds::Hkdf,
         purpose: "ML-KEM half of a device key, from that device's stored seed",
         inputs: &[],
         introduced_in: 5,
@@ -268,6 +303,7 @@ pub const LABELS: &[Label] = &[
     Label {
         name: "device-ecdh-scalar",
         head: "wisy|v5|device-ecdh-scalar",
+        feeds: Feeds::Hkdf,
         purpose:
             "P-256 half of a device key; the counter makes a rejected draw's retry deterministic",
         inputs: &[num("counter")],
@@ -276,6 +312,7 @@ pub const LABELS: &[Label] = &[
     Label {
         name: "vault-mlkem-seed",
         head: "wisy|v5|vault-mlkem-seed",
+        feeds: Feeds::Hkdf,
         purpose: "ML-KEM half of the archival key, from the DNA's vaultSeed",
         inputs: &[],
         introduced_in: 5,
@@ -283,6 +320,7 @@ pub const LABELS: &[Label] = &[
     Label {
         name: "vault-ecdh-scalar",
         head: "wisy|v5|vault-ecdh-scalar",
+        feeds: Feeds::Hkdf,
         purpose: "P-256 half of the archival key, with the same rejection counter",
         inputs: &[num("counter")],
         introduced_in: 5,
@@ -290,6 +328,7 @@ pub const LABELS: &[Label] = &[
     Label {
         name: "archive-ref-key",
         head: "wisy|v5|archive-ref-key",
+        feeds: Feeds::Hkdf,
         purpose:
             "the archive's pointer sub-key: enough to write and find an entry, never to read one",
         inputs: &[],
@@ -298,6 +337,7 @@ pub const LABELS: &[Label] = &[
     Label {
         name: "archive-ref",
         head: "wisy|v5|archive-ref",
+        feeds: Feeds::Hkdf,
         purpose: "one channel's opaque archive reference — the rkey prefix deletion lists by",
         inputs: &[text("foundedBy"), text("channelId")],
         introduced_in: 5,
@@ -305,6 +345,7 @@ pub const LABELS: &[Label] = &[
     Label {
         name: "archive-wrap",
         head: "wisy|v5|archive-wrap",
+        feeds: Feeds::Hkdf,
         purpose: "the wrap sealing one archived epoch to the vault key",
         inputs: &[],
         introduced_in: 5,
@@ -312,40 +353,166 @@ pub const LABELS: &[Label] = &[
     Label {
         name: "acceptance-checkpoint",
         head: "wisy|v5|acceptance-checkpoint",
+        feeds: Feeds::Hkdf,
         purpose: "identity-derived key that seals a channel's acceptance state across a restart",
         inputs: &[],
         introduced_in: 5,
     },
     Label {
         name: "msg-chain",
-        head: "shadowcaster|v2|msgchain",
+        head: "wisy|v5|msg-chain",
+        feeds: Feeds::Hkdf,
         purpose: "chainKey[0] of one (epoch, sender, device) message ratchet, from the epoch root",
         inputs: &[text("epochId"), text("senderDid"), text("deviceId")],
-        introduced_in: 2,
+        introduced_in: 5,
     },
     Label {
         name: "msg-key",
-        head: "shadowcaster|v2|msgkey",
+        head: "wisy|v5|msg-key",
+        feeds: Feeds::Hkdf,
         purpose: "chainKey[i] -> the AES-256-GCM key for that position",
         inputs: &[],
-        introduced_in: 2,
+        introduced_in: 5,
     },
     Label {
         name: "msg-next",
-        head: "shadowcaster|v2|msgnext",
+        head: "wisy|v5|msg-next",
+        feeds: Feeds::Hkdf,
         purpose: "chainKey[i] -> chainKey[i+1]",
         inputs: &[],
-        introduced_in: 2,
+        introduced_in: 5,
+    },
+    // --- transcripts: signatures, digests, and one AAD ----------------------
+    Label {
+        name: "epoch-bundle",
+        head: "wisy|v5|epoch-bundle",
+        feeds: Feeds::Transcript,
+        purpose: "the bytes an epoch bundle's signature covers (crate::wire::bundle_transcript)",
+        inputs: &[],
+        introduced_in: 5,
+    },
+    Label {
+        name: "device-wraps",
+        head: "wisy|v5|device-wraps",
+        feeds: Feeds::Transcript,
+        purpose: "digest over the key-id-sorted device wrap list (crate::wire::device_wraps_digest)",
+        inputs: &[],
+        introduced_in: 5,
+    },
+    Label {
+        name: "device-claims",
+        head: "wisy|v5|device-claims",
+        feeds: Feeds::Transcript,
+        purpose:
+            "digest over what a minter says it read about every member's devices, and whom it could \
+             not address (crate::wire::device_claims_digest)",
+        inputs: &[],
+        introduced_in: 5,
+    },
+    Label {
+        name: "member-set",
+        head: "wisy|v5|member-set",
+        feeds: Feeds::Transcript,
+        purpose: "the canonical member-set snapshot that is hashed (crate::member_set)",
+        inputs: &[],
+        introduced_in: 5,
+    },
+    Label {
+        name: "identity",
+        head: "wisy|v5|identity",
+        feeds: Feeds::Transcript,
+        purpose: "the bytes an identity record's signature covers (crate::wire)",
+        inputs: &[],
+        introduced_in: 5,
+    },
+    Label {
+        name: "identity-rotation",
+        head: "wisy|v5|identity-rotation",
+        feeds: Feeds::Transcript,
+        purpose: "the previous key's attestation to a successor identity fingerprint (crate::wire)",
+        inputs: &[],
+        introduced_in: 5,
+    },
+    Label {
+        name: "identity-fingerprint",
+        head: "wisy|v5|identity-fingerprint",
+        feeds: Feeds::Transcript,
+        purpose: "the hashed source of the identity fingerprint and the Shadow Seal (crate::identity)",
+        inputs: &[],
+        introduced_in: 5,
+    },
+    Label {
+        name: "device-key",
+        head: "wisy|v5|device-key",
+        feeds: Feeds::Transcript,
+        purpose: "the bytes a device key package's own signature covers (crate::wire)",
+        inputs: &[],
+        introduced_in: 5,
+    },
+    Label {
+        name: "device-key-id",
+        head: "wisy|v5|device-key-id",
+        feeds: Feeds::Transcript,
+        purpose: "derivation of a key id from a package's own signed contents (crate::wire)",
+        inputs: &[],
+        introduced_in: 5,
+    },
+    Label {
+        name: "epoch-ref-body",
+        head: "wisy|v5|epoch-ref-body",
+        feeds: Feeds::Transcript,
+        purpose: "the plaintext sealed as a public epoch record's channel reference (crate::wire)",
+        inputs: &[],
+        introduced_in: 5,
+    },
+    Label {
+        name: "archive-entry",
+        head: "wisy|v5|archive-entry",
+        feeds: Feeds::Transcript,
+        purpose: "the bytes an archive entry's identity signature covers (crate::wire)",
+        inputs: &[],
+        introduced_in: 5,
+    },
+    Label {
+        name: "archive-body",
+        head: "wisy|v5|archive-body",
+        feeds: Feeds::Transcript,
+        purpose: "the sealed body of an archive entry, which names the epoch it is (crate::wire)",
+        inputs: &[],
+        introduced_in: 5,
+    },
+    Label {
+        name: "msg-aad",
+        head: "wisy|v5|msg-aad",
+        feeds: Feeds::Transcript,
+        purpose: "the wire coordinates AES-GCM binds to a sealed message (crate::message)",
+        inputs: &[],
+        introduced_in: 5,
     },
 ];
 
-/// Look a label up by [`Label::name`]. Panics if the name is not registered, which is a build-time
-/// fact rather than a runtime one — every caller below passes a literal that a test asserts exists.
-fn label(name: &'static str) -> &'static Label {
+/// Look a row up by [`Label::name`]. Panics if the name is not registered, or is registered for the
+/// other kind of reader — both are build-time facts rather than runtime ones, since every caller below
+/// passes a literal that a test asserts exists.
+fn row(name: &'static str, feeds: Feeds) -> &'static Label {
     match LABELS.iter().find(|l| l.name == name) {
-        Some(l) => l,
+        Some(l) if l.feeds == feeds => l,
+        Some(l) => panic!("{name} is a {:?} row, read as {feeds:?}", l.feeds),
         None => panic!("unregistered label: {name}"),
     }
+}
+
+fn label(name: &'static str) -> &'static Label {
+    row(name, Feeds::Hkdf)
+}
+
+/// The head of a canonical transcript, for a caller that writes its own fields.
+///
+/// ⓘ Returns the string rather than rendering, because that is the whole difference between the two
+/// kinds of row: a transcript's fields are lists and nested counts that no `&[InputSpec]` describes.
+/// What the registry still guarantees is that this text belongs to exactly one purpose.
+fn domain(name: &'static str) -> &'static str {
+    row(name, Feeds::Transcript).head
 }
 
 /// Context passed to [`epoch_wrap_info_v5`] — the wrap is addressed to a **device key**, not a person.
@@ -483,8 +650,11 @@ pub fn acceptance_checkpoint_info() -> Vec<u8> {
 }
 
 /// Epoch-key-derived subkey that encrypts the channel reference on a public epoch record.
-pub fn epoch_ref_info() -> Vec<u8> {
-    label("epoch-ref").render(&[])
+///
+/// ⚠⚠ `-key`, because the transcript it seals is `epoch-ref-body`. Until protocol 5 both were called
+/// `epoch-ref`, and a rename would have given the sealing key and the sealed plaintext one name.
+pub fn epoch_ref_key_info() -> Vec<u8> {
+    label("epoch-ref-key").render(&[])
 }
 
 /// Ed25519 signing-seed derivation label (separate signing keypair, never the self-seal ECDH key).
@@ -578,6 +748,76 @@ pub fn message_next_info() -> Vec<u8> {
     label("msg-next").render(&[])
 }
 
+// --- transcript heads -------------------------------------------------------
+//
+// ⓘ One accessor per row, exactly as above. The registry publishes the string; these are how it is
+// reached, so a domain still cannot exist without a row.
+
+/// Head of the transcript an epoch bundle's signature covers.
+pub fn epoch_bundle_domain() -> &'static str {
+    domain("epoch-bundle")
+}
+
+/// Head of the digest over a bundle's key-id-sorted device wrap list.
+pub fn device_wraps_domain() -> &'static str {
+    domain("device-wraps")
+}
+
+/// Head of the digest over a minter's claims about every member's devices.
+pub fn device_claims_domain() -> &'static str {
+    domain("device-claims")
+}
+
+/// Head of the canonical member-set snapshot that is hashed.
+pub fn member_set_domain() -> &'static str {
+    domain("member-set")
+}
+
+/// Head of the transcript an identity record's signature covers.
+pub fn identity_domain() -> &'static str {
+    domain("identity")
+}
+
+/// Head of the previous key's attestation to a successor identity fingerprint.
+pub fn identity_rotation_domain() -> &'static str {
+    domain("identity-rotation")
+}
+
+/// Head of the hashed source of the identity fingerprint and the Shadow Seal.
+pub fn identity_fingerprint_domain() -> &'static str {
+    domain("identity-fingerprint")
+}
+
+/// Head of the transcript a device key package's own signature covers.
+pub fn device_key_domain() -> &'static str {
+    domain("device-key")
+}
+
+/// Head of the derivation of a key id from a package's own signed contents.
+pub fn device_key_id_domain() -> &'static str {
+    domain("device-key-id")
+}
+
+/// Head of the plaintext sealed as a public epoch record's channel reference.
+pub fn epoch_ref_body_domain() -> &'static str {
+    domain("epoch-ref-body")
+}
+
+/// Head of the transcript an archive entry's identity signature covers.
+pub fn archive_entry_domain() -> &'static str {
+    domain("archive-entry")
+}
+
+/// Head of the sealed body of an archive entry.
+pub fn archive_body_domain() -> &'static str {
+    domain("archive-body")
+}
+
+/// Head of the wire coordinates AES-GCM binds to a sealed message.
+pub fn message_aad_domain() -> &'static str {
+    domain("msg-aad")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -601,13 +841,13 @@ mod tests {
 
     #[test]
     fn a_fixed_label_is_its_head_verbatim() {
-        assert_eq!(channel_name_key_info(), b"shadowcaster|v1|channel-name");
-        assert_eq!(self_index_key_info(), b"shadowcaster|v1|self-index");
+        assert_eq!(channel_name_key_info(), b"wisy|v5|channel-name");
+        assert_eq!(self_index_key_info(), b"wisy|v5|self-index");
         assert_eq!(
             acceptance_checkpoint_info(),
             b"wisy|v5|acceptance-checkpoint"
         );
-        assert_eq!(epoch_ref_info(), b"shadowcaster|v1|epoch-ref");
+        assert_eq!(epoch_ref_key_info(), b"wisy|v5|epoch-ref-key");
         assert_eq!(
             identity_signing_seed_info(),
             b"wisy|v5|identity-signing-seed"
@@ -616,15 +856,68 @@ mod tests {
         assert_eq!(vault_mlkem_seed_info(), b"wisy|v5|vault-mlkem-seed");
         assert_eq!(archive_ref_key_info(), b"wisy|v5|archive-ref-key");
         assert_eq!(archive_wrap_info(), b"wisy|v5|archive-wrap");
-        assert_eq!(message_key_info(), b"shadowcaster|v2|msgkey");
-        assert_eq!(message_next_info(), b"shadowcaster|v2|msgnext");
+        assert_eq!(message_key_info(), b"wisy|v5|msg-key");
+        assert_eq!(message_next_info(), b"wisy|v5|msg-next");
+    }
+
+    #[test]
+    fn the_two_epoch_ref_purposes_are_two_rows() {
+        // ⚠⚠ The collision the rename would have created. Both were called `epoch-ref`: one is the
+        // HKDF sub-key that seals a public epoch record's channel reference, the other is the head of
+        // the plaintext it seals. Under one name a later change to either would have moved both.
+        assert_ne!(epoch_ref_key_info().as_slice(), b"wisy|v5|epoch-ref-body");
+        assert_eq!(epoch_ref_body_domain(), "wisy|v5|epoch-ref-body");
+    }
+
+    #[test]
+    fn every_head_belongs_to_exactly_one_row() {
+        // ⚡⚡ The property the two kinds share, and the reason they are one list. A fixed HKDF label is
+        // written verbatim and a transcript head length-prefixed, so a shared string would not collide
+        // *today* — it would be one name for two purposes, waiting for the day either is written
+        // differently. `epoch-ref` was that name.
+        for (i, a) in LABELS.iter().enumerate() {
+            for b in &LABELS[i + 1..] {
+                assert_ne!(a.head, b.head, "{} and {} share a head", a.name, b.name);
+            }
+        }
+    }
+
+    #[test]
+    fn no_head_carries_a_retired_brand_token() {
+        // ⚠ The rename is a fact about every row, not about the ten that happened to move. ⓘ It is the
+        // PROTOCOL token: `ge.shadowcaster.*` NSIDs are published record names and are not in here.
+        for spec in LABELS {
+            assert!(
+                spec.head.starts_with("wisy|v5|"),
+                "{} still reads {}",
+                spec.name,
+                spec.head
+            );
+        }
+    }
+
+    #[test]
+    fn a_transcript_row_read_as_a_label_is_a_fault() {
+        // ⓘ The two kinds are one list, so the lookup is what keeps them apart — and reading a
+        // signing domain as HKDF `info` would be a key derived under a string nothing else derives
+        // under, which is silent rather than wrong-looking.
+        assert_eq!(
+            row("member-set", Feeds::Transcript).head,
+            "wisy|v5|member-set"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "member-set is a Transcript row, read as Hkdf")]
+    fn a_transcript_row_cannot_be_rendered_as_a_label() {
+        label("member-set").render(&[]);
     }
 
     #[test]
     fn a_parameterised_label_is_a_canonical_transcript() {
         // Spelled out to the byte: the head as a length-prefixed field, then one field per segment.
-        let mut want = vec![27u8, 0, 0, 0];
-        want.extend_from_slice(b"shadowcaster|v1|channel-tag");
+        let mut want = vec![19u8, 0, 0, 0];
+        want.extend_from_slice(b"wisy|v5|channel-tag");
         want.extend_from_slice(&[13, 0, 0, 0]);
         want.extend_from_slice(b"did:plc:alice");
         want.extend_from_slice(&[4, 0, 0, 0, b'c', b'h', b'a', b'n']);
@@ -634,23 +927,15 @@ mod tests {
         // channel id is also the derivation's own ikm or salt.
         assert_eq!(
             channel_ref_info(&CHAN),
-            cat(&[
-                f("shadowcaster|v1|channel-ref"),
-                f("did:plc:alice"),
-                f("chan")
-            ])
+            cat(&[f("wisy|v5|channel-ref"), f("did:plc:alice"), f("chan")])
         );
         assert_eq!(
             invitee_ref_info(&CHAN),
-            cat(&[
-                f("shadowcaster|v1|invitee-ref"),
-                f("did:plc:alice"),
-                f("chan")
-            ])
+            cat(&[f("wisy|v5|invitee-ref"), f("did:plc:alice"), f("chan")])
         );
         assert_eq!(
             gate_wrap_info(&ChannelIdentity::new("f", "c"), "e"),
-            cat(&[f("shadowcaster|v3|gate-wrap"), f("f"), f("c"), f("e")])
+            cat(&[f("wisy|v5|gate-wrap"), f("f"), f("c"), f("e")])
         );
         assert_eq!(
             archive_ref_info(&CHAN),
@@ -659,7 +944,7 @@ mod tests {
         assert_eq!(
             message_chain_info("ep1", "did:plc:bob", "dev1"),
             cat(&[
-                f("shadowcaster|v2|msgchain"),
+                f("wisy|v5|msg-chain"),
                 f("ep1"),
                 f("did:plc:bob"),
                 f("dev1"),
