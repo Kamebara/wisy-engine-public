@@ -519,6 +519,16 @@ pub fn derive_invitee_ref(channel: JsValue, invitee_did: String) -> Result<Strin
     Ok(engine::derive_invitee_ref(&channel, &invitee_did))
 }
 
+/// Every domain-separating string in the protocol, rendered over fixed inputs: one
+/// `{ name, feeds, introducedIn, bytesHex }` per registry row.
+///
+/// ⚡ Takes nothing and cannot fail. It is the surface a fifth implementation is held to, and the only
+/// vector here that is per-string rather than per-operation.
+#[wasm_bindgen(js_name = conformanceCatalog)]
+pub fn conformance_catalog() -> Result<JsValue, JsError> {
+    to_js(&engine::conformance_catalog())
+}
+
 /// Draw a fresh account under `did`: `{ did, identitySeed, vaultSeed }`.
 ///
 /// ⚠⚠ Both seeds are secrets. `identitySeed` goes to `fromIdentitySeed` and is what this device keeps;
@@ -782,6 +792,18 @@ mod tests {
         let bobs = bob.provision_epoch(at(2, Some(&head), promoted)).unwrap();
         verify_epoch_bundle(bobs.clone()).unwrap();
         assert!(verify_epoch_transition(first, bobs, "did:plc:alice".into()).is_err());
+    }
+
+    // ⚡ The catalog crossing to JS unchanged. What this adds over the Rust test is exactly that — the
+    // bytes are the same core's, so what could differ is the marshalling, and a catalog that arrives
+    // reordered or with a truncated field would be a spec a JS caller cannot be held to.
+    #[wasm_bindgen_test]
+    fn the_conformance_catalog_crosses_to_js_unchanged() {
+        let want: Vec<wisy_engine::CatalogEntry> =
+            serde_json::from_str(include_str!("../../../tests/kat/catalog.json")).unwrap();
+        let got: Vec<wisy_engine::CatalogEntry> =
+            serde_wasm_bindgen::from_value(conformance_catalog().unwrap()).unwrap();
+        assert_eq!(got, want);
     }
 
     // The DNA code is the only form either seed is meant to exist in outside the engine, so the

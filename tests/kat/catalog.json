@@ -1,0 +1,218 @@
+[
+  {
+    "name": "epoch-wrap-v5",
+    "feeds": "hkdf",
+    "introducedIn": 5,
+    "bytesHex": "12000000776973797c76357c65706f63682d777261700a00000062756e646c65526b65790100000000000000050000006b6579496409000000637265617465644279"
+  },
+  {
+    "name": "epoch-key-commit",
+    "feeds": "hkdf",
+    "introducedIn": 5,
+    "bytesHex": "18000000776973797c76357c65706f63682d6b65792d636f6d6d697409000000666f756e6465644279090000006368616e6e656c49640100000000000000011100000070726576696f757342756e646c654369640d0000006d656d62657253657448617368"
+  },
+  {
+    "name": "epoch-key-commit/absent",
+    "feeds": "hkdf",
+    "introducedIn": 5,
+    "bytesHex": "18000000776973797c76357c65706f63682d6b65792d636f6d6d697409000000666f756e6465644279090000006368616e6e656c49640100000000000000000d0000006d656d62657253657448617368"
+  },
+  {
+    "name": "gate-wrap",
+    "feeds": "hkdf",
+    "introducedIn": 5,
+    "bytesHex": "11000000776973797c76357c676174652d7772617009000000666f756e6465644279090000006368616e6e656c49640700000065706f63684964"
+  },
+  {
+    "name": "channel-tag",
+    "feeds": "hkdf",
+    "introducedIn": 5,
+    "bytesHex": "13000000776973797c76357c6368616e6e656c2d74616709000000666f756e6465644279090000006368616e6e656c4964"
+  },
+  {
+    "name": "channel-ref",
+    "feeds": "hkdf",
+    "introducedIn": 5,
+    "bytesHex": "13000000776973797c76357c6368616e6e656c2d72656609000000666f756e6465644279090000006368616e6e656c4964"
+  },
+  {
+    "name": "invitee-ref",
+    "feeds": "hkdf",
+    "introducedIn": 5,
+    "bytesHex": "13000000776973797c76357c696e76697465652d72656609000000666f756e6465644279090000006368616e6e656c4964"
+  },
+  {
+    "name": "channel-name",
+    "feeds": "hkdf",
+    "introducedIn": 5,
+    "bytesHex": "776973797c76357c6368616e6e656c2d6e616d65"
+  },
+  {
+    "name": "self-index",
+    "feeds": "hkdf",
+    "introducedIn": 5,
+    "bytesHex": "776973797c76357c73656c662d696e646578"
+  },
+  {
+    "name": "epoch-ref-key",
+    "feeds": "hkdf",
+    "introducedIn": 5,
+    "bytesHex": "776973797c76357c65706f63682d7265662d6b6579"
+  },
+  {
+    "name": "identity-signing-seed",
+    "feeds": "hkdf",
+    "introducedIn": 5,
+    "bytesHex": "776973797c76357c6964656e746974792d7369676e696e672d73656564"
+  },
+  {
+    "name": "identity-ecdh-scalar",
+    "feeds": "hkdf",
+    "introducedIn": 5,
+    "bytesHex": "1c000000776973797c76357c6964656e746974792d656364682d7363616c61720100000000000000"
+  },
+  {
+    "name": "device-mlkem-seed",
+    "feeds": "hkdf",
+    "introducedIn": 5,
+    "bytesHex": "776973797c76357c6465766963652d6d6c6b656d2d73656564"
+  },
+  {
+    "name": "device-ecdh-scalar",
+    "feeds": "hkdf",
+    "introducedIn": 5,
+    "bytesHex": "1a000000776973797c76357c6465766963652d656364682d7363616c61720100000000000000"
+  },
+  {
+    "name": "vault-mlkem-seed",
+    "feeds": "hkdf",
+    "introducedIn": 5,
+    "bytesHex": "776973797c76357c7661756c742d6d6c6b656d2d73656564"
+  },
+  {
+    "name": "vault-ecdh-scalar",
+    "feeds": "hkdf",
+    "introducedIn": 5,
+    "bytesHex": "19000000776973797c76357c7661756c742d656364682d7363616c61720100000000000000"
+  },
+  {
+    "name": "archive-ref-key",
+    "feeds": "hkdf",
+    "introducedIn": 5,
+    "bytesHex": "776973797c76357c617263686976652d7265662d6b6579"
+  },
+  {
+    "name": "archive-ref",
+    "feeds": "hkdf",
+    "introducedIn": 5,
+    "bytesHex": "13000000776973797c76357c617263686976652d72656609000000666f756e6465644279090000006368616e6e656c4964"
+  },
+  {
+    "name": "archive-wrap",
+    "feeds": "hkdf",
+    "introducedIn": 5,
+    "bytesHex": "776973797c76357c617263686976652d77726170"
+  },
+  {
+    "name": "acceptance-checkpoint",
+    "feeds": "hkdf",
+    "introducedIn": 5,
+    "bytesHex": "776973797c76357c616363657074616e63652d636865636b706f696e74"
+  },
+  {
+    "name": "msg-chain",
+    "feeds": "hkdf",
+    "introducedIn": 5,
+    "bytesHex": "11000000776973797c76357c6d73672d636861696e0700000065706f636849640900000073656e646572446964080000006465766963654964"
+  },
+  {
+    "name": "msg-key",
+    "feeds": "hkdf",
+    "introducedIn": 5,
+    "bytesHex": "776973797c76357c6d73672d6b6579"
+  },
+  {
+    "name": "msg-next",
+    "feeds": "hkdf",
+    "introducedIn": 5,
+    "bytesHex": "776973797c76357c6d73672d6e657874"
+  },
+  {
+    "name": "epoch-bundle",
+    "feeds": "transcript",
+    "introducedIn": 5,
+    "bytesHex": "776973797c76357c65706f63682d62756e646c65"
+  },
+  {
+    "name": "device-wraps",
+    "feeds": "transcript",
+    "introducedIn": 5,
+    "bytesHex": "776973797c76357c6465766963652d7772617073"
+  },
+  {
+    "name": "device-claims",
+    "feeds": "transcript",
+    "introducedIn": 5,
+    "bytesHex": "776973797c76357c6465766963652d636c61696d73"
+  },
+  {
+    "name": "member-set",
+    "feeds": "transcript",
+    "introducedIn": 5,
+    "bytesHex": "776973797c76357c6d656d6265722d736574"
+  },
+  {
+    "name": "identity",
+    "feeds": "transcript",
+    "introducedIn": 5,
+    "bytesHex": "776973797c76357c6964656e74697479"
+  },
+  {
+    "name": "identity-rotation",
+    "feeds": "transcript",
+    "introducedIn": 5,
+    "bytesHex": "776973797c76357c6964656e746974792d726f746174696f6e"
+  },
+  {
+    "name": "identity-fingerprint",
+    "feeds": "transcript",
+    "introducedIn": 5,
+    "bytesHex": "776973797c76357c6964656e746974792d66696e6765727072696e74"
+  },
+  {
+    "name": "device-key",
+    "feeds": "transcript",
+    "introducedIn": 5,
+    "bytesHex": "776973797c76357c6465766963652d6b6579"
+  },
+  {
+    "name": "device-key-id",
+    "feeds": "transcript",
+    "introducedIn": 5,
+    "bytesHex": "776973797c76357c6465766963652d6b65792d6964"
+  },
+  {
+    "name": "epoch-ref-body",
+    "feeds": "transcript",
+    "introducedIn": 5,
+    "bytesHex": "776973797c76357c65706f63682d7265662d626f6479"
+  },
+  {
+    "name": "archive-entry",
+    "feeds": "transcript",
+    "introducedIn": 5,
+    "bytesHex": "776973797c76357c617263686976652d656e747279"
+  },
+  {
+    "name": "archive-body",
+    "feeds": "transcript",
+    "introducedIn": 5,
+    "bytesHex": "776973797c76357c617263686976652d626f6479"
+  },
+  {
+    "name": "msg-aad",
+    "feeds": "transcript",
+    "introducedIn": 5,
+    "bytesHex": "776973797c76357c6d73672d616164"
+  }
+]

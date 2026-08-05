@@ -29,6 +29,7 @@ use wisy_crypto::encoding::base32_crockford;
 use wisy_crypto::mlkem::MlKemKeyPair;
 use wisy_crypto::sign::Ed25519KeyPair;
 use wisy_protocol::channel::ChannelIdentity;
+use wisy_protocol::conformance::{catalog, CatalogEntry};
 use wisy_protocol::identity::{fingerprints_from_public, Identity};
 use wisy_protocol::member_set::{compute_member_set, MemberSetEntry, Role};
 use wisy_protocol::message::{advance_chain_key, derive_chain_root, seal_v2, RatchetPos};
@@ -38,6 +39,25 @@ use wisy_protocol::self_index::open_self_index;
 
 const VECTORS_JSON: &str = include_str!("../../../tests/kat/vectors.json");
 const PROTOCOL5_JSON: &str = include_str!("../../../tests/kat/protocol5.json");
+const CATALOG_JSON: &str = include_str!("../../../tests/kat/catalog.json");
+
+/// ⚡⚡ **The vector that is per-string rather than per-operation.** Everything else here pins what a
+/// *composition* produces, and a composition is answered by several strings at once: a message seal
+/// covers `msg-chain`, `msg-key` and `msg-aad` together, so any one of them could move and be masked
+/// by another moving back. The catalog is one line per registry row, and nothing masks anything.
+///
+/// ⓘ Checked here and again in the Node, WASM and UniFFI suites, over this same file. Those three call
+/// the same Rust core, so what they add is that the catalog **crosses their ABI unchanged** — not that
+/// the bytes are right, which is `reference.mts`'s job and only its.
+#[test]
+fn the_conformance_catalog_is_pinned() {
+    let want: Vec<CatalogEntry> = serde_json::from_str(CATALOG_JSON).expect("catalog.json parses");
+    let got = catalog();
+    assert_eq!(got.len(), want.len(), "the catalog changed size");
+    for (g, w) in got.iter().zip(&want) {
+        assert_eq!(g, w, "catalog row {} moved", w.name);
+    }
+}
 
 #[derive(Deserialize)]
 struct Vectors {

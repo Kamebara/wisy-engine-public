@@ -56,6 +56,18 @@ fn provision_json(engine: &Engine) -> String {
     serde_json::to_string(&params).unwrap()
 }
 
+// ⚡ The catalog crossing the bridge unchanged. What this adds over the Rust test is exactly that —
+// the bytes are the same core's, so what could differ is the marshalling, and a catalog that arrives
+// reordered or with a truncated field would be a spec a foreign caller cannot be held to.
+#[test]
+fn the_conformance_catalog_crosses_the_bridge_unchanged() {
+    let want: serde_json::Value =
+        serde_json::from_str(include_str!("../../../tests/kat/catalog.json")).unwrap();
+    let got: serde_json::Value =
+        serde_json::from_str(&wisy_uniffi::conformance_catalog().unwrap()).unwrap();
+    assert_eq!(got, want);
+}
+
 // The DNA code across the bridge: a code written on one side restores the same account on the other,
 // and an old code comes back as a version rather than as damage.
 #[test]

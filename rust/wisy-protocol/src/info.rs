@@ -41,6 +41,17 @@
 //! six files. ⚠ It is the **protocol** token that moved: `ge.shadowcaster.*` NSIDs are published record
 //! names and are unchanged (see [`crate::identity::CRYPTO_IDENTITY_TYPE`]).
 //!
+//! ## `introduced_in`, and the one row-set it does not license dropping
+//!
+//! Every row reads `5`, because protocol 5 moved every byte shape. The column is not decoration: it
+//! says when a shape arrived, and a shape that arrived is a shape somebody's stored bytes were written
+//! under. ⚠⚠ For most of the protocol that is survivable — a live chain is refused across a version
+//! break on purpose, since one chain read under two sets of rules is two answers to one question.
+//! **The History Vault is the exception, and it is permanent**: `archive-entry` and `archive-body`
+//! name bytes that are opened by one account, yield one root, and are compared with nothing, so
+//! refusing them by version would refuse the only thing the archive exists to return. Their decoder is
+//! never dropped — see [`crate::archive::READABLE_ARCHIVE_VERSIONS`].
+//!
 //! ## Two kinds of string, one list
 //!
 //! A row is HKDF `info` or the head of a canonical transcript — [`Label::feeds`] says which, because it

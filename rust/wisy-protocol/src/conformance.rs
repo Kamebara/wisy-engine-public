@@ -1,0 +1,147 @@
+//! The conformance catalog: every registry row, rendered over fixed inputs, as bytes.
+//!
+//! ⚡⚡ **This is what a binding can be held to.** [`crate::info::LABELS`] publishes *what the strings
+//! are*; this publishes *what they render to*, which is the thing five implementations have to agree
+//! on. A binding test that seals a message proves the ABI and says nothing about the label underneath
+//! it — the label is answered by one operation, and an operation is answered by many things.
+//!
+//! ## Zero input, and therefore no way to be called wrong
+//!
+//! [`crate::info::Label::render`] is crate-private because it **panics** on a caller that does not
+//! match the row — a build-time fault for callers this crate compiles, and a runtime abort for anyone
+//! else. That argument is about *arguments*. This function takes none: every segment value is fixed
+//! here, chosen from the row's own published `inputs`, so there is no caller mistake left to make and
+//! nothing to gate. ⓘ Which is why the catalog is ordinary public API rather than a test-only feature:
+//! a feature that every binding must switch on is not a feature, it is a switch nobody ever flips.
+//!
+//! ## The fixed inputs
+//!
+//! - a [`Kind::Text`] segment renders its **own name**, so a mismatch names the segment that moved;
+//! - a [`Kind::U64`] segment renders `1` — not `0`, which is eight bytes a buffer starts out as;
+//! - a [`Kind::OptionalText`] segment renders its name, **and the row is emitted a second time** with
+//!   every optional absent, under `<name>/absent`. ⚠⚠ That second entry is the whole reason the kind
+//!   exists: absent and empty are different statements, and one tag byte is the difference.
+//!
+//! ⓘ A [`Feeds::Transcript`] row renders its head alone — its fields are written at the call site and
+//! are covered by that call's own vectors. What this pins for it is the one thing the registry owns:
+//! the head, and that no other row shares it.
+
+use crate::info::{Feeds, Kind, Seg, LABELS};
+use serde::{Deserialize, Serialize};
+
+/// One catalog line: a name, what reads it, when its shape arrived, and the bytes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogEntry {
+    /// The registry row's name, suffixed `/absent` on the all-optionals-absent rendering.
+    pub name: String,
+    /// `"hkdf"` or `"transcript"`.
+    pub feeds: String,
+    /// The protocol version this byte shape was introduced in.
+    pub introduced_in: u16,
+    /// The rendered bytes, lowercase hex.
+    pub bytes_hex: String,
+}
+
+/// Every registry row, rendered over the fixed inputs above, in registry order.
+pub fn catalog() -> Vec<CatalogEntry> {
+    let mut out = Vec::new();
+    for spec in LABELS {
+        let feeds = match spec.feeds {
+            Feeds::Hkdf => "hkdf",
+            Feeds::Transcript => "transcript",
+        };
+        let entry = |name: String, bytes: Vec<u8>| CatalogEntry {
+            name,
+            feeds: feeds.to_string(),
+            introduced_in: spec.introduced_in,
+            bytes_hex: hex(&bytes),
+        };
+        match spec.feeds {
+            Feeds::Transcript => {
+                out.push(entry(spec.name.to_string(), spec.head.as_bytes().into()))
+            }
+            Feeds::Hkdf => {
+                out.push(entry(spec.name.to_string(), spec.render(&segs(spec, true))));
+                if spec.inputs.iter().any(|i| i.kind == Kind::OptionalText) {
+                    out.push(entry(
+                        format!("{}/absent", spec.name),
+                        spec.render(&segs(spec, false)),
+                    ));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn segs(spec: &'static crate::info::Label, present: bool) -> Vec<Seg<'static>> {
+    spec.inputs
+        .iter()
+        .map(|i| match i.kind {
+            Kind::Text => Seg::Text(i.name),
+            Kind::U64 => Seg::Num(1),
+            Kind::OptionalText => Seg::OptText(present.then_some(i.name)),
+        })
+        .collect()
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_row_is_in_the_catalog_and_no_line_is_empty() {
+        let c = catalog();
+        assert!(c.len() >= LABELS.len());
+        for e in &c {
+            assert!(!e.name.is_empty());
+            assert!(!e.bytes_hex.is_empty(), "{} rendered nothing", e.name);
+            assert_eq!(e.introduced_in, 5, "{} is not a protocol-5 shape", e.name);
+        }
+        for spec in LABELS {
+            assert!(
+                c.iter().any(|e| e.name == spec.name),
+                "{} is missing from the catalog",
+                spec.name
+            );
+        }
+    }
+
+    #[test]
+    fn the_catalog_cannot_be_asked_for_a_different_answer() {
+        // ⓘ The property that lets this be public: it takes nothing, so two calls are one answer.
+        assert_eq!(catalog(), catalog());
+    }
+
+    #[test]
+    fn an_absent_optional_is_its_own_line() {
+        // ⚠⚠ One tag byte apart, and it is the difference between *there is no predecessor* and
+        // *the predecessor is the empty string* — the genesis claim.
+        let c = catalog();
+        let present = c.iter().find(|e| e.name == "epoch-key-commit").unwrap();
+        let absent = c
+            .iter()
+            .find(|e| e.name == "epoch-key-commit/absent")
+            .unwrap();
+        assert_ne!(present.bytes_hex, absent.bytes_hex);
+    }
+
+    #[test]
+    fn no_two_lines_render_alike() {
+        let c = catalog();
+        for (i, a) in c.iter().enumerate() {
+            for b in &c[i + 1..] {
+                assert_ne!(
+                    a.bytes_hex, b.bytes_hex,
+                    "{} and {} render alike",
+                    a.name, b.name
+                );
+            }
+        }
+    }
+}

@@ -591,6 +591,16 @@ pub fn derive_invitee_ref(founded_by: String, channel_id: String, invitee_did: S
     engine::derive_invitee_ref(&channel_of(founded_by, channel_id), &invitee_did)
 }
 
+/// Every domain-separating string in the protocol, rendered over fixed inputs, as a JSON array of
+/// `{ name, feeds, introducedIn, bytesHex }`.
+///
+/// ⚡ Takes nothing and cannot fail. It is the surface a fifth implementation is held to, and the only
+/// vector here that is per-string rather than per-operation.
+#[uniffi::export]
+pub fn conformance_catalog() -> Result<String, WisyError> {
+    dump(&engine::conformance_catalog())
+}
+
 /// Draw a fresh account under `did`, as JSON: `{ did, identitySeed, vaultSeed }`.
 ///
 /// ⚠⚠ Both seeds are secrets. `identitySeed` goes to `fromIdentitySeed` and is what this device keeps

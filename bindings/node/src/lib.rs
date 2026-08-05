@@ -546,6 +546,16 @@ pub fn derive_invitee_ref(env: Env, channel: JsUnknown, invitee_did: String) -> 
     Ok(engine::derive_invitee_ref(&channel, &invitee_did))
 }
 
+/// Every domain-separating string in the protocol, rendered over fixed inputs: one
+/// `{ name, feeds, introducedIn, bytesHex }` per registry row.
+///
+/// ⚡ Takes nothing and cannot fail. It is the surface a fifth implementation is held to, and the only
+/// vector here that is per-string rather than per-operation.
+#[napi(js_name = "conformanceCatalog")]
+pub fn conformance_catalog(env: Env) -> Result<JsUnknown> {
+    env.to_js_value(&engine::conformance_catalog())
+}
+
 /// Draw a fresh account under `did`: `{ did, identitySeed, vaultSeed }`.
 ///
 /// ⚠⚠ Both seeds are secrets. `identitySeed` goes to `fromIdentitySeed` and is what this device keeps;

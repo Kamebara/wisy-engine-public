@@ -18,7 +18,15 @@ const {
   createDna,
   encodeDna,
   decodeDna,
+  conformanceCatalog,
 } = require('../index.js');
+
+// ⚡ The catalog crossing to JS unchanged. What this adds over the Rust test is exactly that — the
+// bytes are the same core's, so what could differ is the marshalling, and a catalog that arrives
+// reordered or with a truncated field would be a spec a JS caller cannot be held to.
+test('the conformance catalog crosses to JS unchanged', () => {
+  assert.deepEqual(conformanceCatalog(), require('../../../tests/kat/catalog.json'));
+});
 
 function identitySeed(seed) {
   return Buffer.from(Array.from({ length: 32 }, (_, i) => (i + seed) & 0xff));

@@ -28,3 +28,9 @@ pub use error::{EngineError, Result};
 pub use types::*;
 
 pub use wisy_protocol::PROTOCOL_VERSION;
+
+/// Every domain-separating string in the protocol, rendered over fixed inputs.
+///
+/// ⚡⚡ **The surface a fifth implementation is held to.** Takes nothing, cannot fail, and answers one
+/// line per registry row rather than per operation — see [`wisy_protocol::conformance`].
+pub use wisy_protocol::conformance::{catalog as conformance_catalog, CatalogEntry};

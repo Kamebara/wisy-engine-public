@@ -71,6 +71,19 @@ pub const ARCHIVE_TYPE: &str = "ge.shadowcaster.engine.archive";
 /// Length of the `vaultSeed` carried in the DNA.
 pub const VAULT_SEED_LEN: usize = wisy_crypto::hybrid::SEED_LEN;
 
+/// Archive-entry versions this build can restore. **A version is added here and never removed.**
+///
+/// ⚡⚡ **This is not `PROTOCOL_VERSION`, and the difference is the whole rule.** Everywhere else a
+/// version bump is refused on purpose: a live chain read under two sets of rules is two answers to one
+/// question. **An archive entry is in no chain.** It is opened by one account, yields one root, and is
+/// compared with nothing — so the argument that makes a break clean does not reach it, and what a
+/// version check would refuse is the one thing this module exists to return.
+///
+/// ⇒ a protocol-5 entry stays restorable on protocol 6, 7 and after. ⓘ Written as a list rather than
+/// as `>= 5` because *this build reads these* is a published fact about the decoder, not an ordering:
+/// a future shape that genuinely cannot be read is simply never added.
+pub const READABLE_ARCHIVE_VERSIONS: &[u16] = &[5];
+
 /// Bytes of an archive reference (128 bits → 22 Base64URL characters, like `channelRef`).
 const REF_LEN: usize = 16;
 
@@ -386,14 +399,7 @@ pub fn restore_epoch(
     accepted_signing_keys: &[[u8; 32]],
     vault: &Vault,
 ) -> Result<RestoredEpoch> {
-    // ⚠⚠ **This equality must become membership of a set the day a protocol 6 exists, and the rule is
-    // permanent: a protocol-5 archive entry stays restorable for ever.** Everywhere else in this
-    // system a version bump is refused on purpose — a live chain read under two sets of rules is two
-    // answers to one question. ⚡⚡ **An archive entry is in no chain.** It is opened by one account,
-    // yields one root, and is compared with nothing, so the argument that makes the break clean does
-    // not reach it — and the thing it would refuse is the one thing the module exists to return. The
-    // wire does not need to change today; the *decoder* may never be dropped.
-    if entry.protocol_version != crate::PROTOCOL_VERSION {
+    if !READABLE_ARCHIVE_VERSIONS.contains(&entry.protocol_version) {
         return Err(CryptoError::InvalidInput);
     }
     if accepted_signing_keys.is_empty() {
@@ -623,11 +629,43 @@ mod tests {
         );
 
         let mut other_version = record.entry.clone();
-        other_version.protocol_version = crate::PROTOCOL_VERSION + 1;
+        other_version.protocol_version = 4;
         assert_eq!(
             restore_epoch(&other_version, &[me.public_bytes()], &vault).err(),
             Some(CryptoError::InvalidInput)
         );
+    }
+
+    /// ⚠⚠ **The regression this file exists to prevent, written as the only thing a test can say
+    /// today.** The claim is that a protocol-5 entry stays restorable on protocol 6 and after, and no
+    /// test can move `PROTOCOL_VERSION` to find out. What it *can* do is refuse to mention it: the
+    /// numbers below are literals, so the day somebody re-couples the check to the current version and
+    /// bumps it, `5 restores` fails — which is exactly the moment the promise would have been broken.
+    ///
+    /// ⓘ No version framework is built for this. The rule is a published list and a `contains`.
+    #[test]
+    fn a_protocol_five_entry_restores_whatever_version_this_build_is() {
+        let vault = vault(31);
+        let me = identity(32);
+        let key = generate_epoch_key();
+        let record = archive_epoch(&me, &vault.write_only(), &epoch(), &key, 1).unwrap();
+
+        let mut five = record.entry.clone();
+        five.protocol_version = 5;
+        assert!(restore_epoch(&five, &[me.public_bytes()], &vault).is_ok());
+        assert!(READABLE_ARCHIVE_VERSIONS.contains(&5));
+
+        // ⓘ And a shape nobody has written a decoder for is still refused — the list is a statement
+        // about what this build reads, not an invitation to read anything.
+        for unreadable in [0u16, 4, 6, 99] {
+            let mut other = record.entry.clone();
+            other.protocol_version = unreadable;
+            assert_eq!(
+                restore_epoch(&other, &[me.public_bytes()], &vault).err(),
+                Some(CryptoError::InvalidInput),
+                "version {unreadable} was not refused"
+            );
+        }
     }
 
     #[test]
