@@ -18,6 +18,13 @@
 //! ids, every term of which is a signed, accepted, channel-controlled quantity. **An eviction policy is
 //! only ever necessary when allocation is unbounded**, so there is nothing here to evict, and therefore
 //! no eviction an attacker could steer.
+//!
+//! ⚠⚠ **What rule 0 does not bound is the *sum*, and that is what [`MAX_RECV_CHAINS`] and
+//! [`MAX_RETAINED_KEYS`] are for.** A signed member set bounds the chains of **one branch**; branches
+//! multiply them, and `MAX_FORWARD_GAP` bounds **one chain** where the memory is the total. ⇒ two
+//! totals, both **refusals of a new allocation** and never evictions ([[D62.2]]). ⓘ Refusing here is
+//! sound in a way refusing *evidence* would not be: it says *this device cannot open this message now*,
+//! a local availability outcome, where a bound on evidence would decide which fork exists.
 
 use std::collections::BTreeMap;
 
@@ -32,6 +39,21 @@ use crate::error::{EngineError, Result};
 
 /// A 32-byte chain or message key as it is carried and sealed.
 type Key = Zeroizing<[u8; KEY_LEN]>;
+
+/// How many receive chains one channel will hold before refusing to open another.
+///
+/// ⓘ Sized against rule 0's own arithmetic rather than picked: a chain is a `(branch, sender, keyId)`
+/// the branch's signed member set names, so `2048` is a channel of hundreds of members with several
+/// live device keys each, arguing across several branches at once. ⚠ It is **not a member limit** —
+/// it refuses an allocation on **this device**, and the same channel read on another device with more
+/// memory is the same channel.
+pub(crate) const MAX_RECV_CHAINS: usize = 2048;
+
+/// How many retained message keys one channel will hold, across every chain, before refusing.
+///
+/// ⓘ `MAX_FORWARD_GAP` bounds one chain; this bounds their sum, which is the quantity that actually
+/// occupies memory. 32 bytes each ⇒ ≈ 2 MiB at the ceiling.
+pub(crate) const MAX_RETAINED_KEYS: usize = 65536;
 
 /// One sender-device chain in one direction.
 #[derive(Clone, Serialize, Deserialize)]
@@ -274,6 +296,23 @@ impl Chains {
                 "this position is further ahead of the chain than a chain is allowed to jump",
             ));
         }
+        // ⚡⚡ **The local budget, and it is a different kind of thing from the evidence budget.**
+        // Refusing a chain says *this device cannot open this message now* — a local availability
+        // outcome no other reader's answer depends on ([[D62.2]]) — where refusing evidence would
+        // decide which fork exists. ⚠⚠ It **refuses a new allocation** and never evicts, because an
+        // eviction is a choice about what to forget, and anything an attacker can steer into being a
+        // choice is a choice they are making. ⓘ Rule 0 already makes the number derived rather than
+        // arbitrary: a chain exists only for a member the branch's own signed set names.
+        if !self.recv.contains_key(&slot) && self.recv.len() >= MAX_RECV_CHAINS {
+            return Err(EngineError::Invalid(
+                "this channel is holding as many receive chains as it will hold",
+            ));
+        }
+        if self.skipped_keys() + (pos.saturating_sub(next)) as usize > MAX_RETAINED_KEYS {
+            return Err(EngineError::Invalid(
+                "this channel is holding as many retained message keys as it will hold",
+            ));
+        }
         if pos < next {
             let key = self.recv[&slot]
                 .skipped
@@ -389,8 +428,8 @@ impl Chains {
     /// How many retained message keys are held across every receive chain.
     ///
     /// ⓘ The second half of the memory an attacker can cause to be allocated: a chain is a fixed cost
-    /// and a hole is 32 bytes on top of it, up to [`MAX_FORWARD_GAP`] of them per chain.
-    #[cfg(test)]
+    /// and a hole is 32 bytes on top of it, up to [`MAX_FORWARD_GAP`] of them per chain. ⓘ No longer
+    /// test-only: it is what [`MAX_RETAINED_KEYS`] is compared against.
     pub(crate) fn skipped_keys(&self) -> usize {
         self.recv.values().map(|c| c.skipped.len()).sum()
     }
@@ -498,5 +537,66 @@ mod skipped_b64 {
             }
             Ok(out)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Open and consume position `pos` from one sender, as the engine would after AES-GCM agreed.
+    fn take(chains: &mut Chains, sender: &str, pos: u64) -> Result<()> {
+        let opening = chains.recv_prepare(&[7u8; 32], "bafy-branch", sender, "key-1", pos)?;
+        chains.keep(opening);
+        Ok(())
+    }
+
+    #[test]
+    fn a_channel_refuses_a_new_chain_rather_than_evicting_one_it_holds() {
+        // ⚡⚡ **[[D62.2]]'s local half.** Refusing a chain says *this device cannot open this message
+        // now* — availability, and nobody else's answer depends on it. An **eviction** would be a
+        // choice about what to forget, and every such choice is one an attacker steers: the honest
+        // chain is always the one that has been quiet longest.
+        let mut chains = Chains::default();
+        for i in 0..MAX_RECV_CHAINS {
+            take(&mut chains, &format!("did:plc:sender{i}"), 0).expect("within the budget");
+        }
+        assert_eq!(chains.recv_chains(), MAX_RECV_CHAINS);
+
+        assert_eq!(
+            take(&mut chains, "did:plc:onemore", 0).unwrap_err(),
+            EngineError::Invalid("this channel is holding as many receive chains as it will hold")
+        );
+        // ⇒ And nothing was dropped to make room: the chain that was there before the refusal is
+        // there after it, still at the position it had reached.
+        assert_eq!(chains.recv_chains(), MAX_RECV_CHAINS);
+        take(&mut chains, "did:plc:sender0", 1).expect("an established chain still advances");
+    }
+
+    #[test]
+    fn the_retained_keys_of_every_chain_are_bounded_together_and_not_only_one_at_a_time() {
+        // ⚠⚠ **`MAX_FORWARD_GAP` bounds one chain, and memory is the sum.** A thousand senders each
+        // one gap short of the per-chain limit is a thousand times the memory the per-chain rule
+        // thinks it is allowing, which is the same multiplier mistake in a different place.
+        let mut chains = Chains::default();
+        let mut sender = 0;
+        while chains.skipped_keys() + MAX_FORWARD_GAP as usize <= MAX_RETAINED_KEYS {
+            take(&mut chains, &format!("did:plc:s{sender}"), MAX_FORWARD_GAP)
+                .expect("within the budget");
+            sender += 1;
+        }
+        let held = chains.skipped_keys();
+        assert!(held > MAX_RETAINED_KEYS - MAX_FORWARD_GAP as usize);
+
+        assert_eq!(
+            take(&mut chains, "did:plc:overflow", MAX_FORWARD_GAP).unwrap_err(),
+            EngineError::Invalid(
+                "this channel is holding as many retained message keys as it will hold"
+            )
+        );
+        // ⓘ Refused before the derivations, and nothing forgotten to pay for it.
+        assert_eq!(chains.skipped_keys(), held);
+        // ⇒ A message that retains nothing is still welcome: the budget bounds what is *kept*.
+        take(&mut chains, "did:plc:s0", MAX_FORWARD_GAP + 1).expect("no new hole is retained");
     }
 }

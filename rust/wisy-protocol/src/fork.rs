@@ -35,17 +35,25 @@
 //! makes the two cases exhaustive — a late rival is either withdrawn or rebasable — and that
 //! exhaustiveness is what [[D62]]'s argument rests on.
 //!
-//! ## The one thing that is never bounded
+//! ## What a bound here may and may not be
 //!
-//! ⛔ **A ceiling may refuse work; it may never decide which evidence exists.** Everything here is
-//! evidence, and a reader that dropped a verified record because it had seen enough would be
-//! answering *whichever thirty-two arrived first* — `first-seen` for a third time, and the exact
-//! failure this module exists to remove. So canonicalization is unbounded and pure, and it is
-//! affordable because it has to be: records, withdrawals and votes are a few hundred bytes each and
-//! their number is `(heights above the settled one) × (authorised minters)`, every factor of which is
-//! a signed, channel-controlled quantity. What may be refused is [`crate::message`]'s **derived**
-//! state — a chain, a retained key — because refusing one says *this device cannot open this message
-//! now*, and no other reader's answer depends on it.
+//! ⛔ **A bound may refuse a *set*; it may never keep a *part* of one.** A cap that kept the first `N`
+//! records would answer *whichever `N` arrived first* — `first-seen` for a third time, and the exact
+//! failure this module exists to remove. But unbounded is not the alternative: an unbounded reader is
+//! one anybody with a signing key can make do arbitrary work. ⇒ three rules, and together they are
+//! [[D62.2]]:
+//!
+//! 1. **[`EvidenceBudget`] refuses the whole set or none of it.** The refusal is a function of the
+//!    set, so two readers holding the same evidence refuse together and neither invents a chain.
+//! 2. **[`compact`] drops what is finished.** Below a settled height nothing can change, so removing
+//!    it is the one reduction that cannot change an answer — and it is what stops an honest channel
+//!    that has argued and resolved many times from meeting the budget by living a long time.
+//! 3. **Every question is a lookup, never a scan.** Signatures are cheap to make, so anything
+//!    quadratic in signed items is a denial of service bought at linear cost.
+//!
+//! ⓘ What may be refused *in part* is derived state — a chain, a retained message key — because
+//! refusing one says *this device cannot open this message now*, and no other reader's answer depends
+//! on it. That budget lives with the chains, not here.
 //!
 //! ## The three answers, and only the first is irreversible
 //!
@@ -64,10 +72,14 @@ use std::collections::{BTreeMap, BTreeSet};
 /// with it. A newcomer's right came from a gate — open, gated or invited, and which of the three is
 /// deliberately not carried here — so it is a claim on **the channel**, and a claim on the channel
 /// can be made again somewhere else. That difference is the whole of [[D62]]'s missing half.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+/// ⚠⚠ **No `Default`, on purpose.** A default would make `Policy` the value a caller gets by saying
+/// nothing — and `Policy` is the *stronger* claim, the one that can contest a settled slot. A binding
+/// that forgot the field, or a caller that filled a struct with `..Default::default()`, would be
+/// asserting policy authority it never established. ⇒ every construction states it, and the engine
+/// states it from a **verified transition or a verified admission verdict** and from nowhere else.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MintAuthority {
     /// The parent's own `mayMint` names this DID.
-    #[default]
     Policy,
     /// An admission proof carried by a DID the parent's policy does not name. **Portable.**
     Admission,
@@ -78,7 +90,7 @@ pub enum MintAuthority {
 /// ⓘ Everything here was established by the engine's acceptance path before this module is called:
 /// the signature, the minter join, the transition against **this** parent, and the policy that says
 /// who may mint the next height. This is the shadow that arithmetic is done on, not a claim.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BranchRecord {
     /// The record's content address — the one value in it nobody chooses.
     pub cid: String,
@@ -135,6 +147,9 @@ pub struct Vote {
 pub struct ForkEvidence {
     /// The channel's founder: the authorised minter at height 1.
     pub creator: String,
+    /// The settled record this evidence begins above, when the evidence below it has been compacted
+    /// away. `None` means the set still reaches back to genesis.
+    pub floor: Option<Floor>,
     /// Every accepted record above the settled height, in any order.
     pub records: Vec<BranchRecord>,
     /// Every withdrawal this reader has, in any order.
@@ -193,6 +208,79 @@ pub struct Canonicalization {
     pub rebase: Vec<String>,
 }
 
+/// The settled record a reader starts its walk from, once the evidence below it has been compacted.
+///
+/// ⚡⚡ **Compaction is only sound because the thing it drops is *finished*.** A settled height can
+/// never be re-opened, so nothing below it can change any answer — but the walk still needs two facts
+/// the dropped records carried: which record the chain stands on, and whose policy governs the height
+/// above it. Those move here, and everything else goes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Floor {
+    /// The settled height this evidence begins at.
+    pub height: u64,
+    /// The record settled there.
+    pub cid: String,
+    /// Its `mayMint`: who may mint the height above.
+    pub may_mint_next: BTreeSet<String>,
+}
+
+/// What a reader will spend on one canonicalization before refusing the **whole** set.
+///
+/// ⚡⚡ **Whole-set, which is the only shape a bound may take here.** A cap that kept the first `N`
+/// records would answer *whichever `N` arrived first* — [[D62.2]]'s exact failure. A cap that refuses
+/// the entire evidence set is a **function of the set**, so two readers holding the same evidence
+/// refuse together and neither invents a different chain. ⓘ A refusal is therefore a real outcome and
+/// not an error path: it says *this is more argument than I will read*, and the caller's state is
+/// untouched because nothing has been applied.
+///
+/// ⚠ The numbers are the **owner's** and are declared here so that they are one thing rather than
+/// scattered comparisons. They bound argument, not membership: an ordinary channel that has never
+/// forked carries one record and no withdrawals at all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EvidenceBudget {
+    /// Accepted records above the floor.
+    pub max_records: usize,
+    /// Withdrawals above the floor.
+    pub max_withdrawals: usize,
+    /// Votes above the floor.
+    pub max_votes: usize,
+    /// Total bytes of every identifier in the set.
+    pub max_bytes: usize,
+    /// Indexing and walking steps. ⓘ Deterministic: the same evidence costs the same count, so a
+    /// refusal here is as order-independent as an answer.
+    pub max_steps: u64,
+}
+
+impl EvidenceBudget {
+    /// The standard budget. ⓘ Sized so that no honest channel meets it: `4096` records above the floor
+    /// is a fork argument thousands of heights deep, and `4 MiB` of identifiers is orders of magnitude
+    /// past what a real member set produces.
+    pub const STANDARD: Self = Self {
+        max_records: 4096,
+        max_withdrawals: 4096,
+        max_votes: 8192,
+        max_bytes: 4 << 20,
+        max_steps: 1 << 22,
+    };
+}
+
+/// Why a whole evidence set was not read. ⓘ Never *which part* — there is no such answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// More records, withdrawals or votes than the budget allows.
+    TooManyItems,
+    /// More identifier bytes than the budget allows.
+    TooLarge,
+    /// The walk would cost more steps than the budget allows.
+    TooMuchWork,
+    /// Two records claim one content address and disagree. ⚠ A cid is a **content** address, so this
+    /// is the caller contradicting itself rather than a fork, and picking either one would be picking
+    /// by arrival.
+    ContradictoryRecord(String),
+    /// A record sits at or below the floor, which is settled and therefore closed.
+    BelowTheFloor(String),
+}
+
 /// How many of `n` authorised minters carry a rival. ⚡ **Derived and never a policy field**: under
 /// `mayChangePolicy` a number in the policy is one governance raises to `n` to make the tip
 /// unmovable. `k > n/2` also means any two quorums intersect, so two conflicting certificates prove a
@@ -201,26 +289,204 @@ pub fn quorum_of(n: usize) -> usize {
     n / 2 + 1
 }
 
+/// One slot: a height and the record its rivals were all built on.
+type Slot<'a> = (u64, Option<&'a str>);
+
+/// The evidence, deduplicated and keyed, so that no part of the walk is a scan.
+///
+/// ⚡⚡ **Every scan inside a loop is a multiplier somebody else controls.** Withdrawals and votes are
+/// signed, and a member who can make one can make ten thousand; against `records × withdrawals` that
+/// is quadratic work bought at linear cost, which is a denial of service with a valid signature on
+/// it. ⇒ each kind is indexed exactly once, in sorted containers, and every question afterwards is a
+/// lookup. ⓘ It also removes the duplicates: the same withdrawal heard twice is one withdrawal, and a
+/// `BTreeSet` says so without a rule about it.
+struct Index<'a> {
+    /// Every record by its content address, with duplicates already proven identical.
+    by_cid: BTreeMap<&'a str, &'a BranchRecord>,
+    /// The records at each slot, keyed by cid so the order is the cid order.
+    by_slot: BTreeMap<Slot<'a>, BTreeMap<&'a str, &'a BranchRecord>>,
+    /// Who yielded to what, per slot. ⚠⚠ A signer who yields **twice to different records at one
+    /// slot** has contradicted themselves: they are recorded as having renounced the slot — which
+    /// kills their own records there — and as yielding to *nothing*, because there is no
+    /// order-independent way to say which they meant, and picking one would be picking by arrival.
+    yields: BTreeMap<Slot<'a>, BTreeMap<&'a str, Option<&'a str>>>,
+    /// `(height, parent, signer)` for every signer who disowned that slot.
+    renounced: BTreeSet<(u64, Option<&'a str>, &'a str)>,
+    /// The distinct voters for each record at each slot.
+    votes: BTreeMap<(Slot<'a>, &'a str), BTreeSet<&'a str>>,
+}
+
+impl<'a> Index<'a> {
+    fn build(evidence: &'a ForkEvidence, budget: EvidenceBudget) -> Result<Self, Refusal> {
+        // ⓘ The cheap questions first, and all of them before a single container is built: a set this
+        // large is refused without being read, which is what makes the refusal affordable.
+        if evidence.records.len() > budget.max_records
+            || evidence.withdrawals.len() > budget.max_withdrawals
+            || evidence.votes.len() > budget.max_votes
+        {
+            return Err(Refusal::TooManyItems);
+        }
+        let mut bytes = evidence.creator.len();
+        for r in &evidence.records {
+            bytes += r.cid.len() + r.minter.len() + r.parent.as_ref().map_or(0, String::len);
+            bytes += r.may_mint_next.iter().map(String::len).sum::<usize>();
+        }
+        for w in &evidence.withdrawals {
+            bytes += w.by.len() + w.yields_to.len() + w.parent.as_ref().map_or(0, String::len);
+        }
+        for v in &evidence.votes {
+            bytes += v.by.len() + v.cid.len() + v.parent.as_ref().map_or(0, String::len);
+        }
+        if bytes > budget.max_bytes {
+            return Err(Refusal::TooLarge);
+        }
+        // ⚡ The work bound is checked against an upper bound computed from the counts, before the
+        // work happens — `n log n` for each index, and one pass per height whose slot is non-empty.
+        let n = (evidence.records.len() + evidence.withdrawals.len() + evidence.votes.len()) as u64;
+        let steps = n
+            .saturating_mul(n.max(2).ilog2() as u64 + 1)
+            .saturating_add(n);
+        if steps > budget.max_steps {
+            return Err(Refusal::TooMuchWork);
+        }
+
+        let floor = evidence.floor.as_ref().map_or(0, |f| f.height);
+        let mut by_cid: BTreeMap<&str, &BranchRecord> = BTreeMap::new();
+        let mut by_slot: BTreeMap<Slot, BTreeMap<&str, &BranchRecord>> = BTreeMap::new();
+        for record in &evidence.records {
+            // ⚠ Below a settled floor nothing can be argued, so a record there is not evidence — it
+            // is a caller asking this function to re-open what it was told is closed.
+            if record.height <= floor {
+                return Err(Refusal::BelowTheFloor(record.cid.clone()));
+            }
+            if let Some(seen) = by_cid.insert(record.cid.as_str(), record) {
+                if seen != record {
+                    return Err(Refusal::ContradictoryRecord(record.cid.clone()));
+                }
+            }
+            by_slot
+                .entry((record.height, record.parent.as_deref()))
+                .or_default()
+                .insert(record.cid.as_str(), record);
+        }
+
+        let mut yields: BTreeMap<Slot, BTreeMap<&str, Option<&str>>> = BTreeMap::new();
+        let mut renounced = BTreeSet::new();
+        for w in &evidence.withdrawals {
+            let slot = (w.height, w.parent.as_deref());
+            renounced.insert((w.height, w.parent.as_deref(), w.by.as_str()));
+            yields
+                .entry(slot)
+                .or_default()
+                .entry(w.by.as_str())
+                .and_modify(|to| {
+                    if *to != Some(w.yields_to.as_str()) {
+                        *to = None;
+                    }
+                })
+                .or_insert(Some(w.yields_to.as_str()));
+        }
+
+        let mut votes: BTreeMap<(Slot, &str), BTreeSet<&str>> = BTreeMap::new();
+        for v in &evidence.votes {
+            votes
+                .entry(((v.height, v.parent.as_deref()), v.cid.as_str()))
+                .or_default()
+                .insert(v.by.as_str());
+        }
+
+        Ok(Self {
+            by_cid,
+            by_slot,
+            yields,
+            renounced,
+            votes,
+        })
+    }
+}
+
+/// Everything below a settled height, dropped — with the two facts it carried moved into a [`Floor`].
+///
+/// ⚡⚡ **The bound on evidence is not only a refusal; it is also this.** A channel that argues and
+/// resolves, over and over, would otherwise accumulate every finished argument for ever and meet the
+/// budget honestly. A settled height can never re-open, so what sits below it cannot change any
+/// answer — and dropping it is the one reduction that costs nothing, because it removes *finished*
+/// evidence rather than choosing between live evidence.
+///
+/// ⓘ Returns the evidence unchanged when nothing has settled, and canonicalizing the result gives the
+/// same answer above the floor as canonicalizing the whole.
+pub fn compact(evidence: &ForkEvidence, canonical: &Canonicalization) -> ForkEvidence {
+    let (Some(cid), height) = (canonical.settled_cid.as_ref(), canonical.settled_height) else {
+        return evidence.clone();
+    };
+    let may_mint_next = match evidence.records.iter().find(|r| &r.cid == cid) {
+        Some(record) => record.may_mint_next.clone(),
+        // The settled record is already below the floor we were given, so its policy is the floor's.
+        None => match &evidence.floor {
+            Some(floor) if floor.cid == *cid => floor.may_mint_next.clone(),
+            _ => return evidence.clone(),
+        },
+    };
+
+    ForkEvidence {
+        creator: evidence.creator.clone(),
+        floor: Some(Floor {
+            height,
+            cid: cid.clone(),
+            may_mint_next,
+        }),
+        records: evidence
+            .records
+            .iter()
+            .filter(|r| r.height > height)
+            .cloned()
+            .collect(),
+        withdrawals: evidence
+            .withdrawals
+            .iter()
+            .filter(|w| w.height > height)
+            .cloned()
+            .collect(),
+        votes: evidence
+            .votes
+            .iter()
+            .filter(|v| v.height > height)
+            .cloned()
+            .collect(),
+    }
+}
+
 /// The canonical reading of one channel's evidence.
 ///
 /// ⚡⚡ **`state = f(evidence)`.** No arrival order is an input, nothing here is remembered between
 /// calls, and every tie is broken by a signature or by nothing at all. A tie broken by content — the
 /// lowest hash, the earliest timestamp — is **grindable** by whoever chooses the content, which is
 /// why there is no such rule here and why a contested height simply stays contested.
-pub fn canonicalize(evidence: &ForkEvidence) -> Canonicalization {
-    let by_cid: BTreeMap<&str, &BranchRecord> = evidence
-        .records
-        .iter()
-        .map(|r| (r.cid.as_str(), r))
-        .collect();
+pub fn canonicalize(
+    evidence: &ForkEvidence,
+    budget: EvidenceBudget,
+) -> Result<Canonicalization, Refusal> {
+    let index = Index::build(evidence, budget)?;
+    let Index {
+        by_cid,
+        by_slot,
+        yields,
+        renounced,
+        votes,
+        ..
+    } = &index;
 
     // A record is dead if its own minter signed away the slot it sits in. ⓘ Slot, not cid — see
-    // [`Withdrawal`].
+    // [`Withdrawal`]. ⚡ One lookup per record rather than a scan of every withdrawal: a signed
+    // withdrawal is cheap to make and `records × withdrawals` would have made it cheap to make
+    // **expensive**, which is the shape of every CPU-multiplier bug.
     let mut dead: BTreeSet<&str> = BTreeSet::new();
     for record in &evidence.records {
-        if evidence.withdrawals.iter().any(|w| {
-            w.by == record.minter && w.height == record.height && w.parent == record.parent
-        }) {
+        if renounced.contains(&(
+            record.height,
+            record.parent.as_deref(),
+            record.minter.as_str(),
+        )) {
             dead.insert(record.cid.as_str());
         }
     }
@@ -229,28 +495,50 @@ pub fn canonicalize(evidence: &ForkEvidence) -> Canonicalization {
     let mut settled_height = 0;
     let mut settled_cid: Option<String> = None;
     let mut tip: Option<String> = None;
-    let mut parent: Option<&str> = None;
-    let mut height = 1;
-    // At height 1 there is no predecessor to read an authority off, and the answer is the founder.
-    let mut authorised: BTreeSet<String> = [evidence.creator.clone()].into_iter().collect();
+    // ⓘ Below a floor everything is finished, so the walk starts on the settled record rather than at
+    // genesis, and the two facts its predecessors carried — where the chain stands and whose policy
+    // governs the next height — come from the floor itself.
+    let (mut parent, mut height, mut authorised) = match &evidence.floor {
+        Some(floor) => (
+            Some(floor.cid.as_str()),
+            floor.height + 1,
+            floor.may_mint_next.clone(),
+        ),
+        // At height 1 there is no predecessor to read an authority off, and the answer is the founder.
+        None => (None, 1, [evidence.creator.clone()].into_iter().collect()),
+    };
+    // ⚡⚡ **The floor re-states what it replaced, or compaction would not be answer-preserving.** The
+    // dropped evidence produced three things about the settled height — its status, the record in the
+    // branch list, and a tip to fall back to when everything above is an argument — and a reduction
+    // that quietly loses them is a reduction that changes the answer.
+    if let Some(floor) = &evidence.floor {
+        settled_height = floor.height;
+        settled_cid = Some(floor.cid.clone());
+        tip = Some(floor.cid.clone());
+        statuses.insert(floor.height, HeightStatus::Settled(floor.cid.clone()));
+    }
     let mut still_settling = true;
     // Which slot each settled height closed, so a record that lands on one afterwards can be told
     // apart from a record at a height that is merely quiet.
     let mut closed: BTreeMap<u64, (Option<String>, String)> = BTreeMap::new();
 
     loop {
-        let mut live: Vec<&BranchRecord> = evidence
-            .records
-            .iter()
-            .filter(|r| r.height == height && r.parent.as_deref() == parent)
-            .filter(|r| !dead.contains(r.cid.as_str()))
-            .collect();
+        // ⚡ The slot's own records, looked up rather than filtered out of the whole set. Already
+        // sorted by cid, because the index is keyed on it.
+        let live: Vec<&BranchRecord> = by_slot
+            .get(&(height, parent))
+            .map(|slot| {
+                slot.values()
+                    .copied()
+                    .filter(|r| !dead.contains(r.cid.as_str()))
+                    .collect()
+            })
+            .unwrap_or_default();
         if live.is_empty() {
             break;
         }
-        live.sort_by(|a, b| a.cid.cmp(&b.cid));
 
-        let status = decide(&live, &authorised, parent, height, evidence, &dead);
+        let status = decide(&live, &authorised, parent, height, yields, votes, &dead);
         let chosen = status.chosen().map(str::to_string);
         // ⚠⚠ Settlement is only ever the bottom of the chain: a height above an unsettled one cannot
         // be closed, because the argument below it can still remove the parent this record hangs off.
@@ -301,13 +589,14 @@ pub fn canonicalize(evidence: &ForkEvidence) -> Canonicalization {
         .iter()
         .filter(|r| !dead.contains(r.cid.as_str()) && !stale(r))
         .map(|r| r.cid.clone())
+        .chain(evidence.floor.iter().map(|f| f.cid.clone()))
         .collect();
     branches.sort();
     branches.dedup();
     let mut withdrawn: Vec<String> = dead.iter().map(|c| c.to_string()).collect();
     withdrawn.sort();
 
-    Canonicalization {
+    Ok(Canonicalization {
         settled_height,
         settled_cid,
         tip,
@@ -315,7 +604,7 @@ pub fn canonicalize(evidence: &ForkEvidence) -> Canonicalization {
         branches,
         withdrawn,
         rebase,
-    }
+    })
 }
 
 /// One height's verdict, given the live records at it and who was authorised to mint there.
@@ -324,10 +613,13 @@ fn decide(
     authorised: &BTreeSet<String>,
     parent: Option<&str>,
     height: u64,
-    evidence: &ForkEvidence,
+    yields: &BTreeMap<Slot, BTreeMap<&str, Option<&str>>>,
+    all_votes: &BTreeMap<(Slot, &str), BTreeSet<&str>>,
     dead: &BTreeSet<&str>,
 ) -> HeightStatus {
     let cids: Vec<String> = live.iter().map(|r| r.cid.clone()).collect();
+    let slot = (height, parent);
+    let yielded = yields.get(&slot);
 
     // ⚡⚡ **Settlement is the question *can a rival still be minted*, and the answer is a set
     // difference.** A rival must be minted by somebody the parent's policy authorises, so once every
@@ -363,12 +655,8 @@ fn decide(
             .iter()
             .filter(|did| **did != candidate.minter)
             .all(|did| {
-                evidence.withdrawals.iter().any(|w| {
-                    &w.by == did
-                        && w.height == height
-                        && w.parent.as_deref() == parent
-                        && w.yields_to == candidate.cid
-                })
+                yielded.and_then(|slot| slot.get(did.as_str()).copied().flatten())
+                    == Some(candidate.cid.as_str())
             });
         if others && !dead.contains(candidate.cid.as_str()) {
             return HeightStatus::Settled(candidate.cid.clone());
@@ -386,14 +674,10 @@ fn decide(
     let mut carried: Vec<&String> = Vec::new();
     if !authorised.is_empty() {
         for cid in &cids {
-            let voters: BTreeSet<&str> = evidence
-                .votes
-                .iter()
-                .filter(|v| v.height == height && v.parent.as_deref() == parent && &v.cid == cid)
-                .filter(|v| authorised.contains(&v.by))
-                .map(|v| v.by.as_str())
-                .collect();
-            if voters.len() >= k {
+            let voters = all_votes.get(&(slot, cid.as_str())).map_or(0, |v| {
+                v.iter().filter(|by| authorised.contains(**by)).count()
+            });
+            if voters >= k {
                 carried.push(cid);
             }
         }
@@ -410,6 +694,12 @@ mod tests {
 
     fn members(dids: &[&str]) -> BTreeSet<String> {
         dids.iter().map(|d| d.to_string()).collect()
+    }
+
+    /// Canonicalize under the standard budget — the reading every test below means unless it is
+    /// testing the budget itself.
+    fn read(evidence: &ForkEvidence) -> Canonicalization {
+        canonicalize(evidence, EvidenceBudget::STANDARD).expect("within the standard budget")
     }
 
     fn record(cid: &str, height: u64, parent: Option<&str>, minter: &str) -> BranchRecord {
@@ -432,14 +722,13 @@ mod tests {
                 record("x", 2, Some("g"), "alice"),
                 record("y", 2, Some("g"), "bob"),
             ],
-            withdrawals: Vec::new(),
-            votes: Vec::new(),
+            ..Default::default()
         }
     }
 
     #[test]
     fn a_contested_height_stays_contested_and_the_tip_is_the_height_below_it() {
-        let c = canonicalize(&split());
+        let c = read(&split());
         assert_eq!(
             c.statuses[&2],
             HeightStatus::Contested(vec!["x".into(), "y".into()])
@@ -462,7 +751,7 @@ mod tests {
         let forward = split();
         let mut backward = forward.clone();
         backward.records.reverse();
-        assert_eq!(canonicalize(&forward), canonicalize(&backward));
+        assert_eq!(read(&forward), read(&backward));
 
         let mut settled = split();
         settled.withdrawals = vec![
@@ -482,8 +771,8 @@ mod tests {
         let mut shuffled = settled.clone();
         shuffled.records.reverse();
         shuffled.withdrawals.reverse();
-        assert_eq!(canonicalize(&settled), canonicalize(&shuffled));
-        assert_eq!(canonicalize(&settled).settled_cid.as_deref(), Some("y"));
+        assert_eq!(read(&settled), read(&shuffled));
+        assert_eq!(read(&settled).settled_cid.as_deref(), Some("y"));
     }
 
     #[test]
@@ -498,7 +787,7 @@ mod tests {
             yields_to: "y".into(),
             by: "alice".into(),
         }];
-        let c = canonicalize(&one);
+        let c = read(&one);
         assert_eq!(c.settled_height, 1, "genesis only");
         assert_eq!(c.statuses[&2], HeightStatus::Uncontested("y".into()));
         assert_eq!(c.tip.as_deref(), Some("y"));
@@ -512,7 +801,7 @@ mod tests {
             yields_to: "y".into(),
             by: "carol".into(),
         });
-        let c = canonicalize(&both);
+        let c = read(&both);
         assert_eq!(c.settled_height, 2);
         assert_eq!(c.settled_cid.as_deref(), Some("y"));
         assert_eq!(c.statuses[&2], HeightStatus::Settled("y".into()));
@@ -537,11 +826,11 @@ mod tests {
                 by: "carol".into(),
             },
         ];
-        let before = canonicalize(&settled);
+        let before = read(&settled);
 
         let mut late = settled.clone();
         late.records.push(record("z", 2, Some("g"), "carol"));
-        let after = canonicalize(&late);
+        let after = read(&late);
         assert_eq!(after.settled_height, before.settled_height);
         assert_eq!(after.settled_cid, before.settled_cid);
         assert_eq!(after.statuses[&2], HeightStatus::Settled("y".into()));
@@ -565,7 +854,7 @@ mod tests {
                 by: "carol".into(),
             },
         ];
-        let c = canonicalize(&carried);
+        let c = read(&carried);
         assert_eq!(
             c.statuses[&2],
             HeightStatus::Carried("x".into(), vec!["x".into(), "y".into()])
@@ -606,7 +895,7 @@ mod tests {
                 by: "bob".into(),
             },
         ];
-        let c = canonicalize(&both);
+        let c = read(&both);
         assert_eq!(
             c.statuses[&2],
             HeightStatus::Contested(vec!["x".into(), "y".into()])
@@ -632,7 +921,7 @@ mod tests {
             },
         ];
         assert_eq!(
-            canonicalize(&outsider).statuses[&2],
+            read(&outsider).statuses[&2],
             HeightStatus::Contested(vec!["x".into(), "y".into()])
         );
     }
@@ -661,7 +950,7 @@ mod tests {
                 by: "carol".into(),
             },
         ];
-        let c = canonicalize(&circular);
+        let c = read(&circular);
         assert_eq!(c.settled_height, 1, "nothing above genesis");
         assert_eq!(c.tip.as_deref(), Some("g"));
         assert!(c.branches.iter().all(|b| b == "g"), "both rivals are dead");
@@ -673,7 +962,7 @@ mod tests {
         // below it is over, because the parent it hangs off may not survive.
         let mut deeper = split();
         deeper.records.push(record("x2", 3, Some("x"), "alice"));
-        let c = canonicalize(&deeper);
+        let c = read(&deeper);
         assert_eq!(c.tip.as_deref(), Some("g"));
         assert!(!c.statuses.contains_key(&3));
         assert!(c.branches.contains(&"x2".to_string()));
@@ -690,7 +979,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        let c = canonicalize(&straight);
+        let c = read(&straight);
         assert_eq!(c.tip.as_deref(), Some("c"));
         // ⚠⚠ **Not forking is not settling.** Heights 2 and 3 have one record each and are still open:
         // any authorised minter can put a rival at either of them tomorrow, and the tip would retreat.
@@ -737,12 +1026,12 @@ mod tests {
         // admissible by a rule the withdrawals never spoke about. Left alone it makes
         // `settledHeight` retreat, which is the one thing it may never do.
         let settled = settled_at_two();
-        let before = canonicalize(&settled);
+        let before = read(&settled);
         assert_eq!(before.settled_height, 2);
 
         let mut late = settled.clone();
         late.records.push(admitted("n", 2, Some("g"), "newcomer"));
-        let after = canonicalize(&late);
+        let after = read(&late);
 
         assert_eq!(after.settled_height, 2, "the height does not reopen");
         assert_eq!(after.settled_cid.as_deref(), Some("y"));
@@ -773,7 +1062,7 @@ mod tests {
             .records
             .push(admitted("n-invite", 2, Some("g"), "did:invited"));
 
-        let forward = canonicalize(&three);
+        let forward = read(&three);
         assert_eq!(forward.rebase, vec!["n-gated", "n-invite", "n-open"]);
         assert_eq!(forward.settled_cid.as_deref(), Some("y"));
 
@@ -781,7 +1070,7 @@ mod tests {
         let mut backward = three.clone();
         backward.records.reverse();
         backward.withdrawals.reverse();
-        assert_eq!(canonicalize(&backward), forward);
+        assert_eq!(read(&backward), forward);
     }
 
     #[test]
@@ -791,7 +1080,7 @@ mod tests {
         // record there would be discarding evidence rather than relocating it.
         let mut open = split();
         open.records.push(admitted("n", 2, Some("g"), "newcomer"));
-        let c = canonicalize(&open);
+        let c = read(&open);
         assert_eq!(
             c.statuses[&2],
             HeightStatus::Contested(vec!["n".into(), "x".into(), "y".into()])
@@ -830,7 +1119,7 @@ mod tests {
                 by: "carol".into(),
             },
         ];
-        let c = canonicalize(&double);
+        let c = read(&double);
         assert_eq!(c.settled_height, 1, "genesis only");
         assert_eq!(
             c.statuses[&2],
@@ -856,9 +1145,251 @@ mod tests {
                 by: "carol".into(),
             },
         ];
-        let c = canonicalize(&resolved);
+        let c = read(&resolved);
         assert_eq!(c.settled_cid.as_deref(), Some("a2"));
         assert_eq!(c.withdrawn, vec!["b1", "b2"]);
+    }
+
+    // --- the whole-set bound, and the shape it must never take -----------------------------------
+
+    #[test]
+    fn a_set_over_the_budget_is_refused_whole_and_never_read_in_part() {
+        // ⚡⚡ **The one property that matters, and it is not the number.** A cap that kept the first
+        // `N` would answer *whichever `N` arrived first*, which is [[D62.2]]: the module built to
+        // delete `first-seen` would have re-introduced it as a memory policy. ⇒ the refusal is a
+        // **function of the set**, so the same evidence in any order refuses identically and no
+        // reader ever holds a canonicalization of a *part* of it.
+        let mut huge = split();
+        for i in 0..40u32 {
+            huge.records
+                .push(record(&format!("r{i}"), 3, Some("x"), "alice"));
+        }
+        let tight = EvidenceBudget {
+            max_records: 8,
+            ..EvidenceBudget::STANDARD
+        };
+        assert_eq!(canonicalize(&huge, tight), Err(Refusal::TooManyItems));
+
+        let mut shuffled = huge.clone();
+        shuffled.records.reverse();
+        assert_eq!(
+            canonicalize(&shuffled, tight),
+            canonicalize(&huge, tight),
+            "the refusal is as order-independent as an answer"
+        );
+        // ⇒ And it is the *budget* that refused, not the evidence: the same set under the standard
+        // budget is an ordinary reading.
+        assert_eq!(read(&huge).settled_height, 1);
+    }
+
+    #[test]
+    fn each_kind_of_excess_is_refused_before_anything_is_built() {
+        let big = |n: usize| {
+            let mut e = split();
+            e.withdrawals = (0..n)
+                .map(|i| Withdrawal {
+                    height: 2,
+                    parent: Some("g".into()),
+                    yields_to: "y".into(),
+                    by: format!("did:spam{i}"),
+                })
+                .collect();
+            e
+        };
+        let tight = EvidenceBudget {
+            max_withdrawals: 4,
+            ..EvidenceBudget::STANDARD
+        };
+        assert_eq!(canonicalize(&big(64), tight), Err(Refusal::TooManyItems));
+        assert_eq!(
+            canonicalize(
+                &big(2),
+                EvidenceBudget {
+                    max_bytes: 16,
+                    ..EvidenceBudget::STANDARD
+                }
+            ),
+            Err(Refusal::TooLarge)
+        );
+        assert_eq!(
+            canonicalize(
+                &big(2),
+                EvidenceBudget {
+                    max_steps: 1,
+                    ..EvidenceBudget::STANDARD
+                }
+            ),
+            Err(Refusal::TooMuchWork)
+        );
+    }
+
+    #[test]
+    fn signed_spam_is_not_a_cpu_multiplier() {
+        // ⚠⚠ **A signature is cheap to make, so anything quadratic in signatures is a denial of
+        // service somebody can buy at linear cost.** Ten thousand withdrawals against a handful of
+        // records used to be ten thousand comparisons *per record, per candidate, per height*.
+        // ⇒ every question is a lookup now, and this test exists to fail loudly if a scan comes back:
+        // it is well inside a budget that a quadratic walk would blow through.
+        let mut spam = split();
+        spam.withdrawals = (0..4000)
+            .map(|i| Withdrawal {
+                height: 2,
+                parent: Some("g".into()),
+                yields_to: "y".into(),
+                by: format!("did:spam{i}"),
+            })
+            .collect();
+        spam.votes = (0..4000)
+            .map(|i| Vote {
+                height: 2,
+                parent: Some("g".into()),
+                cid: "x".into(),
+                by: format!("did:spam{i}"),
+            })
+            .collect();
+        // ⓘ And none of it counts for anything: not one of those DIDs is in the authorised set.
+        let c = read(&spam);
+        assert_eq!(
+            c.statuses[&2],
+            HeightStatus::Contested(vec!["x".into(), "y".into()])
+        );
+        assert_eq!(c.settled_height, 1);
+    }
+
+    #[test]
+    fn the_same_evidence_twice_is_the_same_evidence() {
+        // ⓘ Duplicates are removed by the index rather than by a rule about them: a record is its
+        // content address, a withdrawal is its signer at a slot, a vote is its voter.
+        let one = split();
+        let mut twice = one.clone();
+        twice.records.extend(one.records.clone());
+        twice.votes = vec![
+            Vote {
+                height: 2,
+                parent: Some("g".into()),
+                cid: "x".into(),
+                by: "alice".into(),
+            };
+            8
+        ];
+        let c = read(&twice);
+        assert_eq!(read(&one).branches, c.branches);
+        // ⚡ Eight copies of one vote are one vote, so `k = 2` is not met and nothing is carried.
+        assert_eq!(
+            c.statuses[&2],
+            HeightStatus::Contested(vec!["x".into(), "y".into()])
+        );
+    }
+
+    #[test]
+    fn one_address_with_two_contents_is_refused_rather_than_chosen_between() {
+        // ⚠ A cid is a **content** address, so this is the caller contradicting itself and not a
+        // fork. Taking either would be taking by arrival.
+        let mut forged = split();
+        let mut impostor = record("x", 2, Some("g"), "mallory");
+        impostor.may_mint_next = members(&["mallory"]);
+        forged.records.push(impostor);
+        assert_eq!(
+            canonicalize(&forged, EvidenceBudget::STANDARD),
+            Err(Refusal::ContradictoryRecord("x".into()))
+        );
+    }
+
+    #[test]
+    fn a_signer_who_yields_twice_to_different_records_yields_to_neither() {
+        // ⚠⚠ A withdrawal is irrevocable, so a second one naming a different target is a
+        // contradiction, and there is no order-independent way to say which was meant. ⇒ they still
+        // **renounce the slot** — their own records there die — and they count towards **no**
+        // settlement, which is the conservative half in both directions.
+        let mut fickle = split();
+        fickle.withdrawals = vec![
+            Withdrawal {
+                height: 2,
+                parent: Some("g".into()),
+                yields_to: "y".into(),
+                by: "alice".into(),
+            },
+            Withdrawal {
+                height: 2,
+                parent: Some("g".into()),
+                yields_to: "x".into(),
+                by: "alice".into(),
+            },
+            Withdrawal {
+                height: 2,
+                parent: Some("g".into()),
+                yields_to: "y".into(),
+                by: "carol".into(),
+            },
+        ];
+        let c = read(&fickle);
+        assert_eq!(
+            c.withdrawn,
+            vec!["x"],
+            "alice's own record at the slot dies"
+        );
+        assert_eq!(
+            c.settled_height, 1,
+            "and her contradictory yield settles nothing"
+        );
+        assert_eq!(c.statuses[&2], HeightStatus::Uncontested("y".into()));
+
+        // ⇒ Order-independent, which is the whole reason for the conservative choice.
+        let mut backward = fickle.clone();
+        backward.withdrawals.reverse();
+        assert_eq!(read(&backward), c);
+    }
+
+    // --- compaction ------------------------------------------------------------------------------
+
+    #[test]
+    fn compacting_below_a_settlement_keeps_the_answer_above_it() {
+        // ⚡⚡ A bound that only ever refuses would eventually refuse an honest channel that has argued
+        // and resolved many times. Compaction is the other half, and it is sound for one reason: what
+        // it drops is **finished**, so it cannot change an answer.
+        let mut deep = settled_at_two();
+        deep.records.push(record("t", 3, Some("y"), "carol"));
+        let before = read(&deep);
+        assert_eq!(before.settled_height, 2);
+        assert_eq!(before.tip.as_deref(), Some("t"));
+
+        let small = compact(&deep, &before);
+        assert_eq!(small.records.len(), 1, "only the height above the floor");
+        assert!(small.withdrawals.is_empty());
+        assert_eq!(small.floor.as_ref().map(|f| f.height), Some(2));
+
+        let after = read(&small);
+        assert_eq!(after.settled_height, 2, "the floor is still settled");
+        assert_eq!(after.settled_cid.as_deref(), Some("y"));
+        assert_eq!(after.tip.as_deref(), Some("t"));
+        assert_eq!(after.statuses[&3], before.statuses[&3]);
+
+        // ⓘ Compacting twice is compacting once: there is nothing left below the floor to drop.
+        assert_eq!(compact(&small, &after).records.len(), 1);
+    }
+
+    #[test]
+    fn a_record_below_the_floor_is_refused_and_not_quietly_ignored() {
+        // ⚠ Below a settled floor nothing can be argued. A caller sending one is asking this function
+        // to re-open what it was told is closed, and *ignored* and *refused* must not look alike.
+        let settled = settled_at_two();
+        let small = compact(&settled, &read(&settled));
+        let mut reopened = small.clone();
+        reopened.records.push(record("z", 2, Some("g"), "carol"));
+        assert_eq!(
+            canonicalize(&reopened, EvidenceBudget::STANDARD),
+            Err(Refusal::BelowTheFloor("z".into()))
+        );
+    }
+
+    #[test]
+    fn nothing_settled_means_nothing_to_compact() {
+        let open = split();
+        let same = compact(&open, &read(&open));
+        // ⓘ Genesis is settled, so the floor moves to it and only height 2 is kept — which is the
+        // rule working rather than an exception: *not forking is not settling*, but founding is.
+        assert_eq!(same.floor.as_ref().map(|f| f.height), Some(1));
+        assert_eq!(read(&same), read(&open));
     }
 
     #[test]

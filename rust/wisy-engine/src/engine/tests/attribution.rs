@@ -629,13 +629,16 @@ fn chains_and_skipped_keys_grow_with_every_admitted_device_and_nothing_caps_them
     let skipped = alice.channels[&chan()].chains.skipped_keys();
     assert_eq!(chains, SYBILS * DEVICES_PER_SYBIL);
     assert_eq!(skipped as u64, chains as u64 * GAP);
-    // ⛔ The assertion that is the fault: nothing anywhere refused, and both numbers are a linear
-    // function of how many identities a channel admitted. When the bound lands, this becomes a
-    // refusal with a name and this test is rewritten to assert it.
-    assert!(
-        chains > 0 && skipped > 0,
-        "no ceiling exists yet — see DESIGN_REVIEW's resource-bound analysis"
-    );
+    // ✅ **The bound has landed, and this is what it changed and what it did not.** Both numbers are
+    // still a linear function of how many identities a channel admitted — that part was never a bug,
+    // it is what a channel *is* — but they are no longer unbounded: `MAX_RECV_CHAINS` and
+    // `MAX_RETAINED_KEYS` refuse a new allocation with a name, and never evict one already held. ⓘ An
+    // honest channel is nowhere near them, which is the point: the ceiling exists to make an
+    // unbounded fault bounded and visible, not to be met.
+    assert!(chains < crate::chains::MAX_RECV_CHAINS && skipped < crate::chains::MAX_RETAINED_KEYS);
+    // ⇒ The refusal itself is asserted where it can be reached without a Sybil fleet — see
+    // `chains::tests`. ⚠⚠ And it remains **not a member limit**: it bounds this device's memory, so
+    // the same channel on a larger device is the same channel.
 }
 
 #[test]
