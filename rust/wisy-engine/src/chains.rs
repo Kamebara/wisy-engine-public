@@ -408,55 +408,81 @@ impl Chains {
 /// identity, and the head bundle inside them carries the wrap this device opens the epoch root with —
 /// so anybody who can read a chain key out of a checkpoint could have derived every chain key from the
 /// root instead.
+///
+/// ⚠⚠ **Every intermediate here is wiped, and that is not decoration.** Base64 of a chain key is the
+/// chain key; handed to the encoder as an ordinary `String`, one copy of every chain key in the
+/// checkpoint was left in freed memory on each export, and one on each import — outside the sealed
+/// buffer and outside anything the sealing rules cover.
 mod key_b64 {
     use super::Key;
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use serde::{Deserialize, Deserializer, Serializer};
     use wisy_crypto::aead::KEY_LEN;
+    use zeroize::Zeroizing;
 
     pub fn serialize<S: Serializer>(key: &Key, s: S) -> Result<S::Ok, S::Error> {
-        wisy_crypto::encoding::b64(key.as_slice()).serialize(s)
+        let text = Zeroizing::new(wisy_crypto::encoding::b64(key.as_slice()));
+        s.serialize_str(&text)
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Key, D::Error> {
-        let text = String::deserialize(d)?;
-        let bytes = wisy_crypto::encoding::b64_decode(&text).map_err(serde::de::Error::custom)?;
-        let mut out = zeroize::Zeroizing::new([0u8; KEY_LEN]);
+        decode(&Zeroizing::new(String::deserialize(d)?))
+    }
+
+    /// One base64 chain key into a zeroizing array — the half both this module and
+    /// [`super::skipped_b64`] need, written once.
+    pub(super) fn decode<E: serde::de::Error>(text: &str) -> Result<Key, E> {
+        let bytes = Zeroizing::new(wisy_crypto::encoding::b64_decode(text).map_err(E::custom)?);
         if bytes.len() != KEY_LEN {
-            return Err(serde::de::Error::custom("chain key must be 32 bytes"));
+            return Err(E::custom("chain key must be 32 bytes"));
         }
+        let mut out = Zeroizing::new([0u8; KEY_LEN]);
         out.copy_from_slice(&bytes);
         Ok(out)
     }
 }
 
 /// The skipped-key map as `{position: base64}`, for the same reason as [`key_b64`].
+///
+/// ⚠ Written entry by entry rather than collected into a `BTreeMap<String, String>` first: that map
+/// was a second copy of every retained message key, in plain heap strings, built on every export.
 mod skipped_b64 {
-    use super::Key;
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use super::{key_b64, Key};
+    use serde::de::{MapAccess, Visitor};
+    use serde::ser::SerializeMap;
+    use serde::{Deserializer, Serializer};
     use std::collections::BTreeMap;
-    use wisy_crypto::aead::KEY_LEN;
+    use zeroize::Zeroizing;
 
     pub fn serialize<S: Serializer>(map: &BTreeMap<u64, Key>, s: S) -> Result<S::Ok, S::Error> {
-        map.iter()
-            .map(|(pos, key)| (pos.to_string(), wisy_crypto::encoding::b64(key.as_slice())))
-            .collect::<BTreeMap<String, String>>()
-            .serialize(s)
+        let mut out = s.serialize_map(Some(map.len()))?;
+        for (pos, key) in map {
+            let text = Zeroizing::new(wisy_crypto::encoding::b64(key.as_slice()));
+            out.serialize_entry(&pos.to_string(), text.as_str())?;
+        }
+        out.end()
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<u64, Key>, D::Error> {
-        let raw = BTreeMap::<String, String>::deserialize(d)?;
-        let mut out = BTreeMap::new();
-        for (pos, text) in raw {
-            let pos: u64 = pos.parse().map_err(serde::de::Error::custom)?;
-            let bytes =
-                wisy_crypto::encoding::b64_decode(&text).map_err(serde::de::Error::custom)?;
-            if bytes.len() != KEY_LEN {
-                return Err(serde::de::Error::custom("chain key must be 32 bytes"));
-            }
-            let mut key = zeroize::Zeroizing::new([0u8; KEY_LEN]);
-            key.copy_from_slice(&bytes);
-            out.insert(pos, key);
+        d.deserialize_map(SkippedKeys)
+    }
+
+    struct SkippedKeys;
+
+    impl<'de> Visitor<'de> for SkippedKeys {
+        type Value = BTreeMap<u64, Key>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a map of chain positions to base64 message keys")
         }
-        Ok(out)
+
+        fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
+            let mut out = BTreeMap::new();
+            while let Some(pos) = access.next_key::<String>()? {
+                let text = Zeroizing::new(access.next_value::<String>()?);
+                let pos: u64 = pos.parse().map_err(serde::de::Error::custom)?;
+                out.insert(pos, key_b64::decode(&text)?);
+            }
+            Ok(out)
+        }
     }
 }

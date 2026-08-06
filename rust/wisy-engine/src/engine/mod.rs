@@ -26,7 +26,7 @@ use wisy_crypto::encoding::{b64, b64_decode};
 use wisy_crypto::sign::{verify, KEY_LEN as SIGN_KEY_LEN};
 use wisy_protocol::admission;
 use wisy_protocol::channel::ChannelIdentity;
-use wisy_protocol::checkpoint;
+use wisy_protocol::checkpoint::{self, SecretBuffer};
 use wisy_protocol::coverage::{
     self, CoverageRefusal, CoverageView, DeviceRecipient, DeviceSnapshot, NotWrapped,
     ResolvedIdentity, VerifiedCoverage,

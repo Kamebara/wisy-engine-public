@@ -262,3 +262,55 @@ fn a_device_key_reloaded_from_its_stored_seed_opens_the_same_wrap() {
         .unwrap()
         .is_none());
 }
+
+#[test]
+fn a_checkpoint_import_that_fails_late_installs_nothing() {
+    // ⚠⚠ **Same fault, second door.** The import takes the head's root up before the catalog it
+    // carries is adopted, so an import refused by the catalog left the root behind — and the doc four
+    // lines above the call promises *nothing is installed unless the whole import succeeds*.
+    let mut alice = engine("did:plc:alice", 1);
+    let mut bob = engine("did:plc:bob", 2);
+    let mint = bob.mint_device_key("phone", NOW).unwrap();
+    let am = member_of(&mut alice, true);
+    let bm = EngineMember {
+        did: bob.did().to_string(),
+        is_operator: false,
+        identity_cid: "bafy-bob".into(),
+        identity_seq: 1,
+        device_keys: vec![mint.key.clone()],
+    };
+    let readings = vec![reading_of(&alice, &am), reading_of(&bob, &bm)];
+    let bundle = provision(&mut alice, vec![am, bm]);
+    accept(&mut bob, &bundle, readings).unwrap();
+    let sealed = bob.export_channel_checkpoint(&chan()).unwrap();
+
+    let mut next_session = engine("did:plc:bob", 2);
+    next_session
+        .load_device_key(&mint.key.key_id, &mint.seed)
+        .unwrap();
+    let contradicted = (
+        "did:plc:alice".to_string(),
+        device_of(&bundle, "did:plc:alice"),
+    );
+    next_session.devices.insert(contradicted.clone(), [7u8; 32]);
+
+    assert_eq!(
+        next_session.import_channel_checkpoint(&sealed).err(),
+        Some(EngineError::Invalid(
+            "two different device verify keys are claimed under one key id"
+        ))
+    );
+    assert!(
+        !next_session.holds_epoch(&chan(), "chan_epoch_1"),
+        "no root is held"
+    );
+    assert!(next_session.channel_head(&chan()).is_none());
+    assert!(next_session.identities.is_empty());
+
+    // ⚡ And the retry is the point: a refusal that installed half of itself is one the caller can
+    // never make good, because the second attempt is answered *this channel is already held*.
+    next_session.devices.remove(&contradicted);
+    let head = next_session.import_channel_checkpoint(&sealed).unwrap();
+    assert_eq!(head.epoch_number, 1);
+    assert!(next_session.holds_epoch(&chan(), "chan_epoch_1"));
+}

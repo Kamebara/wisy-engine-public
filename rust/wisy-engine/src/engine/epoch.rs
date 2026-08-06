@@ -341,9 +341,8 @@ impl Engine {
 
         // 7 · Last of the checks, because nothing above it depends on this engine being a member at
         // all: a reader walking a chain for a channel it is not in accepts every epoch and holds none.
-        if let Some(key) = self.open_epoch(&founded_by, bundle, &next.rkey)? {
-            self.hold(&channel, &bundle.epoch_id, key, Some(&next))?;
-        }
+        // ⓘ [`Engine::open_epoch`] reads; it installs nothing.
+        let root = self.open_epoch(&founded_by, bundle, &next.rkey)?;
 
         coverage::raise_seq_floor(&mut floor, &verified);
         // ⚡⚡ **Only what coverage confirmed is established.** A record resolved at some other address
@@ -352,6 +351,8 @@ impl Engine {
         // beat the anchor simply write it, once, from a record no rule ever looked at. ⓘ The map is
         // DID-keyed, so `firstContact` comes out sorted without being sorted.
         let mut first_contact = Vec::new();
+        let mut anchors = Vec::new();
+        let mut rows = Vec::new();
         for (did, e) in established {
             if !verified.confirmed().contains_key(&did) {
                 continue;
@@ -359,12 +360,23 @@ impl Engine {
             if e.first_contact {
                 first_contact.push(did.clone());
             }
-            self.adopt_devices(e.devices)?;
+            rows.extend(e.devices);
             // ⚡ Only the members this epoch confirmed move; a member it said nothing about keeps the
             // identity this engine last established for them. An acceptance is not an occasion to
             // forget.
-            self.identities.insert(did, e.anchor);
+            anchors.push((did, e.anchor));
         }
+        // ⚠⚠ **The line between deciding and committing, and everything fallible is above it.** The
+        // catalog's verdict is asked for here rather than taken row by row while the anchors go in —
+        // because a refusal raised halfway had already held the root, established the members sorted
+        // before the offending one, and written their device keys, for a chain it then declined to
+        // advance. A caller cannot undo any of that, and the retry meets the wreckage of the attempt.
+        let fresh = self.stage_devices(rows)?;
+        if let Some(key) = root {
+            self.hold(&channel, &bundle.epoch_id, key, Some(&next))?;
+        }
+        self.install_devices(fresh);
+        self.identities.extend(anchors);
         let last = AcceptedRecord {
             epoch_id: bundle.epoch_id.clone(),
             delta,
@@ -549,9 +561,26 @@ impl Engine {
     /// the hash of the package's own signed transcript, and the verify key is inside that transcript,
     /// so two different keys under one `(did, keyId)` means either a verifier stopped checking that a
     /// key id is its package's hash, or SHA-256 collided. Both are worth a name.
-    pub(super) fn adopt_devices(&mut self, entries: Vec<CatalogRow>) -> Result<()> {
+    ///
+    /// ⚠⚠ **Two calls and not one, because adopting can fail and every path that adopts has already
+    /// changed something by the time it does.** A verdict is asked for first
+    /// ([`Engine::stage_devices`]) and the survivors are installed afterwards
+    /// ([`Engine::install_devices`], which cannot fail) — so a refusal is a refusal rather than a
+    /// half-written engine. ⓘ There is deliberately no wrapper that does both: the wrapper is what
+    /// every caller reached for, and reaching for it is the mistake.
+    ///
+    /// Which of these rows the catalog does not already have — refusing the whole set if any of them
+    /// contradicts a row already held, or contradicts another row in the same set.
+    ///
+    /// ⚠⚠ **The second case is not theoretical padding.** One acceptance carries the records of every
+    /// member it confirmed, so two members' walks can name one `(did, keyId)` between them; checking
+    /// each row only against the *stored* catalog would let the first of a contradicting pair through
+    /// and answer the second by whichever it happened to reach first.
+    pub(super) fn stage_devices(&self, entries: Vec<CatalogRow>) -> Result<Vec<CatalogRow>> {
+        let mut fresh: BTreeMap<(String, String), [u8; SIGN_KEY_LEN]> = BTreeMap::new();
         for (name, key) in entries {
-            match self.devices.get(&name) {
+            let known = self.devices.get(&name).or_else(|| fresh.get(&name));
+            match known {
                 Some(known) if *known != key => {
                     return Err(EngineError::Invalid(
                         "two different device verify keys are claimed under one key id",
@@ -559,11 +588,17 @@ impl Engine {
                 }
                 Some(_) => {}
                 None => {
-                    self.devices.insert(name, key);
+                    fresh.insert(name, key);
                 }
             }
         }
-        Ok(())
+        Ok(fresh.into_iter().collect())
+    }
+
+    /// Install rows [`Engine::stage_devices`] has already vouched for. Infallible on purpose: it runs
+    /// after the point of no return, where a `Result` would be a fault with nowhere to go.
+    pub(super) fn install_devices(&mut self, entries: Vec<CatalogRow>) {
+        self.devices.extend(entries);
     }
 
     /// Fold evidence that arrived **after** an epoch was accepted into what this engine knows, without
@@ -624,16 +659,23 @@ impl Engine {
         let verified = check_coverage(&bundle, &entries, &resolved_view, &floor)?;
         coverage::raise_seq_floor(&mut floor, &verified);
 
+        // ⚠ Staged before anything moves, for [`Engine::accept_epoch`]'s reason: late evidence that
+        // turns out to contradict the catalog must leave the channel exactly as it found it.
+        let mut anchors = Vec::new();
+        let mut rows = Vec::new();
         for (did, e) in established {
             if !verified.confirmed().contains_key(&did) {
                 continue;
             }
-            self.adopt_devices(e.devices)?;
+            rows.extend(e.devices);
             if e.first_contact && !last.first_contact.contains(&did) {
                 last.first_contact.push(did.clone());
             }
-            self.identities.insert(did, e.anchor);
+            anchors.push((did, e.anchor));
         }
+        let fresh = self.stage_devices(rows)?;
+        self.install_devices(fresh);
+        self.identities.extend(anchors);
 
         // ⓘ The answer is rebuilt from the union rather than replaced by this call's view: a caller
         // that resolves one straggler has said nothing about the members the acceptance already

@@ -57,12 +57,16 @@ impl Engine {
             last: state.last.clone(),
             chains: state.chains.clone(),
         };
-        // ⚠⚠ One buffer, wiped when it goes: the chain keys and the head's wrap are both inside it.
-        let mut bytes = Zeroizing::new(CHECKPOINT_FORMAT.to_le_bytes().to_vec());
-        serde_json::to_writer(&mut *bytes, &payload)
+        // ⚠⚠ **One buffer is not enough on its own, because a buffer that grows is several.** The
+        // chain keys and the head's wrap are in here, and a plain `Zeroizing<Vec<u8>>` would have left
+        // a copy of every prefix of them in freed memory as it reallocated. [`SecretBuffer`] owns its
+        // own growth and wipes what it abandons; the format number stays the first four bytes, ahead
+        // of anything a parser has to look at.
+        let mut bytes = SecretBuffer::with_prefix(&CHECKPOINT_FORMAT.to_le_bytes());
+        serde_json::to_writer(&mut bytes, &payload)
             .map_err(|_| EngineError::Invalid("checkpoint does not serialize"))?;
         let scalar = self.identity.ecdh().scalar_bytes();
-        let sealed = checkpoint::seal_checkpoint(&scalar, &bytes)?;
+        let sealed = checkpoint::seal_checkpoint(&scalar, bytes.as_slice())?;
         Ok(EngineSealedField {
             iv: b64(&sealed.iv),
             ciphertext: b64(&sealed.ciphertext),
@@ -155,10 +159,18 @@ impl Engine {
                 ))
             })
             .collect::<Result<_>>()?;
-        if let Some(key) = self.open_epoch(&channel.founded_by, &head.bundle, &head.rkey)? {
+        // ⚠⚠ **The catalog's verdict before the root is taken up, not after.** Holding first and
+        // adopting second meant an import the catalog refused had already installed a key for a
+        // channel this engine then had no acceptance state for — and the retry, once the fault was
+        // fixed, met a root it could not explain. ⓘ [`Engine::open_epoch`] reads and installs nothing,
+        // so it can stay above the line; `hold` is the first mutation and everything under it is
+        // infallible.
+        let fresh = self.stage_devices(restored)?;
+        let root = self.open_epoch(&channel.founded_by, &head.bundle, &head.rkey)?;
+        if let Some(key) = root {
             self.hold(&channel, &head.bundle.epoch_id, key, Some(&head))?;
         }
-        self.adopt_devices(restored)?;
+        self.install_devices(fresh);
         let state = ChannelState {
             head,
             floor: floor.iter().map(|f| (f.did.clone(), f.seq)).collect(),

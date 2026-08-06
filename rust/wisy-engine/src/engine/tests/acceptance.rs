@@ -473,3 +473,78 @@ fn the_sequence_ratchet_is_the_engines_and_no_argument_can_reset_it() {
         ))
     );
 }
+
+// --- an acceptance is all of it, or none of it ---------------------------
+
+/// The catalog row that will make the *last* step of an acceptance fail, for a device the epoch
+/// names. ⓘ Reached by hand because a key id is the hash of its own package, so the engine cannot be
+/// talked into this by anything on the wire — which is exactly why the refusal is an alarm and why a
+/// test has to build the alarm's cause itself.
+fn contradict_catalog(reader: &mut Engine, bundle: &EngineBundle, did: &str) {
+    reader
+        .devices
+        .insert((did.into(), device_of(bundle, did)), [7u8; 32]);
+}
+
+#[test]
+fn an_acceptance_that_fails_late_leaves_no_root_no_anchor_and_no_catalog_row() {
+    // ⚠⚠ **A refusal that has already changed half the engine is not a refusal.** The root is taken
+    // up at step 7 and the identities are adopted at step 8, so a failure in the second left a held
+    // key, an anchor and a catalog for a chain this engine had just declined to advance — while the
+    // function's own doc says the state is unchanged on `Err`. ⓘ Bob's row is the contradicted one
+    // on purpose: the loop is DID-ordered, so Alice is adopted first and the partial write is real.
+    let (_alice, mut bob, bundle, readings) = genesis();
+    contradict_catalog(&mut bob, &bundle, "did:plc:bob");
+
+    assert_eq!(
+        accept(&mut bob, &bundle, readings.clone()).err(),
+        Some(EngineError::Invalid(
+            "two different device verify keys are claimed under one key id"
+        ))
+    );
+
+    assert!(!bob.holds_epoch(&chan(), "chan_epoch_1"), "no root is held");
+    assert!(bob.channel_head(&chan()).is_none(), "no chain was advanced");
+    assert!(bob.identities.is_empty(), "no identity was established");
+    assert_eq!(bob.devices.len(), 1, "only the row the test planted");
+}
+
+#[test]
+fn two_rows_of_one_acceptance_cannot_disagree_with_each_other() {
+    // ⚠⚠ **One acceptance carries every confirmed member's walk, so the contradiction can be inside
+    // the batch.** Checked only against the stored catalog, the first of a contradicting pair is
+    // installed and the second is then answered by the row the first just wrote — which makes the
+    // alarm depend on iteration order rather than on the contradiction.
+    let bob = engine("did:plc:bob", 2);
+    let name = ("did:plc:alice".to_string(), "key-one".to_string());
+    assert_eq!(
+        bob.stage_devices(vec![(name.clone(), [1u8; 32]), (name.clone(), [2u8; 32])])
+            .err(),
+        Some(EngineError::Invalid(
+            "two different device verify keys are claimed under one key id"
+        ))
+    );
+    // ⓘ The positive control: the same row twice is a repetition, not a contradiction.
+    assert_eq!(
+        bob.stage_devices(vec![(name.clone(), [1u8; 32]), (name, [1u8; 32])])
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn the_same_acceptance_succeeds_once_the_fault_is_removed() {
+    // ⚡ The positive control, and the reason atomicity is worth the code: a half-applied refusal is
+    // one the caller can never retry, because the second attempt meets the wreckage of the first.
+    let (_alice, mut bob, bundle, readings) = genesis();
+    contradict_catalog(&mut bob, &bundle, "did:plc:bob");
+    assert!(accept(&mut bob, &bundle, readings.clone()).is_err());
+
+    bob.devices
+        .remove(&("did:plc:bob".to_string(), device_of(&bundle, "did:plc:bob")));
+    let accepted = accept(&mut bob, &bundle, readings).unwrap();
+    assert!(accepted.held);
+    assert_eq!(bob.channel_head(&chan()).unwrap().epoch_number, 1);
+    assert_eq!(accepted.first_contact, vec!["did:plc:alice", "did:plc:bob"]);
+}

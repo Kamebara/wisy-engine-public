@@ -246,11 +246,13 @@ fn the_head_signing_key_cannot_stand_in_for_a_branchs_historical_one() {
 
     // Alice's *newer* device, established for her but named by no branch of this epoch.
     let newer = alice.mint_device_key("laptop", NOW + 1).unwrap();
-    bob.adopt_devices(vec![(
-        ("did:plc:alice".to_string(), newer.key.key_id.clone()),
-        to_array::<SIGN_KEY_LEN>(&newer.key.signing_public, "32").unwrap(),
-    )])
-    .unwrap();
+    let rows = bob
+        .stage_devices(vec![(
+            ("did:plc:alice".to_string(), newer.key.key_id.clone()),
+            to_array::<SIGN_KEY_LEN>(&newer.key.signing_public, "32").unwrap(),
+        )])
+        .unwrap();
+    bob.install_devices(rows);
 
     // The forgery keeps the historical key id — the one the branch admits — and signs with the
     // newer key. It is refused because the key id names the key, not the person.

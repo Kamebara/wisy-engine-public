@@ -26,7 +26,100 @@ use wisy_crypto::aead::{self, KEY_LEN, NONCE_LEN};
 use wisy_crypto::error::Result;
 use wisy_crypto::kdf::hkdf_sha256;
 use wisy_crypto::random;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
+
+/// A buffer for bytes that must not be left behind in freed memory.
+///
+/// ⚡⚡ **`Zeroizing<Vec<u8>>` wipes the allocation it is holding, and says nothing about the ones it
+/// grew out of.** A `Vec` that runs out of capacity allocates a larger block, **copies the old bytes
+/// into it**, and frees the old block untouched — so serializing a checkpoint into a growing
+/// `Zeroizing<Vec<u8>>` left a copy of every prefix of the payload, chain keys and all, in released
+/// memory. The wrapper was doing exactly what it promises; the promise was about one allocation and
+/// the payload had lived in several.
+///
+/// ⇒ the growth is **ours**: a fresh buffer, an explicit copy, and the abandoned one wiped before it
+/// is released. `Vec` is never given the chance to reallocate, because a reallocation is the one move
+/// whose old block nothing can reach afterwards.
+///
+/// ⓘ Dropping the wrapper zeroizes what it still holds, which stays true and is now the second line
+/// rather than the only one.
+pub struct SecretBuffer {
+    bytes: Zeroizing<Vec<u8>>,
+    /// Every abandoned allocation as it looked **after** being wiped. ⓘ Test-only: *the bytes were
+    /// zero before the block was released* is the whole property, and it cannot be read from a block
+    /// that has already been freed.
+    #[cfg(test)]
+    abandoned: Vec<Vec<u8>>,
+    /// How many times this buffer has moved to a larger allocation.
+    #[cfg(test)]
+    grows: usize,
+}
+
+impl SecretBuffer {
+    /// A buffer that starts with `prefix` — the checkpoint's format number, which is not secret and is
+    /// written first so that it can be read without parsing anything after it.
+    pub fn with_prefix(prefix: &[u8]) -> Self {
+        let mut bytes = Zeroizing::new(Vec::with_capacity(INITIAL_CAPACITY.max(prefix.len())));
+        bytes.extend_from_slice(prefix);
+        Self {
+            bytes,
+            #[cfg(test)]
+            abandoned: Vec::new(),
+            #[cfg(test)]
+            grows: 0,
+        }
+    }
+
+    /// The bytes written so far.
+    pub fn as_slice(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// Make room for `extra` more bytes without letting `Vec` do it.
+    fn reserve(&mut self, extra: usize) {
+        let needed = self.bytes.len() + extra;
+        if needed <= self.bytes.capacity() {
+            return;
+        }
+        let mut next = Zeroizing::new(Vec::with_capacity(needed.next_power_of_two()));
+        next.extend_from_slice(&self.bytes);
+        let mut old = core::mem::replace(&mut self.bytes, next);
+        // ⚠ The slice and not the `Vec`: zeroizing a `Vec` also sets its length to zero, and the
+        // length is what says how much of it was ever written.
+        old.as_mut_slice().zeroize();
+        #[cfg(test)]
+        {
+            self.abandoned.push(old.to_vec());
+            self.grows += 1;
+        }
+    }
+
+    #[cfg(test)]
+    fn abandoned(&self) -> &[Vec<u8>] {
+        &self.abandoned
+    }
+
+    #[cfg(test)]
+    fn grows(&self) -> usize {
+        self.grows
+    }
+}
+
+/// Enough for an ordinary channel's checkpoint without a single move. ⓘ A performance number, not a
+/// bound: the buffer grows correctly past it, and the growth is what the wiping rule is about.
+const INITIAL_CAPACITY: usize = 8 * 1024;
+
+impl std::io::Write for SecretBuffer {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.reserve(data.len());
+        self.bytes.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
 
 /// AES-256-GCM key for a channel checkpoint, derived from the ECDH private scalar alone.
 fn checkpoint_key(scalar: &[u8; 32]) -> Zeroizing<[u8; KEY_LEN]> {
@@ -109,6 +202,30 @@ mod tests {
         // Same scalar, same construction — the label is the only thing keeping these two keys two.
         let sealed = seal_checkpoint(&scalar(1), b"state").unwrap();
         assert!(crate::self_index::open_self_index(&scalar(1), &sealed).is_err());
+    }
+
+    #[test]
+    fn a_growing_secret_buffer_wipes_every_allocation_it_leaves_behind() {
+        // ⚠⚠ The fault this type exists for: a payload larger than one allocation used to leave a
+        // copy of each prefix — chain keys included — in freed memory, on every export.
+        use std::io::Write;
+        let mut buf = SecretBuffer::with_prefix(&7u32.to_le_bytes());
+        for _ in 0..512 {
+            buf.write_all(&[0xAB; 64]).unwrap();
+        }
+        assert!(buf.grows() > 0, "the buffer outgrew its first allocation");
+        for old in buf.abandoned() {
+            assert!(!old.is_empty(), "an abandoned allocation had bytes in it");
+            assert!(
+                old.iter().all(|b| *b == 0),
+                "an abandoned allocation was released unwiped"
+            );
+        }
+        // ⓘ And it is still the buffer it was: the prefix is readable without parsing, and every
+        // byte written is there.
+        assert_eq!(&buf.as_slice()[..4], &7u32.to_le_bytes());
+        assert_eq!(buf.as_slice().len(), 4 + 512 * 64);
+        assert!(buf.as_slice()[4..].iter().all(|b| *b == 0xAB));
     }
 
     #[test]
