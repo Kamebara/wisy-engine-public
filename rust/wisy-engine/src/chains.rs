@@ -419,24 +419,34 @@ mod key_b64 {
     use wisy_crypto::aead::KEY_LEN;
     use zeroize::Zeroizing;
 
+    /// The base64 of a 32-byte key, padded: 44 bytes, and it is not a length that can vary.
+    pub(super) const TEXT_LEN: usize = wisy_crypto::encoding::b64_len(KEY_LEN);
+
     pub fn serialize<S: Serializer>(key: &Key, s: S) -> Result<S::Ok, S::Error> {
-        let text = Zeroizing::new(wisy_crypto::encoding::b64(key.as_slice()));
-        s.serialize_str(&text)
+        let mut text = Zeroizing::new([0u8; TEXT_LEN]);
+        let encoded = wisy_crypto::encoding::b64_into(key.as_slice(), text.as_mut_slice())
+            .map_err(serde::ser::Error::custom)?;
+        s.serialize_str(encoded)
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Key, D::Error> {
-        decode(&Zeroizing::new(String::deserialize(d)?))
+        decode(<&str>::deserialize(d)?)
     }
 
     /// One base64 chain key into a zeroizing array — the half both this module and
     /// [`super::skipped_b64`] need, written once.
+    ///
+    /// ⚡⚡ **`&str`, borrowed, and a fixed array out.** The text is a window into the checkpoint
+    /// plaintext, which the caller already holds in a wiped buffer; taking a `String` here would
+    /// copy every chain key onto the ordinary heap on the way in, and decoding through a `Vec`
+    /// would do it a second time. Neither copy is reachable to wipe once `serde` has grown it.
     pub(super) fn decode<E: serde::de::Error>(text: &str) -> Result<Key, E> {
-        let bytes = Zeroizing::new(wisy_crypto::encoding::b64_decode(text).map_err(E::custom)?);
-        if bytes.len() != KEY_LEN {
+        let mut out = Zeroizing::new([0u8; KEY_LEN]);
+        let len = wisy_crypto::encoding::b64_decode_into(text, out.as_mut_slice())
+            .map_err(|_| E::custom("chain key must be 32 bytes of standard base64"))?;
+        if len != KEY_LEN {
             return Err(E::custom("chain key must be 32 bytes"));
         }
-        let mut out = Zeroizing::new([0u8; KEY_LEN]);
-        out.copy_from_slice(&bytes);
         Ok(out)
     }
 }
@@ -455,9 +465,11 @@ mod skipped_b64 {
 
     pub fn serialize<S: Serializer>(map: &BTreeMap<u64, Key>, s: S) -> Result<S::Ok, S::Error> {
         let mut out = s.serialize_map(Some(map.len()))?;
+        let mut text = Zeroizing::new([0u8; super::key_b64::TEXT_LEN]);
         for (pos, key) in map {
-            let text = Zeroizing::new(wisy_crypto::encoding::b64(key.as_slice()));
-            out.serialize_entry(&pos.to_string(), text.as_str())?;
+            let encoded = wisy_crypto::encoding::b64_into(key.as_slice(), text.as_mut_slice())
+                .map_err(serde::ser::Error::custom)?;
+            out.serialize_entry(&pos.to_string(), encoded)?;
         }
         out.end()
     }
@@ -477,10 +489,12 @@ mod skipped_b64 {
 
         fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
             let mut out = BTreeMap::new();
-            while let Some(pos) = access.next_key::<String>()? {
-                let text = Zeroizing::new(access.next_value::<String>()?);
+            // ⚠⚠ Borrowed on both halves: the value is a message key, and `next_value::<String>()`
+            // is a copy of it on the ordinary heap that nothing can reach to wipe afterwards.
+            while let Some(pos) = access.next_key::<&str>()? {
+                let text = access.next_value::<&str>()?;
                 let pos: u64 = pos.parse().map_err(serde::de::Error::custom)?;
-                out.insert(pos, key_b64::decode(&text)?);
+                out.insert(pos, key_b64::decode(text)?);
             }
             Ok(out)
         }

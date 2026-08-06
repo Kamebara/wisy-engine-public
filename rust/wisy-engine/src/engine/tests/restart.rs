@@ -314,3 +314,80 @@ fn a_checkpoint_import_that_fails_late_installs_nothing() {
     assert_eq!(head.epoch_number, 1);
     assert!(next_session.holds_epoch(&chan(), "chan_epoch_1"));
 }
+
+#[test]
+fn a_checkpoint_carries_retained_message_keys_and_they_still_open_their_messages() {
+    // ⚠⚠ **The half of the checkpoint no test had ever written.** Every restart case up to here
+    // exported a chain with an empty `skipped` map, so the retained-key branch of the checkpoint
+    // codec was serialized but never read back — and a retained key is the one secret in there that
+    // is *per message*. Reading it is also the only path that borrows the plaintext rather than
+    // copying it, which is a claim that has to be exercised rather than asserted in a comment.
+    let mut alice = engine("did:plc:alice", 1);
+    let mut bob = engine("did:plc:bob", 2);
+    // ⓘ Bob's seed is kept: a restart without it restores the acceptance and not the access
+    // (D48.2), and this test is about what the restart carries through the codec.
+    let am = member_of(&mut alice, true);
+    let mint = bob.mint_device_key("dev", NOW).unwrap();
+    let bm = EngineMember {
+        did: bob.did().to_string(),
+        is_operator: false,
+        identity_cid: format!("bafy-{}", bob.did()),
+        identity_seq: 1,
+        device_keys: vec![mint.key.clone()],
+    };
+    let readings = vec![reading_of(&alice, &am), reading_of(&bob, &bm)];
+    let bundle = provision(&mut alice, vec![am, bm]);
+    accept(&mut bob, &bundle, readings.clone()).unwrap();
+    sending(&mut alice, &bundle, &readings);
+    let dev = device_of(&bundle, "did:plc:alice");
+
+    let sealed_messages: Vec<_> = (0..3)
+        .map(|i| {
+            alice
+                .seal_message(&chan(), "chan_epoch_1", &dev, format!("m{i}").as_bytes())
+                .unwrap()
+        })
+        .collect();
+
+    // Bob hears the last one first, so the two below it are retained rather than lost.
+    assert_eq!(
+        bob.open_message(&chan(), &sealed_messages[2]).unwrap(),
+        b"m2"
+    );
+    let retained = bob.channels[&chan()].chains.skipped_keys();
+    assert_eq!(retained, 2, "positions 0 and 1 are held");
+
+    let checkpoint = bob.export_channel_checkpoint(&chan()).unwrap();
+    let mut next_session = engine("did:plc:bob", 2);
+    next_session
+        .load_device_key(&mint.key.key_id, &mint.seed)
+        .unwrap();
+    next_session.import_channel_checkpoint(&checkpoint).unwrap();
+    assert_eq!(
+        next_session.channels[&chan()].chains.skipped_keys(),
+        retained,
+        "a restart neither drops nor invents a retained key"
+    );
+
+    // ⇒ And they are the *same* keys: the messages that were behind open, and the position the
+    // restored chain already consumed is still spent.
+    assert_eq!(
+        next_session
+            .open_message(&chan(), &sealed_messages[0])
+            .unwrap(),
+        b"m0"
+    );
+    assert_eq!(
+        next_session
+            .open_message(&chan(), &sealed_messages[1])
+            .unwrap(),
+        b"m1"
+    );
+    assert_eq!(
+        next_session
+            .open_message(&chan(), &sealed_messages[2])
+            .unwrap_err(),
+        EngineError::Invalid("this position has already been consumed")
+    );
+    assert_eq!(next_session.channels[&chan()].chains.skipped_keys(), 0);
+}

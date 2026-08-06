@@ -37,6 +37,35 @@ pub fn b64_decode(input: &str) -> Result<Vec<u8>> {
     Base64::decode_vec(&s).map_err(|_| CryptoError::InvalidEncoding)
 }
 
+/// How many bytes [`b64_into`] writes for `n` input bytes: standard Base64 **with** padding.
+pub const fn b64_len(n: usize) -> usize {
+    n.div_ceil(3) * 4
+}
+
+/// Encode standard, padded Base64 into a buffer the caller owns, allocating nothing.
+///
+/// ⚡⚡ **The base64 of a secret is the secret.** [`b64`] hands back a `String` the encoder grew, so
+/// wrapping the result in `Zeroizing` wipes the last allocation and says nothing about the ones the
+/// growth left behind — and a caller who wants a wiped buffer cannot get one after the fact. This
+/// writes into a buffer the caller has already chosen the lifetime and the wiping of.
+///
+/// `out` must be at least [`b64_len`] bytes.
+pub fn b64_into<'a>(bytes: &[u8], out: &'a mut [u8]) -> Result<&'a str> {
+    Base64::encode(bytes, out).map_err(|_| CryptoError::InvalidEncoding)
+}
+
+/// Decode standard, padded Base64 into a buffer the caller owns, allocating nothing.
+///
+/// ⚠ Strict where [`b64_decode`] is tolerant: no whitespace, no URL-safe alphabet, no missing
+/// padding. The tolerance exists for input the reference client produced; this is for values this
+/// engine wrote itself, and the tolerant path costs a plain `String` copy of the ciphertext-shaped
+/// input, which for a chain key is a copy of the key.
+pub fn b64_decode_into(input: &str, out: &mut [u8]) -> Result<usize> {
+    Base64::decode(input, out)
+        .map(<[u8]>::len)
+        .map_err(|_| CryptoError::InvalidEncoding)
+}
+
 /// Encode bytes as URL-safe Base64 **without** padding (`channelTag`/`channelRef` form).
 pub fn b64url(bytes: &[u8]) -> String {
     Base64UrlUnpadded::encode_string(bytes)
@@ -90,6 +119,34 @@ mod tests {
         // 0xff 0xfe 0xfd -> standard "//79", url-safe "__79".
         assert_eq!(b64_decode("__79").unwrap(), [0xff, 0xfe, 0xfd]);
         assert_eq!(b64_decode(" //79 ").unwrap(), [0xff, 0xfe, 0xfd]);
+    }
+
+    #[test]
+    fn the_borrowing_codec_agrees_with_the_allocating_one() {
+        // ⓘ Both directions, at every length that changes the padding, because a secret that
+        // round-trips through the wrong one is a secret written to a buffer nobody wipes.
+        for n in 0..48 {
+            let data: Vec<u8> = (0..n).map(|i| (i * 7 + 3) as u8).collect();
+            let mut encoded = vec![0u8; b64_len(n)];
+            let text = b64_into(&data, &mut encoded).unwrap();
+            assert_eq!(text, b64(&data), "encoding {n} bytes");
+
+            let mut decoded = vec![0u8; n];
+            assert_eq!(b64_decode_into(text, &mut decoded).unwrap(), n);
+            assert_eq!(decoded, data, "decoding {n} bytes");
+        }
+    }
+
+    #[test]
+    fn the_borrowing_codec_refuses_a_buffer_that_does_not_fit() {
+        // ⚠ A short buffer must be an error and never a truncated key.
+        let mut small = [0u8; 3];
+        assert!(b64_into(b"shadowcaster", &mut small).is_err());
+        assert!(b64_decode_into("c2hhZG93Y2FzdGVy", &mut small).is_err());
+        // And strictness where the tolerant path would have allocated a repaired copy.
+        let mut out = [0u8; 3];
+        assert!(b64_decode_into("__79", &mut out).is_err(), "url-safe");
+        assert!(b64_decode_into(" //79 ", &mut out).is_err(), "whitespace");
     }
 
     #[test]
