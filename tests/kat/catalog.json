@@ -90,6 +90,12 @@
     "bytesHex": "1a000000776973797c76357c6465766963652d656364682d7363616c61720100000000000000"
   },
   {
+    "name": "device-signing-seed",
+    "feeds": "hkdf",
+    "introducedIn": 5,
+    "bytesHex": "776973797c76357c6465766963652d7369676e696e672d73656564"
+  },
+  {
     "name": "vault-mlkem-seed",
     "feeds": "hkdf",
     "introducedIn": 5,
@@ -220,5 +226,11 @@
     "feeds": "transcript",
     "introducedIn": 5,
     "bytesHex": "0f000000776973797c76357c6d73672d616164"
+  },
+  {
+    "name": "msg-sig",
+    "feeds": "transcript",
+    "introducedIn": 5,
+    "bytesHex": "0f000000776973797c76357c6d73672d736967"
   }
 ]

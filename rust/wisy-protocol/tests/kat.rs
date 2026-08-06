@@ -33,7 +33,8 @@ use wisy_protocol::conformance::{catalog, CatalogEntry};
 use wisy_protocol::identity::{fingerprints_from_public, Identity};
 use wisy_protocol::member_set::{compute_member_set, MemberSetEntry, Role};
 use wisy_protocol::message::{
-    advance_chain_key, derive_chain_root, message_key_at, seal_v2, RatchetPos,
+    advance_chain_key, derive_chain_root, message_key_at, message_signing_transcript, seal_v2,
+    RatchetPos, SealedMessage,
 };
 use wisy_protocol::refs::{derive_channel_ref, derive_channel_tag, derive_invitee_ref};
 use wisy_protocol::sealing::{open_channel_field, SealedField};
@@ -91,6 +92,8 @@ struct Protocol5 {
     #[serde(rename = "ratchetSeal")]
     ratchet_seal: Vec<RatchetSealVec>,
     identity: Vec<IdentityVec>,
+    #[serde(rename = "messageSignature")]
+    message_signature: Vec<MessageSignatureVec>,
     #[serde(rename = "sealedField")]
     sealed_field: Vec<SealedFieldVec>,
 }
@@ -158,6 +161,28 @@ struct KeygenVec {
     seed_hex: String,
     #[serde(rename = "publicHex")]
     public_hex: String,
+}
+
+/// The bytes a sending device signs. ⚡ Pinned as a **transcript** rather than as a signature: what a
+/// second author can disagree about is the field order and the framing, and Ed25519 over those bytes is
+/// RFC 8032 and pinned already.
+#[derive(Deserialize)]
+struct MessageSignatureVec {
+    #[serde(rename = "protocolVersion")]
+    protocol_version: u16,
+    #[serde(rename = "branchTag")]
+    branch_tag: String,
+    #[serde(rename = "senderDid")]
+    sender_did: String,
+    #[serde(rename = "senderKeyId")]
+    sender_key_id: String,
+    pos: u64,
+    #[serde(rename = "ivHex")]
+    iv_hex: String,
+    #[serde(rename = "ciphertextHex")]
+    ciphertext_hex: String,
+    #[serde(rename = "transcriptHex")]
+    transcript_hex: String,
 }
 
 #[derive(Deserialize)]
@@ -538,6 +563,36 @@ fn ratchet_chain_keys_are_pinned() {
             );
             chain = advance_chain_key(&chain);
         }
+    }
+}
+
+/// ⚡⚡ **The bytes that say who wrote a message, pinned as bytes.** Nothing else in this file covers
+/// them: the AAD is a different transcript over different values, and a signature verifying is not
+/// evidence that two implementations built the same statement — one field in a different order verifies
+/// perfectly against itself and against nobody else.
+#[test]
+fn the_message_signature_transcript_is_pinned() {
+    let v = protocol5();
+    assert!(!v.message_signature.is_empty());
+    for c in &v.message_signature {
+        let iv = from_hex(&c.iv_hex);
+        let ciphertext = from_hex(&c.ciphertext_hex);
+        let got = message_signing_transcript(&SealedMessage {
+            protocol_version: c.protocol_version,
+            branch_tag: &c.branch_tag,
+            sender_did: &c.sender_did,
+            sender_key_id: &c.sender_key_id,
+            pos: c.pos,
+            iv: &iv,
+            ciphertext: &ciphertext,
+        });
+        assert_eq!(
+            got.as_slice(),
+            from_hex(&c.transcript_hex).as_slice(),
+            "message signature transcript for {} pos {}",
+            c.branch_tag,
+            c.pos
+        );
     }
 }
 

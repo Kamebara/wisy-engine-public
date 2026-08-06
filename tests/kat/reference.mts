@@ -109,6 +109,30 @@ const identityFpTranscript = (did: string, ecdhPublic: Uint8Array, signingPublic
 const ratchetAad = (branchCid: string, senderDid: string, keyId: string, pos: number) =>
   concat(text('wisy|v5|msg-aad'), text(branchCid), text(senderDid), text(keyId), u64(pos));
 
+// The bytes a sending device's Ed25519 key signs. ⚡ Not the AAD under another head: the AAD binds the
+// branch the message KEY was derived from and this binds the branch the WIRE claims, so the two cover
+// different values on purpose. Written out here field by field, because the field order is the only
+// thing a second author can disagree about.
+const messageSignatureTranscript = (
+  protocolVersion: number,
+  branchTag: string,
+  senderDid: string,
+  senderKeyId: string,
+  pos: number,
+  iv: Uint8Array,
+  ciphertext: Uint8Array,
+) =>
+  concat(
+    text('wisy|v5|msg-sig'),
+    u64(protocolVersion),
+    text(branchTag),
+    text(senderDid),
+    text(senderKeyId),
+    u64(pos),
+    field(iv),
+    field(ciphertext),
+  );
+
 // The member-set snapshot is not a label either — it is a signing transcript, hashed rather than fed to
 // a KDF — but it is built with the same encoder: the domain, the count, then a did and a role per entry.
 const memberSetTranscript = (entries: { did: string; role: string }[]): Uint8Array =>
@@ -250,6 +274,10 @@ type RatchetChainVec = {
 type RatchetSealVec = RatchetChainVec & {
   pos: number; nonceHex: string; plaintextHex: string; ciphertextHex: string;
 };
+type MessageSignatureVec = {
+  protocolVersion: number; branchTag: string; senderDid: string; senderKeyId: string;
+  pos: number; ivHex: string; ciphertextHex: string; transcriptHex: string;
+};
 
 const here = dirname(fileURLToPath(import.meta.url));
 const vectors = JSON.parse(readFileSync(join(here, 'protocol5.json'), 'utf8')) as {
@@ -257,6 +285,7 @@ const vectors = JSON.parse(readFileSync(join(here, 'protocol5.json'), 'utf8')) a
   channelTag: ChannelTagVec[]; memberSet: MemberSetVec;
   ratchetChain: RatchetChainVec[]; ratchetSeal: RatchetSealVec[];
   identity: IdentityVec[];
+  messageSignature: MessageSignatureVec[];
   sealedField: SealedFieldVec[];
 };
 
@@ -314,6 +343,14 @@ for (const c of vectors.sealedField) {
     c.ciphertextHex);
 }
 
+for (const c of vectors.messageSignature) {
+  expect(`messageSignature ${c.branchTag} pos ${c.pos}`,
+    toHex(messageSignatureTranscript(
+      c.protocolVersion, c.branchTag, c.senderDid, c.senderKeyId, c.pos,
+      fromHex(c.ivHex), fromHex(c.ciphertextHex))),
+    c.transcriptHex);
+}
+
 // --- the transcript heads, against the catalog ------------------------------------------------------
 //
 // ⚠⚠ A transcript row's catalog bytes are `transcript(head)` — the head as a length-prefixed FIELD, not
@@ -335,6 +372,7 @@ const TRANSCRIPT_HEADS: Record<string, string> = {
   'archive-entry': 'wisy|v5|archive-entry',
   'archive-body': 'wisy|v5|archive-body',
   'msg-aad': 'wisy|v5|msg-aad',
+  'msg-sig': 'wisy|v5|msg-sig',
 };
 
 const catalog = JSON.parse(readFileSync(join(here, 'catalog.json'), 'utf8')) as {

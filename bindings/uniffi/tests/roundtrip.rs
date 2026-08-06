@@ -226,6 +226,7 @@ fn non_member_cannot_open_foreign_epoch() {
         "pos": 0,
         "iv": vec![0u8; 12],
         "ciphertext": vec![1u8, 2, 3],
+        "signature": vec![0u8; 64],
     })
     .to_string();
 

@@ -180,15 +180,21 @@ test('a device key loaded from its stored seed opens the wrap', () => {
   assert.equal(msg.pos, 0, 'the engine owns the counter, and starts it');
   assert.equal(msg.epochId, undefined, 'no epoch id on the wire');
   assert.equal(msg.senderKeyId, mint.key.keyId, 'the coordinate is the published key id');
+  assert.equal(msg.signature.length, 64, 'the sending device signs every message it writes');
   assert.equal(Buffer.from(next.openMessage(CHAN, msg)).toString('utf8'), 'through napi');
 
-  // ⚡ Authentication comes before anything is remembered: a tampered ciphertext is refused and the
-  // real message at that position still opens afterwards. ⓘ Across the ABI, because a binding that
-  // copied the message could otherwise hide state the engine kept.
+  // ⚡ Authentication comes before anything is remembered: a tampered message is refused and the real
+  // message at that position still opens afterwards. ⓘ Across the ABI, because a binding that copied
+  // the message could otherwise hide state the engine kept.
   const forged = { ...msg, ciphertext: Buffer.from([...msg.ciphertext.subarray(0, msg.ciphertext.length - 1), msg.ciphertext[msg.ciphertext.length - 1] ^ 1]) };
   const again = next.sealMessage(CHAN, 'chan_epoch_1', mint.key.keyId, Buffer.from('and again'));
   assert.throws(() => next.openMessage(CHAN, forged));
   assert.equal(Buffer.from(next.openMessage(CHAN, again)).toString('utf8'), 'and again');
+
+  // ⛔ And who wrote it is checked, not inferred: every member holds the epoch root, so without the
+  // device signature a member sealing at another member's coordinate is credited to them (Q24).
+  const impostor = { ...msg, signature: Buffer.from([msg.signature[0] ^ 1, ...msg.signature.subarray(1)]) };
+  assert.throws(() => next.openMessage(CHAN, impostor), /not signed by the device/);
 
   // The engine now holds the chain's head, and a sealed checkpoint carries it across a restart: the
   // fresh engine resumes at the head without re-walking, and only this identity's engine can.
@@ -404,6 +410,7 @@ test('a non-member cannot open a foreign epoch', () => {
     pos: 0,
     iv: Buffer.alloc(12),
     ciphertext: Buffer.from([1, 2, 3]),
+    signature: Buffer.alloc(64),
   };
 
   const mallory = Engine.fromIdentitySeed('did:plc:mallory', identitySeed(9));

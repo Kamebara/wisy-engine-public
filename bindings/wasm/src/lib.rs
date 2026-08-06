@@ -776,6 +776,11 @@ mod tests {
             sealed.sender_key_id, mint.key.key_id,
             "the coordinate is the published key id"
         );
+        assert_eq!(
+            sealed.signature.len(),
+            64,
+            "the sending device signs every message it writes"
+        );
         assert_eq!(next.open_message(chan(), msg).unwrap(), b"through wasm");
 
         // ⚡ Authentication before anything is remembered, across the wasm boundary: a tampered
@@ -794,6 +799,16 @@ mod tests {
         assert!(next
             .open_message(chan(), to_js(&tampered).unwrap())
             .is_err());
+
+        // ⛔ And who wrote it is checked rather than inferred: every member holds the epoch root, so
+        // without the device signature a member sealing at another's coordinate is credited to them.
+        let mut impostor: wisy_engine::EngineSealedMessage =
+            serde_wasm_bindgen::from_value(good.clone()).unwrap();
+        impostor.signature[0] ^= 1;
+        assert!(next
+            .open_message(chan(), to_js(&impostor).unwrap())
+            .is_err());
+
         assert_eq!(next.open_message(chan(), good).unwrap(), b"and again");
 
         // And the acceptance state crosses a restart through the sealed checkpoint: a fresh engine

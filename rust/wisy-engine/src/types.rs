@@ -570,6 +570,19 @@ pub struct EngineSealedMessage {
     /// AES-GCM `ciphertext || tag`.
     #[serde(with = "serde_bytes")]
     pub ciphertext: Vec<u8>,
+    /// The sending device's Ed25519 signature over the whole message (64 bytes).
+    ///
+    /// ⚡⚡ **What the ciphertext cannot say.** Opening a message proves somebody who holds the epoch
+    /// root wrote it, and every member holds the root — so without this, one member sealing at
+    /// another's coordinate produced a message that opened correctly and was **attributed to them**
+    /// (Q24). The signature is over `protocolVersion · branchTag · senderDid · senderKeyId · pos · iv ·
+    /// ciphertext`, and the key it is checked under is the one the branch's own device snapshot binds
+    /// to `senderKeyId` — never one travelling with the message.
+    ///
+    /// ⚠ It is also the end of deniability, and that is a trade rather than an oversight: today's
+    /// unsigned seal is deniable *precisely because* any member could have forged it.
+    #[serde(with = "serde_bytes")]
+    pub signature: Vec<u8>,
 }
 
 /// The channel-identifying fields moved off a public record into an encrypted blob (members-only).
@@ -720,6 +733,14 @@ pub struct EngineDeviceKey {
     /// Raw ML-KEM-768 public key bytes.
     #[serde(with = "serde_bytes")]
     pub mlkem_public: Vec<u8>,
+    /// Raw Ed25519 verifying key of this device (32 bytes) — what says who wrote a message.
+    ///
+    /// ⚡⚡ **The receiving keys above cannot answer that question and never could.** An epoch root is
+    /// held by every member and a message chain is derived from the root alone, so the ratchet
+    /// authenticates the channel rather than the person. This key does, and it is inside the signed
+    /// contents the `keyId` hashes — one id, one device, one verify key (Q24).
+    #[serde(with = "serde_bytes")]
+    pub signing_public: Vec<u8>,
     /// Start of the validity window (milliseconds since the Unix epoch).
     pub not_before: u64,
     /// End of the validity window (milliseconds since the Unix epoch).

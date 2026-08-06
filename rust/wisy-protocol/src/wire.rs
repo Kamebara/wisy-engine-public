@@ -393,6 +393,14 @@ pub struct DeviceKeyHeader<'a> {
     pub ecdh_public: &'a [u8; 65],
     /// Raw ML-KEM-768 public key bytes.
     pub mlkem_public: &'a [u8],
+    /// Raw Ed25519 signing public key of this device (32 bytes).
+    ///
+    /// ⚡⚡ **The key that makes a message attributable to a device rather than to the channel.** Every
+    /// member holds the epoch root and the message chain is derived from the root alone, so without
+    /// this any member could seal at another member's coordinate and have it open and be credited to
+    /// them (Q24). ⓘ It is in the signed transcript and therefore in the key id, which is what binds a
+    /// verify key to the recipient a wrap is addressed to: one id, one device, one signing key.
+    pub signing_public: &'a [u8; 32],
     /// Start of the validity window (milliseconds since the Unix epoch).
     pub not_before: u64,
     /// End of the validity window (milliseconds since the Unix epoch).
@@ -408,6 +416,7 @@ pub fn device_key_signing_transcript(h: &DeviceKeyHeader) -> Vec<u8> {
         .text(h.device_id)
         .field(h.ecdh_public)
         .field(h.mlkem_public)
+        .field(h.signing_public)
         .u64(h.not_before)
         .u64(h.not_after)
         .u64(h.created_at)

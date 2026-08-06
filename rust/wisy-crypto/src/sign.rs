@@ -36,6 +36,18 @@ impl Ed25519KeyPair {
     }
 }
 
+/// Whether 32 bytes are a usable Ed25519 verifying key.
+///
+/// ⚡ Parsed rather than measured, for the reason the ECDH and ML-KEM publics are: a key of the right
+/// length that decompresses to nothing fails at *use* time, in somebody else's client and long after
+/// the moment its author could have been told. [`CryptoError::BadSignature`] because an unusable key is
+/// one no signature under it can ever verify.
+pub fn validate_public(public: &[u8; KEY_LEN]) -> Result<()> {
+    VerifyingKey::from_bytes(public)
+        .map(|_| ())
+        .map_err(|_| CryptoError::BadSignature)
+}
+
 /// Verify a 64-byte Ed25519 signature against a 32-byte public key.
 /// Returns [`CryptoError::BadSignature`] on any failure (bad key encoding or bad signature).
 pub fn verify(public: &[u8; KEY_LEN], message: &[u8], signature: &[u8; SIG_LEN]) -> Result<()> {

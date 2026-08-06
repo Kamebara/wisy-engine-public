@@ -16,9 +16,16 @@
 //! 32-byte seed, because a device key that cannot be recomputed from the DNA has to be *stored* and
 //! only the host can store it — that is D45, and the guarantee it leaves standing is *the DNA cannot
 //! reach it* and *it expires*, not secrecy from the host. Everything else about this type is
-//! deliberately narrow: it agrees, it decapsulates, it publishes its public halves, and there is no
-//! second way to reach a private scalar. ⚡ **A boundary with two exits has no audit** — one of them
-//! is always the one nobody remembered.
+//! deliberately narrow: it agrees, it decapsulates, it signs, it publishes its public halves, and
+//! there is no second way to reach a private scalar. ⚡ **A boundary with two exits has no audit** —
+//! one of them is always the one nobody remembered.
+//!
+//! **⚡⚡ Three keys, and the third one speaks.** A device receives with the ECDH and ML-KEM halves and
+//! writes with an Ed25519 key drawn from the same stored seed. It is what makes a message attributable
+//! to a person: the epoch root every member holds derives every member's message chain, so a ratchet
+//! alone authenticates *the group* and says nothing about which member sealed a ciphertext (Q24). ⓘ
+//! The verify key is inside the package's signed transcript and therefore inside the key id, so a
+//! recipient a wrap is addressed to and a sender a message is attributed to are named by one value.
 //!
 //! **Revocation is a positive statement, never an absence.** A revoked package stays in the identity
 //! record with `revoked_at` set. An entry that simply vanished would be indistinguishable from a
@@ -38,7 +45,7 @@
 //! to a machine's own clock, which is not. It also keeps the engine free of a time source it would
 //! otherwise have to provide identically in wasm, node and uniffi.
 
-use crate::info::{device_ecdh_scalar_info, device_mlkem_seed_info};
+use crate::info::{device_ecdh_scalar_info, device_mlkem_seed_info, device_signing_seed_info};
 use crate::wire::{
     device_key_id, sign_device_key, verify_device_key, DeviceKeyHeader, DeviceListEntry,
 };
@@ -48,9 +55,10 @@ use wisy_crypto::ecdh::{
 };
 use wisy_crypto::error::Result as CryptoResult;
 use wisy_crypto::hybrid::hybrid_from_seed;
+use wisy_crypto::kdf::hkdf_sha256;
 use wisy_crypto::mlkem::{self, MlKemKeyPair, SHARED_LEN as MLKEM_SHARED_LEN};
-use wisy_crypto::sign::Ed25519KeyPair;
-use zeroize::Zeroizing;
+use wisy_crypto::sign::{self, Ed25519KeyPair, KEY_LEN as SIGN_KEY_LEN, SIG_LEN};
+use zeroize::{Zeroize, Zeroizing};
 
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 
@@ -119,6 +127,7 @@ pub const MAX_DEVICE_KEYS: usize = 64;
 pub struct DeviceKeyPair {
     ecdh: EcdhKeyPair,
     mlkem: MlKemKeyPair,
+    signing: Ed25519KeyPair,
 }
 
 impl DeviceKeyPair {
@@ -139,7 +148,19 @@ impl DeviceKeyPair {
     pub fn from_seed(seed: &[u8; DEVICE_SEED_LEN]) -> CryptoResult<Self> {
         let (ecdh, mlkem) =
             hybrid_from_seed(seed, &device_mlkem_seed_info(), device_ecdh_scalar_info)?;
-        Ok(Self { ecdh, mlkem })
+        // ⚡ A third key from the same stored value, under a label of its own. The alternative — a
+        // second secret for the host to keep — would have changed the DNA, the seed format and every
+        // keychain slot to say something the one seed already says.
+        let signing_seed = hkdf_sha256(seed, &[], &device_signing_seed_info(), SIGN_KEY_LEN);
+        let mut bytes = [0u8; SIGN_KEY_LEN];
+        bytes.copy_from_slice(&signing_seed);
+        let signing = Ed25519KeyPair::from_seed(&bytes);
+        bytes.zeroize();
+        Ok(Self {
+            ecdh,
+            mlkem,
+            signing,
+        })
     }
 
     /// Mint a fresh device key and hand back the seed that reproduces it.
@@ -156,6 +177,20 @@ impl DeviceKeyPair {
     /// The ML-KEM-768 encapsulation (public) key bytes.
     pub fn mlkem_public(&self) -> Vec<u8> {
         self.mlkem.public_bytes()
+    }
+
+    /// The Ed25519 verifying key this device's messages are signed under.
+    pub fn signing_public(&self) -> [u8; SIGN_KEY_LEN] {
+        self.signing.public_bytes()
+    }
+
+    /// Sign one transcript with this device's own signing key.
+    ///
+    /// ⚡ The operation, never the key pair — the same rule [`DeviceKeyPair::agree`] follows, and for
+    /// the same reason: a signing key that can be written down is one that outlives the device key it
+    /// belongs to.
+    pub fn sign(&self, transcript: &[u8]) -> [u8; SIG_LEN] {
+        self.signing.sign(transcript)
     }
 
     /// Agree with a wrap's ephemeral public point — the classical half of opening an epoch key.
@@ -189,11 +224,13 @@ impl DeviceKeyPair {
     ) -> DeviceKeyPackage {
         let ecdh_public = self.ecdh.public_raw();
         let mlkem_public = self.mlkem.public_bytes();
+        let signing_public = self.signing.public_bytes();
         let header = DeviceKeyHeader {
             did,
             device_id,
             ecdh_public: &ecdh_public,
             mlkem_public: &mlkem_public,
+            signing_public: &signing_public,
             not_before: created_at,
             not_after: created_at.saturating_add(DEVICE_KEY_LIFETIME_MS),
             created_at,
@@ -207,6 +244,7 @@ impl DeviceKeyPair {
             device_id: device_id.to_string(),
             ecdh_public,
             mlkem_public,
+            signing_public,
             not_before,
             not_after,
             created_at,
@@ -229,6 +267,8 @@ pub struct DeviceKeyPackage {
     pub ecdh_public: [u8; ECDH_PUBLIC_LEN],
     /// Raw ML-KEM-768 public key bytes.
     pub mlkem_public: Vec<u8>,
+    /// Raw Ed25519 verifying key — the one value that says which device wrote a message (Q24).
+    pub signing_public: [u8; SIGN_KEY_LEN],
     /// Start of the validity window (milliseconds since the Unix epoch).
     pub not_before: u64,
     /// End of the validity window (milliseconds since the Unix epoch).
@@ -250,6 +290,7 @@ impl DeviceKeyPackage {
             device_id: &self.device_id,
             ecdh_public: &self.ecdh_public,
             mlkem_public: &self.mlkem_public,
+            signing_public: &self.signing_public,
             not_before: self.not_before,
             not_after: self.not_after,
             created_at: self.created_at,
@@ -429,6 +470,7 @@ pub fn verify_device_set(
         // refusing lands on its author, who signed it, and lands nowhere else.
         if EcdhKeyPair::validate_public(&pkg.ecdh_public).is_err()
             || mlkem::validate_public(&pkg.mlkem_public).is_err()
+            || sign::validate_public(&pkg.signing_public).is_err()
         {
             return Err(DeviceRefusal::MalformedPublicKey(id));
         }
@@ -552,6 +594,49 @@ mod tests {
         let other = DeviceKeyPair::from_seed(&[4u8; DEVICE_SEED_LEN]).unwrap();
         assert_ne!(a.ecdh_public(), other.ecdh_public());
         assert_ne!(a.mlkem_public(), other.mlkem_public());
+    }
+
+    #[test]
+    fn a_packages_verify_key_is_bound_to_its_own_key_id() {
+        // ⚡⚡ **The whole of Q24's plumbing in one assertion.** A message names a key id and is judged
+        // under the verify key the package with that id carries — so if the id did not hash the key,
+        // anything that could serve a member's identity record could swap their signing key while every
+        // id, digest and signature still matched, and then write in their name for ever.
+        let pkg = package("phone", T0);
+        assert!(verify_device_set(one(&pkg), "did:plc:aaa", &identity().public_bytes()).is_ok());
+
+        let mut swapped = pkg.clone();
+        swapped.signing_public = DeviceKeyPair::generate().unwrap().0.signing_public();
+        assert_ne!(swapped.signing_public, pkg.signing_public);
+        match verify_device_set(one(&swapped), "did:plc:aaa", &identity().public_bytes()) {
+            Err(DeviceRefusal::KeyIdIsNotItsContents { claimed, .. }) => {
+                assert_eq!(claimed, pkg.key_id)
+            }
+            other => panic!("expected KeyIdIsNotItsContents, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_devices_signing_key_comes_back_with_its_seed_and_signs_under_the_published_one() {
+        // The seed is the only thing a host keeps, so the key that speaks has to be reproducible from
+        // it — and the published half has to be the one that verifies what the private half wrote.
+        let seed = [11u8; DEVICE_SEED_LEN];
+        let device = DeviceKeyPair::from_seed(&seed).unwrap();
+        let restored = DeviceKeyPair::from_seed(&seed).unwrap();
+        assert_eq!(device.signing_public(), restored.signing_public());
+
+        let signature = device.sign(b"a transcript");
+        assert!(sign::verify(&device.signing_public(), b"a transcript", &signature).is_ok());
+        assert!(sign::verify(&device.signing_public(), b"another one", &signature).is_err());
+
+        // ⚡ And it is a third key rather than a second name for one of the other two: the halves that
+        // receive cannot be the half that speaks, or a signature would be a decryption capability.
+        let other = DeviceKeyPair::from_seed(&[12u8; DEVICE_SEED_LEN]).unwrap();
+        assert_ne!(device.signing_public(), other.signing_public());
+        assert_ne!(
+            device.signing_public().to_vec(),
+            device.mlkem_public()[..32]
+        );
     }
 
     #[test]

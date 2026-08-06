@@ -44,11 +44,16 @@
 //! since D39.1 — so the two cases already had different keys and neither could open the other's
 //! ciphertext. What is gone is the second rule: *the AAD is unambiguous because the key beside it is*.
 
+use crate::device::DeviceKeyPair;
 use crate::framing::transcript;
-use crate::info::{message_aad_domain, message_chain_info, message_key_info, message_next_info};
+use crate::info::{
+    message_aad_domain, message_chain_info, message_key_info, message_next_info,
+    message_signature_domain,
+};
 use wisy_crypto::aead::{self, KEY_LEN, NONCE_LEN};
 use wisy_crypto::error::{CryptoError, Result};
 use wisy_crypto::kdf::hkdf_sha256;
+use wisy_crypto::sign::{verify, KEY_LEN as SIGN_KEY_LEN, SIG_LEN};
 use zeroize::Zeroizing;
 
 /// The last position an epoch's chain may reach — an **epoch-lifetime** ceiling, and nothing else.
@@ -165,6 +170,71 @@ pub fn seal_v2(
 ) -> Vec<u8> {
     let aad = ratchet_aad(coord.branch_cid, coord.sender_did, coord.key_id, coord.pos);
     aead::seal(message_key, nonce, plaintext, &aad)
+}
+
+/// One sealed message exactly as it travels — and exactly what its sending device signs.
+///
+/// ⚡⚡ **The AEAD authenticates the group and this authenticates the person.** Every member of a
+/// channel holds the epoch root, and a chain is `HKDF(root, branch, sender, key)` — so any member can
+/// derive any *other* member's chain, seal at their coordinate, and produce a ciphertext that opens
+/// correctly and is credited to them. The AAD does not help: it binds precisely the coordinates the
+/// forger chose. ⇒ Q24, and the answer is a second key with a second job.
+pub struct SealedMessage<'a> {
+    /// The protocol version the message was written under.
+    ///
+    /// ⚡ Signed although it is not on the wire beside the ciphertext: a signature is only as narrow as
+    /// the statement it covers, and *the same bytes under a later version's rules* is a different
+    /// statement. A reader supplies the version it is reading as, so a message cannot be carried across
+    /// a version boundary by anybody but its author.
+    pub protocol_version: u16,
+    /// The per-branch pseudonym the message is filed under.
+    ///
+    /// ⚠ **The tag rather than the CID, and both are bound, at the two ends.** The AAD binds the
+    /// branch the *key* was derived from ([`ratchet_aad`]); this binds the branch the *wire* claims. A
+    /// message therefore cannot be moved between branches in either direction: relabelled, its
+    /// signature fails; re-sealed, its ciphertext does.
+    pub branch_tag: &'a str,
+    /// Sender DID.
+    pub sender_did: &'a str,
+    /// The sending device's key id.
+    pub sender_key_id: &'a str,
+    /// Position within the sender's per-key chain.
+    pub pos: u64,
+    /// The AES-GCM nonce.
+    pub iv: &'a [u8],
+    /// The AES-GCM `ciphertext || tag`.
+    pub ciphertext: &'a [u8],
+}
+
+/// The canonical bytes a message's device signature covers.
+pub fn message_signing_transcript(m: &SealedMessage) -> Vec<u8> {
+    transcript(message_signature_domain())
+        .u64(m.protocol_version as u64)
+        .text(m.branch_tag)
+        .text(m.sender_did)
+        .text(m.sender_key_id)
+        .u64(m.pos)
+        .field(m.iv)
+        .field(m.ciphertext)
+        .into_bytes()
+}
+
+/// Sign a sealed message with the sending device's own key.
+pub fn sign_message(device: &DeviceKeyPair, m: &SealedMessage) -> [u8; SIG_LEN] {
+    device.sign(&message_signing_transcript(m))
+}
+
+/// Verify a message's device signature. [`CryptoError::BadSignature`] on any failure.
+///
+/// ⚠⚠ **`signing_public` must come from the package the message's `senderKeyId` names**, resolved
+/// through the branch's own pinned device snapshot — never from anything travelling beside the
+/// message. A verify key a sender supplies verifies whatever that sender wrote.
+pub fn verify_message(
+    signing_public: &[u8; SIGN_KEY_LEN],
+    m: &SealedMessage,
+    signature: &[u8; SIG_LEN],
+) -> Result<()> {
+    verify(signing_public, &message_signing_transcript(m), signature)
 }
 
 /// Open a v2 message. [`CryptoError::Decryption`] if the coordinates or key don't match.

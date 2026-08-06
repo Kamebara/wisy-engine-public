@@ -44,7 +44,7 @@ use wisy_protocol::info::EpochKeyCommitCtx;
 use wisy_protocol::member_set::{
     compute_member_set, is_canonical, member_set_hash, MemberSetEntry, Role,
 };
-use wisy_protocol::message::{open_v2, seal_v2, RatchetPos};
+use wisy_protocol::message::{self, open_v2, seal_v2, RatchetPos, SealedMessage};
 use wisy_protocol::policy::{Authority, Gate, Join, Policy};
 use wisy_protocol::refs::{self, derive_branch_tag, derive_channel_tag};
 use wisy_protocol::sealing;
@@ -204,7 +204,7 @@ struct AcceptedRecord {
 /// local blob it wrote itself. They move for different reasons and at different times — a checkpoint
 /// whose layout changed under an unchanged protocol would otherwise be read as the old shape, which is
 /// the failure a version exists to make impossible.
-const CHECKPOINT_FORMAT: u32 = 5;
+const CHECKPOINT_FORMAT: u32 = 6;
 
 /// The stable outside of a sealed checkpoint: a number, and bytes that are nobody's business until the
 /// number has been read.
@@ -1312,6 +1312,13 @@ impl Engine {
         let branch = held.branch.as_ref().ok_or(EngineError::Invalid(
             "this epoch has not been accepted at a record yet, so there is no branch to send on",
         ))?;
+        // ⚡ **A device this engine does not hold cannot be sent from**, which used to be true only by
+        // accident: `key_id` was a string nobody read, so a caller could name any device at all and
+        // the message went out under a coordinate its supposed author never touched. Now the key that
+        // signs is the key that is named, and there is one place to get it.
+        let device = self.device_keys.get(key_id).ok_or(EngineError::Invalid(
+            "this device key is not loaded, so nothing here can sign as it",
+        ))?;
         let chains = &mut self
             .channels
             .get_mut(channel)
@@ -1328,14 +1335,17 @@ impl Engine {
             key_id,
             pos,
         };
-        Ok(EngineSealedMessage {
+        let mut sealed = EngineSealedMessage {
             branch_tag: branch.tag.clone(),
             sender_did: self.did.clone(),
             sender_key_id: key_id.to_string(),
             pos,
             iv: iv.to_vec(),
             ciphertext: seal_v2(&key, &coord, &iv, plaintext),
-        })
+            signature: Vec::new(),
+        };
+        sealed.signature = message::sign_message(device, &signed_view(&sealed)).to_vec();
+        Ok(sealed)
     }
 
     /// Open a sealed message. Errors if no held root of this channel answers the tag it was filed
@@ -1379,6 +1389,26 @@ impl Engine {
                 "this branch's member set does not name that sender on that device",
             ));
         }
+        // ⛔ **Who wrote it, before anything is derived and long before anything is kept.** Opening a
+        // ciphertext proves only that somebody holding the epoch root wrote it, and every member holds
+        // the root — so the ratchet authenticates the channel and the signature authenticates the
+        // person (Q24). ⚡ Running it *first* also costs a forgery one Ed25519 verification instead of
+        // up to `MAX_FORWARD_GAP` HKDF derivations, which is the residual D58 left open.
+        let verify_key = self
+            .identities
+            .get(&msg.sender_did)
+            .and_then(|anchor| anchor.head.devices.get(&msg.sender_key_id))
+            .ok_or(EngineError::Invalid(
+                "no identity record this engine has established for that sender names the device key it claims",
+            ))?;
+        let verify_key = to_array::<32>(
+            &b64_decode(verify_key).map_err(EngineError::from)?,
+            "device signing public must be 32 bytes",
+        )?;
+        let signature = to_array::<64>(&msg.signature, "message signature must be 64 bytes")?;
+        message::verify_message(&verify_key, &signed_view(msg), &signature).map_err(|_| {
+            EngineError::Invalid("this message is not signed by the device it says wrote it")
+        })?;
         let coord = RatchetPos {
             branch_cid: &branch.cid,
             sender_did: &msg.sender_did,
@@ -1592,6 +1622,23 @@ fn admissible_senders(bundle: &EngineBundle) -> BTreeMap<String, BTreeSet<String
         .filter(|s| members.contains(s.did.as_str()))
         .map(|s| (s.did.clone(), s.key_ids.iter().cloned().collect()))
         .collect()
+}
+
+/// One sealed message as the signature over it reads it.
+///
+/// ⚡ **One wiring, three callers** — sealing, opening, and the test that re-signs a rewritten message.
+/// A second copy of *which fields are signed* is a second answer to that question, and the copies only
+/// ever disagree in the direction that verifies something.
+fn signed_view(msg: &EngineSealedMessage) -> SealedMessage<'_> {
+    SealedMessage {
+        protocol_version: PROTOCOL_VERSION,
+        branch_tag: &msg.branch_tag,
+        sender_did: &msg.sender_did,
+        sender_key_id: &msg.sender_key_id,
+        pos: msg.pos,
+        iv: &msg.iv,
+        ciphertext: &msg.ciphertext,
+    }
 }
 
 /// The selector one held root answers at one record.
@@ -1852,6 +1899,20 @@ struct IdentityLink {
     /// is: a rotation is proved by signatures, and a link in it is evidence rather than an address. A
     /// walk always ends at the record the caller located, so what is kept is always an address.
     cid: Option<String>,
+    /// This identity's device verify keys at this link: key id → Base64 Ed25519 public key.
+    ///
+    /// ⚡⚡ **A verify key is a fact about a person, which is why it lives here and not on a branch.**
+    /// The identity layer answers *who* and a channel answers *where* — so a device established in one
+    /// channel is the same device in the next one, and a message is checked against the key the
+    /// **member's own signed record** binds to its key id rather than against anything the epoch's
+    /// minter said about them.
+    ///
+    /// ⚠ Of *this* link, so it moves with the head: an older record admitted behind the head does not
+    /// pull its list forward, and a rotation brings its own. ⓘ Which means a package pruned from a
+    /// later record stops being verifiable here — its key expired at least thirty days earlier, and a
+    /// reader opening history that old is one re-reading the record the branch cites.
+    #[serde(default)]
+    devices: BTreeMap<String, String>,
 }
 
 impl IdentityLink {
@@ -1865,8 +1926,23 @@ impl IdentityLink {
             signing_public: record.signing_public.clone(),
             identity_seq: record.identity_seq,
             cid: cid.map(str::to_string),
+            devices: devices_of(record),
         }
     }
+}
+
+/// One record's device verify keys, key id → Base64 Ed25519 public key.
+///
+/// ⓘ Read off the record rather than off a package list a caller assembled, and only ever from one
+/// [`verify_identity_record`] has already put through [`device::verify_device_set`] — which is what
+/// checks that each key id really is the hash of the package claiming it, and that the identity signed
+/// the package at all.
+fn devices_of(record: &EngineIdentityRecord) -> BTreeMap<String, String> {
+    record
+        .device_keys
+        .iter()
+        .map(|d| (d.key_id.clone(), b64(&d.signing_public)))
+        .collect()
 }
 
 /// Every identity one DID has been, as this engine established them.
@@ -1955,6 +2031,10 @@ impl IdentityAnchor {
                 Ordering::Greater => {
                     self.head.identity_seq = next.identity_seq;
                     self.head.cid = next_cid.map(str::to_string);
+                    // ⓘ The device list moves with the sequence it is numbered by — that pairing is
+                    // the whole of D43, and a list left behind at a bumped sequence would be the
+                    // second of its two mistakes.
+                    self.head.devices = devices_of(next);
                 }
                 // ⚠ An earlier revision of the identity that is already established. Admissible on
                 // purpose: an epoch is entitled to cite an older record (D43), and refusing it here
@@ -2554,6 +2634,10 @@ fn to_device_packages(keys: &[EngineDeviceKey]) -> Result<Vec<DeviceKeyPackage>>
                 device_id: d.device_id.clone(),
                 ecdh_public: to_array::<65>(&d.ecdh_public, "device ecdh public must be 65 bytes")?,
                 mlkem_public: d.mlkem_public.clone(),
+                signing_public: to_array::<32>(
+                    &d.signing_public,
+                    "device signing public must be 32 bytes",
+                )?,
                 not_before: d.not_before,
                 not_after: d.not_after,
                 created_at: d.created_at,
@@ -2571,6 +2655,7 @@ fn to_engine_device_key(pkg: &DeviceKeyPackage) -> EngineDeviceKey {
         device_id: pkg.device_id.clone(),
         ecdh_public: pkg.ecdh_public.to_vec(),
         mlkem_public: pkg.mlkem_public.clone(),
+        signing_public: pkg.signing_public.to_vec(),
         not_before: pkg.not_before,
         not_after: pkg.not_after,
         created_at: pkg.created_at,
@@ -3014,6 +3099,21 @@ mod tests {
             .expect("a member of this epoch")
             .key_ids[0]
             .clone()
+    }
+
+    /// A rewritten message, re-signed by the device it names.
+    ///
+    /// ⚠⚠ **Not a shortcut past the rule — it *is* the attack the rule leaves standing.** Since Q24 a
+    /// message can only be rewritten by somebody able to sign as the device it names, which is that
+    /// device. So every test using this is about a member attacking their own channel; everybody else
+    /// is refused before a single derivation runs, and the tests that assert *that* do not use it.
+    fn re_signed(sender: &Engine, mut msg: EngineSealedMessage) -> EngineSealedMessage {
+        let device = sender
+            .device_keys
+            .get(&msg.sender_key_id)
+            .expect("a device this engine holds");
+        msg.signature = message::sign_message(device, &signed_view(&msg)).to_vec();
+        msg
     }
 
     /// Put a minter in a position to send: accept the record their own epoch was published at.
@@ -4507,6 +4607,10 @@ mod tests {
             .seal_message(&chan(), "chan_epoch_1", &dev, b"unreachable")
             .unwrap();
         hostile.pos = wisy_protocol::message::MAX_CHAIN_POSITION;
+        // ⓘ Re-signed, because since Q24 a rewritten position is refused for the signature before the
+        // gap is ever consulted — so the bound is now only reachable by the member whose own device is
+        // named, which is exactly who it has to hold against.
+        let hostile = re_signed(&alice, hostile);
         assert_eq!(
             bob.open_message(&chan(), &hostile).unwrap_err(),
             EngineError::Invalid(
@@ -4705,6 +4809,10 @@ mod tests {
 
         let mut forged = real.clone();
         *forged.ciphertext.last_mut().expect("a ciphertext") ^= 1;
+        // ⓘ Signed by Alice's own device, because since Q24 that is the only ciphertext that reaches
+        // AES-GCM at all. The rule is unchanged and still load-bearing: a device can send bytes that do
+        // not open — through a bug, or on purpose — and a position must not be spent on them.
+        let forged = re_signed(&alice, forged);
         assert!(bob.open_message(&chan(), &forged).is_err());
         // ⛔ The work was done and **nothing was kept**: no chain exists, so no position was consumed
         // and no skipped key was retained. ⓘ The derivation count rises because the derivation really
@@ -4720,6 +4828,7 @@ mod tests {
             .unwrap();
         let mut forged_ahead = second.clone();
         forged_ahead.iv[0] ^= 1;
+        let forged_ahead = re_signed(&alice, forged_ahead);
         assert!(bob.open_message(&chan(), &forged_ahead).is_err());
         assert_eq!(bob.open_message(&chan(), &second).unwrap(), b"again");
     }
@@ -4760,15 +4869,16 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "the gap is real and its fix changes the published device package: awaiting the ruling"]
     fn only_the_sender_a_message_names_can_have_sealed_it() {
         // ⚠⚠ **Every member holds the epoch root, and the chain is derived from the root alone.** So a
         // member can derive the chain of a coordinate that names somebody *else* and seal a message
         // that opens correctly and is attributed to them. The AAD does not help: it binds the very
-        // coordinates the forger chose. ⇒ what the ratchet gives today is group authentication, and
-        // nothing about which member wrote a message.
+        // coordinates the forger chose. ⇒ what a ratchet alone gives is group authentication, and
+        // nothing about which member wrote a message (Q24).
         let (mut alice, bob, _bundle, dev) = talking();
-        // Everything below is derived from what **Bob**, an ordinary member, already holds.
+        // Everything below is derived from what **Bob**, an ordinary member, already holds — and the
+        // forgery is signed, with Bob's own real device key, so nothing about it is malformed. It is
+        // simply not Alice's.
         let root = bob.epoch_key(&chan(), "chan_epoch_1").unwrap().clone();
         let key = wisy_protocol::message::message_key_at(
             root.as_slice(),
@@ -4785,26 +4895,140 @@ mod tests {
             pos: 0,
         };
         let iv = [7u8; NONCE_LEN];
+        let branch_tag =
+            derive_branch_tag(root.as_slice(), &channel_of(&chan()), "bafy-chan_epoch_1");
+        let ciphertext =
+            wisy_protocol::message::seal_v2(&key, &coord, &iv, b"alice never said this");
+        let mallory = bob.device_keys.values().next().expect("Bob's own device");
         let forged = EngineSealedMessage {
-            branch_tag: derive_branch_tag(
-                root.as_slice(),
-                &channel_of(&chan()),
-                "bafy-chan_epoch_1",
-            ),
+            branch_tag: branch_tag.clone(),
             sender_did: "did:plc:alice".into(),
             sender_key_id: dev.clone(),
             pos: 0,
             iv: iv.to_vec(),
-            ciphertext: wisy_protocol::message::seal_v2(
-                &key,
-                &coord,
-                &iv,
-                b"alice never said this",
-            ),
+            ciphertext: ciphertext.clone(),
+            signature: message::sign_message(
+                mallory,
+                &SealedMessage {
+                    protocol_version: PROTOCOL_VERSION,
+                    branch_tag: &branch_tag,
+                    sender_did: "did:plc:alice",
+                    sender_key_id: &dev,
+                    pos: 0,
+                    iv: &iv,
+                    ciphertext: &ciphertext,
+                },
+            )
+            .to_vec(),
         };
 
-        // Alice's own engine accepts a message attributed to Alice that Alice never sent.
-        assert!(alice.open_message(&chan(), &forged).is_err());
+        // ⇒ Alice's own engine refuses a message attributed to Alice that Alice never sent, and the
+        // refusal names the reason rather than falling through to *it did not decrypt*.
+        assert_eq!(
+            alice.open_message(&chan(), &forged).unwrap_err(),
+            EngineError::Invalid("this message is not signed by the device it says wrote it")
+        );
+        // ⛔ And nothing was spent: the check runs before a single derivation, so a forgery inside the
+        // gap now costs one Ed25519 verification rather than up to `MAX_FORWARD_GAP` HKDF steps —
+        // which is the residual D58 left standing.
+        assert_eq!(alice.chain_cost(&chan()), (0, 0));
+    }
+
+    #[test]
+    fn a_tampered_signature_leaves_the_chain_exactly_where_it_was() {
+        let (mut alice, mut bob, _bundle, dev) = talking();
+        let real = alice
+            .seal_message(&chan(), "chan_epoch_1", &dev, b"hello")
+            .unwrap();
+
+        let mut tampered = real.clone();
+        tampered.signature[0] ^= 1;
+        assert_eq!(
+            bob.open_message(&chan(), &tampered).unwrap_err(),
+            EngineError::Invalid("this message is not signed by the device it says wrote it")
+        );
+        assert_eq!(bob.chain_cost(&chan()), (0, 0));
+        // The positive control, and the proof that the refusal cost the honest message nothing.
+        assert_eq!(bob.open_message(&chan(), &real).unwrap(), b"hello");
+    }
+
+    #[test]
+    fn a_signature_does_not_carry_to_another_branch() {
+        // ⚠⚠ The replay this would be without `branchTag` in the transcript: one message, relabelled
+        // onto a branch it was never written for, arriving with a signature that still verifies. What
+        // stops it is that the signature covers the label — so the refusal is *not signed for here*
+        // rather than *it did not decrypt*, and only one of those two is a rule.
+        let mut alice = engine("did:plc:alice", 1);
+        let mut bob = engine("did:plc:bob", 2);
+        let (am, bm) = (member_of(&mut alice, true), member_of(&mut bob, false));
+        let readings = vec![reading_of(&alice, &am), reading_of(&bob, &bm)];
+        let first = provision(&mut alice, vec![am.clone(), bm.clone()]);
+        let second = provision_at(&mut alice, 2, Some(&first), vec![am, bm]);
+        for reader in [&mut alice, &mut bob] {
+            accept(reader, &first, readings.clone()).unwrap();
+            accept(reader, &second, readings.clone()).unwrap();
+        }
+        let dev = device_of(&first, "did:plc:alice");
+        let on_first = alice
+            .seal_message(&chan(), "chan_epoch_1", &dev, b"older")
+            .unwrap();
+        let on_second = alice
+            .seal_message(&chan(), "chan_epoch_2", &dev, b"newer")
+            .unwrap();
+
+        // Everything the forger controls is kept: the same author, device, position, nonce and
+        // ciphertext. Only the branch it claims to belong to is rewritten.
+        let mut moved = on_first.clone();
+        moved.branch_tag = on_second.branch_tag.clone();
+        assert_eq!(
+            bob.open_message(&chan(), &moved).unwrap_err(),
+            EngineError::Invalid("this message is not signed by the device it says wrote it")
+        );
+        assert_eq!(bob.chain_cost(&chan()), (0, 0));
+
+        // Each on its own branch opens, which is what makes the refusal above about the branch.
+        assert_eq!(bob.open_message(&chan(), &on_first).unwrap(), b"older");
+        assert_eq!(bob.open_message(&chan(), &on_second).unwrap(), b"newer");
+    }
+
+    #[test]
+    fn a_sender_whose_identity_was_never_established_cannot_be_attributed() {
+        // ⚡⚡ **The verify key comes from the member's own signed record, never from the epoch's
+        // snapshot of it.** A minter writes the snapshot, and a minter is exactly the party a signature
+        // has to be safe against — so a reader that never resolved Bob has no key to judge Bob's
+        // messages under, and says so instead of guessing. ⚠ The honest cost: a member accepted
+        // `unverified` is unreadable until their record is resolved.
+        let mut alice = engine("did:plc:alice", 1);
+        let mut bob = engine("did:plc:bob", 2);
+        let mut carol = engine("did:plc:carol", 3);
+        let am = member_of(&mut alice, true);
+        let bm = member_of(&mut bob, false);
+        let cm = member_of(&mut carol, false);
+        let everyone = vec![
+            reading_of(&alice, &am),
+            reading_of(&bob, &bm),
+            reading_of(&carol, &cm),
+        ];
+        let bundle = provision(&mut alice, vec![am.clone(), bm, cm]);
+        accept(&mut bob, &bundle, everyone.clone()).unwrap();
+        accept(&mut alice, &bundle, everyone.clone()).unwrap();
+
+        let bob_dev = device_of(&bundle, "did:plc:bob");
+        let real = bob
+            .seal_message(&chan(), "chan_epoch_1", &bob_dev, b"hello")
+            .unwrap();
+        assert_eq!(alice.open_message(&chan(), &real).unwrap(), b"hello");
+
+        // ⇒ Carol accepted the same epoch and holds the same root, having resolved only its minter.
+        // The root opens the ciphertext; nothing here can say it was Bob who wrote it.
+        accept(&mut carol, &bundle, vec![reading_of(&alice, &am)]).unwrap();
+        assert!(carol.holds_epoch(&chan(), "chan_epoch_1"));
+        assert_eq!(
+            carol.open_message(&chan(), &real).unwrap_err(),
+            EngineError::Invalid(
+                "no identity record this engine has established for that sender names the device key it claims"
+            )
+        );
     }
 
     #[test]

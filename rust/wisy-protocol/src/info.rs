@@ -329,6 +329,14 @@ pub const LABELS: &[Label] = &[
         introduced_in: 5,
     },
     Label {
+        name: "device-signing-seed",
+        head: "wisy|v5|device-signing-seed",
+        feeds: Feeds::Hkdf,
+        purpose: "Ed25519 signing half of a device key, from that device's stored seed",
+        inputs: &[],
+        introduced_in: 5,
+    },
+    Label {
         name: "vault-mlkem-seed",
         head: "wisy|v5|vault-mlkem-seed",
         feeds: Feeds::Hkdf,
@@ -505,6 +513,15 @@ pub const LABELS: &[Label] = &[
         head: "wisy|v5|msg-aad",
         feeds: Feeds::Transcript,
         purpose: "the wire coordinates AES-GCM binds to a sealed message (crate::message)",
+        inputs: &[],
+        introduced_in: 5,
+    },
+    Label {
+        name: "msg-sig",
+        head: "wisy|v5|msg-sig",
+        feeds: Feeds::Transcript,
+        purpose: "the whole sealed message its sending device's Ed25519 signature covers \
+                  (crate::message)",
         inputs: &[],
         introduced_in: 5,
     },
@@ -723,6 +740,17 @@ pub fn device_ecdh_scalar_info(counter: u32) -> Vec<u8> {
     label("device-ecdh-scalar").render(&[Seg::Num(counter as u64)])
 }
 
+/// Ed25519 signing seed for a **device** key, derived from that device's stored seed.
+///
+/// ⚡⚡ **The third key of a device, and it is what makes a message attributable.** The other two
+/// receive; this one speaks. Deriving it from the same stored seed is what keeps the DNA, the seed
+/// format and every keychain slot exactly as they were — one more label, and no new secret for a host
+/// to lose. ⚠ Its private half never leaves the device and is not reachable from the DNA, so it dies
+/// with the device key it belongs to (D33).
+pub fn device_signing_seed_info() -> Vec<u8> {
+    label("device-signing-seed").render(&[])
+}
+
 /// ML-KEM seed for the **vault** key, derived from the DNA's `vaultSeed` (D34, D36).
 pub fn vault_mlkem_seed_info() -> Vec<u8> {
     label("vault-mlkem-seed").render(&[])
@@ -846,6 +874,16 @@ pub fn archive_body_domain() -> &'static str {
 /// Head of the wire coordinates AES-GCM binds to a sealed message.
 pub fn message_aad_domain() -> &'static str {
     domain("msg-aad")
+}
+
+/// Head of the transcript a sending device's Ed25519 signature covers.
+///
+/// ⚠ **A second head over nearly the same fields, and it must be a second one.** The AAD is what one
+/// key's AES-GCM binds; this is what another key signs. One head for both would let a value produced
+/// for one purpose be presented as the other, which is the whole of why every head in this registry is
+/// distinct.
+pub fn message_signature_domain() -> &'static str {
+    domain("msg-sig")
 }
 
 #[cfg(test)]
