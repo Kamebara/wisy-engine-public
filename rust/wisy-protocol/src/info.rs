@@ -437,6 +437,24 @@ pub const LABELS: &[Label] = &[
         introduced_in: 5,
     },
     Label {
+        name: "fork-withdrawal",
+        head: "wisy|v5|fork-withdrawal",
+        feeds: Feeds::Transcript,
+        purpose: "a minter disowning what they minted at one height on one parent, and yielding to \
+                  one record (crate::wire::withdrawal_transcript)",
+        inputs: &[],
+        introduced_in: 5,
+    },
+    Label {
+        name: "fork-vote",
+        head: "wisy|v5|fork-vote",
+        feeds: Feeds::Transcript,
+        purpose: "one authorised member carrying one rival at a contested height \
+                  (crate::wire::fork_vote_transcript)",
+        inputs: &[],
+        introduced_in: 5,
+    },
+    Label {
         name: "member-set",
         head: "wisy|v5|member-set",
         feeds: Feeds::Transcript,
@@ -849,6 +867,21 @@ pub fn identity_fingerprint_domain() -> &'static str {
 /// Head of the transcript a device key package's own signature covers.
 pub fn device_key_domain() -> &'static str {
     domain("device-key")
+}
+
+/// Head of the transcript a fork withdrawal's signature covers.
+pub fn fork_withdrawal_domain() -> &'static str {
+    domain("fork-withdrawal")
+}
+
+/// Head of the transcript a fork vote's signature covers.
+///
+/// ⚠ **A second head over the same three coordinates, and it must be a second one.** A withdrawal
+/// says *I give this height up*; a vote says *carry this one*. Under one head a vote for `x` and a
+/// withdrawal yielding to `x` would be the same bytes, so either signature would serve as the other —
+/// and they mean opposite things about the signer's own record.
+pub fn fork_vote_domain() -> &'static str {
+    domain("fork-vote")
 }
 
 /// Head of the derivation of a key id from a package's own signed contents.

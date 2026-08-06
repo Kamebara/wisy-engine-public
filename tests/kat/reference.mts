@@ -64,6 +64,11 @@ function u64(n: number | bigint): Uint8Array {
   return out;
 }
 
+// ⚠ Absent is a tag byte and never an empty field: an absent parent and a parent whose address is the
+// empty string must not produce one transcript.
+const optText = (s: string | null): Uint8Array =>
+  s === null ? new Uint8Array([0]) : concat(new Uint8Array([1]), text(s));
+
 // --- the labels, written from the registry --------------------------------------------------------
 //
 // A label with no inputs is its head verbatim; a label with inputs is `text(head)` then one framed
@@ -303,6 +308,10 @@ const vectors = JSON.parse(readFileSync(join(here, 'protocol5.json'), 'utf8')) a
   messageSignature: MessageSignatureVec[];
   deviceSignature: DeviceSignatureVec[];
   sealedField: SealedFieldVec[];
+  forkEvidence: {
+    foundedBy: string; channelId: string; height: number; parent: string | null;
+    target: string; withdrawalHex: string; voteHex: string;
+  }[];
 };
 
 let checked = 0;
@@ -394,6 +403,8 @@ const TRANSCRIPT_HEADS: Record<string, string> = {
   'epoch-bundle': 'wisy|v5|epoch-bundle',
   'device-wraps': 'wisy|v5|device-wraps',
   'device-claims': 'wisy|v5|device-claims',
+  'fork-withdrawal': 'wisy|v5|fork-withdrawal',
+  'fork-vote': 'wisy|v5|fork-vote',
   'member-set': 'wisy|v5|member-set',
   identity: 'wisy|v5|identity',
   'identity-rotation': 'wisy|v5|identity-rotation',
@@ -425,6 +436,19 @@ for (const row of transcriptRows) {
     continue;
   }
   expect(`catalog transcript head ${row.name}`, toHex(text(head)), row.bytesHex);
+}
+
+// --- what a contested height is argued with -------------------------------------------------------
+//
+// ⚠⚠ Two heads over the same coordinates, on purpose: a withdrawal yielding to a record and a vote for
+// it say opposite things about the signer's own record, and one head would make either signature serve
+// as the other.
+for (const c of vectors.forkEvidence) {
+  const slot = [text(c.foundedBy), text(c.channelId), u64(c.height), optText(c.parent)];
+  expect(`fork withdrawal at ${c.height}/${c.parent}`,
+    toHex(concat(text('wisy|v5|fork-withdrawal'), ...slot, text(c.target))), c.withdrawalHex);
+  expect(`fork vote at ${c.height}/${c.parent}`,
+    toHex(concat(text('wisy|v5|fork-vote'), ...slot, text(c.target))), c.voteHex);
 }
 
 for (const c of vectors.ratchetSeal) {

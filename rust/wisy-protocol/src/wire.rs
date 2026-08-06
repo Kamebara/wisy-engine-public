@@ -32,7 +32,8 @@ use crate::identity::Fingerprints;
 use crate::info::{
     archive_body_domain, archive_entry_domain, device_claims_domain, device_key_domain,
     device_key_id_domain, device_wraps_domain, epoch_bundle_domain, epoch_ref_body_domain,
-    epoch_ref_key_info, identity_domain, identity_rotation_domain,
+    epoch_ref_key_info, fork_vote_domain, fork_withdrawal_domain, identity_domain,
+    identity_rotation_domain,
 };
 use crate::policy::Policy;
 use wisy_crypto::aead::{self, NONCE_LEN};
@@ -233,6 +234,87 @@ pub fn verify_device_bundle(
         &device_bundle_signing_transcript(header),
         signature,
     )
+}
+
+// --- fork evidence: withdrawals and votes ------------------------------------
+
+/// What a withdrawal or a vote is *about*: one height, on one parent, in one channel.
+///
+/// ⚠⚠ **The parent is in the transcript and the height alone is not enough.** Two rivals at height 5
+/// each have children at height 6, and a withdrawal that named only *height 6* would apply to both
+/// arguments at once — a signature harvested from one fork and replayed into the other.
+pub struct ForkSlot<'a> {
+    /// The channel's founder (D10's other half of the name).
+    pub founded_by: &'a str,
+    /// The channel id.
+    pub channel_id: &'a str,
+    /// The contested height.
+    pub height: u64,
+    /// The address of the record the rivals were built on. `None` only at genesis.
+    pub parent: Option<&'a str>,
+}
+
+fn fork_transcript(head: &str, slot: &ForkSlot, target: &str) -> Vec<u8> {
+    transcript(head)
+        .text(slot.founded_by)
+        .text(slot.channel_id)
+        .u64(slot.height)
+        .opt_text(slot.parent)
+        .text(target)
+        .into_bytes()
+}
+
+/// The bytes a minter signs to disown their records at one slot and yield to `yields_to`.
+///
+/// ⚠⚠ **A withdrawal is irrevocable and there is no revocation transcript**, because a rule that can
+/// be taken back is a rule a reader must ask *when* about — and *when* is exactly what no reader
+/// agrees on. ⓘ It disowns the slot rather than a named record of the signer's, so a minter who
+/// published two rivals cannot withdraw one and keep the other.
+pub fn withdrawal_transcript(slot: &ForkSlot, yields_to: &str) -> Vec<u8> {
+    fork_transcript(fork_withdrawal_domain(), slot, yields_to)
+}
+
+/// Sign a withdrawal with the withdrawing member's identity key.
+pub fn sign_withdrawal(signing: &Ed25519KeyPair, slot: &ForkSlot, yields_to: &str) -> [u8; 64] {
+    signing.sign(&withdrawal_transcript(slot, yields_to))
+}
+
+/// Verify a withdrawal against the signing key of the member it names.
+///
+/// ⚠ Proves the bytes and the key. **Whether that key is the withdrawing DID's own** is the identity
+/// anchor's answer, and whether that DID was authorised to mint at this slot is the parent record's —
+/// a withdrawal by somebody who could not have minted here settles nothing and is not an error.
+pub fn verify_withdrawal(
+    signing_public: &[u8; 32],
+    slot: &ForkSlot,
+    yields_to: &str,
+    signature: &[u8; 64],
+) -> Result<()> {
+    verify(
+        signing_public,
+        &withdrawal_transcript(slot, yields_to),
+        signature,
+    )
+}
+
+/// The bytes an authorised member signs to carry one rival at a contested height.
+pub fn fork_vote_transcript(slot: &ForkSlot, cid: &str) -> Vec<u8> {
+    fork_transcript(fork_vote_domain(), slot, cid)
+}
+
+/// Sign a vote with the voting member's identity key.
+pub fn sign_fork_vote(signing: &Ed25519KeyPair, slot: &ForkSlot, cid: &str) -> [u8; 64] {
+    signing.sign(&fork_vote_transcript(slot, cid))
+}
+
+/// Verify a vote against the signing key of the member it names.
+pub fn verify_fork_vote(
+    signing_public: &[u8; 32],
+    slot: &ForkSlot,
+    cid: &str,
+    signature: &[u8; 64],
+) -> Result<()> {
+    verify(signing_public, &fork_vote_transcript(slot, cid), signature)
 }
 
 // --- signed identity record -------------------------------------------------

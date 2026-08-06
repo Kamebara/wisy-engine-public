@@ -20,6 +20,7 @@ pub mod coverage;
 pub mod device;
 pub mod dna;
 pub mod epoch;
+pub mod fork;
 mod framing;
 pub mod identity;
 pub mod info;

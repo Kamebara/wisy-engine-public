@@ -168,6 +168,18 @@
     "bytesHex": "15000000776973797c76357c6465766963652d636c61696d73"
   },
   {
+    "name": "fork-withdrawal",
+    "feeds": "transcript",
+    "introducedIn": 5,
+    "bytesHex": "17000000776973797c76357c666f726b2d7769746864726177616c"
+  },
+  {
+    "name": "fork-vote",
+    "feeds": "transcript",
+    "introducedIn": 5,
+    "bytesHex": "11000000776973797c76357c666f726b2d766f7465"
+  },
+  {
     "name": "member-set",
     "feeds": "transcript",
     "introducedIn": 5,

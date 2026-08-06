@@ -94,6 +94,8 @@ struct Protocol5 {
     identity: Vec<IdentityVec>,
     #[serde(rename = "messageSignature")]
     message_signature: Vec<MessageSignatureVec>,
+    #[serde(rename = "forkEvidence")]
+    fork_evidence: Vec<ForkEvidenceVec>,
     #[serde(rename = "deviceSignature")]
     device_signature: Vec<DeviceSignatureVec>,
     #[serde(rename = "sealedField")]
@@ -193,6 +195,21 @@ struct MessageSignatureVec {
 /// two implementations agree on *what to hash*, which says nothing about the scheme underneath. This
 /// one is produced by OpenSSL in `reference.mts` and reproduced by `ed25519-dalek` here — two
 /// independent implementations of RFC 8032, over bytes both of them derived from the same seed.
+#[derive(Deserialize)]
+struct ForkEvidenceVec {
+    #[serde(rename = "foundedBy")]
+    founded_by: String,
+    #[serde(rename = "channelId")]
+    channel_id: String,
+    height: u64,
+    parent: Option<String>,
+    target: String,
+    #[serde(rename = "withdrawalHex")]
+    withdrawal_hex: String,
+    #[serde(rename = "voteHex")]
+    vote_hex: String,
+}
+
 #[derive(Deserialize)]
 struct DeviceSignatureVec {
     #[serde(rename = "deviceSeedHex")]
@@ -626,6 +643,40 @@ fn the_message_signature_transcript_is_pinned() {
             c.branch_tag,
             c.pos
         );
+    }
+}
+
+/// The two transcripts a contested height is argued with, pinned per byte and against each other.
+///
+/// ⚠⚠ **The second assertion is the one that matters**: a withdrawal yielding to `x` and a vote for
+/// `x` name the same three coordinates, so under one head they would be the same bytes — and either
+/// signature would serve as the other, while they say opposite things about the signer's own record.
+#[test]
+fn fork_evidence_transcripts_are_pinned_and_are_two_transcripts() {
+    use wisy_protocol::wire::{fork_vote_transcript, withdrawal_transcript, ForkSlot};
+
+    let v = protocol5();
+    assert!(!v.fork_evidence.is_empty());
+    for c in &v.fork_evidence {
+        let slot = ForkSlot {
+            founded_by: &c.founded_by,
+            channel_id: &c.channel_id,
+            height: c.height,
+            parent: c.parent.as_deref(),
+        };
+        assert_eq!(
+            withdrawal_transcript(&slot, &c.target).as_slice(),
+            from_hex(&c.withdrawal_hex).as_slice(),
+            "withdrawal transcript at height {}",
+            c.height
+        );
+        assert_eq!(
+            fork_vote_transcript(&slot, &c.target).as_slice(),
+            from_hex(&c.vote_hex).as_slice(),
+            "vote transcript at height {}",
+            c.height
+        );
+        assert_ne!(c.withdrawal_hex, c.vote_hex);
     }
 }
 
