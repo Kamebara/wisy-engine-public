@@ -30,7 +30,7 @@ fn a_restored_session_recovers_access_and_never_replays_it() {
     // Without the device key the acceptance restores and the access does not — and it says so.
     let mut keyless = engine("did:plc:bob", 2);
     keyless.import_channel_checkpoint(&sealed).unwrap();
-    assert!(!keyless.holds_epoch(&chan(), "chan_epoch_1"));
+    assert!(!keyless.holds_epoch(&chan(), "chan_epoch_1").unwrap());
     assert!(keyless.open_message(&chan(), &msg).is_err());
     assert!(!accept(&mut keyless, &first, readings.clone()).unwrap().held);
 
@@ -39,7 +39,7 @@ fn a_restored_session_recovers_access_and_never_replays_it() {
     keyless
         .load_device_key(&mint.key.key_id, &mint.seed)
         .unwrap();
-    assert!(keyless.holds_epoch(&chan(), "chan_epoch_1"));
+    assert!(keyless.holds_epoch(&chan(), "chan_epoch_1").unwrap());
     assert_eq!(keyless.open_message(&chan(), &msg).unwrap(), b"history");
 
     // ...and the checkpoint arriving after the key.
@@ -48,7 +48,7 @@ fn a_restored_session_recovers_access_and_never_replays_it() {
         .load_device_key(&mint.key.key_id, &mint.seed)
         .unwrap();
     restored.import_channel_checkpoint(&sealed).unwrap();
-    assert!(restored.holds_epoch(&chan(), "chan_epoch_1"));
+    assert!(restored.holds_epoch(&chan(), "chan_epoch_1").unwrap());
     assert!(accept(&mut restored, &first, readings).unwrap().held);
     assert_eq!(restored.open_message(&chan(), &msg).unwrap(), b"history");
 }
@@ -306,7 +306,7 @@ fn a_wrap_written_for_this_device_that_does_not_open_is_a_fault_and_never_an_abs
             reason: "crypto error: decryption failed".into(),
         }]
     );
-    assert!(!restored.holds_epoch(&chan(), "chan_epoch_1"));
+    assert!(!restored.holds_epoch(&chan(), "chan_epoch_1").unwrap());
 
     // ⓘ And the other three routes to the same head refuse rather than shrug: re-presenting it,
     // importing the checkpoint into a session that already has the key...
@@ -341,7 +341,7 @@ fn a_wrap_written_for_this_device_that_does_not_open_is_a_fault_and_never_an_abs
         .load_device_key(&hers.key.key_id, &hers.seed)
         .unwrap()
         .is_empty());
-    assert!(!reader.holds_epoch(&chan(), "chan_epoch_1"));
+    assert!(!reader.holds_epoch(&chan(), "chan_epoch_1").unwrap());
 }
 
 #[test]
@@ -390,7 +390,7 @@ fn a_wrap_that_opens_does_not_answer_for_the_other_wrap_this_device_was_addresse
         }]
     );
     // ⓘ And what the working key opened stays open: one key's fault is not the other's answer.
-    assert!(session.holds_epoch(&chan(), "chan_epoch_1"));
+    assert!(session.holds_epoch(&chan(), "chan_epoch_1").unwrap());
 
     // The same epoch reaching a session that holds both keys already refuses outright, rather than
     // being accepted on the strength of whichever wrap happened to be listed first.
@@ -402,7 +402,7 @@ fn a_wrap_that_opens_does_not_answer_for_the_other_wrap_this_device_was_addresse
         Some(EngineError::Crypto("decryption failed"))
     );
     assert!(both.channel_head(&chan()).is_none());
-    assert!(!both.holds_epoch(&chan(), "chan_epoch_1"));
+    assert!(!both.holds_epoch(&chan(), "chan_epoch_1").unwrap());
 
     // ⚡⚡ And the wrap that opens and is *wrong*: a second root, sealed properly, to the same
     // device. Both wraps decrypt, so nothing downstream would ever contradict whichever one was
@@ -473,12 +473,12 @@ fn a_second_seed_under_one_key_id_is_refused_and_the_key_that_works_stays() {
 
     // ...and the key that was there is untouched: forget the root, and it opens its own wrap again.
     assert!(session.holds_device_key(&mine.key.key_id));
-    session.forget_epoch(&chan(), "chan_epoch_1");
+    session.forget_epoch(&chan(), "chan_epoch_1").unwrap();
     assert!(session
         .load_device_key(&mine.key.key_id, &mine.seed)
         .unwrap()
         .is_empty());
-    assert!(session.holds_epoch(&chan(), "chan_epoch_1"));
+    assert!(session.holds_epoch(&chan(), "chan_epoch_1").unwrap());
 
     // ⚡ The control: the refusal is about the collision and not about the seed — under its own id
     // the second key loads, and a device carrying two keys is the ordinary case.

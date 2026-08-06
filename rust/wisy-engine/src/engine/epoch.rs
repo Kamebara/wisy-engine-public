@@ -472,7 +472,7 @@ impl Engine {
         }
         self.install_devices(fresh);
         self.identities.extend(anchors);
-        Ok(self.answer(&channel, &next.cid))
+        self.answer(&channel, &next.cid)
     }
 
     /// Open the wraps this device is addressed by, if this epoch addressed any.
@@ -660,11 +660,33 @@ impl Engine {
         Ok(())
     }
 
-    /// Whether the root of one accepted record is held. ⓘ Keyed on the address, so two rivals sharing
-    /// an `epochId` are two answers rather than one.
-    pub(super) fn holds_branch(&self, channel: &EngineChannelIdentity, cid: &str) -> bool {
+    /// Whether the root of one accepted record is held.
+    ///
+    /// ⚡⚡ **The form with no ambiguity in it, and the reason it is public.** An `epochId` is a string
+    /// its minter chooses, so two rivals can carry one — and every question asked by that name has to
+    /// answer *which of two* before it can answer anything. This one is asked by content address, so
+    /// there is no such question: a record is held or it is not.
+    pub fn holds_branch(&self, channel: &EngineChannelIdentity, cid: &str) -> bool {
         self.epoch_keys
             .contains_key(&(channel.clone(), EpochSlot::Published(cid.to_string())))
+    }
+
+    /// Drop the root of **one accepted record** and every secret derived from it, leaving every other
+    /// branch of the channel exactly as it was.
+    ///
+    /// ⚠⚠ **Two rivals are two keys, and forgetting one may not reach the other.** They can share an
+    /// `epochId`, so [`Engine::forget_epoch`] cannot express *this one* at a contested height — it
+    /// refuses rather than guessing. This is how a caller says it, and what it erases is exactly the
+    /// same set: the root, the branch's send and receive chains, and every retained message key of
+    /// theirs ([`Chains::forget_branch`]).
+    ///
+    /// ⓘ A no-op for a record this engine holds no root for, which is what every non-member sees.
+    pub fn forget_branch(&mut self, channel: &EngineChannelIdentity, cid: &str) {
+        self.epoch_keys
+            .remove(&(channel.clone(), EpochSlot::Published(cid.to_string())));
+        if let Some(state) = self.channels.get_mut(channel) {
+            state.chains.forget_branch(cid);
+        }
     }
 
     /// Add verified device verify keys to the catalog, refusing a second and different key under a
@@ -816,7 +838,7 @@ impl Engine {
         if let Some(branch) = state.branches.get_mut(cid) {
             branch.last = last;
         }
-        Ok(self.answer(channel, cid))
+        self.answer(channel, cid)
     }
 
     /// One acceptance's result with `held` read off the key store rather than off what was recorded.
@@ -824,21 +846,27 @@ impl Engine {
     /// ⚡ Keyed on the record's own address rather than on its `epochId`: two rivals can share an
     /// `epochId`, so *is this one held* has to name the record and not the epoch's own account of
     /// itself (D57).
-    pub(super) fn answer(&self, channel: &EngineChannelIdentity, cid: &str) -> EngineAcceptedEpoch {
+    ///
+    /// ⚠⚠ **A record this engine cannot find is an invariant failure and never an empty answer.**
+    /// Every caller here has just adopted or just looked up the record it names, so the absence
+    /// cannot happen — and *cannot happen* is exactly the claim that was being backed by inventing an
+    /// `AcceptedRecord` with an empty `epochId`, no delta and nobody confirmed. That value is
+    /// indistinguishable from a real acceptance that established nothing, so the day the impossible
+    /// happened a caller would have been told a well-formed lie instead of an error.
+    pub(super) fn answer(
+        &self,
+        channel: &EngineChannelIdentity,
+        cid: &str,
+    ) -> Result<EngineAcceptedEpoch> {
         let last = self
             .channels
             .get(channel)
             .and_then(|s| s.branches.get(cid))
             .map(|b| b.last.clone())
-            .unwrap_or_else(|| AcceptedRecord {
-                epoch_id: String::new(),
-                delta: EngineTransitionDelta::default(),
-                confirmed: Vec::new(),
-                unverified: Vec::new(),
-                seq_floor: Vec::new(),
-                first_contact: Vec::new(),
-            });
-        EngineAcceptedEpoch {
+            .ok_or(EngineError::Invalid(
+                "this engine holds no accepted record at the address it was asked to answer for",
+            ))?;
+        Ok(EngineAcceptedEpoch {
             epoch_id: last.epoch_id,
             delta: last.delta,
             confirmed: last.confirmed,
@@ -847,7 +875,7 @@ impl Engine {
             first_contact: last.first_contact,
             held: self.holds_branch(channel, cid),
             rebase_onto: None,
-        }
+        })
     }
 
     /// Hold a root under one channel's epoch, refusing a second and different answer.
@@ -891,9 +919,22 @@ impl Engine {
         // under the address the repository assigned, and the chosen name is gone. ⓘ Only for the
         // record it was minted as — a *different* record of the same `epochId` is a rival, and its
         // root is its own.
+        //
+        // ⚠⚠ **The destination is looked at before it is written to, and that ordering is the rule.**
+        // A promotion that inserted first was an unconditional overwrite of whatever the address
+        // already held — and the *"an epoch has one key"* check below then compared the incoming root
+        // against the copy the promotion had just put there, so it agreed with itself and passed. The
+        // one refusal that guards this map was unreachable from the one path that moves an entry
+        // across it. ⇒ nothing is promoted into a taken slot unless the two roots already agree, and
+        // where they do not **both slots are left exactly as they were** for the refusal below to
+        // report.
         if at.is_some() {
             if let Some(held) = self.epoch_keys.remove(&pending) {
-                if bool::from(held.root.as_slice().ct_eq(key.as_slice())) {
+                let promotes = bool::from(held.root.as_slice().ct_eq(key.as_slice()))
+                    && self.epoch_keys.get(&slot).is_none_or(|there| {
+                        bool::from(there.root.as_slice().ct_eq(held.root.as_slice()))
+                    });
+                if promotes {
                     self.epoch_keys.insert(slot.clone(), held);
                 } else {
                     self.epoch_keys.insert(pending, held);
@@ -921,9 +962,15 @@ impl Engine {
     /// ⓘ Named by `epochId` because that is what a caller has — off a channel record, off a gate
     /// envelope. Two accepted records carrying one `epochId` make the question unanswerable rather
     /// than false; [`Engine::holds_branch`] is the form with no such ambiguity.
-    pub fn holds_epoch(&self, channel: &EngineChannelIdentity, epoch_id: &str) -> bool {
-        self.slot_of(channel, epoch_id)
-            .is_ok_and(|slot| self.epoch_keys.contains_key(&(channel.clone(), slot)))
+    ///
+    /// ⚠⚠ **`Err` and not `false`, because the two are opposite answers.** `false` is *no key here*,
+    /// which is what every non-member sees and what a caller is right to act on. An ambiguous
+    /// `epochId` means the question named two records and this engine will not choose between them —
+    /// collapsed into `false`, a caller is told it holds nothing about an epoch it may hold both
+    /// halves of, and the one place that can ever notice says nothing.
+    pub fn holds_epoch(&self, channel: &EngineChannelIdentity, epoch_id: &str) -> Result<bool> {
+        let slot = self.slot_of(channel, epoch_id)?;
+        Ok(self.epoch_keys.contains_key(&(channel.clone(), slot)))
     }
 
     /// Drop a single held epoch key **and every secret derived from it** (all zeroized on drop).
@@ -940,10 +987,12 @@ impl Engine {
     /// from a re-walk or from the History Vault. ⚡ And a branch whose chains were dropped is one
     /// [`Engine::seal_message`] refuses to send on, because a chain that restarts at zero writes a
     /// second message at a coordinate this key has already used.
-    pub fn forget_epoch(&mut self, channel: &EngineChannelIdentity, epoch_id: &str) {
-        let Ok(slot) = self.slot_of(channel, epoch_id) else {
-            return;
-        };
+    /// ⚠⚠ **An ambiguous `epochId` is refused and not silently skipped.** A caller asking to forget a
+    /// secret and being answered *done* by a function that did nothing is the worst shape this API
+    /// has: the person believes a key is gone. Two rivals sharing an id are named individually with
+    /// [`Engine::forget_branch`], which is the call with no ambiguity to swallow.
+    pub fn forget_epoch(&mut self, channel: &EngineChannelIdentity, epoch_id: &str) -> Result<()> {
+        let slot = self.slot_of(channel, epoch_id)?;
         let branch = self
             .epoch_keys
             .remove(&(channel.clone(), slot))
@@ -952,6 +1001,7 @@ impl Engine {
         if let (Some(cid), Some(state)) = (branch, self.channels.get_mut(channel)) {
             state.chains.forget_branch(&cid);
         }
+        Ok(())
     }
 
     /// Drop every held epoch key and every message chain derived from any of them.

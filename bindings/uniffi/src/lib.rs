@@ -311,15 +311,46 @@ impl Engine {
     ///
     /// ⚠⚠ An epoch is named by its channel **and** its id: an `epoch_id` is a string its minter
     /// chooses and nothing makes it unique across channels.
-    pub fn holds_epoch(&self, founded_by: String, channel_id: String, epoch_id: String) -> bool {
+    ///
+    /// ⚠⚠ **An error where two accepted records carry that `epoch_id`.** A minter chooses the id, so
+    /// two rivals at a contested height can share one — and *which of them* is a question this engine
+    /// will not answer by guessing. Use `holds_branch` where the answer must exist.
+    pub fn holds_epoch(
+        &self,
+        founded_by: String,
+        channel_id: String,
+        epoch_id: String,
+    ) -> Result<bool, WisyError> {
         let channel = channel_of(founded_by, channel_id);
-        self.inner.lock().holds_epoch(&channel, &epoch_id)
+        Ok(self.inner.lock().holds_epoch(&channel, &epoch_id)?)
     }
 
-    /// Drop a single held epoch key (zeroized). No-op if not held.
-    pub fn forget_epoch(&self, founded_by: String, channel_id: String, epoch_id: String) {
+    /// Whether the root of one **accepted record** is held, named by its content address.
+    pub fn holds_branch(&self, founded_by: String, channel_id: String, cid: String) -> bool {
         let channel = channel_of(founded_by, channel_id);
-        self.inner.lock().forget_epoch(&channel, &epoch_id);
+        self.inner.lock().holds_branch(&channel, &cid)
+    }
+
+    /// Drop a single held epoch key and every secret derived from it (zeroized). No-op if not held.
+    ///
+    /// ⚠⚠ **An error rather than silence** where the `epoch_id` names two records: being told a key
+    /// is gone when it is not is the worst answer this call can give.
+    pub fn forget_epoch(
+        &self,
+        founded_by: String,
+        channel_id: String,
+        epoch_id: String,
+    ) -> Result<(), WisyError> {
+        let channel = channel_of(founded_by, channel_id);
+        self.inner.lock().forget_epoch(&channel, &epoch_id)?;
+        Ok(())
+    }
+
+    /// Drop one **accepted record's** root and its chains, named by content address, leaving every
+    /// other branch of the channel as it was.
+    pub fn forget_branch(&self, founded_by: String, channel_id: String, cid: String) {
+        let channel = channel_of(founded_by, channel_id);
+        self.inner.lock().forget_branch(&channel, &cid);
     }
 
     /// Drop every held epoch key (each zeroized).

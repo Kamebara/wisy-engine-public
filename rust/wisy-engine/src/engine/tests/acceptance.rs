@@ -21,8 +21,8 @@ fn full_provision_unwrap_and_message_roundtrip() {
     assert_eq!(accepted.epoch_id, "chan_epoch_1");
     assert!(accepted.unverified.is_empty());
     assert_eq!(accepted.seq_floor.len(), 2);
-    assert!(bob.holds_epoch(&chan(), "chan_epoch_1"));
-    assert!(alice.holds_epoch(&chan(), "chan_epoch_1"));
+    assert!(bob.holds_epoch(&chan(), "chan_epoch_1").unwrap());
+    assert!(alice.holds_epoch(&chan(), "chan_epoch_1").unwrap());
     let head = bob.channel_head(&chan()).unwrap();
     assert_eq!(head.epoch_number, 1);
     assert_eq!(head.cid, "bafy-chan_epoch_1");
@@ -69,7 +69,7 @@ fn a_non_member_accepts_the_epoch_and_holds_nothing() {
 
     let accepted = accept(&mut mallory, &bundle, readings).unwrap();
     assert!(!accepted.held);
-    assert!(!mallory.holds_epoch(&chan(), "chan_epoch_1"));
+    assert!(!mallory.holds_epoch(&chan(), "chan_epoch_1").unwrap());
 }
 
 #[test]
@@ -91,7 +91,7 @@ fn a_wrap_read_from_the_wrong_record_does_not_open() {
         Some(EngineError::Crypto("decryption failed"))
     );
     // ⓘ And a refused acceptance advanced nothing: no key, no state, and the honest retry works.
-    assert!(!bob.holds_epoch(&chan(), "chan_epoch_1"));
+    assert!(!bob.holds_epoch(&chan(), "chan_epoch_1").unwrap());
     assert!(bob.channel_head(&chan()).is_none());
     assert!(accept(&mut bob, &bundle, readings).unwrap().held);
 }
@@ -148,7 +148,7 @@ fn a_second_and_different_root_never_replaces_one_already_held() {
         .unwrap()
         .unwrap();
     bob.hold(&chan(), "chan_epoch_1", same, Some(&at)).unwrap();
-    assert!(bob.holds_epoch(&chan(), "chan_epoch_1"));
+    assert!(bob.holds_epoch(&chan(), "chan_epoch_1").unwrap());
 }
 
 #[test]
@@ -169,7 +169,7 @@ fn an_epoch_signed_by_a_key_that_is_not_the_minters_is_refused() {
             "the bundle's signing key is not the one its minter publishes"
         ))
     );
-    assert!(!bob.holds_epoch(&chan(), "chan_epoch_1"));
+    assert!(!bob.holds_epoch(&chan(), "chan_epoch_1").unwrap());
 }
 
 #[test]
@@ -224,7 +224,7 @@ fn an_epoch_built_on_a_rival_at_the_same_height_is_refused() {
     // And on the record the chain really continues from, the next height is accepted. ⓘ The
     // forget in between is the one-key rule reaching the minter herself: an engine that just
     // minted one epoch 2 refuses to hold a second, different root under the same name.
-    alice.forget_epoch(&chan(), "chan_epoch_2");
+    alice.forget_epoch(&chan(), "chan_epoch_2").unwrap();
     let second = provision_at(&mut alice, 2, Some(&first), vec![am, bm]);
     assert!(accept(&mut bob, &second, readings).unwrap().held);
 }
@@ -358,8 +358,8 @@ fn two_readers_served_different_rivals_first_reach_the_same_answer() {
     // ⚡ Both rivals' roots are up on both sides — **holding a key is not a decision**, and it is
     // what keeps the losing branch's messages readable once the argument is over.
     for e in [&alice, &bob] {
-        assert!(e.holds_epoch(&chan(), "chan_epoch_2a"));
-        assert!(e.holds_epoch(&chan(), "chan_epoch_2b"));
+        assert!(e.holds_epoch(&chan(), "chan_epoch_2a").unwrap());
+        assert!(e.holds_epoch(&chan(), "chan_epoch_2b").unwrap());
     }
 
     // ⚠⚠ **And what a contested height costs is narrower than *the channel stops*: sending
@@ -385,7 +385,7 @@ fn two_readers_served_different_rivals_first_reach_the_same_answer() {
         assert_eq!(head.cid, "bafy-chan_epoch_2a");
         assert!(!head.contested);
         assert!(head.withdrawn.is_empty());
-        assert!(e.holds_epoch(&chan(), "chan_epoch_2b"));
+        assert!(e.holds_epoch(&chan(), "chan_epoch_2b").unwrap());
     }
     // ⚡⚡ And in a two-member channel that one signature **settles** the height, which is [[D62]]
     // rather than a special case: the authorised set is `{alice, bob}`, the winner's own minter is
@@ -549,7 +549,10 @@ fn an_acceptance_that_fails_late_leaves_no_root_no_anchor_and_no_catalog_row() {
         ))
     );
 
-    assert!(!bob.holds_epoch(&chan(), "chan_epoch_1"), "no root is held");
+    assert!(
+        !bob.holds_epoch(&chan(), "chan_epoch_1").unwrap(),
+        "no root is held"
+    );
     assert!(bob.channel_head(&chan()).is_none(), "no chain was advanced");
     assert!(bob.identities.is_empty(), "no identity was established");
     assert_eq!(bob.devices.len(), 1, "only the row the test planted");

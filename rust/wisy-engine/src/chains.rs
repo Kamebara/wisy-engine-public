@@ -493,6 +493,43 @@ impl Chains {
     pub(crate) fn derivations(&self) -> u64 {
         self.derivations
     }
+
+    /// That a set of chains arriving **whole** is inside the same ceilings one arriving a message at
+    /// a time is held to.
+    ///
+    /// ⚡⚡ **A bound checked only on the path that grows by one is a bound with a second door.**
+    /// [`Chains::recv_prepare`] refuses the 2049th chain, and a checkpoint installed them all at once
+    /// without any count at all — so the ceiling was a property of *how* the state arrived rather
+    /// than of the state. The seal means a stranger cannot write that checkpoint, which makes this
+    /// defence in depth and not an attack surface; what it actually buys is that a build which
+    /// **lowers** a limit cannot be walked back over it by its own older checkpoint.
+    ///
+    /// ⓘ Counted `>` rather than `>=`, unlike the allocation path: that one is asked *before* adding
+    /// the chain it is about, and this one is asked about chains that already exist. The two agree at
+    /// the ceiling, which is the only place agreeing matters.
+    pub(crate) fn within_limits(&self, elsewhere: Totals) -> Result<()> {
+        if self.recv_chains() > MAX_RECV_CHAINS {
+            return Err(EngineError::ResourceLimit(
+                "this channel is holding as many receive chains as it will hold",
+            ));
+        }
+        if self.recv_chains() + elsewhere.chains > MAX_RECV_CHAINS_TOTAL {
+            return Err(EngineError::ResourceLimit(
+                "this device is holding as many receive chains as it will hold",
+            ));
+        }
+        if self.skipped_keys() > MAX_RETAINED_KEYS {
+            return Err(EngineError::ResourceLimit(
+                "this channel is holding as many retained message keys as it will hold",
+            ));
+        }
+        if self.skipped_keys() + elsewhere.retained > MAX_RETAINED_KEYS_TOTAL {
+            return Err(EngineError::ResourceLimit(
+                "this device is holding as many retained message keys as it will hold",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// A `Zeroizing<[u8; 32]>` as base64, for the sealed checkpoint.
@@ -716,5 +753,47 @@ mod tests {
         assert!(!matches!(refused, EngineError::Invalid(_)));
         // ⇒ And it really was nothing but room: the same message on a quiet device opens.
         take(&mut chains, "did:plc:s", 0).expect("nothing was wrong with it");
+    }
+
+    #[test]
+    fn a_set_of_chains_arriving_whole_is_held_to_the_same_ceilings() {
+        // ⚠⚠ **The door a checkpoint used to come through.** Every count in this file was asked on
+        // the path that grows by one, so state installed all at once was inside no ceiling at all.
+        let mut chains = Chains::default();
+        for i in 0..MAX_RECV_CHAINS {
+            take(&mut chains, &format!("did:plc:sender{i}"), 0).expect("within the budget");
+        }
+        chains
+            .within_limits(Totals::default())
+            .expect("exactly at the ceiling is inside it");
+
+        // The device's other channels are what turns a legal per-channel set into an illegal one.
+        assert_eq!(
+            chains
+                .within_limits(Totals {
+                    chains: MAX_RECV_CHAINS_TOTAL,
+                    retained: 0,
+                })
+                .unwrap_err(),
+            EngineError::ResourceLimit(
+                "this device is holding as many receive chains as it will hold"
+            )
+        );
+        // ⓘ Retained keys are the second half, and they are counted the same way: one hole on a
+        // device already at the ceiling is one hole too many.
+        let mut holed = Chains::default();
+        take(&mut holed, "did:plc:s", 1).expect("one skipped position");
+        assert_eq!(holed.skipped_keys(), 1);
+        assert_eq!(
+            holed
+                .within_limits(Totals {
+                    chains: 0,
+                    retained: MAX_RETAINED_KEYS_TOTAL,
+                })
+                .unwrap_err(),
+            EngineError::ResourceLimit(
+                "this device is holding as many retained message keys as it will hold"
+            )
+        );
     }
 }

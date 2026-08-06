@@ -41,15 +41,72 @@ fn forget_epoch_drops_the_key() {
     let mut alice = engine("did:plc:alice", 1);
     let members = vec![member_of(&mut alice, true)];
     provision(&mut alice, members);
-    assert!(alice.holds_epoch(&chan(), "chan_epoch_1"));
-    alice.forget_epoch(&chan(), "chan_epoch_1");
-    assert!(!alice.holds_epoch(&chan(), "chan_epoch_1"));
+    assert!(alice.holds_epoch(&chan(), "chan_epoch_1").unwrap());
+    alice.forget_epoch(&chan(), "chan_epoch_1").unwrap();
+    assert!(!alice.holds_epoch(&chan(), "chan_epoch_1").unwrap());
     assert_eq!(
         alice
             .seal_message(&chan(),"dev", b"x")
             .unwrap_err(),
         EngineError::Invalid(
             "this channel has no canonical record to send on: its chain is contested, or nothing has been accepted"
+        )
+    );
+}
+
+#[test]
+fn a_promotion_never_overwrites_a_destination_it_has_not_compared() {
+    // ⚠⚠ **The one refusal guarding `epoch_keys` was unreachable from the one path that moves an
+    // entry across it.** A minter holds its root under the name it chose, and the first acceptance
+    // that supplies an address promotes it. That promotion *inserted first*, so it overwrote whatever
+    // the address already held — and the *"an epoch has one key"* check below then compared the
+    // incoming root against the copy the promotion had just written, agreed with itself, and passed.
+    let mut alice = engine("did:plc:alice", 1);
+    let members = vec![member_of(&mut alice, true)];
+    let first = provision(&mut alice, members);
+    let at = located(&first);
+    // ⓘ A channel of its own, so this is about the two slots and nothing else.
+    let ch = founded("did:plc:zed", "z");
+    let published = Zeroizing::new([1u8; EPOCH_KEY_LEN]);
+    let pending = Zeroizing::new([2u8; EPOCH_KEY_LEN]);
+
+    alice.hold(&ch, "E", published.clone(), Some(&at)).unwrap();
+    alice.hold(&ch, "E", pending.clone(), None).unwrap();
+
+    // The promotion now wants to move `pending` onto an address already holding a different root.
+    assert_eq!(
+        alice
+            .hold(&ch, "E", pending.clone(), Some(&at))
+            .unwrap_err(),
+        EngineError::Invalid("a different key is already held for this epoch"),
+        "the refusal is reachable, which is what it was not"
+    );
+    // ⇒ And **both** slots are exactly as they were: a refusal that had already moved a key is the
+    // shape this engine has paid for once already.
+    let at_published = alice.epoch_keys[&(ch.clone(), EpochSlot::Published(at.cid.clone()))]
+        .root
+        .clone();
+    let at_pending = alice.epoch_keys[&(ch.clone(), EpochSlot::Pending("E".into()))]
+        .root
+        .clone();
+    assert_eq!(at_published.as_slice(), published.as_slice());
+    assert_eq!(at_pending.as_slice(), pending.as_slice());
+}
+
+#[test]
+fn an_answer_is_never_invented_for_a_record_this_engine_does_not_hold() {
+    // ⚡ Every caller has just adopted or just looked up the record it names, so this cannot happen —
+    // and *cannot happen* was being backed by returning an `AcceptedRecord` with an empty `epochId`,
+    // no delta and nobody confirmed. That value is indistinguishable from a real acceptance that
+    // established nothing, so the day the impossible happened the caller would have been handed a
+    // well-formed lie instead of an error.
+    let mut alice = engine("did:plc:alice", 1);
+    let members = vec![member_of(&mut alice, true)];
+    provision(&mut alice, members);
+    assert_eq!(
+        alice.answer(&chan(), "bafy-never-accepted").unwrap_err(),
+        EngineError::Invalid(
+            "this engine holds no accepted record at the address it was asked to answer for"
         )
     );
 }

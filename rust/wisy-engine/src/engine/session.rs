@@ -185,6 +185,13 @@ impl Engine {
                 roots.push((at.clone(), key));
             }
         }
+        // ⚠⚠ **The chains are counted before they are installed, because arriving whole was a way
+        // round every ceiling that guards them.** [`Chains::recv_prepare`] refuses the chain that
+        // would cross a limit; a checkpoint put the whole set in at once and was asked nothing. ⓘ
+        // Sealed state is this identity's own, so this is defence in depth rather than a hole a
+        // stranger reaches — what it actually buys is that a build which *lowers* a limit cannot be
+        // walked back over it by its own older checkpoint.
+        chains.within_limits(self.chains_elsewhere(&channel))?;
         self.install_devices(fresh);
         let state = ChannelState {
             branches,

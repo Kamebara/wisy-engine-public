@@ -28,7 +28,7 @@ fn epoch_code_gate_admits_a_joiner_through_the_engine() {
     assert!(!accept(&mut bob, &bundle, readings.clone()).unwrap().held);
     bob.redeem_epoch_code_gate(&chan(), "chan_epoch_1", &gate, "J4K7-Q2ZP")
         .unwrap();
-    assert!(bob.holds_epoch(&chan(), "chan_epoch_1"));
+    assert!(bob.holds_epoch(&chan(), "chan_epoch_1").unwrap());
 
     // Proof the key is right: Alice's message opens for Bob.
     sending(&mut alice, &bundle, &readings);
@@ -50,7 +50,7 @@ fn epoch_code_gate_admits_a_joiner_through_the_engine() {
             .err(),
         Some(EngineError::Crypto("decryption failed"))
     );
-    assert!(!mallory.holds_epoch(&chan(), "chan_epoch_1"));
+    assert!(!mallory.holds_epoch(&chan(), "chan_epoch_1").unwrap());
 }
 
 #[test]
@@ -77,7 +77,7 @@ fn question_gate_admits_a_joiner_through_the_engine() {
         "favorite color?blue",
     )
     .unwrap();
-    assert!(bob.holds_epoch(&chan(), "chan_epoch_1"));
+    assert!(bob.holds_epoch(&chan(), "chan_epoch_1").unwrap());
     sending(&mut alice, &bundle, &readings);
     let msg = alice
         .seal_message(
@@ -96,7 +96,7 @@ fn question_gate_admits_a_joiner_through_the_engine() {
             .err(),
         Some(EngineError::Crypto("decryption failed"))
     );
-    assert!(!mallory.holds_epoch(&chan(), "chan_epoch_1"));
+    assert!(!mallory.holds_epoch(&chan(), "chan_epoch_1").unwrap());
 }
 
 #[test]
@@ -149,13 +149,13 @@ fn a_forged_gate_key_cannot_bar_the_real_one() {
             "a redeemed gate key does not commit to this epoch"
         ))
     );
-    assert!(!bob.holds_epoch(&chan(), "chan_epoch_1"));
+    assert!(!bob.holds_epoch(&chan(), "chan_epoch_1").unwrap());
 
     // ⚡⚡ And nothing was barred: the real code still works afterwards. ⓘ The order matters as a
     // test — under hold-on-redemption this line is where the lockout showed itself.
     bob.redeem_epoch_code_gate(&chan(), "chan_epoch_1", &real, "J4K7-Q2ZP")
         .unwrap();
-    assert!(bob.holds_epoch(&chan(), "chan_epoch_1"));
+    assert!(bob.holds_epoch(&chan(), "chan_epoch_1").unwrap());
     sending(&mut alice, &bundle, &readings);
     let msg = alice
         .seal_message(&chan(), &device_of(&bundle, "did:plc:alice"), b"still here")

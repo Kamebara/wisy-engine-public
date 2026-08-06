@@ -191,8 +191,8 @@ fn two_channels_at_one_rkey_founded_by_two_people_are_two_channels() {
     let hers_id = founded("did:plc:mallory", "chan");
     assert_eq!(bob.channel_head(&chan()).unwrap().channel, chan());
     assert_eq!(bob.channel_head(&hers_id).unwrap().channel, hers_id);
-    assert!(bob.holds_epoch(&chan(), "chan_epoch_1"));
-    assert!(bob.holds_epoch(&hers_id, "chan_epoch_1"));
+    assert!(bob.holds_epoch(&chan(), "chan_epoch_1").unwrap());
+    assert!(bob.holds_epoch(&hers_id, "chan_epoch_1").unwrap());
     sending(&mut alice, &real, &readings);
     let msg = alice
         .seal_message(

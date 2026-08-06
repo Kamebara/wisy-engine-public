@@ -14,7 +14,7 @@ fn a_resolved_record_that_does_not_verify_refuses_the_acceptance() {
         accept(&mut bob, &bundle, readings).err(),
         Some(EngineError::Crypto("bad signature"))
     );
-    assert!(!bob.holds_epoch(&chan(), "chan_epoch_1"));
+    assert!(!bob.holds_epoch(&chan(), "chan_epoch_1").unwrap());
 }
 
 #[test]
@@ -549,7 +549,9 @@ fn a_retired_signing_key_no_longer_advances_a_chain_the_rotation_never_reached()
         .channel_head(&founded("did:plc:mallory", "hers"))
         .unwrap();
     assert_eq!(head.cid, "bafy-chan_epoch_1-1");
-    assert!(bob.holds_epoch(&founded("did:plc:mallory", "hers"), "chan_epoch_1"));
+    assert!(bob
+        .holds_epoch(&founded("did:plc:mallory", "hers"), "chan_epoch_1")
+        .unwrap());
 }
 
 #[test]

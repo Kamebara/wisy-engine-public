@@ -67,7 +67,7 @@ fn a_minter_holds_its_own_root_before_the_record_has_an_address_and_the_slot_is_
     let bundle = provision(&mut alice, vec![am]);
 
     // Held, and unsendable: there is no record, so there is no branch.
-    assert!(alice.holds_epoch(&chan(), "chan_epoch_1"));
+    assert!(alice.holds_epoch(&chan(), "chan_epoch_1").unwrap());
     assert!(alice
         .epoch_keys
         .contains_key(&(chan(), EpochSlot::Pending("chan_epoch_1".into()))));
@@ -80,7 +80,7 @@ fn a_minter_holds_its_own_root_before_the_record_has_an_address_and_the_slot_is_
         .epoch_keys
         .contains_key(&(chan(), EpochSlot::Pending("chan_epoch_1".into()))));
     assert!(alice.holds_branch(&chan(), "bafy-chan_epoch_1"));
-    assert!(alice.holds_epoch(&chan(), "chan_epoch_1"));
+    assert!(alice.holds_epoch(&chan(), "chan_epoch_1").unwrap());
     // ⓘ And exactly one root is held: the promotion moved it rather than copying it.
     assert_eq!(alice.epoch_keys.len(), 1);
 }
@@ -137,16 +137,50 @@ fn two_rivals_sharing_one_epoch_id_are_two_roots_and_not_a_collision() {
     // ⇒ Both roots up, under two addresses, and neither refused the other.
     assert!(bob.holds_branch(&chan(), "bafy-two-a"));
     assert!(bob.holds_branch(&chan(), "bafy-two-b"));
-    // ⚠ And *which epoch is `chan_epoch_2`* is now a question with no answer, which is reported
-    // rather than guessed at — picking one would be picking by arrival.
-    assert!(!bob.holds_epoch(&chan(), "chan_epoch_2"));
+    // ⚠⚠ And *which epoch is `chan_epoch_2`* is a question with no answer — **reported, not
+    // answered `false`**. It used to come back as *no, nothing held*, which is the reply a
+    // non-member gets, about an epoch this engine holds both halves of.
+    let ambiguous = EngineError::Invalid(
+        "two accepted records of this channel carry that epoch id, so which one is meant is unestablished",
+    );
+    assert_eq!(
+        bob.holds_epoch(&chan(), "chan_epoch_2").err(),
+        Some(ambiguous.clone())
+    );
     assert_eq!(
         bob.build_epoch_code_gate(&chan(), "chan_epoch_2", "J4K7-Q2ZP")
             .err(),
-        Some(EngineError::Invalid(
-            "two accepted records of this channel carry that epoch id, so which one is meant is unestablished"
-        ))
+        Some(ambiguous.clone())
     );
+    // ⚠⚠ **And forgetting one used to be a silent no-op**, which is the worst answer this API can
+    // give: the person is told the key is gone and it is not.
+    assert_eq!(
+        bob.forget_epoch(&chan(), "chan_epoch_2").err(),
+        Some(ambiguous)
+    );
+    assert!(bob.holds_branch(&chan(), "bafy-two-a"));
+    assert!(bob.holds_branch(&chan(), "bafy-two-b"));
+
+    // ⇒ The form that can express it: each rival is named by its own address, and forgetting one
+    // reaches that one's root and that one's chains and stops there.
+    bob.forget_branch(&chan(), "bafy-two-a");
+    assert!(!bob.holds_branch(&chan(), "bafy-two-a"));
+    assert!(
+        bob.holds_branch(&chan(), "bafy-two-b"),
+        "the rival's root is its own and this call never spoke about it"
+    );
+    assert!(
+        !bob.channels[&chan()]
+            .chains
+            .branches()
+            .contains("bafy-two-a"),
+        "and every secret derived from the forgotten root went with it"
+    );
+    bob.forget_branch(&chan(), "bafy-two-b");
+    assert!(!bob.holds_branch(&chan(), "bafy-two-b"));
+    // ⓘ A record this engine holds no root for is not an error to forget: that is what every
+    // non-member sees, and asking twice is not a fault.
+    bob.forget_branch(&chan(), "bafy-two-a");
 }
 
 #[test]

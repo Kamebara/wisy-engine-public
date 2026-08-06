@@ -149,6 +149,14 @@ impl Branches {
     /// stored copy is a second answer that can disagree with the first. A build that changed the
     /// function would come back from a checkpoint still believing the old verdict — which is the one
     /// thing [[I13]] rules out.
+    ///
+    /// ⚠⚠ **Two entries under one address are refused rather than resolved.** Collected into the map
+    /// they were silently last-wins, so which of two records a restored channel believed was decided
+    /// by their order in a `Vec` — the same shape as `first-seen`, one layer down and inside the
+    /// engine's own storage. ⓘ A duplicate at all is refused, not only a contradicting one: the
+    /// export walks a `BTreeMap`, so this engine cannot have written one, and a checkpoint it did not
+    /// write is not one to interpret. The canonicalization takes the identical view of the same fault
+    /// ([`Refusal::ContradictoryRecord`]) and would never have been shown the second copy.
     pub(super) fn restore(
         creator: &str,
         records: Vec<AcceptedBranch>,
@@ -156,12 +164,17 @@ impl Branches {
         votes: Vec<Vote>,
         floor: Option<Floor>,
     ) -> Result<Self> {
+        let mut by_cid: BTreeMap<String, AcceptedBranch> = BTreeMap::new();
+        for branch in records {
+            if by_cid.insert(branch.located.cid.clone(), branch).is_some() {
+                return Err(EngineError::Invalid(
+                    "this checkpoint carries two records of the channel under one content address",
+                ));
+            }
+        }
         let mut branches = Self {
             creator: creator.to_string(),
-            records: records
-                .into_iter()
-                .map(|b| (b.located.cid.clone(), b))
-                .collect(),
+            records: by_cid,
             withdrawals,
             votes,
             floor,

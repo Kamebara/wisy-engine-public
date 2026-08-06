@@ -271,17 +271,42 @@ impl NodeEngine {
     ///
     /// ⚠⚠ An epoch is named by its channel **and** its id: an `epochId` is a string its minter chooses
     /// and nothing makes it unique across channels.
+    ///
+    /// ⚠⚠ **Throws where two accepted records carry that `epochId`.** A minter chooses the id, so two
+    /// rivals at a contested height can share one — and *which of them* is a question this engine
+    /// will not answer by guessing. Use `holdsBranch` where the answer must exist.
     #[napi(js_name = "holdsEpoch")]
     pub fn holds_epoch(&self, env: Env, channel: JsUnknown, epoch_id: String) -> Result<bool> {
         let channel: engine::EngineChannelIdentity = env.from_js_value(channel)?;
-        Ok(self.inner.holds_epoch(&channel, &epoch_id))
+        self.inner.holds_epoch(&channel, &epoch_id).map_err(to_napi)
     }
 
-    /// Drop a single held epoch key (zeroized). No-op if not held.
+    /// Whether the root of one **accepted record** is held, named by its content address.
+    #[napi(js_name = "holdsBranch")]
+    pub fn holds_branch(&self, env: Env, channel: JsUnknown, cid: String) -> Result<bool> {
+        let channel: engine::EngineChannelIdentity = env.from_js_value(channel)?;
+        Ok(self.inner.holds_branch(&channel, &cid))
+    }
+
+    /// Drop a single held epoch key and every secret derived from it (zeroized). No-op if not held.
+    ///
+    /// ⚠⚠ **Throws rather than doing nothing** where the `epochId` names two records: being told a
+    /// key is gone when it is not is the worst answer this call can give.
     #[napi(js_name = "forgetEpoch")]
     pub fn forget_epoch(&mut self, env: Env, channel: JsUnknown, epoch_id: String) -> Result<()> {
         let channel: engine::EngineChannelIdentity = env.from_js_value(channel)?;
-        self.inner.forget_epoch(&channel, &epoch_id);
+        self.inner
+            .forget_epoch(&channel, &epoch_id)
+            .map_err(to_napi)?;
+        Ok(())
+    }
+
+    /// Drop one **accepted record's** root and its chains, named by content address, leaving every
+    /// other branch of the channel as it was.
+    #[napi(js_name = "forgetBranch")]
+    pub fn forget_branch(&mut self, env: Env, channel: JsUnknown, cid: String) -> Result<()> {
+        let channel: engine::EngineChannelIdentity = env.from_js_value(channel)?;
+        self.inner.forget_branch(&channel, &cid);
         Ok(())
     }
 

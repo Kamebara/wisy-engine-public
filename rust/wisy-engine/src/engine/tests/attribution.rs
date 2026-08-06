@@ -289,7 +289,7 @@ fn a_sender_whose_identity_was_never_established_cannot_be_attributed() {
     // ⇒ Carol accepted the same epoch and holds the same root, having resolved only its minter.
     // The root opens the ciphertext; nothing here can say it was Bob who wrote it.
     accept(&mut carol, &bundle, vec![reading_of(&alice, &am)]).unwrap();
-    assert!(carol.holds_epoch(&chan(), "chan_epoch_1"));
+    assert!(carol.holds_epoch(&chan(), "chan_epoch_1").unwrap());
     assert_eq!(
             carol.open_message(&chan(), &real).unwrap_err(),
             EngineError::Invalid(
@@ -448,7 +448,7 @@ fn a_branch_the_chain_has_left_is_not_one_to_send_on() {
 
     // ⚠ And forgetting the root the channel is working on stops the sending rather than silently
     // falling back to a branch whose chain state is gone.
-    alice.forget_epoch(&chan(), "chan_epoch_2");
+    alice.forget_epoch(&chan(), "chan_epoch_2").unwrap();
     assert_eq!(
         alice
             .seal_message(&chan(), &dev, b"with nothing to send under")
@@ -476,8 +476,8 @@ fn forgetting_an_epoch_takes_every_key_derived_from_it() {
         .branches()
         .contains(cid.as_str()));
 
-    bob.forget_epoch(&chan(), "chan_epoch_1");
-    assert!(!bob.holds_epoch(&chan(), "chan_epoch_1"));
+    bob.forget_epoch(&chan(), "chan_epoch_1").unwrap();
+    assert!(!bob.holds_epoch(&chan(), "chan_epoch_1").unwrap());
     assert!(bob.channels[&chan()].chains.branches().is_empty());
 
     // ⚠⚠ And the checkpoint written after it carries nothing of that branch either — asserted on

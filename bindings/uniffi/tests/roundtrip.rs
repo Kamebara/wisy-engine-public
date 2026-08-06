@@ -106,7 +106,9 @@ fn provision_and_message_round_trip() {
     assert_eq!(bundle.epoch_id, "ep1");
     assert_eq!(bundle.created_by, alice.did());
     assert_eq!(bundle.signature.len(), 64, "signature crosses as raw bytes");
-    assert!(alice.holds_epoch(ALICE.to_string(), "chan".to_string(), "ep1".to_string()));
+    assert!(alice
+        .holds_epoch(ALICE.to_string(), "chan".to_string(), "ep1".to_string())
+        .unwrap());
 
     // ⚡ And a minted epoch is not yet a sendable one, which crosses as a named refusal rather than as
     // a panic or a silent nothing: a message is sealed on the address of the record the epoch was
@@ -318,7 +320,9 @@ fn an_epoch_is_accepted_through_the_bridge_and_refused_when_the_minter_key_is_no
     .unwrap();
     assert!(faults.is_empty());
     assert_eq!(accepted.epoch_id, "ep1");
-    assert!(bob.holds_epoch(ALICE.to_string(), "chan".to_string(), "ep1".to_string()));
+    assert!(bob
+        .holds_epoch(ALICE.to_string(), "chan".to_string(), "ep1".to_string())
+        .unwrap());
 
     // ⚡ The message round trip lives here, because an engine can only send on a branch it accepted.
     // Bob has: the whole marshalling path, OS randomness and the ratchet, across the bridge.

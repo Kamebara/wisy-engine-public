@@ -118,8 +118,10 @@ fn a_stranger_cannot_take_the_slot_of_an_epoch_in_somebody_elses_channel() {
 
     // Bob's real channel is untouched, and both roots are held side by side.
     assert!(accept(&mut bob, &real, readings.clone()).unwrap().held);
-    assert!(bob.holds_epoch(&chan(), "chan_epoch_1"));
-    assert!(bob.holds_epoch(&founded("did:plc:mallory", "hers"), "chan_epoch_1"));
+    assert!(bob.holds_epoch(&chan(), "chan_epoch_1").unwrap());
+    assert!(bob
+        .holds_epoch(&founded("did:plc:mallory", "hers"), "chan_epoch_1")
+        .unwrap());
     sending(&mut alice, &real, &readings);
     let msg = alice
         .seal_message(
@@ -160,8 +162,10 @@ fn minting_a_second_channel_is_not_blocked_by_an_epoch_id_already_in_use() {
         })
         .unwrap();
     assert_eq!(elsewhere.channel_id, "other");
-    assert!(alice.holds_epoch(&chan(), "chan_epoch_1"));
-    assert!(alice.holds_epoch(&founded("did:plc:alice", "other"), "chan_epoch_1"));
+    assert!(alice.holds_epoch(&chan(), "chan_epoch_1").unwrap());
+    assert!(alice
+        .holds_epoch(&founded("did:plc:alice", "other"), "chan_epoch_1")
+        .unwrap());
 }
 
 #[test]
@@ -300,7 +304,7 @@ fn a_checkpoint_import_that_fails_late_installs_nothing() {
         ))
     );
     assert!(
-        !next_session.holds_epoch(&chan(), "chan_epoch_1"),
+        !next_session.holds_epoch(&chan(), "chan_epoch_1").unwrap(),
         "no root is held"
     );
     assert!(next_session.channel_head(&chan()).is_none());
@@ -311,7 +315,7 @@ fn a_checkpoint_import_that_fails_late_installs_nothing() {
     next_session.devices.remove(&contradicted);
     let head = next_session.import_channel_checkpoint(&sealed).unwrap();
     assert_eq!(head.epoch_number, 1);
-    assert!(next_session.holds_epoch(&chan(), "chan_epoch_1"));
+    assert!(next_session.holds_epoch(&chan(), "chan_epoch_1").unwrap());
 }
 
 #[test]
@@ -389,4 +393,32 @@ fn a_checkpoint_carries_retained_message_keys_and_they_still_open_their_messages
         EngineError::Invalid("this position has already been consumed")
     );
     assert_eq!(next_session.channels[&chan()].chains.skipped_keys(), 0);
+}
+
+#[test]
+fn a_checkpoint_naming_one_address_twice_is_refused_rather_than_resolved() {
+    // ⚠⚠ **`first-seen` one layer down, inside this engine's own storage.** The restored records
+    // were collected into a map keyed by content address, so two entries under one address were
+    // silently last-wins — and *which* of two records a restarted channel believed was decided by
+    // their order in a `Vec`. ⓘ Any duplicate is refused, not only a contradicting one: the export
+    // walks a `BTreeMap`, so this engine cannot have written one, and a checkpoint it did not write
+    // is not one to interpret.
+    let mut alice = engine("did:plc:alice", 1);
+    let members = vec![member_of(&mut alice, true)];
+    let first = provision(&mut alice, members.clone());
+    let readings = vec![reading_of(&alice, &members[0])];
+    accept(&mut alice, &first, readings).unwrap();
+
+    let sealed = alice.channels[&chan()].branches.sealed();
+    assert_eq!(sealed.len(), 1);
+    let twice = vec![sealed[0].clone(), sealed[0].clone()];
+    assert_eq!(
+        Branches::restore("did:plc:alice", twice, vec![], vec![], None).err(),
+        Some(EngineError::Invalid(
+            "this checkpoint carries two records of the channel under one content address"
+        ))
+    );
+    // ⇒ And the honest set still restores, so what was refused was the duplication and not the shape.
+    Branches::restore("did:plc:alice", sealed, vec![], vec![], None)
+        .expect("one record under one address");
 }
