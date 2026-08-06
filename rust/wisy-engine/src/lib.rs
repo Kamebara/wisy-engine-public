@@ -15,6 +15,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+mod chains;
 mod engine;
 mod error;
 pub mod types;

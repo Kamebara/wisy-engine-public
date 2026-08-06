@@ -536,8 +536,16 @@ pub struct EngineBundle {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EngineSealedMessage {
-    /// Epoch the message belongs to.
-    pub epoch_id: String,
+    /// The per-epoch channel pseudonym this message is filed under — the same `channelTag` its rkey is
+    /// prefixed with.
+    ///
+    /// ⚠⚠ **A selector, and never an instruction.** It replaced `epochId`, which was a string the
+    /// epoch's own minter chose and therefore could not tell two of that minter's records apart. A tag
+    /// is `HKDF(epochRootKey, …)`: producing one is proof of holding the root, and the engine answers a
+    /// message by matching it against the tags of the roots it **holds** rather than by looking
+    /// anything up under it (D57). ⇒ a mislabelled message finds no match; it never finds the wrong key
+    /// schedule.
+    pub channel_tag: String,
     /// Sender DID.
     pub sender_did: String,
     /// Sending device identifier.

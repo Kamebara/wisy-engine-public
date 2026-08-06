@@ -273,33 +273,41 @@ impl NodeEngine {
 
     // --- messages (v2 ratchet) --------------------------------------------
 
-    /// Seal a message under a held epoch key. `deviceId`/`pos` are the caller's send coordinates.
-    /// Throws if the key is not held or `pos` exceeds the chain cap.
+    /// Seal a message under a held epoch key. `deviceId` is which published device key is sending.
+    /// Throws if the key is not held, or if the epoch has not been accepted at a record yet — a
+    /// message is sealed on that record's address, so there is nothing to send on before it exists.
+    ///
+    /// ⚠⚠ **No `pos` argument, and there must not be one.** The send counter is engine state: a
+    /// caller-owned counter that restarts writes two messages at one coordinate under one key. The
+    /// position used comes back on the message.
     ///
     /// ⚠⚠ `channelId` names the key and is deliberately **not** carried on the returned message: a
     /// channel id beside a ciphertext is the identifier `channelTag` exists to keep off a record.
     #[napi(js_name = "sealMessage")]
     pub fn seal_message(
-        &self,
+        &mut self,
         env: Env,
         channel: JsUnknown,
         epoch_id: String,
         device_id: String,
-        pos: f64,
         plaintext: Buffer,
     ) -> Result<JsUnknown> {
         let channel: engine::EngineChannelIdentity = env.from_js_value(channel)?;
         let sealed = self
             .inner
-            .seal_message(&channel, &epoch_id, &device_id, pos as u64, &plaintext)
+            .seal_message(&channel, &epoch_id, &device_id, &plaintext)
             .map_err(to_napi)?;
         env.to_js_value(&sealed)
     }
 
-    /// Open a sealed message with the held epoch key. Throws if the key is not held or authentication
-    /// fails. Returns the plaintext bytes.
+    /// Open a sealed message. Throws if no held root of this channel answers the tag it was filed
+    /// under, if its sender is not one the branch's signed member set names, if its position is
+    /// further ahead of the chain than a chain may jump, or if authentication fails.
+    ///
+    /// ⚠⚠ **Takes no branch argument, and must not be given one** — the branch feeds a key derivation
+    /// and the AAD, so naming it would be choosing the key schedule rather than identifying it (D57).
     #[napi(js_name = "openMessage")]
-    pub fn open_message(&self, env: Env, channel: JsUnknown, msg: JsUnknown) -> Result<Buffer> {
+    pub fn open_message(&mut self, env: Env, channel: JsUnknown, msg: JsUnknown) -> Result<Buffer> {
         let channel: engine::EngineChannelIdentity = env.from_js_value(channel)?;
         let msg: engine::EngineSealedMessage = env.from_js_value(msg)?;
         Ok(self

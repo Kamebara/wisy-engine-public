@@ -373,8 +373,8 @@ pub const LABELS: &[Label] = &[
         name: "msg-chain",
         head: "wisy|v5|msg-chain",
         feeds: Feeds::Hkdf,
-        purpose: "chainKey[0] of one (epoch, sender, device) message ratchet, from the epoch root",
-        inputs: &[text("epochId"), text("senderDid"), text("deviceId")],
+        purpose: "chainKey[0] of one (branch, sender, device) message ratchet, from the epoch root",
+        inputs: &[text("branchCid"), text("senderDid"), text("deviceId")],
         introduced_in: 5,
     },
     Label {
@@ -740,10 +740,10 @@ pub fn archive_wrap_info() -> Vec<u8> {
     label("archive-wrap").render(&[])
 }
 
-/// `chainKey[0]` label for one `(epoch, sender, device)` message ratchet.
-pub fn message_chain_info(epoch_id: &str, sender_did: &str, device_id: &str) -> Vec<u8> {
+/// `chainKey[0]` label for one `(branch, sender, device)` message ratchet.
+pub fn message_chain_info(branch_cid: &str, sender_did: &str, device_id: &str) -> Vec<u8> {
     label("msg-chain").render(&[
-        Seg::Text(epoch_id),
+        Seg::Text(branch_cid),
         Seg::Text(sender_did),
         Seg::Text(device_id),
     ])

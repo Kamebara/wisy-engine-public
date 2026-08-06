@@ -1,0 +1,332 @@
+//! The message chains one accepted branch carries: the send counter the engine owns, and the receive
+//! chain it bounds.
+//!
+//! ⚡⚡ **Sending and receiving are the same sentence on two sides of a socket, and only one of them was
+//! ever safe.** Sending is bounded because the engine owns the number. Receiving is not, because `pos`
+//! arrives from the wire and *the sender chooses it* — and a value the caller may choose is a value an
+//! attacker may choose.
+//!
+//! Both chains are hung off the epoch root exactly as [`wisy_protocol::message`] describes; what lives
+//! here is the state that stops each of them being re-derived from position 0 on every call, and the
+//! three rules that make the receive side cost a bounded amount of work.
+//!
+//! ⚠⚠ **Rule 0 is what makes the per-chain budget a total one.** A chain exists only for a sender the
+//! branch's own signed member set names, on a key id that member's cited identity record lists as live.
+//! Without it the map is keyed on two strings off the wire, and an attacker allocates a fresh chain per
+//! invented device id — the per-chain cap becomes the multiplier of the attack rather than its bound.
+//! ⇒ with it, the number of chains per branch is the sum over the signed member set of its live key
+//! ids, every term of which is a signed, accepted, channel-controlled quantity. **An eviction policy is
+//! only ever necessary when allocation is unbounded**, so there is nothing here to evict, and therefore
+//! no eviction an attacker could steer.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use wisy_crypto::aead::KEY_LEN;
+use wisy_protocol::message::{
+    advance_chain_key, derive_chain_root, message_key_from_chain, MAX_FORWARD_GAP,
+};
+use zeroize::Zeroizing;
+
+use crate::error::{EngineError, Result};
+
+/// A 32-byte chain or message key as it is carried and sealed.
+type Key = Zeroizing<[u8; KEY_LEN]>;
+
+/// One sender-device chain in one direction.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Chain {
+    /// The lowest position never derived.
+    next: u64,
+    /// The chain key at `next`.
+    #[serde(with = "key_b64")]
+    key: Key,
+    /// Message keys for positions below `next` whose message never arrived.
+    ///
+    /// ⚠ A retained key is forward secrecy traded on purpose: it is held until the message arrives or
+    /// until the epoch that fathered it ends, and it is bounded twice — by [`MAX_FORWARD_GAP`] and by
+    /// the epoch, since every chain dies with its root.
+    #[serde(with = "skipped_b64")]
+    skipped: BTreeMap<u64, Key>,
+}
+
+impl Chain {
+    fn rooted(root: &[u8], branch_cid: &str, sender_did: &str, device_id: &str) -> Self {
+        Self {
+            next: 0,
+            key: derive_chain_root(root, branch_cid, sender_did, device_id),
+            skipped: BTreeMap::new(),
+        }
+    }
+}
+
+/// Every chain of one channel, both directions, keyed by the branch they belong to.
+///
+/// ⚠⚠ **The branch is a content address and never the epoch id.** An `epochId` is a string its minter
+/// chooses, so two rivals at one height can share it; the record's own address cannot be chosen by
+/// anybody and is what the message key and the AAD are derived over (D57).
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", from = "ChainsWire", into = "ChainsWire")]
+pub(crate) struct Chains {
+    /// This device's own outgoing chains, by `(branchCid, deviceId)`.
+    send: BTreeMap<(String, String), Chain>,
+    /// Incoming chains, by `(branchCid, senderDid, deviceId)`.
+    recv: BTreeMap<(String, String, String), Chain>,
+    /// How many HKDF invocations the chains here have cost, ever.
+    ///
+    /// ⓘ Instrumentation, and it earns its place: *a hostile position costs one comparison* is a claim
+    /// about work done, and a test that measured it by a clock would be asserting the speed of the
+    /// machine it happened to run on.
+    derivations: u64,
+}
+
+/// [`Chains`] as it is written into a checkpoint.
+///
+/// ⚠⚠ **A list of named fields rather than a map, because the map's key is a tuple and a tuple has no
+/// canonical string form.** Rendering `(branchCid, senderDid, deviceId)` as one key means choosing a
+/// separator, and a separator inside a value is the ambiguity [`wisy_protocol::framing`] removed from
+/// the whole protocol once already. ⇒ nothing here is joined.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ChainsWire {
+    send: Vec<SendEntry>,
+    recv: Vec<RecvEntry>,
+    derivations: u64,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SendEntry {
+    branch_cid: String,
+    device_id: String,
+    chain: Chain,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RecvEntry {
+    branch_cid: String,
+    sender_did: String,
+    device_id: String,
+    chain: Chain,
+}
+
+impl From<Chains> for ChainsWire {
+    fn from(c: Chains) -> Self {
+        Self {
+            send: c
+                .send
+                .into_iter()
+                .map(|((branch_cid, device_id), chain)| SendEntry {
+                    branch_cid,
+                    device_id,
+                    chain,
+                })
+                .collect(),
+            recv: c
+                .recv
+                .into_iter()
+                .map(|((branch_cid, sender_did, device_id), chain)| RecvEntry {
+                    branch_cid,
+                    sender_did,
+                    device_id,
+                    chain,
+                })
+                .collect(),
+            derivations: c.derivations,
+        }
+    }
+}
+
+impl From<ChainsWire> for Chains {
+    fn from(w: ChainsWire) -> Self {
+        Self {
+            send: w
+                .send
+                .into_iter()
+                .map(|e| ((e.branch_cid, e.device_id), e.chain))
+                .collect(),
+            recv: w
+                .recv
+                .into_iter()
+                .map(|e| ((e.branch_cid, e.sender_did, e.device_id), e.chain))
+                .collect(),
+            derivations: w.derivations,
+        }
+    }
+}
+
+impl Chains {
+    /// The next position this device may send at on a branch, and its key — the counter is the
+    /// engine's, monotone, and never reset.
+    ///
+    /// ⚡ **The third number this engine has taken away from its caller**, after the chain position and
+    /// the identity-sequence ratchet, and for the reason all three share. A caller-owned counter that
+    /// restarts produces two different messages at one coordinate under one key: the nonce is fresh per
+    /// call so AES-GCM permits it, but a coordinate stops identifying a message — dedup, ordering and
+    /// the AAD's own splice protection all rest on that — and a counter that can go backwards spends
+    /// one key's birthday margin twice as fast.
+    pub(crate) fn send_at(
+        &mut self,
+        root: &[u8],
+        branch_cid: &str,
+        sender_did: &str,
+        device_id: &str,
+    ) -> Result<(u64, Key)> {
+        let chain = self
+            .send
+            .entry((branch_cid.to_string(), device_id.to_string()))
+            .or_insert_with(|| Chain::rooted(root, branch_cid, sender_did, device_id));
+        let pos = chain.next;
+        if pos > wisy_protocol::message::MAX_CHAIN_POSITION {
+            return Err(EngineError::Invalid(
+                "this chain has reached the end of an epoch's life and needs a new epoch",
+            ));
+        }
+        let key = message_key_from_chain(&chain.key);
+        chain.key = advance_chain_key(&chain.key);
+        chain.next = pos + 1;
+        self.derivations += 2;
+        Ok((pos, key))
+    }
+
+    /// The message key for one incoming position, consumed.
+    ///
+    /// The three rules, and the middle one is the whole answer:
+    ///
+    /// 1. `pos < next` ⇒ the key comes out of `skipped` and is **consumed**. Absent ⇒ refused as
+    ///    *already consumed* — the same refusal for a replay and for a hole that was never held, on
+    ///    purpose, because the engine must not tell a sender which of the two it just did.
+    /// 2. ⚡⚡ `pos − next > MAX_FORWARD_GAP` ⇒ **refused before a single derivation runs.** A hostile
+    ///    position costs one comparison, and the cost stops depending on how large the number is. ⓘ
+    ///    This is exactly what stored state alone could not do: a bound has to be checked *before* the
+    ///    work, not amortised after it.
+    /// 3. otherwise the chain advances, the stepped-over keys are retained, and `pos` is consumed.
+    ///
+    /// ⚠ **A refusal is not a queue.** Nothing refused is kept, so the engine's memory cannot be grown
+    /// by sending it things it rejects; re-offering a message once the positions before it arrive is
+    /// the caller's business.
+    pub(crate) fn recv_at(
+        &mut self,
+        root: &[u8],
+        branch_cid: &str,
+        sender_did: &str,
+        device_id: &str,
+        pos: u64,
+    ) -> Result<Key> {
+        if pos > wisy_protocol::message::MAX_CHAIN_POSITION {
+            return Err(EngineError::Invalid(
+                "this position is past the end of an epoch's life",
+            ));
+        }
+        let slot = (
+            branch_cid.to_string(),
+            sender_did.to_string(),
+            device_id.to_string(),
+        );
+        // ⚡ The gap is judged against a chain that may not exist yet, and a chain that does not exist
+        // is at `next = 0` — so the first message a sender offers is bounded by the same comparison as
+        // the millionth, and nothing is allocated for a position that is about to be refused.
+        let next = self.recv.get(&slot).map(|c| c.next).unwrap_or(0);
+        if pos >= next && pos - next > MAX_FORWARD_GAP {
+            return Err(EngineError::Invalid(
+                "this position is further ahead of the chain than a chain is allowed to jump",
+            ));
+        }
+        let chain = self
+            .recv
+            .entry(slot)
+            .or_insert_with(|| Chain::rooted(root, branch_cid, sender_did, device_id));
+        if pos < chain.next {
+            return chain.skipped.remove(&pos).ok_or(EngineError::Invalid(
+                "this position has already been consumed",
+            ));
+        }
+        while chain.next < pos {
+            chain
+                .skipped
+                .insert(chain.next, message_key_from_chain(&chain.key));
+            chain.key = advance_chain_key(&chain.key);
+            chain.next += 1;
+            self.derivations += 2;
+        }
+        let key = message_key_from_chain(&chain.key);
+        chain.key = advance_chain_key(&chain.key);
+        chain.next = pos + 1;
+        self.derivations += 2;
+        Ok(key)
+    }
+
+    /// How many receive chains are allocated. ⓘ *Nothing was allocated* is half of what a refusal has
+    /// to prove, and a length is the only way to say it that a passing test cannot fake.
+    #[cfg(test)]
+    pub(crate) fn recv_chains(&self) -> usize {
+        self.recv.len()
+    }
+
+    /// How many HKDF invocations these chains have cost.
+    #[cfg(test)]
+    pub(crate) fn derivations(&self) -> u64 {
+        self.derivations
+    }
+}
+
+/// A `Zeroizing<[u8; 32]>` as base64, for the sealed checkpoint.
+///
+/// ⓘ **This discloses nothing the checkpoint did not already imply.** The bytes are sealed to the
+/// identity, and the head bundle inside them carries the wrap this device opens the epoch root with —
+/// so anybody who can read a chain key out of a checkpoint could have derived every chain key from the
+/// root instead.
+mod key_b64 {
+    use super::Key;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use wisy_crypto::aead::KEY_LEN;
+
+    pub fn serialize<S: Serializer>(key: &Key, s: S) -> Result<S::Ok, S::Error> {
+        wisy_crypto::encoding::b64(key.as_slice()).serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Key, D::Error> {
+        let text = String::deserialize(d)?;
+        let bytes = wisy_crypto::encoding::b64_decode(&text).map_err(serde::de::Error::custom)?;
+        let mut out = zeroize::Zeroizing::new([0u8; KEY_LEN]);
+        if bytes.len() != KEY_LEN {
+            return Err(serde::de::Error::custom("chain key must be 32 bytes"));
+        }
+        out.copy_from_slice(&bytes);
+        Ok(out)
+    }
+}
+
+/// The skipped-key map as `{position: base64}`, for the same reason as [`key_b64`].
+mod skipped_b64 {
+    use super::Key;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::collections::BTreeMap;
+    use wisy_crypto::aead::KEY_LEN;
+
+    pub fn serialize<S: Serializer>(map: &BTreeMap<u64, Key>, s: S) -> Result<S::Ok, S::Error> {
+        map.iter()
+            .map(|(pos, key)| (pos.to_string(), wisy_crypto::encoding::b64(key.as_slice())))
+            .collect::<BTreeMap<String, String>>()
+            .serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<u64, Key>, D::Error> {
+        let raw = BTreeMap::<String, String>::deserialize(d)?;
+        let mut out = BTreeMap::new();
+        for (pos, text) in raw {
+            let pos: u64 = pos.parse().map_err(serde::de::Error::custom)?;
+            let bytes =
+                wisy_crypto::encoding::b64_decode(&text).map_err(serde::de::Error::custom)?;
+            if bytes.len() != KEY_LEN {
+                return Err(serde::de::Error::custom("chain key must be 32 bytes"));
+            }
+            let mut key = zeroize::Zeroizing::new([0u8; KEY_LEN]);
+            key.copy_from_slice(&bytes);
+            out.insert(pos, key);
+        }
+        Ok(out)
+    }
+}

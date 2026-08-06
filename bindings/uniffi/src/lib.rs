@@ -303,8 +303,13 @@ impl Engine {
 
     // --- messages (v2 ratchet) --------------------------------------------
 
-    /// Seal a message under a held epoch key. `device_id`/`pos` are the caller's send coordinates.
-    /// Returns the `EngineSealedMessage` (JSON). Fails if the key is not held or `pos` exceeds the cap.
+    /// Seal a message under a held epoch key. `device_id` is which published device key is sending.
+    /// Returns the `EngineSealedMessage` (JSON). Fails if the key is not held, or if the epoch has not
+    /// been accepted at a record yet — a message is sealed on that record's address.
+    ///
+    /// ⚠⚠ **No `pos` argument, and there must not be one.** The send counter is engine state: a
+    /// caller-owned counter that restarts writes two messages at one coordinate under one key. The
+    /// position used comes back on the message.
     ///
     /// ⚠⚠ `channel_id` names the key and is deliberately **not** carried on the returned message: a
     /// channel id beside a ciphertext is the identifier `channel_tag` exists to keep off a record.
@@ -314,19 +319,23 @@ impl Engine {
         channel_id: String,
         epoch_id: String,
         device_id: String,
-        pos: u64,
         plaintext: Vec<u8>,
     ) -> Result<String, WisyError> {
         let channel = channel_of(founded_by, channel_id);
         let sealed = self
             .inner
             .lock()
-            .seal_message(&channel, &epoch_id, &device_id, pos, &plaintext)?;
+            .seal_message(&channel, &epoch_id, &device_id, &plaintext)?;
         dump(&sealed)
     }
 
-    /// Open a sealed message with the held epoch key. `msg_json` is an `EngineSealedMessage`. Returns
-    /// the plaintext bytes. Fails if the key is not held or authentication fails.
+    /// Open a sealed message. `msg_json` is an `EngineSealedMessage`. Returns the plaintext bytes.
+    /// Fails if no held root of this channel answers the tag it was filed under, if its sender is not
+    /// one the branch's signed member set names, if its position is further ahead of the chain than a
+    /// chain may jump, or if authentication fails.
+    ///
+    /// ⚠⚠ **Takes no branch argument, and must not be given one** — the branch feeds a key derivation
+    /// and the AAD, so naming it would be choosing the key schedule rather than identifying it (D57).
     pub fn open_message(
         &self,
         founded_by: String,

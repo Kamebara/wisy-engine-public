@@ -108,20 +108,23 @@ fn provision_and_message_round_trip() {
     assert_eq!(bundle.signature.len(), 64, "signature crosses as raw bytes");
     assert!(alice.holds_epoch(ALICE.to_string(), "chan".to_string(), "ep1".to_string()));
 
-    let sealed_json = alice
+    // ⚡ And a minted epoch is not yet a sendable one, which crosses as a named refusal rather than as
+    // a panic or a silent nothing: a message is sealed on the address of the record the epoch was
+    // accepted at, and that record does not exist until it is published and read back (D57). The
+    // round trip itself lives in `epoch_accept_...` below, where an engine has accepted something.
+    let refused = alice
         .seal_message(
             ALICE.to_string(),
             "chan".to_string(),
             "ep1".to_string(),
             "devA".to_string(),
-            0,
             b"through uniffi".to_vec(),
         )
-        .unwrap();
-    let opened = alice
-        .open_message(ALICE.to_string(), "chan".to_string(), sealed_json)
-        .unwrap();
-    assert_eq!(opened, b"through uniffi");
+        .unwrap_err();
+    assert!(
+        refused.to_string().contains("no branch to send on"),
+        "{refused}"
+    );
 }
 
 // The identity record round-trips through JSON and verifies; the returned fingerprints match the engine.
@@ -212,21 +215,19 @@ fn epoch_bundle_verifies_and_a_swapped_member_set_does_not() {
     assert!(verify_epoch_bundle(serde_json::to_string(&bundle).unwrap()).is_err());
 }
 
-// Wrong key fails closed: a second identity cannot open Alice's epoch (it never held the key).
+// Wrong key fails closed: a second identity cannot open a message of Alice's channel, because no root
+// it holds answers the tag the message was filed under.
 #[test]
 fn non_member_cannot_open_foreign_epoch() {
-    let alice = Engine::from_identity_seed("did:plc:alice".to_string(), identity_seed(3)).unwrap();
-    alice.provision_epoch(provision_json(&alice)).unwrap();
-    let sealed_json = alice
-        .seal_message(
-            ALICE.to_string(),
-            "chan".to_string(),
-            "ep1".to_string(),
-            "devA".to_string(),
-            0,
-            b"secret".to_vec(),
-        )
-        .unwrap();
+    let sealed_json = serde_json::json!({
+        "channelTag": "a-tag-mallory-holds-no-root-for",
+        "senderDid": "did:plc:alice",
+        "deviceId": "devA",
+        "pos": 0,
+        "iv": vec![0u8; 12],
+        "ciphertext": vec![1u8, 2, 3],
+    })
+    .to_string();
 
     let mallory =
         Engine::from_identity_seed("did:plc:mallory".to_string(), identity_seed(9)).unwrap();
@@ -316,6 +317,29 @@ fn an_epoch_is_accepted_through_the_bridge_and_refused_when_the_minter_key_is_no
     assert!(faults.is_empty());
     assert_eq!(accepted.epoch_id, "ep1");
     assert!(bob.holds_epoch(ALICE.to_string(), "chan".to_string(), "ep1".to_string()));
+
+    // ⚡ The message round trip lives here, because an engine can only send on a branch it accepted.
+    // Bob has: the whole marshalling path, OS randomness and the ratchet, across the bridge.
+    let sealed_json = bob
+        .seal_message(
+            ALICE.to_string(),
+            "chan".to_string(),
+            "ep1".to_string(),
+            params.members[1].device_keys[0].key_id.clone(),
+            b"through uniffi".to_vec(),
+        )
+        .unwrap();
+    let sealed: serde_json::Value = serde_json::from_str(&sealed_json).unwrap();
+    assert_eq!(
+        sealed["pos"], 0,
+        "the engine owns the counter, and starts it"
+    );
+    assert!(sealed.get("epochId").is_none(), "no epoch id on the wire");
+    assert_eq!(
+        bob.open_message(ALICE.to_string(), "chan".to_string(), sealed_json)
+            .unwrap(),
+        b"through uniffi"
+    );
 
     // The chain's head crosses a restart through the sealed checkpoint, and only for this identity.
     let sealed = bob

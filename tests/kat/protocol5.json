@@ -118,7 +118,7 @@
   "ratchetChain": [
     {
       "rawEpochKeyHex": "0808080808080808080808080808080808080808080808080808080808080808",
-      "epochId": "ep-1",
+      "branchCid": "ep-1",
       "senderDid": "did:plc:bob",
       "deviceId": "dev1",
       "chainKeysHex": [
@@ -129,7 +129,7 @@
     },
     {
       "rawEpochKeyHex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
-      "epochId": "ge.shadowcaster.epoch/abc",
+      "branchCid": "ge.shadowcaster.epoch/abc",
       "senderDid": "did:plc:alice",
       "deviceId": "dev-2",
       "chainKeysHex": [
@@ -142,7 +142,7 @@
   "ratchetSeal": [
     {
       "rawEpochKeyHex": "0808080808080808080808080808080808080808080808080808080808080808",
-      "epochId": "ep-1",
+      "branchCid": "ep-1",
       "senderDid": "did:plc:bob",
       "deviceId": "dev1",
       "pos": 0,
@@ -152,7 +152,7 @@
     },
     {
       "rawEpochKeyHex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
-      "epochId": "ge.shadowcaster.epoch/abc",
+      "branchCid": "ge.shadowcaster.epoch/abc",
       "senderDid": "did:plc:alice",
       "deviceId": "dev-2",
       "pos": 5,

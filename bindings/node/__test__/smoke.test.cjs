@@ -129,10 +129,14 @@ test('provision and message through the binding', () => {
   assert.equal(bundle.deviceWraps.length, 1);
   assert.ok(alice.holdsEpoch(CHAN, 'chan_epoch_1'));
 
-  const sealed = alice.sealMessage(CHAN, 'chan_epoch_1', 'devA', 0,Buffer.from('through napi'));
-  assert.ok(Buffer.isBuffer(sealed.ciphertext));
-  const opened = alice.openMessage(CHAN, sealed);
-  assert.equal(Buffer.from(opened).toString('utf8'), 'through napi');
+  // ⚡ A minted epoch is not yet a sendable one, and it crosses as a named refusal: a message is
+  // sealed on the address of the record the epoch was accepted at, and that record does not exist
+  // until it is published and read back (D57). The round trip is in the test below, where an engine
+  // has accepted something.
+  assert.throws(
+    () => alice.sealMessage(CHAN, 'chan_epoch_1', 'devA', Buffer.from('through napi')),
+    /no branch to send on/,
+  );
 });
 
 // The device half of the lifecycle across N-API: the host stores one Base64 seed, hands it back on a
@@ -168,6 +172,14 @@ test('a device key loaded from its stored seed opens the wrap', () => {
   assert.equal(accepted.epochId, 'chan_epoch_1');
   assert.deepEqual(accepted.unverified, []);
   assert.ok(next.holdsEpoch(CHAN, 'chan_epoch_1'));
+
+  // ⚡ The message round trip, and it lives here because an engine can only send on a branch it
+  // accepted: the full N-API marshalling path plus the ratchet.
+  const msg = next.sealMessage(CHAN, 'chan_epoch_1', mint.key.keyId, Buffer.from('through napi'));
+  assert.ok(Buffer.isBuffer(msg.ciphertext));
+  assert.equal(msg.pos, 0, 'the engine owns the counter, and starts it');
+  assert.equal(msg.epochId, undefined, 'no epoch id on the wire');
+  assert.equal(Buffer.from(next.openMessage(CHAN, msg)).toString('utf8'), 'through napi');
 
   // The engine now holds the chain's head, and a sealed checkpoint carries it across a restart: the
   // fresh engine resumes at the head without re-walking, and only this identity's engine can.
@@ -373,11 +385,17 @@ test('the transition verifier does not take the previous epoch on trust', () => 
   assert.throws(() => verifyEpochTransition(first, hers, 'did:plc:alice'));
 });
 
-// Wrong key fails closed: a second identity cannot open Alice's epoch (it never held the key).
+// Wrong key fails closed: a second identity cannot open a message of Alice's channel, because no root
+// it holds answers the tag the message was filed under.
 test('a non-member cannot open a foreign epoch', () => {
-  const alice = Engine.fromIdentitySeed('did:plc:alice', identitySeed(3));
-  at(alice, 1, null, [member(alice, true)]);
-  const sealed = alice.sealMessage(CHAN, 'chan_epoch_1', 'devA', 0,Buffer.from('secret'));
+  const sealed = {
+    channelTag: 'a-tag-mallory-holds-no-root-for',
+    senderDid: 'did:plc:alice',
+    deviceId: 'devA',
+    pos: 0,
+    iv: Buffer.alloc(12),
+    ciphertext: Buffer.from([1, 2, 3]),
+  };
 
   const mallory = Engine.fromIdentitySeed('did:plc:mallory', identitySeed(9));
   assert.throws(() => mallory.openMessage(CHAN, sealed));

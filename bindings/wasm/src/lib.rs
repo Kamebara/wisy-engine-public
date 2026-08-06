@@ -254,32 +254,43 @@ impl WasmEngine {
 
     // --- messages (v2 ratchet) --------------------------------------------
 
-    /// Seal a message under a held epoch key. `deviceId`/`pos` are the caller's send coordinates.
-    /// Throws if the key is not held or `pos` exceeds the chain cap.
+    /// Seal a message under a held epoch key. `deviceId` is which of this identity's published device
+    /// keys is sending. Throws if the key is not held, or if the epoch has not been accepted at a
+    /// record yet — a message is sealed on that record's address, so there is nothing to send on
+    /// before it exists.
+    ///
+    /// ⚠⚠ **There is no `pos` argument any more, and there must not be.** The send counter is engine
+    /// state: a caller-owned counter that restarts writes two different messages at one coordinate
+    /// under one key. The position used is on the returned message.
     ///
     /// ⚠⚠ `channelId` names the key and is deliberately **not** carried on the returned message: a
     /// channel id beside a ciphertext is the identifier `channelTag` exists to keep off a record.
     #[wasm_bindgen(js_name = sealMessage)]
     pub fn seal_message(
-        &self,
+        &mut self,
         channel: JsValue,
         epoch_id: String,
         device_id: String,
-        pos: f64,
         plaintext: &[u8],
     ) -> Result<JsValue, JsError> {
         let channel: EngineChannelIdentity = from_js(channel)?;
         to_js(
             &self
                 .inner
-                .seal_message(&channel, &epoch_id, &device_id, pos as u64, plaintext)?,
+                .seal_message(&channel, &epoch_id, &device_id, plaintext)?,
         )
     }
 
-    /// Open a sealed message with the held epoch key. Throws if the key is not held or authentication
-    /// fails. Returns the plaintext bytes.
+    /// Open a sealed message. Throws if no held root of this channel answers the tag the message was
+    /// filed under, if its sender is not one the branch's signed member set names, if its position is
+    /// further ahead of the chain than a chain may jump, or if authentication fails.
+    ///
+    /// ⚠⚠ **Takes no branch argument, and must not be given one.** The branch feeds a key derivation
+    /// and the AAD, so a caller naming it would be choosing the key schedule the message is judged
+    /// under rather than identifying it (D57). The engine derives it from the tag and its own key
+    /// store.
     #[wasm_bindgen(js_name = openMessage)]
-    pub fn open_message(&self, channel: JsValue, msg: JsValue) -> Result<Vec<u8>, JsError> {
+    pub fn open_message(&mut self, channel: JsValue, msg: JsValue) -> Result<Vec<u8>, JsError> {
         let channel: EngineChannelIdentity = from_js(channel)?;
         let msg: EngineSealedMessage = from_js(msg)?;
         Ok(self.inner.open_message(&channel, &msg)?)
@@ -641,17 +652,18 @@ mod tests {
             .unwrap();
         assert!(alice.holds_epoch(chan(), "chan_epoch_1".into()).unwrap());
 
-        let msg = alice
+        // ⚡ A minted epoch is not yet a sendable one, and it crosses as a named refusal: a message is
+        // sealed on the address of the record the epoch was accepted at, and that record does not
+        // exist until it is published and read back (D57). The round trip is in the test below, where
+        // an engine has accepted something.
+        assert!(alice
             .seal_message(
                 chan(),
                 "chan_epoch_1".into(),
                 "devA".into(),
-                0.0,
                 b"through wasm",
             )
-            .unwrap();
-        let opened = alice.open_message(chan(), msg).unwrap();
-        assert_eq!(opened, b"through wasm");
+            .is_err());
     }
 
     /// This member's identity record as a reader would have fetched it — the record itself crosses,
@@ -739,6 +751,21 @@ mod tests {
         .unwrap();
         assert!(accepted.held);
         assert!(next.holds_epoch(chan(), "chan_epoch_1".into()).unwrap());
+
+        // ⚡ The message round trip, and it lives here because an engine can only send on a branch it
+        // accepted: the full marshalling path, getrandom-in-wasm, and the ratchet.
+        let msg = next
+            .seal_message(
+                chan(),
+                "chan_epoch_1".into(),
+                mint.key.key_id.clone(),
+                b"through wasm",
+            )
+            .unwrap();
+        let sealed: wisy_engine::EngineSealedMessage =
+            serde_wasm_bindgen::from_value(msg.clone()).unwrap();
+        assert_eq!(sealed.pos, 0, "the engine owns the counter, and starts it");
+        assert_eq!(next.open_message(chan(), msg).unwrap(), b"through wasm");
 
         // And the acceptance state crosses a restart through the sealed checkpoint: a fresh engine
         // from the same scalar resumes at the head this one accepted.

@@ -32,7 +32,9 @@ use wisy_protocol::channel::ChannelIdentity;
 use wisy_protocol::conformance::{catalog, CatalogEntry};
 use wisy_protocol::identity::{fingerprints_from_public, Identity};
 use wisy_protocol::member_set::{compute_member_set, MemberSetEntry, Role};
-use wisy_protocol::message::{advance_chain_key, derive_chain_root, seal_v2, RatchetPos};
+use wisy_protocol::message::{
+    advance_chain_key, derive_chain_root, message_key_at, seal_v2, RatchetPos,
+};
 use wisy_protocol::refs::{derive_channel_ref, derive_channel_tag, derive_invitee_ref};
 use wisy_protocol::sealing::{open_channel_field, SealedField};
 use wisy_protocol::self_index::open_self_index;
@@ -223,8 +225,8 @@ struct AeadVec {
 struct RatchetChainVec {
     #[serde(rename = "rawEpochKeyHex")]
     raw_epoch_key_hex: String,
-    #[serde(rename = "epochId")]
-    epoch_id: String,
+    #[serde(rename = "branchCid")]
+    branch_cid: String,
     #[serde(rename = "senderDid")]
     sender_did: String,
     #[serde(rename = "deviceId")]
@@ -237,8 +239,8 @@ struct RatchetChainVec {
 struct RatchetSealVec {
     #[serde(rename = "rawEpochKeyHex")]
     raw_epoch_key_hex: String,
-    #[serde(rename = "epochId")]
-    epoch_id: String,
+    #[serde(rename = "branchCid")]
+    branch_cid: String,
     #[serde(rename = "senderDid")]
     sender_did: String,
     #[serde(rename = "deviceId")]
@@ -526,13 +528,13 @@ fn ratchet_chain_keys_are_pinned() {
     assert!(!v.ratchet_chain.is_empty());
     for c in &v.ratchet_chain {
         let raw = from_hex(&c.raw_epoch_key_hex);
-        let mut chain = derive_chain_root(&raw, &c.epoch_id, &c.sender_did, &c.device_id);
+        let mut chain = derive_chain_root(&raw, &c.branch_cid, &c.sender_did, &c.device_id);
         for (i, want) in c.chain_keys_hex.iter().enumerate() {
             assert_eq!(
                 chain.as_slice(),
                 from_hex(want).as_slice(),
                 "chain key pos {i} for {}",
-                c.epoch_id
+                c.branch_cid
             );
             chain = advance_chain_key(&chain);
         }
@@ -545,23 +547,33 @@ fn ratchet_seal_is_pinned() {
     assert!(!v.ratchet_seal.is_empty());
     for c in &v.ratchet_seal {
         let coord = RatchetPos {
-            epoch_id: &c.epoch_id,
+            branch_cid: &c.branch_cid,
             sender_did: &c.sender_did,
             device_id: &c.device_id,
             pos: c.pos,
         };
-        let ct = seal_v2(
+        // ⓘ The stateless derivation is what a vector pins: it states what position `n`'s key **is**,
+        // independently of any chain state, which is exactly what a second implementation has to
+        // reproduce. The live path steps a chain instead, and both must agree.
+        let key = message_key_at(
             &from_hex(&c.raw_epoch_key_hex),
+            coord.branch_cid,
+            coord.sender_did,
+            coord.device_id,
+            coord.pos,
+        )
+        .expect("position within the epoch's life");
+        let ct = seal_v2(
+            &key,
             &coord,
             &arr::<12>(&c.nonce_hex),
             &from_hex(&c.plaintext_hex),
-        )
-        .expect("seal within position cap");
+        );
         assert_eq!(
             ct.as_slice(),
             from_hex(&c.ciphertext_hex).as_slice(),
             "ratchet seal ct for {} pos {}",
-            c.epoch_id,
+            c.branch_cid,
             c.pos
         );
     }

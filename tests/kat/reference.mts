@@ -81,8 +81,8 @@ const channelRefInfo = (foundedBy: string, channelId: string) =>
   parameterised('wisy|v5|channel-ref', text(foundedBy), text(channelId));
 const inviteeRefInfo = (foundedBy: string, channelId: string) =>
   parameterised('wisy|v5|invitee-ref', text(foundedBy), text(channelId));
-const msgChainInfo = (epochId: string, senderDid: string, deviceId: string) =>
-  parameterised('wisy|v5|msg-chain', text(epochId), text(senderDid), text(deviceId));
+const msgChainInfo = (branchCid: string, senderDid: string, deviceId: string) =>
+  parameterised('wisy|v5|msg-chain', text(branchCid), text(senderDid), text(deviceId));
 const msgKeyInfo = () => fixed('wisy|v5|msg-key');
 const msgNextInfo = () => fixed('wisy|v5|msg-next');
 const channelNameKeyInfo = () => fixed('wisy|v5|channel-name');
@@ -106,8 +106,8 @@ const identityFpTranscript = (did: string, ecdhPublic: Uint8Array, signingPublic
 
 // The ratchet AAD is not a label — it is bound by AES-GCM rather than read as fields by a KDF — but it
 // is written with the same encoder, and since protocol 5 it is framed like everything else.
-const ratchetAad = (epochId: string, senderDid: string, deviceId: string, pos: number) =>
-  concat(text('wisy|v5|msg-aad'), text(epochId), text(senderDid), text(deviceId), u64(pos));
+const ratchetAad = (branchCid: string, senderDid: string, deviceId: string, pos: number) =>
+  concat(text('wisy|v5|msg-aad'), text(branchCid), text(senderDid), text(deviceId), u64(pos));
 
 // The member-set snapshot is not a label either — it is a signing transcript, hashed rather than fed to
 // a KDF — but it is built with the same encoder: the domain, the count, then a did and a role per entry.
@@ -183,8 +183,8 @@ const deriveChannelRef = async (foundedBy: string, channelId: string) =>
 const deriveInviteeRef = async (foundedBy: string, channelId: string, inviteeDid: string) =>
   b64url(await hkdf(utf8(inviteeDid), utf8(channelId), inviteeRefInfo(foundedBy, channelId), 16));
 
-const deriveChainRoot = (rawEpochKey: Uint8Array, epochId: string, senderDid: string, deviceId: string) =>
-  hkdf(rawEpochKey, EMPTY, msgChainInfo(epochId, senderDid, deviceId), 32);
+const deriveChainRoot = (rawEpochKey: Uint8Array, branchCid: string, senderDid: string, deviceId: string) =>
+  hkdf(rawEpochKey, EMPTY, msgChainInfo(branchCid, senderDid, deviceId), 32);
 
 const advanceChainKey = (chainKey: Uint8Array) => hkdf(chainKey, EMPTY, msgNextInfo(), 32);
 const messageKeyFromChain = (chainKey: Uint8Array) => hkdf(chainKey, EMPTY, msgKeyInfo(), 32);
@@ -245,7 +245,7 @@ type IdentityVec = {
 };
 type MemberSetVec = { members: MemberEntryVec[]; entries: MemberEntryVec[]; hash: string };
 type RatchetChainVec = {
-  rawEpochKeyHex: string; epochId: string; senderDid: string; deviceId: string; chainKeysHex: string[];
+  rawEpochKeyHex: string; branchCid: string; senderDid: string; deviceId: string; chainKeysHex: string[];
 };
 type RatchetSealVec = RatchetChainVec & {
   pos: number; nonceHex: string; plaintextHex: string; ciphertextHex: string;
@@ -290,9 +290,9 @@ expect('memberSet canonical order',
   vectors.memberSet.entries.map((e) => `${e.did}/${e.role}`).join(','));
 
 for (const c of vectors.ratchetChain) {
-  let chain = await deriveChainRoot(fromHex(c.rawEpochKeyHex), c.epochId, c.senderDid, c.deviceId);
+  let chain = await deriveChainRoot(fromHex(c.rawEpochKeyHex), c.branchCid, c.senderDid, c.deviceId);
   for (let i = 0; i < c.chainKeysHex.length; i++) {
-    expect(`chainKey[${i}] for ${c.epochId}`, toHex(chain), c.chainKeysHex[i]!);
+    expect(`chainKey[${i}] for ${c.branchCid}`, toHex(chain), c.chainKeysHex[i]!);
     chain = await advanceChainKey(chain);
   }
 }
@@ -358,12 +358,12 @@ for (const row of transcriptRows) {
 }
 
 for (const c of vectors.ratchetSeal) {
-  let chain = await deriveChainRoot(fromHex(c.rawEpochKeyHex), c.epochId, c.senderDid, c.deviceId);
+  let chain = await deriveChainRoot(fromHex(c.rawEpochKeyHex), c.branchCid, c.senderDid, c.deviceId);
   for (let i = 0; i < c.pos; i++) chain = await advanceChainKey(chain);
   const key = await messageKeyFromChain(chain);
-  const aad = ratchetAad(c.epochId, c.senderDid, c.deviceId, c.pos);
+  const aad = ratchetAad(c.branchCid, c.senderDid, c.deviceId, c.pos);
   const ct = await aesGcmSeal(key, fromHex(c.nonceHex), aad, fromHex(c.plaintextHex));
-  expect(`seal ${c.epochId} pos ${c.pos}`, toHex(ct), c.ciphertextHex);
+  expect(`seal ${c.branchCid} pos ${c.pos}`, toHex(ct), c.ciphertextHex);
 }
 
 if (!checked) {
