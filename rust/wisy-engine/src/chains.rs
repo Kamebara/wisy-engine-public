@@ -25,6 +25,14 @@
 //! totals, both **refusals of a new allocation** and never evictions ([[D62.2]]). ⓘ Refusing here is
 //! sound in a way refusing *evidence* would not be: it says *this device cannot open this message now*,
 //! a local availability outcome, where a bound on evidence would decide which fork exists.
+//!
+//! ⚠⚠ **And the same mistake sits one level higher again: a per-channel ceiling is a per-channel
+//! multiplier.** Channels are not a bounded quantity — anybody can found one, name this device a
+//! member and be walked — so `MAX_RECV_CHAINS` alone says *2048 chains each*, times however many
+//! channels somebody cares to make. ⇒ every check here takes the totals held by the **rest of the
+//! device** ([`Totals`]) and answers against [`MAX_RECV_CHAINS_TOTAL`] / [`MAX_RETAINED_KEYS_TOTAL`]
+//! as well as against its own. ⓘ Which is why the totals are a parameter and not a field: what one
+//! channel's chains cost is this type's business, and what the device is holding is the engine's.
 
 use std::collections::BTreeMap;
 
@@ -54,6 +62,32 @@ pub(crate) const MAX_RECV_CHAINS: usize = 2048;
 /// ⓘ `MAX_FORWARD_GAP` bounds one chain; this bounds their sum, which is the quantity that actually
 /// occupies memory. 32 bytes each ⇒ ≈ 2 MiB at the ceiling.
 pub(crate) const MAX_RETAINED_KEYS: usize = 65536;
+
+/// How many receive chains **this device** will hold across every channel it has accepted.
+///
+/// ⚠⚠ **Not a multiple of the per-channel figure, and deliberately less than a generous one.** The
+/// per-channel ceiling bounds a quantity somebody outside can multiply, because founding channels is
+/// free; this is the number that actually corresponds to memory on the machine. ⓘ Both are checked,
+/// and neither replaces the other: one channel may not take the whole device, and every channel
+/// together may not exceed it.
+pub(crate) const MAX_RECV_CHAINS_TOTAL: usize = 16384;
+
+/// How many retained message keys this device will hold across every channel. ⓘ 32 bytes each ⇒ ≈ 8
+/// MiB at the ceiling, which is the figure a host is actually agreeing to.
+pub(crate) const MAX_RETAINED_KEYS_TOTAL: usize = 262144;
+
+/// What the **rest of this device** is already holding, as one channel's chains are asked to grow.
+///
+/// ⚡ A parameter rather than a field, because it is not this type's fact: [`Chains`] is one channel's
+/// state and the totals are the engine's. Handed in at the moment of the question, it also cannot go
+/// stale — there is no second copy of the number to drift from the first.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Totals {
+    /// Receive chains held by every **other** channel.
+    pub(crate) chains: usize,
+    /// Retained message keys held by every **other** channel.
+    pub(crate) retained: usize,
+}
 
 /// One sender-device chain in one direction.
 #[derive(Clone, Serialize, Deserialize)]
@@ -276,6 +310,7 @@ impl Chains {
         sender_did: &str,
         key_id: &str,
         pos: u64,
+        elsewhere: Totals,
     ) -> Result<Opening> {
         if pos > wisy_protocol::message::MAX_CHAIN_POSITION {
             return Err(EngineError::Invalid(
@@ -303,14 +338,33 @@ impl Chains {
         // eviction is a choice about what to forget, and anything an attacker can steer into being a
         // choice is a choice they are making. ⓘ Rule 0 already makes the number derived rather than
         // arbitrary: a chain exists only for a member the branch's own signed set names.
-        if !self.recv.contains_key(&slot) && self.recv.len() >= MAX_RECV_CHAINS {
-            return Err(EngineError::Invalid(
-                "this channel is holding as many receive chains as it will hold",
+        //
+        // ⚠⚠ **Two ceilings and not one**, because founding a channel is free: the per-channel figure
+        // alone is what *each* channel may take, and the number of channels is the attacker's. ⓘ
+        // [`EngineError::ResourceLimit`] rather than `Invalid` — the message may be perfectly good,
+        // and what ran out is here.
+        if !self.recv.contains_key(&slot) {
+            if self.recv.len() >= MAX_RECV_CHAINS {
+                return Err(EngineError::ResourceLimit(
+                    "this channel is holding as many receive chains as it will hold",
+                ));
+            }
+            if self.recv.len() + elsewhere.chains >= MAX_RECV_CHAINS_TOTAL {
+                return Err(EngineError::ResourceLimit(
+                    "this device is holding as many receive chains as it will hold",
+                ));
+            }
+        }
+        let holes = pos.saturating_sub(next) as usize;
+        let mine = self.skipped_keys();
+        if mine + holes > MAX_RETAINED_KEYS {
+            return Err(EngineError::ResourceLimit(
+                "this channel is holding as many retained message keys as it will hold",
             ));
         }
-        if self.skipped_keys() + (pos.saturating_sub(next)) as usize > MAX_RETAINED_KEYS {
-            return Err(EngineError::Invalid(
-                "this channel is holding as many retained message keys as it will hold",
+        if mine + elsewhere.retained + holes > MAX_RETAINED_KEYS_TOTAL {
+            return Err(EngineError::ResourceLimit(
+                "this device is holding as many retained message keys as it will hold",
             ));
         }
         if pos < next {
@@ -419,8 +473,8 @@ impl Chains {
     }
 
     /// How many receive chains are allocated. ⓘ *Nothing was allocated* is half of what a refusal has
-    /// to prove, and a length is the only way to say it that a passing test cannot fake.
-    #[cfg(test)]
+    /// to prove, and a length is the only way to say it that a passing test cannot fake. ⓘ No longer
+    /// test-only: it is one half of the device total [`Totals`] carries.
     pub(crate) fn recv_chains(&self) -> usize {
         self.recv.len()
     }
@@ -544,9 +598,16 @@ mod skipped_b64 {
 mod tests {
     use super::*;
 
-    /// Open and consume position `pos` from one sender, as the engine would after AES-GCM agreed.
+    /// Open and consume position `pos` from one sender, as the engine would after AES-GCM agreed —
+    /// on a device holding nothing else.
     fn take(chains: &mut Chains, sender: &str, pos: u64) -> Result<()> {
-        let opening = chains.recv_prepare(&[7u8; 32], "bafy-branch", sender, "key-1", pos)?;
+        beside(chains, sender, pos, Totals::default())
+    }
+
+    /// The same, on a device whose **other** channels are already holding `elsewhere`.
+    fn beside(chains: &mut Chains, sender: &str, pos: u64, elsewhere: Totals) -> Result<()> {
+        let opening =
+            chains.recv_prepare(&[7u8; 32], "bafy-branch", sender, "key-1", pos, elsewhere)?;
         chains.keep(opening);
         Ok(())
     }
@@ -565,7 +626,9 @@ mod tests {
 
         assert_eq!(
             take(&mut chains, "did:plc:onemore", 0).unwrap_err(),
-            EngineError::Invalid("this channel is holding as many receive chains as it will hold")
+            EngineError::ResourceLimit(
+                "this channel is holding as many receive chains as it will hold"
+            )
         );
         // ⇒ And nothing was dropped to make room: the chain that was there before the refusal is
         // there after it, still at the position it had reached.
@@ -590,7 +653,7 @@ mod tests {
 
         assert_eq!(
             take(&mut chains, "did:plc:overflow", MAX_FORWARD_GAP).unwrap_err(),
-            EngineError::Invalid(
+            EngineError::ResourceLimit(
                 "this channel is holding as many retained message keys as it will hold"
             )
         );
@@ -598,5 +661,60 @@ mod tests {
         assert_eq!(chains.skipped_keys(), held);
         // ⇒ A message that retains nothing is still welcome: the budget bounds what is *kept*.
         take(&mut chains, "did:plc:s0", MAX_FORWARD_GAP + 1).expect("no new hole is retained");
+    }
+
+    #[test]
+    fn a_channel_that_is_well_within_its_own_ceiling_still_answers_to_the_device() {
+        // ⚠⚠ **The per-channel ceiling is a per-channel multiplier.** Founding a channel is free and
+        // nothing bounds how many a device is walked into — so *2048 chains each* is 2048 times
+        // however many channels an attacker cares to make. ⇒ this channel is holding one chain, well
+        // inside its own allowance, and is refused because the **device** is full.
+        let mut chains = Chains::default();
+        take(&mut chains, "did:plc:first", 0).expect("the first is free");
+        assert_eq!(chains.recv_chains(), 1);
+
+        let full = Totals {
+            chains: MAX_RECV_CHAINS_TOTAL - 1,
+            retained: 0,
+        };
+        assert_eq!(
+            beside(&mut chains, "did:plc:second", 0, full).unwrap_err(),
+            EngineError::ResourceLimit(
+                "this device is holding as many receive chains as it will hold"
+            )
+        );
+        // ⇒ Nothing was evicted anywhere to pay for it, and the chain this channel had still runs.
+        assert_eq!(chains.recv_chains(), 1);
+        beside(&mut chains, "did:plc:first", 1, full).expect("an established chain still advances");
+
+        // And the same for the memory the holes occupy, which is the quantity that is actually bytes.
+        let crowded = Totals {
+            chains: 0,
+            retained: MAX_RETAINED_KEYS_TOTAL,
+        };
+        assert_eq!(
+            beside(&mut chains, "did:plc:first", 8, crowded).unwrap_err(),
+            EngineError::ResourceLimit(
+                "this device is holding as many retained message keys as it will hold"
+            )
+        );
+        assert_eq!(chains.skipped_keys(), 0);
+    }
+
+    #[test]
+    fn a_refusal_is_not_a_verdict_on_the_message() {
+        // ⚡ [[D62.2]] said the bound must never be mistaken for an answer, and on this side that is a
+        // sentence about the **type**: `Invalid` means *what you handed in was wrong*, and a caller
+        // acting on it discards the message. Here the message may be perfectly good.
+        let mut chains = Chains::default();
+        let full = Totals {
+            chains: MAX_RECV_CHAINS_TOTAL,
+            retained: 0,
+        };
+        let refused = beside(&mut chains, "did:plc:s", 0, full).unwrap_err();
+        assert!(matches!(refused, EngineError::ResourceLimit(_)));
+        assert!(!matches!(refused, EngineError::Invalid(_)));
+        // ⇒ And it really was nothing but room: the same message on a quiet device opens.
+        take(&mut chains, "did:plc:s", 0).expect("nothing was wrong with it");
     }
 }

@@ -43,12 +43,27 @@ pub enum WisyError {
     /// a person about in those words. ⓘ Coarse on purpose — which draw failed is nobody's business.
     #[error("operating-system randomness is unavailable")]
     RandomnessUnavailable,
+    /// This device will not allocate what the call needs, so it did nothing.
+    ///
+    /// ⚡⚡ **Its own case for the same reason, and the distinction is the one a phone acts on.** An
+    /// `Engine` error means *this input was wrong* and a caller is right to drop the message; this
+    /// means the message may be perfectly good and the device is full. ⇒ the answers are opposite —
+    /// free something, or come back — and a caller matching on a substring to tell them apart is a
+    /// caller one wording change away from dropping good messages.
+    #[error("{message}")]
+    ResourceLimit {
+        /// Which ceiling was met. Fixed and secret-free.
+        message: String,
+    },
 }
 
 impl From<engine::EngineError> for WisyError {
     fn from(e: engine::EngineError) -> Self {
         match e {
             engine::EngineError::RandomnessUnavailable => WisyError::RandomnessUnavailable,
+            engine::EngineError::ResourceLimit(message) => WisyError::ResourceLimit {
+                message: message.to_string(),
+            },
             other => WisyError::Engine {
                 message: other.to_string(),
             },

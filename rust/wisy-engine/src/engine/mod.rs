@@ -363,6 +363,24 @@ impl Engine {
         held.root = root;
     }
 
+    /// What every channel **other** than this one is holding in chains and retained message keys.
+    ///
+    /// ⚡⚡ **The quantity a per-channel ceiling cannot see, and the one that is actually memory.**
+    /// Nothing bounds how many channels a device is in — anybody may found one, name this device a
+    /// member and have it walked — so a rule that let each channel hold 2048 chains was a rule that
+    /// let a stranger choose the multiplier. ⓘ Summed at the moment of the question rather than kept
+    /// as a running total: a counter maintained alongside the maps is a second answer to *how many*,
+    /// and the two only ever disagree in the direction that allows more.
+    fn chains_elsewhere(&self, channel: &EngineChannelIdentity) -> crate::chains::Totals {
+        self.channels.iter().filter(|(id, _)| *id != channel).fold(
+            crate::chains::Totals::default(),
+            |acc, (_, state)| crate::chains::Totals {
+                chains: acc.chains + state.chains.recv_chains(),
+                retained: acc.retained + state.chains.skipped_keys(),
+            },
+        )
+    }
+
     /// How many receive chains one channel has allocated, and how many HKDF invocations its chains
     /// have cost. ⓘ Test-only, and it exists because *nothing was allocated* and *no derivation ran*
     /// are the two halves of what a bounded refusal has to prove.

@@ -179,6 +179,10 @@ impl Engine {
             key_id: &msg.sender_key_id,
             pos: msg.pos,
         };
+        // ⚠⚠ **What the rest of this device is holding, read before the channel is borrowed.** A
+        // ceiling that only ever looked at one channel is a ceiling multiplied by however many
+        // channels somebody founds — and founding one and naming this device a member costs nothing.
+        let elsewhere = self.chains_elsewhere(channel);
         let chains = &mut self
             .channels
             .get_mut(channel)
@@ -192,6 +196,7 @@ impl Engine {
             coord.sender_did,
             coord.key_id,
             coord.pos,
+            elsewhere,
         )?;
         // ⚡⚡ **Authenticate, then keep.** A position is consumed because a message was heard at it, and
         // nothing is heard until AES-GCM says so — so a `?` here leaves the chain, the retained holes
