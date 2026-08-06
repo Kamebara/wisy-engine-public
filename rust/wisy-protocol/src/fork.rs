@@ -23,6 +23,30 @@
 //! - **Votes** — a signed statement by a member of the parent's authorised set that one rival is the
 //!   one to carry. ⓘ `k` of them move the **tip** and settle nothing.
 //!
+//! ## Who could still mint here, which is the only question settlement asks
+//!
+//! ⚡⚡ **There are two ways to be entitled to mint, and only one of them is closed by withdrawals.**
+//! The parent's `mayMint` names a set, and once every member of it but the winner's has signed the
+//! slot away, none of them can mint an admissible rival there again. A **newcomer** is entitled by a
+//! gate rather than by that set, so no withdrawal speaks about them — and a join that lands on a
+//! closed slot would otherwise drag `settledHeight` backwards, which is the one thing it may never
+//! do. ⇒ admission is treated as what it is: **portable**. The record does not contest the settled
+//! slot, it is reported in [`Canonicalization::rebase`] and minted again on the canonical tip. Which
+//! makes the two cases exhaustive — a late rival is either withdrawn or rebasable — and that
+//! exhaustiveness is what [[D62]]'s argument rests on.
+//!
+//! ## The one thing that is never bounded
+//!
+//! ⛔ **A ceiling may refuse work; it may never decide which evidence exists.** Everything here is
+//! evidence, and a reader that dropped a verified record because it had seen enough would be
+//! answering *whichever thirty-two arrived first* — `first-seen` for a third time, and the exact
+//! failure this module exists to remove. So canonicalization is unbounded and pure, and it is
+//! affordable because it has to be: records, withdrawals and votes are a few hundred bytes each and
+//! their number is `(heights above the settled one) × (authorised minters)`, every factor of which is
+//! a signed, channel-controlled quantity. What may be refused is [`crate::message`]'s **derived**
+//! state — a chain, a retained key — because refusing one says *this device cannot open this message
+//! now*, and no other reader's answer depends on it.
+//!
 //! ## The three answers, and only the first is irreversible
 //!
 //! `settledHeight` is the highest height no admissible rival can ever appear at again. `tip` is where
@@ -32,6 +56,22 @@
 //! `open → tip → contested → carried → settled`.
 
 use std::collections::{BTreeMap, BTreeSet};
+
+/// What entitled a record's minter to mint at the slot it sits in.
+///
+/// ⚡⚡ **The two are not two kinds of permission, they are permission over two different things.**
+/// A policy minter is named by the record below, so their right is a claim on *that slot* and dies
+/// with it. A newcomer's right came from a gate — open, gated or invited, and which of the three is
+/// deliberately not carried here — so it is a claim on **the channel**, and a claim on the channel
+/// can be made again somewhere else. That difference is the whole of [[D62]]'s missing half.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum MintAuthority {
+    /// The parent's own `mayMint` names this DID.
+    #[default]
+    Policy,
+    /// An admission proof carried by a DID the parent's policy does not name. **Portable.**
+    Admission,
+}
 
 /// One accepted record, as canonicalization sees it.
 ///
@@ -48,6 +88,8 @@ pub struct BranchRecord {
     pub parent: Option<String>,
     /// The DID that minted it.
     pub minter: String,
+    /// What entitled that DID to mint here.
+    pub authority: MintAuthority,
     /// Who may mint the height **after** this record — its own signed member set filtered by its own
     /// `mayMint`. ⚡ It lives on the parent because that is whose policy governs the next transition,
     /// which is the same sentence D42 makes about every other authority.
@@ -142,6 +184,13 @@ pub struct Canonicalization {
     /// Every record a withdrawal killed, sorted. ⓘ Kept because *dead* and *never seen* must not look
     /// the same to a caller either.
     pub withdrawn: Vec<String>,
+    /// Every admission-minted record that landed on a settled slot it did not win, sorted: **valid
+    /// joins that must be minted again on the canonical tip**, and the third thing a record can be.
+    ///
+    /// ⚠ The records built on top of one stay where they are and are simply unreachable, exactly as
+    /// any record above an argument is: rebasing a join re-mints the join, and what was said inside
+    /// the branch it started is a matter for [[D44]]'s re-share, not for arithmetic over cids.
+    pub rebase: Vec<String>,
 }
 
 /// How many of `n` authorised minters carry a rival. ⚡ **Derived and never a policy field**: under
@@ -185,6 +234,9 @@ pub fn canonicalize(evidence: &ForkEvidence) -> Canonicalization {
     // At height 1 there is no predecessor to read an authority off, and the answer is the founder.
     let mut authorised: BTreeSet<String> = [evidence.creator.clone()].into_iter().collect();
     let mut still_settling = true;
+    // Which slot each settled height closed, so a record that lands on one afterwards can be told
+    // apart from a record at a height that is merely quiet.
+    let mut closed: BTreeMap<u64, (Option<String>, String)> = BTreeMap::new();
 
     loop {
         let mut live: Vec<&BranchRecord> = evidence
@@ -205,6 +257,9 @@ pub fn canonicalize(evidence: &ForkEvidence) -> Canonicalization {
         if still_settling && matches!(status, HeightStatus::Settled(_)) {
             settled_height = height;
             settled_cid.clone_from(&chosen);
+            if let Some(cid) = &chosen {
+                closed.insert(height, (parent.map(str::to_string), cid.clone()));
+            }
         } else {
             still_settling = false;
         }
@@ -220,10 +275,31 @@ pub fn canonicalize(evidence: &ForkEvidence) -> Canonicalization {
         height += 1;
     }
 
+    // ⚡⚡ **What a settled slot leaves standing, and why the two cases are exhaustive.** A record
+    // that arrives at a slot already closed was minted either by somebody the parent's policy names
+    // — who has therefore signed the slot away, so it is already `dead` above — or by somebody it
+    // does not, which can only be an admission. So *every* late rival at a settled height is
+    // accounted for by exactly one of these lists, and none of them moves `settledHeight`.
+    let stale = |r: &BranchRecord| {
+        r.authority == MintAuthority::Admission
+            && closed
+                .get(&r.height)
+                .is_some_and(|(parent, winner)| *parent == r.parent && *winner != r.cid)
+    };
+
+    let mut rebase: Vec<String> = evidence
+        .records
+        .iter()
+        .filter(|r| !dead.contains(r.cid.as_str()) && stale(r))
+        .map(|r| r.cid.clone())
+        .collect();
+    rebase.sort();
+    rebase.dedup();
+
     let mut branches: Vec<String> = evidence
         .records
         .iter()
-        .filter(|r| !dead.contains(r.cid.as_str()))
+        .filter(|r| !dead.contains(r.cid.as_str()) && !stale(r))
         .map(|r| r.cid.clone())
         .collect();
     branches.sort();
@@ -238,6 +314,7 @@ pub fn canonicalize(evidence: &ForkEvidence) -> Canonicalization {
         statuses,
         branches,
         withdrawn,
+        rebase,
     }
 }
 
@@ -258,7 +335,25 @@ fn decide(
     // that is final without assuming anything about who is honest or online. ⓘ Which is why it is
     // strictly more than *the losing minter withdrew*: that closes the rivals a reader has **seen**,
     // and this closes the ones nobody has minted yet.
+    // ⚠⚠ **A minter holding two live records here has contradicted themselves, and neither can be
+    // settled to.** The rule below excuses the candidate's own minter from signing — which is sound
+    // only while *the candidate* is the one thing that minter is standing behind. With two of them
+    // the excused signature would decide which, and the loop's sort order would answer: a settlement
+    // picked by content, which is the one tie-break [`canonicalize`] refuses everywhere else. ⇒ they
+    // are disqualified as candidates and the height stays an argument until its minter withdraws the
+    // slot, which kills both at once.
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    let mut equivocators: BTreeSet<&str> = BTreeSet::new();
+    for record in live {
+        if !seen.insert(record.minter.as_str()) {
+            equivocators.insert(record.minter.as_str());
+        }
+    }
+
     for candidate in live {
+        if equivocators.contains(candidate.minter.as_str()) {
+            continue;
+        }
         // ⚡ The winner's own minter is not asked to sign: they are not a party that could still mint
         // an *admissible rival*, they are the party being agreed with. ⚠⚠ What that leaves standing is
         // the winner's minter equivocating — publishing a second record of their own here — which is
@@ -323,6 +418,7 @@ mod tests {
             height,
             parent: parent.map(str::to_string),
             minter: minter.into(),
+            authority: MintAuthority::Policy,
             may_mint_next: members(&["alice", "bob", "carol"]),
         }
     }
@@ -602,6 +698,167 @@ mod tests {
         assert_eq!(c.settled_height, 1);
         assert_eq!(c.statuses[&2], HeightStatus::Uncontested("b".into()));
         assert_eq!(c.statuses.len(), 3);
+    }
+
+    /// A newcomer's record: minted by a DID the parent's policy does not name, on an admission proof.
+    fn admitted(cid: &str, height: u64, parent: Option<&str>, minter: &str) -> BranchRecord {
+        BranchRecord {
+            authority: MintAuthority::Admission,
+            ..record(cid, height, parent, minter)
+        }
+    }
+
+    /// The height-2 settlement every admission test below stands on: alice and carol have both
+    /// yielded to `y`, so nobody the policy names can mint there again.
+    fn settled_at_two() -> ForkEvidence {
+        let mut e = split();
+        e.withdrawals = vec![
+            Withdrawal {
+                height: 2,
+                parent: Some("g".into()),
+                yields_to: "y".into(),
+                by: "alice".into(),
+            },
+            Withdrawal {
+                height: 2,
+                parent: Some("g".into()),
+                yields_to: "y".into(),
+                by: "carol".into(),
+            },
+        ];
+        e
+    }
+
+    #[test]
+    fn a_late_admission_rival_does_not_reopen_a_settled_height_and_is_rebased() {
+        // ⚠⚠ **The hole in the first form of the settlement rule.** *Every authorised minter but the
+        // winner's yielded* closes the set the parent's `mayMint` names — and a newcomer is by
+        // definition **outside** that set, so an open/gated/invited join minting the same height is
+        // admissible by a rule the withdrawals never spoke about. Left alone it makes
+        // `settledHeight` retreat, which is the one thing it may never do.
+        let settled = settled_at_two();
+        let before = canonicalize(&settled);
+        assert_eq!(before.settled_height, 2);
+
+        let mut late = settled.clone();
+        late.records.push(admitted("n", 2, Some("g"), "newcomer"));
+        let after = canonicalize(&late);
+
+        assert_eq!(after.settled_height, 2, "the height does not reopen");
+        assert_eq!(after.settled_cid.as_deref(), Some("y"));
+        assert_eq!(after.statuses[&2], HeightStatus::Settled("y".into()));
+        // ⇒ And it is neither live nor dead: nothing about the join was wrong, so the answer is
+        // *mint it again on the canonical tip*, which is what makes admission portable rather than
+        // a claim on one slot.
+        assert_eq!(after.rebase, vec!["n"]);
+        assert!(!after.branches.contains(&"n".to_string()));
+        assert!(!after.withdrawn.contains(&"n".to_string()));
+        assert_eq!(after.branches, before.branches);
+    }
+
+    #[test]
+    fn every_admission_gate_rebases_the_same_way_because_the_gate_is_not_an_input() {
+        // ⚡⚡ Open, gated and invited are three answers to *may this DID join*, and that question was
+        // already settled by the engine before this module is called. What arrives here is one fact —
+        // **this minter's authority is portable** — so a rule that read the gate kind would be a rule
+        // that could answer differently for two joins that are the same shape.
+        let mut three = settled_at_two();
+        three
+            .records
+            .push(admitted("n-open", 2, Some("g"), "did:open"));
+        three
+            .records
+            .push(admitted("n-gated", 2, Some("g"), "did:gated"));
+        three
+            .records
+            .push(admitted("n-invite", 2, Some("g"), "did:invited"));
+
+        let forward = canonicalize(&three);
+        assert_eq!(forward.rebase, vec!["n-gated", "n-invite", "n-open"]);
+        assert_eq!(forward.settled_cid.as_deref(), Some("y"));
+
+        // And [[I13]] over the mixed set: the same evidence in any order is the same answer.
+        let mut backward = three.clone();
+        backward.records.reverse();
+        backward.withdrawals.reverse();
+        assert_eq!(canonicalize(&backward), forward);
+    }
+
+    #[test]
+    fn an_admission_at_a_height_that_is_still_open_is_a_rival_like_any_other() {
+        // ⚠ The other half of the same rule, and it is not symmetry for its own sake: below a
+        // settlement there is no canonical record to rebase **onto**, so refusing the newcomer's
+        // record there would be discarding evidence rather than relocating it.
+        let mut open = split();
+        open.records.push(admitted("n", 2, Some("g"), "newcomer"));
+        let c = canonicalize(&open);
+        assert_eq!(
+            c.statuses[&2],
+            HeightStatus::Contested(vec!["n".into(), "x".into(), "y".into()])
+        );
+        assert!(c.rebase.is_empty());
+        assert!(c.branches.contains(&"n".to_string()));
+    }
+
+    #[test]
+    fn a_minter_with_two_live_records_at_one_slot_is_never_settled_to() {
+        // ⚠⚠ **The cid choice that was silent.** With bob holding two rivals at one slot and everyone
+        // else yielding to *bob*, the loop below used to hand back whichever of his the sort reached
+        // first — a settlement decided by content, which is [[I13]]'s one forbidden tie-break wearing
+        // the word `settled`. ⇒ an equivocator is not a candidate, and the yield names a cid its own
+        // minter has contradicted, so there is nothing to be final about.
+        let mut double = ForkEvidence {
+            creator: "alice".into(),
+            records: vec![
+                record("g", 1, None, "alice"),
+                record("b1", 2, Some("g"), "bob"),
+                record("b2", 2, Some("g"), "bob"),
+            ],
+            ..Default::default()
+        };
+        double.withdrawals = vec![
+            Withdrawal {
+                height: 2,
+                parent: Some("g".into()),
+                yields_to: "b1".into(),
+                by: "alice".into(),
+            },
+            Withdrawal {
+                height: 2,
+                parent: Some("g".into()),
+                yields_to: "b1".into(),
+                by: "carol".into(),
+            },
+        ];
+        let c = canonicalize(&double);
+        assert_eq!(c.settled_height, 1, "genesis only");
+        assert_eq!(
+            c.statuses[&2],
+            HeightStatus::Contested(vec!["b1".into(), "b2".into()])
+        );
+        assert_eq!(c.tip.as_deref(), Some("g"));
+
+        // ⇒ And the way out is the one that already exists: bob withdraws the **slot**, which kills
+        // both of his at once, and the height is his no longer.
+        let mut resolved = double.clone();
+        resolved.records.push(record("a2", 2, Some("g"), "alice"));
+        resolved.withdrawals = vec![
+            Withdrawal {
+                height: 2,
+                parent: Some("g".into()),
+                yields_to: "a2".into(),
+                by: "bob".into(),
+            },
+            Withdrawal {
+                height: 2,
+                parent: Some("g".into()),
+                yields_to: "a2".into(),
+                by: "carol".into(),
+            },
+        ];
+        let c = canonicalize(&resolved);
+        assert_eq!(c.settled_cid.as_deref(), Some("a2"));
+        assert_eq!(c.withdrawn, vec!["b1", "b2"]);
     }
 
     #[test]
