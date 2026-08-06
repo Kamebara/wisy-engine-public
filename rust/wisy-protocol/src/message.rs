@@ -1,10 +1,16 @@
-//! Message sealing under an epoch key: the per-(sender, device) message ratchet.
+//! Message sealing under an epoch key: the per-(sender, key) message ratchet.
 //!
 //! One shape, decryptable by any holder of the epoch root key (so forward secrecy on join is
 //! unchanged — no root, no read): each message uses a unique key from an HKDF chain hung off the
 //! epoch root, and the epoch key never encrypts a message directly. Chains are deterministic by
-//! `(branchCid, senderDid, deviceId, pos)`, so any member holding the root can derive any position, and
+//! `(branchCid, senderDid, keyId, pos)`, so any member holding the root can derive any position, and
 //! the wire coordinates are bound as AAD to prevent mix-and-match splicing.
+//!
+//! ⚠⚠ **The third coordinate is a device *key* id and was called `deviceId` until it was read closely.**
+//! It is the hash of a published device package, not the stable string a device is minted under — the
+//! rule that admits a sender has always checked it against the snapshot's key ids, so the name was the
+//! only thing that disagreed. ⇒ the coordinate is revocation-scoped: rotating a device key starts a
+//! chain rather than continuing one.
 //!
 //! ⚠⚠ **The first coordinate is the record's content address, not the `epochId` it used to be** (D57).
 //! An epoch id is a string its minter chooses, so it cannot separate two of that minter's own records;
@@ -12,7 +18,7 @@
 //!
 //! ⚠⚠ **And the positions are the engine's, in both directions** ([`wisy_engine`'s `chains` module]).
 //! The send counter is engine state because a counter that restarts writes two messages at one
-//! coordinate under one key; the receive side keeps a chain per sender-device because deriving from
+//! coordinate under one key; the receive side keeps a chain per sender-key because deriving from
 //! position 0 on every open let a sender ask for [`MAX_CHAIN_POSITION`] HKDF invocations per message,
 //! and it is bounded by [`MAX_FORWARD_GAP`] because stored state alone does not close that.
 //!
@@ -23,10 +29,10 @@
 //! Ported from `messageRatchet.ts` + `encryptMessage`/`decryptMessage` in the reference client:
 //!
 //! ```text
-//! chainKey0     = HKDF(rawEpochKey, msg-chain(branchCid, senderDid, deviceId))
+//! chainKey0     = HKDF(rawEpochKey, msg-chain(branchCid, senderDid, keyId))
 //! msgKey[i]     = HKDF(chainKey[i], msg-key)    -> AES-256-GCM key
 //! chainKey[i+1] = HKDF(chainKey[i], msg-next)
-//! AAD           = transcript(msg-aad) ‖ branchCid ‖ senderDid ‖ deviceId ‖ pos
+//! AAD           = transcript(msg-aad) ‖ branchCid ‖ senderDid ‖ keyId ‖ pos
 //! ```
 //!
 //! ⚠ All four strings are registry rows ([`crate::info`]), not text written here, and since protocol 5
@@ -56,7 +62,7 @@ pub const MAX_CHAIN_POSITION: u64 = 100_000;
 /// How far ahead of a chain's own position one message may be.
 ///
 /// ⚡ **A memory budget rather than a guess about behaviour**: a retained key is 32 bytes, so 1024 is
-/// 32 KiB of holes per sender-device chain, and that is the honest way to state it.
+/// 32 KiB of holes per sender-key chain, and that is the honest way to state it.
 ///
 /// ⓘ A small gap does not hurt an honest device, because catch-up is **ordered** — a repository
 /// listing is walked in order, so a device returning from a week offline fills `next, next+1, …` and
@@ -66,11 +72,11 @@ pub const MAX_CHAIN_POSITION: u64 = 100_000;
 pub const MAX_FORWARD_GAP: u64 = 1024;
 
 /// AAD binding the wire coordinates to a ciphertext (splice protection).
-pub fn ratchet_aad(branch_cid: &str, sender_did: &str, device_id: &str, pos: u64) -> Vec<u8> {
+pub fn ratchet_aad(branch_cid: &str, sender_did: &str, key_id: &str, pos: u64) -> Vec<u8> {
     transcript(message_aad_domain())
         .text(branch_cid)
         .text(sender_did)
-        .text(device_id)
+        .text(key_id)
         .u64(pos)
         .into_bytes()
 }
@@ -82,20 +88,20 @@ fn hkdf32(ikm: &[u8], info: &[u8]) -> Zeroizing<[u8; KEY_LEN]> {
     out
 }
 
-/// `chainKey[0]` for a `(branch, sender, device)` chain, from the raw 32-byte epoch root key.
+/// `chainKey[0]` for a `(branch, sender, key)` chain, from the raw 32-byte epoch root key.
 ///
 /// ⚠⚠ **The branch is the content address of the record the epoch was accepted at, never its
 /// `epochId`** (D57). An `epochId` is a string its minter chooses, so it cannot tell two of that
 /// minter's own records apart; a content address cannot be chosen by anybody. ⇒ two rivals at one
-/// height derive different chains by construction, and the coordinate `(branch, sender, device, pos)`
+/// height derive different chains by construction, and the coordinate `(branch, sender, key, pos)`
 /// is globally unique rather than unique-per-honest-channel.
 pub fn derive_chain_root(
     raw_epoch_key: &[u8],
     branch_cid: &str,
     sender_did: &str,
-    device_id: &str,
+    key_id: &str,
 ) -> Zeroizing<[u8; KEY_LEN]> {
-    let info = message_chain_info(branch_cid, sender_did, device_id);
+    let info = message_chain_info(branch_cid, sender_did, key_id);
     hkdf32(raw_epoch_key, &info)
 }
 
@@ -120,27 +126,27 @@ pub fn message_key_at(
     raw_epoch_key: &[u8],
     branch_cid: &str,
     sender_did: &str,
-    device_id: &str,
+    key_id: &str,
     pos: u64,
 ) -> Result<Zeroizing<[u8; KEY_LEN]>> {
     if pos > MAX_CHAIN_POSITION {
         return Err(CryptoError::InvalidInput);
     }
-    let mut chain_key = derive_chain_root(raw_epoch_key, branch_cid, sender_did, device_id);
+    let mut chain_key = derive_chain_root(raw_epoch_key, branch_cid, sender_did, key_id);
     for _ in 0..pos {
         chain_key = advance_chain_key(&chain_key);
     }
     Ok(message_key_from_chain(&chain_key))
 }
 
-/// Coordinates identifying a v2 message on its per-(sender, device) chain.
+/// Coordinates identifying a v2 message on its per-(sender, key) chain.
 pub struct RatchetPos<'a> {
     /// Content address of the record the epoch was accepted at (D57).
     pub branch_cid: &'a str,
     /// Sender DID.
     pub sender_did: &'a str,
-    /// Sending device identifier.
-    pub device_id: &'a str,
+    /// The sending device **key id** — the hash of the published package, not the stable `deviceId`.
+    pub key_id: &'a str,
     /// Position within the chain.
     pub pos: u64,
 }
@@ -157,12 +163,7 @@ pub fn seal_v2(
     nonce: &[u8; NONCE_LEN],
     plaintext: &[u8],
 ) -> Vec<u8> {
-    let aad = ratchet_aad(
-        coord.branch_cid,
-        coord.sender_did,
-        coord.device_id,
-        coord.pos,
-    );
+    let aad = ratchet_aad(coord.branch_cid, coord.sender_did, coord.key_id, coord.pos);
     aead::seal(message_key, nonce, plaintext, &aad)
 }
 
@@ -173,12 +174,7 @@ pub fn open_v2(
     nonce: &[u8; NONCE_LEN],
     ciphertext: &[u8],
 ) -> Result<Vec<u8>> {
-    let aad = ratchet_aad(
-        coord.branch_cid,
-        coord.sender_did,
-        coord.device_id,
-        coord.pos,
-    );
+    let aad = ratchet_aad(coord.branch_cid, coord.sender_did, coord.key_id, coord.pos);
     aead::open(message_key, nonce, ciphertext, &aad)
 }
 
@@ -225,17 +221,11 @@ mod tests {
         let coord = RatchetPos {
             branch_cid: "bafy-one",
             sender_did: "did:bob",
-            device_id: "dev1",
+            key_id: "dev1",
             pos: 5,
         };
-        let key = message_key_at(
-            &root,
-            coord.branch_cid,
-            coord.sender_did,
-            coord.device_id,
-            5,
-        )
-        .unwrap();
+        let key =
+            message_key_at(&root, coord.branch_cid, coord.sender_did, coord.key_id, 5).unwrap();
         let ct = seal_v2(&key, &coord, &nonce, b"secret");
         assert_eq!(open_v2(&key, &coord, &nonce, &ct).unwrap(), b"secret");
 

@@ -229,8 +229,8 @@ struct RatchetChainVec {
     branch_cid: String,
     #[serde(rename = "senderDid")]
     sender_did: String,
-    #[serde(rename = "deviceId")]
-    device_id: String,
+    #[serde(rename = "keyId")]
+    key_id: String,
     #[serde(rename = "chainKeysHex")]
     chain_keys_hex: Vec<String>,
 }
@@ -243,8 +243,8 @@ struct RatchetSealVec {
     branch_cid: String,
     #[serde(rename = "senderDid")]
     sender_did: String,
-    #[serde(rename = "deviceId")]
-    device_id: String,
+    #[serde(rename = "keyId")]
+    key_id: String,
     pos: u64,
     #[serde(rename = "nonceHex")]
     nonce_hex: String,
@@ -528,7 +528,7 @@ fn ratchet_chain_keys_are_pinned() {
     assert!(!v.ratchet_chain.is_empty());
     for c in &v.ratchet_chain {
         let raw = from_hex(&c.raw_epoch_key_hex);
-        let mut chain = derive_chain_root(&raw, &c.branch_cid, &c.sender_did, &c.device_id);
+        let mut chain = derive_chain_root(&raw, &c.branch_cid, &c.sender_did, &c.key_id);
         for (i, want) in c.chain_keys_hex.iter().enumerate() {
             assert_eq!(
                 chain.as_slice(),
@@ -549,7 +549,7 @@ fn ratchet_seal_is_pinned() {
         let coord = RatchetPos {
             branch_cid: &c.branch_cid,
             sender_did: &c.sender_did,
-            device_id: &c.device_id,
+            key_id: &c.key_id,
             pos: c.pos,
         };
         // ⓘ The stateless derivation is what a vector pins: it states what position `n`'s key **is**,
@@ -559,7 +559,7 @@ fn ratchet_seal_is_pinned() {
             &from_hex(&c.raw_epoch_key_hex),
             coord.branch_cid,
             coord.sender_did,
-            coord.device_id,
+            coord.key_id,
             coord.pos,
         )
         .expect("position within the epoch's life");

@@ -536,7 +536,7 @@ pub struct EngineBundle {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EngineSealedMessage {
-    /// The per-epoch channel pseudonym this message is filed under — the same `channelTag` its rkey is
+    /// The per-branch pseudonym this message is filed under — the same `branchTag` its rkey is
     /// prefixed with.
     ///
     /// ⚠⚠ **A selector, and never an instruction.** It replaced `epochId`, which was a string the
@@ -545,12 +545,24 @@ pub struct EngineSealedMessage {
     /// message by matching it against the tags of the roots it **holds** rather than by looking
     /// anything up under it (D57). ⇒ a mislabelled message finds no match; it never finds the wrong key
     /// schedule.
-    pub channel_tag: String,
+    ///
+    /// ⚠⚠ **And it names the branch, not the epoch, because the root does not identify the record it
+    /// arrived in.** A minter draws the epoch key itself and may reuse one across two records — nothing
+    /// outside that minter can prevent it — so a per-epoch tag left an engine holding both to choose a
+    /// key schedule by whichever it looked at first.
+    pub branch_tag: String,
     /// Sender DID.
     pub sender_did: String,
-    /// Sending device identifier.
-    pub device_id: String,
-    /// Position within the sender's per-device chain.
+    /// The sending device **key id**: the hash of the published device package the message is sealed
+    /// under, and what the branch's device snapshot lists as live.
+    ///
+    /// ⚠⚠ **Not the stable `deviceId` a device was minted with**, which is a different value with a
+    /// different lifetime: one device keeps its `deviceId` across every key it ever mints. Rule 0 has
+    /// always checked this against the snapshot's key ids — the field simply used to be named after the
+    /// other one. ⇒ the coordinate is revocation-scoped, so a rotated key starts a chain instead of
+    /// continuing one.
+    pub sender_key_id: String,
+    /// Position within the sender's per-key chain.
     pub pos: u64,
     /// AES-GCM nonce (12 bytes).
     #[serde(with = "serde_bytes")]

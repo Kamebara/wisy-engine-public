@@ -248,6 +248,14 @@ pub const LABELS: &[Label] = &[
         introduced_in: 5,
     },
     Label {
+        name: "branch-tag",
+        head: "wisy|v5|branch-tag",
+        feeds: Feeds::Hkdf,
+        purpose: "per-branch opaque pseudonym a message is filed and selected under (members only)",
+        inputs: &[text("foundedBy"), text("channelId"), text("branchCid")],
+        introduced_in: 5,
+    },
+    Label {
         name: "channel-ref",
         head: "wisy|v5|channel-ref",
         feeds: Feeds::Hkdf,
@@ -373,8 +381,8 @@ pub const LABELS: &[Label] = &[
         name: "msg-chain",
         head: "wisy|v5|msg-chain",
         feeds: Feeds::Hkdf,
-        purpose: "chainKey[0] of one (branch, sender, device) message ratchet, from the epoch root",
-        inputs: &[text("branchCid"), text("senderDid"), text("deviceId")],
+        purpose: "chainKey[0] of one (branch, sender, key) message ratchet, from the epoch root",
+        inputs: &[text("branchCid"), text("senderDid"), text("keyId")],
         introduced_in: 5,
     },
     Label {
@@ -628,6 +636,17 @@ pub fn channel_tag_info(channel: &ChannelIdentity) -> Vec<u8> {
     label("channel-tag").render(&channel_segs(channel))
 }
 
+/// Per-branch opaque pseudonym a message is filed and selected under ("branchTag").
+///
+/// ⚠⚠ **Not a rename of [`channel_tag_info`] and not a replacement for it.** The two answer different
+/// questions and both are needed: an epoch record is filed under the channel tag because *a record
+/// cannot name its own address*, and a message is filed under the branch tag because by then the
+/// address exists and is the only thing that separates two records one root was used for.
+pub fn branch_tag_info(channel: &ChannelIdentity, branch_cid: &str) -> Vec<u8> {
+    let [a, b] = channel_segs(channel);
+    label("branch-tag").render(&[a, b, Seg::Text(branch_cid)])
+}
+
 /// Per-channel opaque reference ("channelRef").
 pub fn channel_ref_info(channel: &ChannelIdentity) -> Vec<u8> {
     label("channel-ref").render(&channel_segs(channel))
@@ -740,12 +759,12 @@ pub fn archive_wrap_info() -> Vec<u8> {
     label("archive-wrap").render(&[])
 }
 
-/// `chainKey[0]` label for one `(branch, sender, device)` message ratchet.
-pub fn message_chain_info(branch_cid: &str, sender_did: &str, device_id: &str) -> Vec<u8> {
+/// `chainKey[0]` label for one `(branch, sender, key)` message ratchet.
+pub fn message_chain_info(branch_cid: &str, sender_did: &str, key_id: &str) -> Vec<u8> {
     label("msg-chain").render(&[
         Seg::Text(branch_cid),
         Seg::Text(sender_did),
-        Seg::Text(device_id),
+        Seg::Text(key_id),
     ])
 }
 

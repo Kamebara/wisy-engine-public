@@ -134,7 +134,7 @@ test('provision and message through the binding', () => {
   // until it is published and read back (D57). The round trip is in the test below, where an engine
   // has accepted something.
   assert.throws(
-    () => alice.sealMessage(CHAN, 'chan_epoch_1', 'devA', Buffer.from('through napi')),
+    () => alice.sealMessage(CHAN, 'chan_epoch_1', 'a-key-id', Buffer.from('through napi')),
     /no branch to send on/,
   );
 });
@@ -179,7 +179,16 @@ test('a device key loaded from its stored seed opens the wrap', () => {
   assert.ok(Buffer.isBuffer(msg.ciphertext));
   assert.equal(msg.pos, 0, 'the engine owns the counter, and starts it');
   assert.equal(msg.epochId, undefined, 'no epoch id on the wire');
+  assert.equal(msg.senderKeyId, mint.key.keyId, 'the coordinate is the published key id');
   assert.equal(Buffer.from(next.openMessage(CHAN, msg)).toString('utf8'), 'through napi');
+
+  // ⚡ Authentication comes before anything is remembered: a tampered ciphertext is refused and the
+  // real message at that position still opens afterwards. ⓘ Across the ABI, because a binding that
+  // copied the message could otherwise hide state the engine kept.
+  const forged = { ...msg, ciphertext: Buffer.from([...msg.ciphertext.subarray(0, msg.ciphertext.length - 1), msg.ciphertext[msg.ciphertext.length - 1] ^ 1]) };
+  const again = next.sealMessage(CHAN, 'chan_epoch_1', mint.key.keyId, Buffer.from('and again'));
+  assert.throws(() => next.openMessage(CHAN, forged));
+  assert.equal(Buffer.from(next.openMessage(CHAN, again)).toString('utf8'), 'and again');
 
   // The engine now holds the chain's head, and a sealed checkpoint carries it across a restart: the
   // fresh engine resumes at the head without re-walking, and only this identity's engine can.
@@ -389,9 +398,9 @@ test('the transition verifier does not take the previous epoch on trust', () => 
 // it holds answers the tag the message was filed under.
 test('a non-member cannot open a foreign epoch', () => {
   const sealed = {
-    channelTag: 'a-tag-mallory-holds-no-root-for',
+    branchTag: 'a-tag-mallory-holds-no-root-for',
     senderDid: 'did:plc:alice',
-    deviceId: 'devA',
+    senderKeyId: 'a-key-id',
     pos: 0,
     iv: Buffer.alloc(12),
     ciphertext: Buffer.from([1, 2, 3]),

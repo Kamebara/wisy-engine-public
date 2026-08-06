@@ -46,7 +46,7 @@ use wisy_protocol::member_set::{
 };
 use wisy_protocol::message::{open_v2, seal_v2, RatchetPos};
 use wisy_protocol::policy::{Authority, Gate, Join, Policy};
-use wisy_protocol::refs::{self, derive_channel_tag};
+use wisy_protocol::refs::{self, derive_branch_tag, derive_channel_tag};
 use wisy_protocol::sealing;
 use wisy_protocol::self_index;
 use wisy_protocol::transition::{self, EpochView, Refusal, TransitionDelta};
@@ -139,12 +139,18 @@ struct HeldEpoch {
 struct Branch {
     /// The record's content address — the chain coordinate, and the one value in it nobody chooses.
     cid: String,
-    /// `channelTag` for this root, derived once and compared against, never trusted from a message.
+    /// `branchTag` for this root **at this record**, derived once and compared against, never trusted
+    /// from a message.
     ///
     /// ⚡⚡ **The tag is proof of possession, which is what makes it safe as a selector.** Only a holder
     /// of the root can compute it, so a message filed under a tag is answered by matching it against
     /// the tags of the roots this engine **holds** — a hostile host that mislabels a message finds no
     /// match, and one that invents a label finds no match either.
+    ///
+    /// ⚠⚠ **And it is derived over the CID, because possession of the root does not distinguish the
+    /// record it arrived in.** A minter draws its own epoch key and can reuse one across two records;
+    /// under `HKDF(root, channel)` both answered one tag, and an engine holding both then selected a
+    /// key schedule by whichever entry it happened to reach first — which is not even deterministic.
     tag: String,
     /// Rule 0's admissible senders: each member of this record's signed member set, mapped to the key
     /// ids its device snapshot lists as live for them.
@@ -198,7 +204,7 @@ struct AcceptedRecord {
 /// local blob it wrote itself. They move for different reasons and at different times — a checkpoint
 /// whose layout changed under an unchanged protocol would otherwise be read as the old shape, which is
 /// the failure a version exists to make impossible.
-const CHECKPOINT_FORMAT: u32 = 4;
+const CHECKPOINT_FORMAT: u32 = 5;
 
 /// The stable outside of a sealed checkpoint: a number, and bytes that are nobody's business until the
 /// number has been read.
@@ -1110,7 +1116,7 @@ impl Engine {
     ) -> Result<()> {
         let branch = at.map(|located| Branch {
             cid: located.cid.clone(),
-            tag: derive_channel_tag(key.as_slice(), &channel_of(channel)),
+            tag: branch_tag_of(key.as_slice(), channel, &located.cid),
             senders: admissible_senders(&located.bundle),
         });
         let slot = (channel.clone(), epoch_id.to_string());
@@ -1283,9 +1289,9 @@ impl Engine {
 
     // --- messages (v2 ratchet) --------------------------------------------
 
-    /// Seal a message under a held epoch key using the v2 ratchet. `device_id` and `pos` are the
-    /// caller's send coordinates (the app owns the counter); the sender is this identity. Errors if
-    /// the epoch key is not held or `pos` exceeds the chain cap.
+    /// Seal a message under a held epoch key using the v2 ratchet. `key_id` names which of this
+    /// identity's device keys is sending; the position is the engine's. Errors if the epoch key is not
+    /// held, if no record has been accepted for it yet, or if the chain has reached its epoch's cap.
     ///
     /// ⚠⚠ **`channel_id` names the key and never travels with the message.** It is how the engine
     /// finds the root — an epoch is identified by its channel and its id — and it deliberately stays
@@ -1296,7 +1302,7 @@ impl Engine {
         &mut self,
         channel: &EngineChannelIdentity,
         epoch_id: &str,
-        device_id: &str,
+        key_id: &str,
         plaintext: &[u8],
     ) -> Result<EngineSealedMessage> {
         let held = self
@@ -1313,19 +1319,19 @@ impl Engine {
                 "no acceptance state is held for this channel",
             ))?
             .chains;
-        let (pos, key) = chains.send_at(held.root.as_slice(), &branch.cid, &self.did, device_id)?;
+        let (pos, key) = chains.send_at(held.root.as_slice(), &branch.cid, &self.did, key_id)?;
         let mut iv = [0u8; NONCE_LEN];
         getrandom::fill(&mut iv).map_err(|_| EngineError::Crypto("randomness unavailable"))?;
         let coord = RatchetPos {
             branch_cid: &branch.cid,
             sender_did: &self.did,
-            device_id,
+            key_id,
             pos,
         };
         Ok(EngineSealedMessage {
-            channel_tag: branch.tag.clone(),
+            branch_tag: branch.tag.clone(),
             sender_did: self.did.clone(),
-            device_id: device_id.to_string(),
+            sender_key_id: key_id.to_string(),
             pos,
             iv: iv.to_vec(),
             ciphertext: seal_v2(&key, &coord, &iv, plaintext),
@@ -1336,13 +1342,14 @@ impl Engine {
     /// under, if its sender is not one this branch's signed member set names, if its position is
     /// further ahead of the chain than a chain may jump, or if authentication fails.
     ///
-    /// ⚡⚡ **The branch is selected here and never accepted from a caller (D57).** `channelTag` is
-    /// `HKDF(epochRootKey, …)`, so producing one is proof of holding the root; this engine derives the
-    /// tag of every root it holds for the channel and looks for the one that matches. ⇒ the chain runs
-    /// **tag → held root → the record that root was accepted at → its CID**, closed at both ends by
-    /// values the engine computed itself. A host that mislabels a message finds no match, and one that
-    /// invents a label finds no match either — where a `branchCid` parameter would have let it choose
-    /// the key schedule the message is judged under.
+    /// ⚡⚡ **The branch is selected here and never accepted from a caller (D57).** `branchTag` is
+    /// `HKDF(epochRootKey, channel, branchCid)`, so producing one is proof of holding the root, and it
+    /// is distinct per record even where one root was used twice; this engine derives the tag of every
+    /// branch it holds for the channel and looks for the one that matches. ⇒ the chain runs **tag →
+    /// held root → the record that root was accepted at → its CID**, closed at both ends by values the
+    /// engine computed itself. A host that mislabels a message finds no match, and one that invents a
+    /// label finds no match either — where a `branchCid` parameter would have let it choose the key
+    /// schedule the message is judged under.
     pub fn open_message(
         &mut self,
         channel: &EngineChannelIdentity,
@@ -1353,7 +1360,7 @@ impl Engine {
             .epoch_keys
             .iter()
             .find(|((c, _), h)| {
-                c == channel && h.branch.as_ref().is_some_and(|b| b.tag == msg.channel_tag)
+                c == channel && h.branch.as_ref().is_some_and(|b| b.tag == msg.branch_tag)
             })
             .map(|(_, h)| h)
             .ok_or(EngineError::Invalid(
@@ -1366,7 +1373,7 @@ impl Engine {
         if !branch
             .senders
             .get(&msg.sender_did)
-            .is_some_and(|keys| keys.contains(&msg.device_id))
+            .is_some_and(|keys| keys.contains(&msg.sender_key_id))
         {
             return Err(EngineError::Invalid(
                 "this branch's member set does not name that sender on that device",
@@ -1375,7 +1382,7 @@ impl Engine {
         let coord = RatchetPos {
             branch_cid: &branch.cid,
             sender_did: &msg.sender_did,
-            device_id: &msg.device_id,
+            key_id: &msg.sender_key_id,
             pos: msg.pos,
         };
         let chains = &mut self
@@ -1385,14 +1392,20 @@ impl Engine {
                 "no acceptance state is held for this channel",
             ))?
             .chains;
-        let key = chains.recv_at(
+        let opening = chains.recv_prepare(
             held.root.as_slice(),
             coord.branch_cid,
             coord.sender_did,
-            coord.device_id,
+            coord.key_id,
             coord.pos,
         )?;
-        Ok(open_v2(&key, &coord, &iv, &msg.ciphertext)?)
+        // ⚡⚡ **Authenticate, then keep.** A position is consumed because a message was heard at it, and
+        // nothing is heard until AES-GCM says so — so a `?` here leaves the chain, the retained holes
+        // and every consumed position exactly as they were, and the real message behind the forgery
+        // still has its key.
+        let plaintext = open_v2(opening.key(), &coord, &iv, &msg.ciphertext)?;
+        chains.keep(opening);
+        Ok(plaintext)
     }
 
     // --- metadata-privacy references --------------------------------------
@@ -1529,6 +1542,27 @@ impl Engine {
             .ok_or(EngineError::Invalid("epoch key not held"))
     }
 
+    /// Give one held epoch the same root bytes as another, the way a minter reusing a key would.
+    ///
+    /// ⚠⚠ **Test-only, and what it simulates is outside this engine entirely.** A minter draws the
+    /// epoch key on its own machine, so nothing here can stop it drawing the same one twice — that is
+    /// the threat-model boundary already ruled. What is *inside* the boundary is what this engine then
+    /// does when two roots it holds are equal, and that is the question the test asks.
+    #[cfg(test)]
+    fn force_shared_root(&mut self, channel: &EngineChannelIdentity, from: &str, to: &str) {
+        let root = self.epoch_keys[&(channel.clone(), from.to_string())]
+            .root
+            .clone();
+        let held = self
+            .epoch_keys
+            .get_mut(&(channel.clone(), to.to_string()))
+            .expect("the epoch to re-root is held");
+        if let Some(branch) = held.branch.as_mut() {
+            branch.tag = branch_tag_of(root.as_slice(), channel, &branch.cid);
+        }
+        held.root = root;
+    }
+
     /// How many receive chains one channel has allocated, and how many HKDF invocations its chains
     /// have cost. ⓘ Test-only, and it exists because *nothing was allocated* and *no derivation ran*
     /// are the two halves of what a bounded refusal has to prove.
@@ -1558,6 +1592,15 @@ fn admissible_senders(bundle: &EngineBundle) -> BTreeMap<String, BTreeSet<String
         .filter(|s| members.contains(s.did.as_str()))
         .map(|s| (s.did.clone(), s.key_ids.iter().cloned().collect()))
         .collect()
+}
+
+/// The selector one held root answers at one record.
+///
+/// ⚠ **One function rather than the expression written twice**, because the test that proves the CID
+/// belongs in here derives the tag too — and a helper repeating the derivation would have gone on
+/// passing with the rule removed from the engine.
+fn branch_tag_of(key: &[u8], channel: &EngineChannelIdentity, cid: &str) -> String {
+    derive_branch_tag(key, &channel_of(channel), cid)
 }
 
 /// The engine's owned channel identity as the protocol's borrowed one.
@@ -4514,7 +4557,7 @@ mod tests {
         // ⓘ And a real member on a device this epoch never listed is the same refusal — coverage is
         // per key id, so a member with one live key does not vouch for a second.
         let mut forged_device = real.clone();
-        forged_device.device_id = "a-phone-nobody-published".into();
+        forged_device.sender_key_id = "a-key-nobody-published".into();
         assert!(bob.open_message(&chan(), &forged_device).is_err());
         assert_eq!(bob.chain_cost(&chan()), (0, 0));
 
@@ -4564,13 +4607,15 @@ mod tests {
         let msg = alice
             .seal_message(&chan(), "chan_epoch_1", &dev, b"hello")
             .unwrap();
-        assert_eq!(
-            msg.channel_tag,
+        // ⓘ And it is the *branch* tag, not the channel tag the epoch record itself is filed under —
+        // two derivations, because a record cannot be filed under a name containing its own address.
+        assert_ne!(
+            msg.branch_tag,
             bob.channel_tag(&chan(), "chan_epoch_1").unwrap()
         );
 
         let mut mislabelled = msg.clone();
-        mislabelled.channel_tag = "a-tag-nobody-holds-the-root-for".into();
+        mislabelled.branch_tag = "a-tag-nobody-holds-the-root-for".into();
         assert_eq!(
             bob.open_message(&chan(), &mislabelled).unwrap_err(),
             EngineError::Invalid(
@@ -4644,6 +4689,122 @@ mod tests {
             bob_back.open_message(&chan(), &first).unwrap_err(),
             EngineError::Invalid("this position has already been consumed")
         );
+    }
+
+    #[test]
+    fn a_forged_ciphertext_cannot_burn_the_position_of_a_real_one() {
+        // ⚡⚡ **State moved before anything was authenticated.** The chain was advanced and the
+        // position consumed to *produce* the key, and only then did AES-GCM say whether the message was
+        // a message at all — so anything that could put bytes on the wire could spend every position in
+        // advance and the real message behind it arrived as *already consumed*. ⓘ It needs no key: the
+        // coordinates are public, and rule 0 only asks that the sender NAMED is a member.
+        let (mut alice, mut bob, _bundle, dev) = talking();
+        let real = alice
+            .seal_message(&chan(), "chan_epoch_1", &dev, b"hello")
+            .unwrap();
+
+        let mut forged = real.clone();
+        *forged.ciphertext.last_mut().expect("a ciphertext") ^= 1;
+        assert!(bob.open_message(&chan(), &forged).is_err());
+        // ⛔ The work was done and **nothing was kept**: no chain exists, so no position was consumed
+        // and no skipped key was retained. ⓘ The derivation count rises because the derivation really
+        // ran — a counter that pretended otherwise would be measuring the fix rather than the cost.
+        assert_eq!(bob.chain_cost(&chan()), (0, 2));
+        assert_eq!(bob.open_message(&chan(), &real).unwrap(), b"hello");
+        assert_eq!(bob.chain_cost(&chan()), (1, 4));
+
+        // ⇒ And the same holds inside an established chain, where a forgery could otherwise consume a
+        // position the chain has already reached and leave the honest message with no key at all.
+        let second = alice
+            .seal_message(&chan(), "chan_epoch_1", &dev, b"again")
+            .unwrap();
+        let mut forged_ahead = second.clone();
+        forged_ahead.iv[0] ^= 1;
+        assert!(bob.open_message(&chan(), &forged_ahead).is_err());
+        assert_eq!(bob.open_message(&chan(), &second).unwrap(), b"again");
+    }
+
+    #[test]
+    fn two_branches_that_share_a_root_do_not_share_a_key_schedule() {
+        // ⚠⚠ **`channelTag` is `HKDF(root, channel)` and the branch is not in it**, so two records
+        // whose minter reused one root answer the same tag — and the engine picked whichever of them a
+        // hash map happened to yield first. The message sealed on the other branch is then judged under
+        // a key schedule it was never sealed under, and *which* one is not even deterministic.
+        let mut alice = engine("did:plc:alice", 1);
+        let mut bob = engine("did:plc:bob", 2);
+        let (am, bm) = (member_of(&mut alice, true), member_of(&mut bob, false));
+        let readings = vec![reading_of(&alice, &am), reading_of(&bob, &bm)];
+        let first = provision(&mut alice, vec![am.clone(), bm.clone()]);
+        let second = provision_at(&mut alice, 2, Some(&first), vec![am, bm]);
+        for reader in [&mut alice, &mut bob] {
+            accept(reader, &first, readings.clone()).unwrap();
+            accept(reader, &second, readings.clone()).unwrap();
+            reader.force_shared_root(&chan(), "chan_epoch_1", "chan_epoch_2");
+        }
+        let dev = device_of(&first, "did:plc:alice");
+
+        let on_first = alice
+            .seal_message(&chan(), "chan_epoch_1", &dev, b"older")
+            .unwrap();
+        let on_second = alice
+            .seal_message(&chan(), "chan_epoch_2", &dev, b"newer")
+            .unwrap();
+
+        // ⇒ Each opens on its own branch's schedule, and neither arrival order changes which.
+        assert_eq!(bob.open_message(&chan(), &on_second).unwrap(), b"newer");
+        assert_eq!(bob.open_message(&chan(), &on_first).unwrap(), b"older");
+        assert_ne!(on_first.branch_tag, on_second.branch_tag);
+        // Two chains, because two branches — the coordinate is unique across a channel's whole life
+        // rather than inside one honest epoch of it.
+        assert_eq!(bob.chain_cost(&chan()).0, 2);
+    }
+
+    #[test]
+    #[ignore = "the gap is real and its fix changes the published device package: awaiting the ruling"]
+    fn only_the_sender_a_message_names_can_have_sealed_it() {
+        // ⚠⚠ **Every member holds the epoch root, and the chain is derived from the root alone.** So a
+        // member can derive the chain of a coordinate that names somebody *else* and seal a message
+        // that opens correctly and is attributed to them. The AAD does not help: it binds the very
+        // coordinates the forger chose. ⇒ what the ratchet gives today is group authentication, and
+        // nothing about which member wrote a message.
+        let (mut alice, bob, _bundle, dev) = talking();
+        // Everything below is derived from what **Bob**, an ordinary member, already holds.
+        let root = bob.epoch_key(&chan(), "chan_epoch_1").unwrap().clone();
+        let key = wisy_protocol::message::message_key_at(
+            root.as_slice(),
+            "bafy-chan_epoch_1",
+            "did:plc:alice",
+            &dev,
+            0,
+        )
+        .unwrap();
+        let coord = wisy_protocol::message::RatchetPos {
+            branch_cid: "bafy-chan_epoch_1",
+            sender_did: "did:plc:alice",
+            key_id: &dev,
+            pos: 0,
+        };
+        let iv = [7u8; NONCE_LEN];
+        let forged = EngineSealedMessage {
+            branch_tag: derive_branch_tag(
+                root.as_slice(),
+                &channel_of(&chan()),
+                "bafy-chan_epoch_1",
+            ),
+            sender_did: "did:plc:alice".into(),
+            sender_key_id: dev.clone(),
+            pos: 0,
+            iv: iv.to_vec(),
+            ciphertext: wisy_protocol::message::seal_v2(
+                &key,
+                &coord,
+                &iv,
+                b"alice never said this",
+            ),
+        };
+
+        // Alice's own engine accepts a message attributed to Alice that Alice never sent.
+        assert!(alice.open_message(&chan(), &forged).is_err());
     }
 
     #[test]

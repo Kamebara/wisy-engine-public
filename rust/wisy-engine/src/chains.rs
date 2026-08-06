@@ -13,7 +13,7 @@
 //! ⚠⚠ **Rule 0 is what makes the per-chain budget a total one.** A chain exists only for a sender the
 //! branch's own signed member set names, on a key id that member's cited identity record lists as live.
 //! Without it the map is keyed on two strings off the wire, and an attacker allocates a fresh chain per
-//! invented device id — the per-chain cap becomes the multiplier of the attack rather than its bound.
+//! invented key id — the per-chain cap becomes the multiplier of the attack rather than its bound.
 //! ⇒ with it, the number of chains per branch is the sum over the signed member set of its live key
 //! ids, every term of which is a signed, accepted, channel-controlled quantity. **An eviction policy is
 //! only ever necessary when allocation is unbounded**, so there is nothing here to evict, and therefore
@@ -52,10 +52,10 @@ struct Chain {
 }
 
 impl Chain {
-    fn rooted(root: &[u8], branch_cid: &str, sender_did: &str, device_id: &str) -> Self {
+    fn rooted(root: &[u8], branch_cid: &str, sender_did: &str, key_id: &str) -> Self {
         Self {
             next: 0,
-            key: derive_chain_root(root, branch_cid, sender_did, device_id),
+            key: derive_chain_root(root, branch_cid, sender_did, key_id),
             skipped: BTreeMap::new(),
         }
     }
@@ -69,9 +69,9 @@ impl Chain {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", from = "ChainsWire", into = "ChainsWire")]
 pub(crate) struct Chains {
-    /// This device's own outgoing chains, by `(branchCid, deviceId)`.
+    /// This device's own outgoing chains, by `(branchCid, keyId)`.
     send: BTreeMap<(String, String), Chain>,
-    /// Incoming chains, by `(branchCid, senderDid, deviceId)`.
+    /// Incoming chains, by `(branchCid, senderDid, keyId)`.
     recv: BTreeMap<(String, String, String), Chain>,
     /// How many HKDF invocations the chains here have cost, ever.
     ///
@@ -81,10 +81,42 @@ pub(crate) struct Chains {
     derivations: u64,
 }
 
+/// One receive position derived and not yet consumed: the key to try, and what keeping it would cost.
+///
+/// ⚡⚡ **The whole point is that this value can be dropped.** Receive state is the record of what a
+/// channel has already heard, and a message is not something heard until it authenticates — so the
+/// engine derives against a copy, asks AES-GCM, and only then writes. An `Opening` that is never
+/// [`Chains::keep`]t leaves no trace at all.
+#[must_use = "an opening that is not kept has changed nothing, which is only correct if the message failed to authenticate"]
+pub(crate) struct Opening {
+    slot: (String, String, String),
+    key: Key,
+    plan: Plan,
+}
+
+impl Opening {
+    /// The message key to try this ciphertext under.
+    pub(crate) fn key(&self) -> &Key {
+        &self.key
+    }
+}
+
+/// What committing an [`Opening`] would do to its chain.
+enum Plan {
+    /// The key was a retained hole: keeping it removes that hole.
+    TakeSkipped(u64),
+    /// The chain moves forward over `holes` and lands at `next` with `chain_key`.
+    Advance {
+        holes: Vec<(u64, Key)>,
+        chain_key: Key,
+        next: u64,
+    },
+}
+
 /// [`Chains`] as it is written into a checkpoint.
 ///
 /// ⚠⚠ **A list of named fields rather than a map, because the map's key is a tuple and a tuple has no
-/// canonical string form.** Rendering `(branchCid, senderDid, deviceId)` as one key means choosing a
+/// canonical string form.** Rendering `(branchCid, senderDid, keyId)` as one key means choosing a
 /// separator, and a separator inside a value is the ambiguity [`wisy_protocol::framing`] removed from
 /// the whole protocol once already. ⇒ nothing here is joined.
 #[derive(Clone, Serialize, Deserialize)]
@@ -99,7 +131,7 @@ struct ChainsWire {
 #[serde(rename_all = "camelCase")]
 struct SendEntry {
     branch_cid: String,
-    device_id: String,
+    key_id: String,
     chain: Chain,
 }
 
@@ -108,7 +140,7 @@ struct SendEntry {
 struct RecvEntry {
     branch_cid: String,
     sender_did: String,
-    device_id: String,
+    key_id: String,
     chain: Chain,
 }
 
@@ -118,19 +150,19 @@ impl From<Chains> for ChainsWire {
             send: c
                 .send
                 .into_iter()
-                .map(|((branch_cid, device_id), chain)| SendEntry {
+                .map(|((branch_cid, key_id), chain)| SendEntry {
                     branch_cid,
-                    device_id,
+                    key_id,
                     chain,
                 })
                 .collect(),
             recv: c
                 .recv
                 .into_iter()
-                .map(|((branch_cid, sender_did, device_id), chain)| RecvEntry {
+                .map(|((branch_cid, sender_did, key_id), chain)| RecvEntry {
                     branch_cid,
                     sender_did,
-                    device_id,
+                    key_id,
                     chain,
                 })
                 .collect(),
@@ -145,12 +177,12 @@ impl From<ChainsWire> for Chains {
             send: w
                 .send
                 .into_iter()
-                .map(|e| ((e.branch_cid, e.device_id), e.chain))
+                .map(|e| ((e.branch_cid, e.key_id), e.chain))
                 .collect(),
             recv: w
                 .recv
                 .into_iter()
-                .map(|e| ((e.branch_cid, e.sender_did, e.device_id), e.chain))
+                .map(|e| ((e.branch_cid, e.sender_did, e.key_id), e.chain))
                 .collect(),
             derivations: w.derivations,
         }
@@ -172,12 +204,12 @@ impl Chains {
         root: &[u8],
         branch_cid: &str,
         sender_did: &str,
-        device_id: &str,
+        key_id: &str,
     ) -> Result<(u64, Key)> {
         let chain = self
             .send
-            .entry((branch_cid.to_string(), device_id.to_string()))
-            .or_insert_with(|| Chain::rooted(root, branch_cid, sender_did, device_id));
+            .entry((branch_cid.to_string(), key_id.to_string()))
+            .or_insert_with(|| Chain::rooted(root, branch_cid, sender_did, key_id));
         let pos = chain.next;
         if pos > wisy_protocol::message::MAX_CHAIN_POSITION {
             return Err(EngineError::Invalid(
@@ -191,30 +223,38 @@ impl Chains {
         Ok((pos, key))
     }
 
-    /// The message key for one incoming position, consumed.
+    /// The message key for one incoming position — **derived, and not yet consumed.**
     ///
     /// The three rules, and the middle one is the whole answer:
     ///
-    /// 1. `pos < next` ⇒ the key comes out of `skipped` and is **consumed**. Absent ⇒ refused as
-    ///    *already consumed* — the same refusal for a replay and for a hole that was never held, on
-    ///    purpose, because the engine must not tell a sender which of the two it just did.
+    /// 1. `pos < next` ⇒ the key comes out of `skipped`, and is removed from it on [`Chains::keep`].
+    ///    Absent ⇒ refused as *already consumed* — the same refusal for a replay and for a hole that
+    ///    was never held, on purpose, because the engine must not tell a sender which of the two it
+    ///    just did.
     /// 2. ⚡⚡ `pos − next > MAX_FORWARD_GAP` ⇒ **refused before a single derivation runs.** A hostile
     ///    position costs one comparison, and the cost stops depending on how large the number is. ⓘ
     ///    This is exactly what stored state alone could not do: a bound has to be checked *before* the
     ///    work, not amortised after it.
-    /// 3. otherwise the chain advances, the stepped-over keys are retained, and `pos` is consumed.
+    /// 3. otherwise the chain would advance, retaining the stepped-over keys — and what that costs is
+    ///    computed here and **written nowhere** until the message it is for has been authenticated.
+    ///
+    /// ⚠⚠ **Deriving a key is not consuming a position, and this used to be one step.** The chain was
+    /// advanced to produce the key and AES-GCM was asked afterwards whether the bytes were a message at
+    /// all ⇒ anything that could put bytes on the wire could spend every position ahead of an honest
+    /// sender, and the real message arrived at a position already consumed. It needs no key to do it:
+    /// the coordinates are public, and rule 0 asks only that the sender *named* is a member.
     ///
     /// ⚠ **A refusal is not a queue.** Nothing refused is kept, so the engine's memory cannot be grown
     /// by sending it things it rejects; re-offering a message once the positions before it arrive is
     /// the caller's business.
-    pub(crate) fn recv_at(
+    pub(crate) fn recv_prepare(
         &mut self,
         root: &[u8],
         branch_cid: &str,
         sender_did: &str,
-        device_id: &str,
+        key_id: &str,
         pos: u64,
-    ) -> Result<Key> {
+    ) -> Result<Opening> {
         if pos > wisy_protocol::message::MAX_CHAIN_POSITION {
             return Err(EngineError::Invalid(
                 "this position is past the end of an epoch's life",
@@ -223,7 +263,7 @@ impl Chains {
         let slot = (
             branch_cid.to_string(),
             sender_did.to_string(),
-            device_id.to_string(),
+            key_id.to_string(),
         );
         // ⚡ The gap is judged against a chain that may not exist yet, and a chain that does not exist
         // is at `next = 0` — so the first message a sender offers is bounded by the same comparison as
@@ -234,28 +274,79 @@ impl Chains {
                 "this position is further ahead of the chain than a chain is allowed to jump",
             ));
         }
-        let chain = self
-            .recv
-            .entry(slot)
-            .or_insert_with(|| Chain::rooted(root, branch_cid, sender_did, device_id));
-        if pos < chain.next {
-            return chain.skipped.remove(&pos).ok_or(EngineError::Invalid(
-                "this position has already been consumed",
-            ));
-        }
-        while chain.next < pos {
-            chain
+        if pos < next {
+            let key = self.recv[&slot]
                 .skipped
-                .insert(chain.next, message_key_from_chain(&chain.key));
-            chain.key = advance_chain_key(&chain.key);
-            chain.next += 1;
+                .get(&pos)
+                .cloned()
+                .ok_or(EngineError::Invalid(
+                    "this position has already been consumed",
+                ))?;
+            return Ok(Opening {
+                slot,
+                key,
+                plan: Plan::TakeSkipped(pos),
+            });
+        }
+        let mut chain_key = match self.recv.get(&slot) {
+            Some(chain) => chain.key.clone(),
+            None => Chain::rooted(root, branch_cid, sender_did, key_id).key,
+        };
+        let mut holes = Vec::new();
+        for hole in next..pos {
+            holes.push((hole, message_key_from_chain(&chain_key)));
+            chain_key = advance_chain_key(&chain_key);
             self.derivations += 2;
         }
-        let key = message_key_from_chain(&chain.key);
-        chain.key = advance_chain_key(&chain.key);
-        chain.next = pos + 1;
+        let key = message_key_from_chain(&chain_key);
+        chain_key = advance_chain_key(&chain_key);
         self.derivations += 2;
-        Ok(key)
+        Ok(Opening {
+            slot,
+            key,
+            plan: Plan::Advance {
+                holes,
+                chain_key,
+                next: pos + 1,
+            },
+        })
+    }
+
+    /// Consume a prepared position, once the message it belongs to has authenticated.
+    ///
+    /// ⓘ The only writer of receive state, and it takes an [`Opening`] rather than coordinates —
+    /// so a caller cannot commit a position it did not prepare, and cannot prepare one it never
+    /// commits without the value going out of scope unused.
+    pub(crate) fn keep(&mut self, opening: Opening) {
+        let Opening { slot, plan, .. } = opening;
+        match plan {
+            Plan::TakeSkipped(pos) => {
+                if let Some(chain) = self.recv.get_mut(&slot) {
+                    chain.skipped.remove(&pos);
+                }
+            }
+            Plan::Advance {
+                holes,
+                chain_key,
+                next,
+            } => match self.recv.get_mut(&slot) {
+                Some(chain) => {
+                    chain.skipped.extend(holes);
+                    chain.key = chain_key;
+                    chain.next = next;
+                }
+                None => {
+                    self.recv.insert(
+                        slot,
+                        Chain {
+                            next,
+                            key: chain_key,
+                            skipped: holes.into_iter().collect(),
+                        },
+                    );
+                }
+            },
+        }
     }
 
     /// How many receive chains are allocated. ⓘ *Nothing was allocated* is half of what a refusal has

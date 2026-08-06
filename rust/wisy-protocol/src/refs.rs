@@ -14,7 +14,7 @@
 //! and for `channelRef` that collision lands on a membership record and an epoch copy (D10).
 
 use crate::channel::ChannelIdentity;
-use crate::info::{channel_ref_info, channel_tag_info, invitee_ref_info};
+use crate::info::{branch_tag_info, channel_ref_info, channel_tag_info, invitee_ref_info};
 use wisy_crypto::encoding::b64url;
 use wisy_crypto::kdf::hkdf_sha256;
 
@@ -27,6 +27,26 @@ const REF_LEN: usize = 16;
 /// separator no longer has anything to be ambiguous with, so there is nothing left to refuse.
 pub fn derive_channel_tag(epoch_key: &[u8], channel: &ChannelIdentity) -> String {
     let bits = hkdf_sha256(epoch_key, &[], &channel_tag_info(channel), REF_LEN);
+    b64url(&bits)
+}
+
+/// Per-branch opaque pseudonym, derived from the raw epoch key **and the branch it was accepted at**.
+///
+/// ⚠⚠ **The selector a message is answered by, and the reason it is not [`derive_channel_tag`].** The
+/// channel tag is `HKDF(root, channel)` and says nothing about which record the root arrived in, so two
+/// records a minter used one root for answer the same tag — and an engine holding both then picks a key
+/// schedule by whichever it happened to look at first. A message cannot be selected by a value that
+/// does not distinguish the thing being selected.
+///
+/// ⓘ It does not replace the channel tag, because an epoch record cannot be filed under a pseudonym
+/// containing its own address. ⇒ two selectors, each used where the address it needs exists.
+pub fn derive_branch_tag(epoch_key: &[u8], channel: &ChannelIdentity, branch_cid: &str) -> String {
+    let bits = hkdf_sha256(
+        epoch_key,
+        &[],
+        &branch_tag_info(channel, branch_cid),
+        REF_LEN,
+    );
     b64url(&bits)
 }
 
@@ -107,6 +127,21 @@ mod tests {
             derive_channel_tag(&key1, &chan("did:plc:alice", "other")),
             tag
         ); // different channel
+    }
+
+    #[test]
+    fn one_root_at_two_addresses_is_two_branch_tags() {
+        // ⚡⚡ The property the channel tag does not have, stated on its own: the same root and the
+        // same channel at two records give two selectors, because the record is in the derivation.
+        let key = [1u8; 32];
+        let one = chan("did:plc:alice", "chan");
+        let left = derive_branch_tag(&key, &one, "bafy-left");
+        assert!(is_urlsafe_unpadded(&left));
+        assert_eq!(left, derive_branch_tag(&key, &one, "bafy-left"));
+        assert_ne!(derive_branch_tag(&key, &one, "bafy-right"), left);
+        // ⓘ And it is a distinct derivation, never the channel tag by another name — so a record filed
+        // under one is not findable under the other.
+        assert_ne!(derive_channel_tag(&key, &one), left);
     }
 
     #[test]

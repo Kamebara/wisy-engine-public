@@ -254,30 +254,34 @@ impl WasmEngine {
 
     // --- messages (v2 ratchet) --------------------------------------------
 
-    /// Seal a message under a held epoch key. `deviceId` is which of this identity's published device
-    /// keys is sending. Throws if the key is not held, or if the epoch has not been accepted at a
-    /// record yet — a message is sealed on that record's address, so there is nothing to send on
+    /// Seal a message under a held epoch key. `keyId` is which of this identity's published device
+    /// **key ids** is sending. Throws if the key is not held, or if the epoch has not been accepted at
+    /// a record yet — a message is sealed on that record's address, so there is nothing to send on
     /// before it exists.
     ///
     /// ⚠⚠ **There is no `pos` argument any more, and there must not be.** The send counter is engine
     /// state: a caller-owned counter that restarts writes two different messages at one coordinate
     /// under one key. The position used is on the returned message.
     ///
+    /// ⚠⚠ **A key id, not the `deviceId` a device was minted under.** They are different values with
+    /// different lifetimes — one device keeps its `deviceId` across every key it mints — and the rule
+    /// admitting a sender checks the key id the epoch's snapshot lists as live.
+    ///
     /// ⚠⚠ `channelId` names the key and is deliberately **not** carried on the returned message: a
-    /// channel id beside a ciphertext is the identifier `channelTag` exists to keep off a record.
+    /// channel id beside a ciphertext is the identifier `branchTag` exists to keep off a record.
     #[wasm_bindgen(js_name = sealMessage)]
     pub fn seal_message(
         &mut self,
         channel: JsValue,
         epoch_id: String,
-        device_id: String,
+        key_id: String,
         plaintext: &[u8],
     ) -> Result<JsValue, JsError> {
         let channel: EngineChannelIdentity = from_js(channel)?;
         to_js(
             &self
                 .inner
-                .seal_message(&channel, &epoch_id, &device_id, plaintext)?,
+                .seal_message(&channel, &epoch_id, &key_id, plaintext)?,
         )
     }
 
@@ -289,6 +293,9 @@ impl WasmEngine {
     /// and the AAD, so a caller naming it would be choosing the key schedule the message is judged
     /// under rather than identifying it (D57). The engine derives it from the tag and its own key
     /// store.
+    ///
+    /// ⓘ Authentication comes before anything is remembered: a message that fails to open leaves the
+    /// receive chain, its retained keys and every consumed position exactly as they were.
     #[wasm_bindgen(js_name = openMessage)]
     pub fn open_message(&mut self, channel: JsValue, msg: JsValue) -> Result<Vec<u8>, JsError> {
         let channel: EngineChannelIdentity = from_js(channel)?;
@@ -660,7 +667,7 @@ mod tests {
             .seal_message(
                 chan(),
                 "chan_epoch_1".into(),
-                "devA".into(),
+                "a-key-id".into(),
                 b"through wasm",
             )
             .is_err());
@@ -765,7 +772,29 @@ mod tests {
         let sealed: wisy_engine::EngineSealedMessage =
             serde_wasm_bindgen::from_value(msg.clone()).unwrap();
         assert_eq!(sealed.pos, 0, "the engine owns the counter, and starts it");
+        assert_eq!(
+            sealed.sender_key_id, mint.key.key_id,
+            "the coordinate is the published key id"
+        );
         assert_eq!(next.open_message(chan(), msg).unwrap(), b"through wasm");
+
+        // ⚡ Authentication before anything is remembered, across the wasm boundary: a tampered
+        // ciphertext is refused and the real message behind it still opens.
+        let good = next
+            .seal_message(
+                chan(),
+                "chan_epoch_1".into(),
+                mint.key.key_id.clone(),
+                b"and again",
+            )
+            .unwrap();
+        let mut tampered: wisy_engine::EngineSealedMessage =
+            serde_wasm_bindgen::from_value(good.clone()).unwrap();
+        *tampered.ciphertext.last_mut().unwrap() ^= 1;
+        assert!(next
+            .open_message(chan(), to_js(&tampered).unwrap())
+            .is_err());
+        assert_eq!(next.open_message(chan(), good).unwrap(), b"and again");
 
         // And the acceptance state crosses a restart through the sealed checkpoint: a fresh engine
         // from the same scalar resumes at the head this one accepted.

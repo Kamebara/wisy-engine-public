@@ -273,7 +273,7 @@ impl NodeEngine {
 
     // --- messages (v2 ratchet) --------------------------------------------
 
-    /// Seal a message under a held epoch key. `deviceId` is which published device key is sending.
+    /// Seal a message under a held epoch key. `keyId` is which published device **key id** is sending.
     /// Throws if the key is not held, or if the epoch has not been accepted at a record yet — a
     /// message is sealed on that record's address, so there is nothing to send on before it exists.
     ///
@@ -281,21 +281,24 @@ impl NodeEngine {
     /// caller-owned counter that restarts writes two messages at one coordinate under one key. The
     /// position used comes back on the message.
     ///
+    /// ⚠⚠ **A key id, not the `deviceId` a device was minted under** — different values with different
+    /// lifetimes, and the rule admitting a sender checks the key id the epoch's snapshot lists.
+    ///
     /// ⚠⚠ `channelId` names the key and is deliberately **not** carried on the returned message: a
-    /// channel id beside a ciphertext is the identifier `channelTag` exists to keep off a record.
+    /// channel id beside a ciphertext is the identifier `branchTag` exists to keep off a record.
     #[napi(js_name = "sealMessage")]
     pub fn seal_message(
         &mut self,
         env: Env,
         channel: JsUnknown,
         epoch_id: String,
-        device_id: String,
+        key_id: String,
         plaintext: Buffer,
     ) -> Result<JsUnknown> {
         let channel: engine::EngineChannelIdentity = env.from_js_value(channel)?;
         let sealed = self
             .inner
-            .seal_message(&channel, &epoch_id, &device_id, &plaintext)
+            .seal_message(&channel, &epoch_id, &key_id, &plaintext)
             .map_err(to_napi)?;
         env.to_js_value(&sealed)
     }
@@ -306,6 +309,9 @@ impl NodeEngine {
     ///
     /// ⚠⚠ **Takes no branch argument, and must not be given one** — the branch feeds a key derivation
     /// and the AAD, so naming it would be choosing the key schedule rather than identifying it (D57).
+    ///
+    /// ⓘ A message that fails to authenticate changes nothing: the chain, its retained keys and every
+    /// consumed position are left as they were.
     #[napi(js_name = "openMessage")]
     pub fn open_message(&mut self, env: Env, channel: JsUnknown, msg: JsUnknown) -> Result<Buffer> {
         let channel: engine::EngineChannelIdentity = env.from_js_value(channel)?;

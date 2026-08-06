@@ -220,9 +220,9 @@ fn epoch_bundle_verifies_and_a_swapped_member_set_does_not() {
 #[test]
 fn non_member_cannot_open_foreign_epoch() {
     let sealed_json = serde_json::json!({
-        "channelTag": "a-tag-mallory-holds-no-root-for",
+        "branchTag": "a-tag-mallory-holds-no-root-for",
         "senderDid": "did:plc:alice",
-        "deviceId": "devA",
+        "senderKeyId": "a-key-id",
         "pos": 0,
         "iv": vec![0u8; 12],
         "ciphertext": vec![1u8, 2, 3],
