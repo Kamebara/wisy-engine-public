@@ -19,7 +19,7 @@ fn epoch_code_gate_admits_a_joiner_through_the_engine() {
         bob.redeem_epoch_code_gate(&chan(), "chan_epoch_1", &gate, "J4K7-Q2ZP")
             .err(),
         Some(EngineError::Invalid(
-            "this epoch is not the accepted head of that channel, so nothing can vouch for the key"
+            "no epoch of that channel has been accepted, so nothing can vouch for the key"
         ))
     );
 
@@ -35,7 +35,6 @@ fn epoch_code_gate_admits_a_joiner_through_the_engine() {
     let msg = alice
         .seal_message(
             &chan(),
-            "chan_epoch_1",
             &device_of(&bundle, "did:plc:alice"),
             b"code-gate hi",
         )
@@ -83,7 +82,6 @@ fn question_gate_admits_a_joiner_through_the_engine() {
     let msg = alice
         .seal_message(
             &chan(),
-            "chan_epoch_1",
             &device_of(&bundle, "did:plc:alice"),
             b"answer-gate hi",
         )
@@ -160,12 +158,7 @@ fn a_forged_gate_key_cannot_bar_the_real_one() {
     assert!(bob.holds_epoch(&chan(), "chan_epoch_1"));
     sending(&mut alice, &bundle, &readings);
     let msg = alice
-        .seal_message(
-            &chan(),
-            "chan_epoch_1",
-            &device_of(&bundle, "did:plc:alice"),
-            b"still here",
-        )
+        .seal_message(&chan(), &device_of(&bundle, "did:plc:alice"), b"still here")
         .unwrap();
     assert_eq!(bob.open_message(&chan(), &msg).unwrap(), b"still here");
 
@@ -177,7 +170,7 @@ fn a_forged_gate_key_cannot_bar_the_real_one() {
             .redeem_epoch_code_gate(&chan(), "chan_epoch_1", &trap, "COME-ON-IN")
             .err(),
         Some(EngineError::Invalid(
-            "this epoch is not the accepted head of that channel, so nothing can vouch for the key"
+            "no epoch of that channel has been accepted, so nothing can vouch for the key"
         ))
     );
     let mut alice_again = engine("did:plc:alice", 1);

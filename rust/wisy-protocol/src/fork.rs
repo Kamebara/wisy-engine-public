@@ -71,6 +71,7 @@
 //! including the readers who took the other rival at 5. A height's life is
 //! `open → tip → contested → carried → settled`.
 
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// What entitled a record's minter to mint at the slot it sits in.
@@ -85,7 +86,8 @@ use std::collections::{BTreeMap, BTreeSet};
 /// that forgot the field, or a caller that filled a struct with `..Default::default()`, would be
 /// asserting policy authority it never established. ⇒ every construction states it, and the engine
 /// states it from a **verified transition or a verified admission verdict** and from nowhere else.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum MintAuthority {
     /// The parent's own `mayMint` names this DID.
     Policy,
@@ -98,7 +100,8 @@ pub enum MintAuthority {
 /// ⓘ Everything here was established by the engine's acceptance path before this module is called:
 /// the signature, the minter join, the transition against **this** parent, and the policy that says
 /// who may mint the next height. This is the shadow that arithmetic is done on, not a claim.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct BranchRecord {
     /// The record's content address — the one value in it nobody chooses.
     pub cid: String,
@@ -120,7 +123,8 @@ pub struct BranchRecord {
 ///
 /// ⚠⚠ **It disowns a *slot*, not a cid.** A minter who published two rivals at one height would
 /// otherwise withdraw one and keep the other, and the settlement rule would count them as finished.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Withdrawal {
     /// The height being signed away.
     pub height: u64,
@@ -134,7 +138,8 @@ pub struct Withdrawal {
 }
 
 /// One member of the parent's authorised set carrying one rival.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Vote {
     /// The contested height.
     pub height: u64,
@@ -222,7 +227,8 @@ pub struct Canonicalization {
 /// never be re-opened, so nothing below it can change any answer — but the walk still needs two facts
 /// the dropped records carried: which record the chain stands on, and whose policy governs the height
 /// above it. Those move here, and everything else goes.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Floor {
     /// The settled height this evidence begins at.
     pub height: u64,

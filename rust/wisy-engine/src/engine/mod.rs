@@ -37,6 +37,7 @@ use wisy_protocol::epoch::{
     epoch_key_commitment, generate_epoch_key, unwrap_epoch_key_for_device,
     wrap_epoch_key_for_device, DeviceWrapContext, WrappedEpochKey, EPOCH_KEY_LEN,
 };
+use wisy_protocol::fork::{BranchRecord, Floor, HeightStatus, MintAuthority, Vote, Withdrawal};
 use wisy_protocol::identity::{
     fingerprints_from_public, Fingerprints, Identity, CRYPTO_IDENTITY_VERSION, CRYPTO_SUITE,
 };
@@ -61,10 +62,10 @@ use crate::types::{
     EngineAcceptParams, EngineAcceptedEpoch, EngineBundle, EngineChannelHead,
     EngineChannelIdentity, EngineDeviceKey, EngineDeviceKeyMint, EngineDeviceList,
     EngineDeviceSnapshot, EngineDna, EngineEncryptedRef, EngineEpochRef, EngineFingerprints,
-    EngineGateEnvelope, EngineIdentityRecord, EngineLocatedBundle, EngineLocatedIdentity,
-    EngineMemberSetEntry, EngineNotWrapped, EnginePassphraseEnvelope, EnginePolicy,
-    EngineProvisionParams, EngineQuestionGate, EngineRecoveryFault, EngineRotationProof,
-    EngineSealedField, EngineSealedMessage, EngineSeqFloor, EngineShadowSeal,
+    EngineForkStatement, EngineGateEnvelope, EngineIdentityRecord, EngineLocatedBundle,
+    EngineLocatedIdentity, EngineMemberSetEntry, EngineNotWrapped, EnginePassphraseEnvelope,
+    EnginePolicy, EngineProvisionParams, EngineQuestionGate, EngineRecoveryFault,
+    EngineRotationProof, EngineSealedField, EngineSealedMessage, EngineSeqFloor, EngineShadowSeal,
     EngineTransitionDelta, EngineWrappedKey,
 };
 
@@ -92,7 +93,13 @@ pub struct Engine {
     /// ⚠⚠ And the channel half is `(foundedBy, channelId)`, never the rkey alone — an rkey is unique
     /// in one repository, so the same denial arrives one level up otherwise (D10, see
     /// [`EngineChannelIdentity`]).
-    epoch_keys: HashMap<(EngineChannelIdentity, String), HeldEpoch>,
+    ///
+    /// ⚠⚠ **And the epoch half is a [`EpochSlot`] rather than the `epochId`, because two rivals share
+    /// one.** Keyed on the minter-chosen string, the second of two records at a contested height was
+    /// refused by *an epoch has one key* — a rule shipped on purpose, doing the opposite of what it
+    /// was for. Both rivals' roots must be held: holding a key is not a decision, and it is what keeps
+    /// a losing branch's messages readable after the argument is over.
+    epoch_keys: BTreeMap<(EngineChannelIdentity, EpochSlot), HeldEpoch>,
     /// Per-channel acceptance state: which genesis the chain started from, where its head was read,
     /// and how high each member's identity sequence has ratcheted.
     ///
@@ -136,6 +143,27 @@ pub struct Engine {
     /// a key the branch does not name opens nothing. ⓘ Which is what makes filling it liberally safe and
     /// keeping it for ever correct.
     devices: BTreeMap<(String, String), [u8; SIGN_KEY_LEN]>,
+}
+
+/// Which epoch inside a channel a held root belongs to.
+///
+/// ⚡⚡ **Two states, because a minter holds a root before its address exists.** A record's content
+/// address is assigned by the repository that stored it, so between provisioning an epoch and reading
+/// the published record back there is nothing to key a root on except the `epochId` its own minter
+/// chose. That is not a name the protocol trusts — two rivals can share one — so it is not a name the
+/// engine keeps: the first acceptance that supplies an address **promotes** the slot, and from then on
+/// the root is filed under the one value in the record nobody chose (D57).
+///
+/// ⚠ The promotion is the reason this is an enum rather than an `Option<String>` beside a key: a
+/// pending slot and a published one must never collide, and a `Pending` that was quietly readable as a
+/// `Published` is exactly the collision.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum EpochSlot {
+    /// Minted here and not yet read back: no record exists, so no address does. ⓘ Unique among this
+    /// device's own un-published mints, which is all it has to be.
+    Pending(String),
+    /// Accepted at a record: its content address.
+    Published(String),
 }
 
 /// A held epoch root, and the record it was accepted at if it has been.
@@ -192,9 +220,13 @@ struct Branch {
 
 /// What this engine has established about one channel's chain.
 struct ChannelState {
-    /// The accepted head, exactly as it was read — the whole bundle, because verifying the next
-    /// transition needs the predecessor's member set, policy and height, not a digest of them.
-    head: EngineLocatedBundle,
+    /// Every accepted record, the evidence over them, and what they come to
+    /// ([`crate::engine::branches`]).
+    ///
+    /// ⚡⚡ **This was one `head` and is now a set with a function over it.** A head is a decision
+    /// taken when a record arrived; a canonicalization is a decision taken from what the parties
+    /// signed. The whole of phase 5.1 is that substitution — see [`wisy_protocol::fork`].
+    branches: Branches,
     /// The identity-sequence floor the chain's acceptances have raised (D43).
     ///
     /// ⚠⚠ **Not [`Engine::identities`] with fewer fields, and the two must not be merged.** This is
@@ -203,10 +235,6 @@ struct ChannelState {
     /// epoch another accepts, which is a chain split dressed as a security check — and reading the
     /// private one as a floor would refuse every honest older citation in the next channel along.
     floor: BTreeMap<String, u64>,
-    /// The result the head's acceptance produced, so re-accepting the head is idempotent: a re-walked
-    /// chain or an at-least-once delivery re-presents records, and a refusal would make every caller
-    /// keep its own bookkeeping of what it already handed in.
-    last: AcceptedRecord,
     /// The message chains this channel's branches carry, in both directions ([`crate::chains`]).
     chains: Chains,
 }
@@ -237,7 +265,7 @@ struct AcceptedRecord {
 /// local blob it wrote itself. They move for different reasons and at different times — a checkpoint
 /// whose layout changed under an unchanged protocol would otherwise be read as the old shape, which is
 /// the failure a version exists to make impossible.
-const CHECKPOINT_FORMAT: u32 = 7;
+const CHECKPOINT_FORMAT: u32 = 8;
 
 /// How many leading bytes of a sealed checkpoint are the format number.
 ///
@@ -258,7 +286,21 @@ const CHECKPOINT_VERSION_LEN: usize = 4;
 #[serde(rename_all = "camelCase")]
 struct CheckpointPayload {
     channel: EngineChannelIdentity,
-    head: EngineLocatedBundle,
+    /// Every record this engine has accepted for the channel, with what accepting each established.
+    ///
+    /// ⚠⚠ **Format 8's change, and it is not *more of the same field*.** A checkpoint that carried one
+    /// head came back as an engine that had made a decision it could no longer justify: the rival it
+    /// had seen, the withdrawal that settled the height, and the branch whose root it was still
+    /// holding were all gone, so a restored session answered *which chain is this* from a stored
+    /// verdict instead of from evidence — which is [[I13]] failing across a restart rather than across
+    /// a network.
+    records: Vec<AcceptedBranch>,
+    /// The withdrawals and votes this engine has verified, and the settled record they have been
+    /// compacted down to. ⓘ The canonicalization itself is **not** sealed: it is `f(evidence)`, and a
+    /// stored copy is a second answer that a build with a corrected function would keep believing.
+    withdrawals: Vec<Withdrawal>,
+    votes: Vec<Vote>,
+    fork_floor: Option<Floor>,
     floor: Vec<EngineSeqFloor>,
     /// ⚠⚠ **Restored with the head, and the restart is worthless without it.** A checkpoint that
     /// carried the chain position and forgot whose keys the chain had established would come back
@@ -272,7 +314,6 @@ struct CheckpointPayload {
     /// is engine-wide and append-only, so a checkpoint is a *subset* of it and never an account of it.
     #[serde(default)]
     devices: Vec<CatalogEntry>,
-    last: AcceptedRecord,
     /// The message chains, both directions, positions and keys.
     ///
     /// ⚠⚠ **A restart that forgot these would reopen what corrections 3 and 4 close** — the send
@@ -319,7 +360,7 @@ impl Engine {
             identity,
             did,
             device_keys: HashMap::new(),
-            epoch_keys: HashMap::new(),
+            epoch_keys: BTreeMap::new(),
             channels: BTreeMap::new(),
             identities: BTreeMap::new(),
             devices: BTreeMap::new(),
@@ -327,6 +368,22 @@ impl Engine {
     }
 
     // --- internals ---------------------------------------------------------
+
+    /// Which slot a caller-supplied `epochId` names in one channel.
+    ///
+    /// ⚡⚡ **A published record's address wins over a pending mint of the same name, and that is the
+    /// promotion working rather than a preference.** A minter holds its root under `Pending(epochId)`
+    /// until it reads its own record back; once it has, the pending slot is gone and the only answer
+    /// is the address. ⓘ Two accepted records sharing one `epochId` is refused rather than guessed at
+    /// — see [`Branches::by_epoch_id`].
+    fn slot_of(&self, channel: &EngineChannelIdentity, epoch_id: &str) -> Result<EpochSlot> {
+        if let Some(state) = self.channels.get(channel) {
+            if let Some(branch) = state.branches.by_epoch_id(epoch_id)? {
+                return Ok(EpochSlot::Published(branch.located.cid.clone()));
+            }
+        }
+        Ok(EpochSlot::Pending(epoch_id.to_string()))
+    }
 
     fn epoch_key(
         &self,
@@ -337,8 +394,9 @@ impl Engine {
     }
 
     fn held(&self, channel: &EngineChannelIdentity, epoch_id: &str) -> Result<&HeldEpoch> {
+        let slot = self.slot_of(channel, epoch_id)?;
         self.epoch_keys
-            .get(&(channel.clone(), epoch_id.to_string()))
+            .get(&(channel.clone(), slot))
             .ok_or(EngineError::Invalid("epoch key not held"))
     }
 
@@ -350,12 +408,14 @@ impl Engine {
     /// does when two roots it holds are equal, and that is the question the test asks.
     #[cfg(test)]
     fn force_shared_root(&mut self, channel: &EngineChannelIdentity, from: &str, to: &str) {
-        let root = self.epoch_keys[&(channel.clone(), from.to_string())]
-            .root
-            .clone();
+        let (from, to) = (
+            self.slot_of(channel, from).unwrap(),
+            self.slot_of(channel, to).unwrap(),
+        );
+        let root = self.epoch_keys[&(channel.clone(), from)].root.clone();
         let held = self
             .epoch_keys
-            .get_mut(&(channel.clone(), to.to_string()))
+            .get_mut(&(channel.clone(), to))
             .expect("the epoch to re-root is held");
         if let Some(branch) = held.branch.as_mut() {
             branch.tag = branch_tag_of(root.as_slice(), channel, &branch.cid);
@@ -398,6 +458,7 @@ impl Engine {
 // every one of them — rather than ten `use` lists that drift apart and then disagree about which
 // `CryptoService` was meant.
 use acceptance::*;
+use branches::{may_mint_of, AcceptedBranch, Branches};
 use convert::*;
 use identity::{devices_of, IdentityAnchor};
 use messaging::{admissible_senders, branch_tag_of};
@@ -411,9 +472,11 @@ use messaging::signed_view;
 // `use wisy_protocol::…` of its parent, so a same-named pair would silently make every `dna::` in this
 // crate mean the wrapper instead of the protocol.
 mod acceptance;
+mod branches;
 mod convert;
 mod dna_code;
 mod epoch;
+mod fork;
 mod gates;
 mod identity;
 mod messaging;

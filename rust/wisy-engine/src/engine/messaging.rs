@@ -8,44 +8,58 @@ use super::*;
 impl Engine {
     // --- messages (v2 ratchet) --------------------------------------------
 
-    /// Seal a message under a held epoch key using the v2 ratchet. `key_id` names which of this
-    /// identity's device keys is sending; the position is the engine's. Errors if the epoch key is not
-    /// held, if no record has been accepted for it yet, or if the chain has reached its epoch's cap.
+    /// Seal a message on this channel's canonical branch using the v2 ratchet. `key_id` names which of
+    /// this identity's device keys is sending; the position, **and the epoch**, are the engine's.
     ///
-    /// ⚠⚠ **`channel_id` names the key and never travels with the message.** It is how the engine
-    /// finds the root — an epoch is identified by its channel and its id — and it deliberately stays
-    /// out of [`EngineSealedMessage`], because a channel id beside a ciphertext is the identifier
-    /// `channelTag` and `channelUriEnc` exist to keep off a public record. The caller reading a
-    /// conversation already knows which one it is in.
+    /// ⚡⚡ **It no longer takes an epoch, and that is [[D57]] finally applied on the sending side.**
+    /// The branch a message is sealed on is a content address the engine derived; a caller naming an
+    /// epoch was a caller choosing the key schedule its own message would be judged under — the exact
+    /// input the receive side has refused since the `branchTag` selector landed. ⇒ the engine reads
+    /// its own canonicalization and sends on the tip, which is the same answer every other reader of
+    /// the same evidence computes.
+    ///
+    /// ⚡⚡ **A contested height does not stop the sending, and that is not a concession — it is why
+    /// the tip is allowed to retreat at all.** The tip falls back to the highest record reached
+    /// without an argument, and epoch keys are cumulative, so every member of the contested height is
+    /// still a member of the one below it and still holds its root. ⇒ what stalls at a contested
+    /// height is **membership** — join, leave, re-key, revocation — and nothing else, which is
+    /// exactly where §*The price, stated exactly where it falls* puts it.
+    ///
+    /// ⚠ The one case with nothing to send on is an argument at the very bottom, where there is no
+    /// record underneath to fall back to.
+    ///
+    /// ⚠⚠ **`channel` names the key and never travels with the message.** It is how the engine finds
+    /// the root, and it deliberately stays out of [`EngineSealedMessage`], because a channel id beside
+    /// a ciphertext is the identifier `channelTag` and `channelUriEnc` exist to keep off a public
+    /// record. The caller reading a conversation already knows which one it is in.
     pub fn seal_message(
         &mut self,
         channel: &EngineChannelIdentity,
-        epoch_id: &str,
         key_id: &str,
         plaintext: &[u8],
     ) -> Result<EngineSealedMessage> {
+        // ⚡ The tip, and a channel whose lowest argument is unresolved has none — see the note above.
+        let tip = self
+            .channels
+            .get(channel)
+            .and_then(|s| s.branches.canonical().tip.clone())
+            .ok_or(EngineError::Invalid(
+                "this channel has no canonical record to send on: its chain is contested, or nothing has been accepted",
+            ))?;
         let held = self
             .epoch_keys
-            .get(&(channel.clone(), epoch_id.to_string()))
-            .ok_or(EngineError::Invalid("epoch key not held"))?;
-        let branch = held.branch.as_ref().ok_or(EngineError::Invalid(
-            "this epoch has not been accepted at a record yet, so there is no branch to send on",
-        ))?;
+            .get(&(channel.clone(), EpochSlot::Published(tip.clone())))
+            .ok_or(EngineError::Invalid(
+                "this engine does not hold the key of the record this channel is working on",
+            ))?;
         // ⚡⚡ **You send into the epoch the chain has arrived at, never into one it has left.** Which
         // is derived rather than flagged: an epoch whose chain state was dropped by
         // [`Engine::forget_epoch`] — or whose root came back out of the History Vault — restarts its
         // send counter at zero, and a restarted counter writes a second message at a coordinate one
-        // key has already used. There is no field saying *this branch was forgotten*; there is the
-        // head, and a branch that is not the head is one this device has no business sending on.
-        let at_head = self
-            .channels
-            .get(channel)
-            .is_some_and(|s| s.head.cid == branch.cid);
-        if !at_head {
-            return Err(EngineError::Invalid(
-                "this epoch is not the channel's accepted head, and a chain that has been left is not one to send on",
-            ));
-        }
+        // key has already used.
+        let branch = held.branch.as_ref().ok_or(EngineError::Invalid(
+            "this epoch has not been accepted at a record yet, so there is no branch to send on",
+        ))?;
         // ⛔ Rule 0, on the sending side, and it runs before the counter moves. A key this engine
         // holds is not the same fact as a key this branch admits: a device that was revoked, has
         // expired, or was minted after the epoch was cut is loaded here and named by nothing the

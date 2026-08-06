@@ -181,6 +181,13 @@ pub(super) struct Reading {
     pub(super) seq: u64,
     pub(super) live: Vec<String>,
     pub(super) signing: [u8; 32],
+    /// The identity fingerprint of the record itself, as [`verify_identity_record`] computed it.
+    ///
+    /// ⚡ **Carried because [[Q21]] asks a question about *which* identity this is, not about its
+    /// keys.** An anchor keeps its retired identities as fingerprints, so telling *the identity this
+    /// DID is now* from *one it replaced* is a comparison against this value — and re-deriving it
+    /// where the question is asked would be a second answer to what the verifier already computed.
+    pub(super) identity_fp: String,
 }
 
 /// What one DID's records would establish — pending the coverage verdict that decides whether this
@@ -261,8 +268,10 @@ pub(super) fn verify_readings(
                 (IdentityAnchor::adopt(oldest, &fp, cid), true)
             }
         };
+        let mut identity_fp = anchor.head.identity_fp.clone();
         for (next, cid) in walk {
             let fp = verify_identity_record(next)?;
+            identity_fp = fp.identity.clone();
             anchor.admit(next, &fp, cid)?;
             devices.extend(devices_of(next)?);
         }
@@ -291,6 +300,7 @@ pub(super) fn verify_readings(
             seq: located.record.identity_seq,
             live,
             signing,
+            identity_fp,
         };
         if readings
             .insert(located.record.did.clone(), reading)
@@ -334,13 +344,34 @@ pub(super) fn commits_to(
 }
 
 /// One channel's acceptance state as the boundary reports it.
+///
+/// ⚡⚡ **A head is now a reading rather than a record**, so what crosses is the whole answer: where
+/// this reader is working, what can no longer be argued about, which branches are live, and which
+/// valid joins have to be minted again somewhere else. A caller given only *the head* could not tell a
+/// settled chain from a contested one, and *contested* is the state where a client owes the person an
+/// explanation of why nothing will send.
 pub(super) fn head_of(channel: &EngineChannelIdentity, state: &ChannelState) -> EngineChannelHead {
+    let canonical = state.branches.canonical();
+    let tip = state.branches.tip();
     EngineChannelHead {
         channel: channel.clone(),
-        epoch_id: state.head.bundle.epoch_id.clone(),
-        epoch_number: state.head.bundle.epoch_number,
-        cid: state.head.cid.clone(),
+        epoch_id: tip
+            .map(|b| b.located.bundle.epoch_id.clone())
+            .unwrap_or_default(),
+        epoch_number: tip.map(|b| b.located.bundle.epoch_number).unwrap_or(0),
+        cid: canonical.tip.clone().unwrap_or_default(),
         seq_floor: seq_floor(&state.floor),
+        settled_height: canonical.settled_height,
+        settled_cid: canonical.settled_cid.clone(),
+        // ⓘ Any height, not the top one: an argument anywhere is what stops the chain climbing past
+        // it, and a caller that only knew about the highest would report a stalled channel as healthy.
+        contested: canonical
+            .statuses
+            .values()
+            .any(|s| matches!(s, HeightStatus::Contested(_))),
+        branches: canonical.branches.clone(),
+        withdrawn: canonical.withdrawn.clone(),
+        rebase: canonical.rebase.clone(),
     }
 }
 

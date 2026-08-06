@@ -215,8 +215,31 @@ impl Engine {
             channel_id: bundle.channel_id.clone(),
         };
 
-        // 1 · Where this epoch stands, judged against the engine's own state.
-        let delta = match self.channels.get(&channel) {
+        // 1 · A record this engine has already accepted. ⚡ Re-presenting it re-derives access rather
+        // than replaying it: a fresh session that loaded a checkpoint has the acceptance and none of
+        // the keys, and `held` is a fact about this key store at this moment. ⓘ A fault taking the
+        // root up is refused here exactly as on a first acceptance — a record being one this engine
+        // has seen before does not make its wrap any less broken.
+        if self
+            .channels
+            .get(&channel)
+            .is_some_and(|s| s.branches.get(&next.cid).is_some())
+        {
+            self.take_up_record(&channel, &next.cid)?;
+            // ⚡⚡ **And the evidence beside it is read, which it used to not be.** Returning here on
+            // the strength of *I have seen this record* threw away every identity record the caller
+            // had just fetched — so a member unresolvable at acceptance stayed unattributable for the
+            // life of the epoch. See [`Engine::enrich`].
+            return self.enrich(&channel, &next.cid, &resolved);
+        }
+
+        // 2 · ⚡⚡ **Where this epoch stands is judged against the record it names, never against
+        // *the* head.** A rival at a contested height agrees with its twin on every field either can
+        // state; what tells them apart is which record each was built on, and that is a content
+        // address nobody chooses. ⇒ a second record at an accepted height is no longer refused as
+        // *this height is already accepted* — it joins the set, and [`wisy_protocol::fork`] says what
+        // the two come to. That refusal was `first-seen`, and it is what phase 5.1 exists to delete.
+        let (delta, parent) = match bundle.previous_bundle_cid.as_deref() {
             None => {
                 if bundle.epoch_number != 1 {
                     return Err(EngineError::Invalid(
@@ -224,52 +247,41 @@ impl Engine {
                     ));
                 }
                 verify_epoch_genesis(bundle, &founded_by)?;
-                EngineTransitionDelta::default()
+                (EngineTransitionDelta::default(), None)
             }
-            Some(state) => {
-                let head = &state.head;
-                if bundle.epoch_number == head.bundle.epoch_number && next.cid == head.cid {
-                    // ⚡ Re-presenting the head re-derives access rather than replaying it: a fresh
-                    // session that loaded a checkpoint has the acceptance and none of the keys, and
-                    // `held` is a fact about this key store at this moment. ⓘ A fault taking the root
-                    // up is refused here exactly as it would be on a first acceptance — the record
-                    // being one this engine has seen before does not make its wrap any less broken.
-                    self.take_up(&channel)?;
-                    // ⚡⚡ **And the evidence beside it is read, which it used to not be.** Returning
-                    // here on the strength of *I have seen this record* threw away every identity
-                    // record the caller had just fetched — so a member unresolvable at acceptance
-                    // stayed unattributable for the life of the epoch, and the only ways out were a
-                    // new epoch or a fresh engine re-walking the chain. See [`Engine::enrich`].
-                    return self.enrich(&channel, &resolved);
-                }
-                if bundle.epoch_number <= head.bundle.epoch_number {
-                    // ⚡⚡ A rival. At a contested height every field the two records can state about
-                    // themselves agrees; what settles it is that this engine already accepted one of
-                    // them, and a decision taken is not retaken because somebody re-asks.
-                    return Err(EngineError::Invalid(
-                        "this height is already accepted, and this is not the record it was accepted at",
-                    ));
-                }
-                if bundle.epoch_number > head.bundle.epoch_number + 1 {
-                    return Err(EngineError::Invalid(
-                        "it is built above the accepted head, and the chain between them is missing",
-                    ));
-                }
-                // ⚡⚡ The predecessor is the head this engine accepted, named by the address *it* was
-                // read at — never by a claim the new epoch makes about its own parentage. Two rivals
-                // at height `N` can agree on every stated field; only this says which one the chain
-                // continued from.
-                if bundle.previous_bundle_cid.as_deref() != Some(head.cid.as_str()) {
-                    return Err(EngineError::Invalid(
-                        "it does not name the record its predecessor was read at",
-                    ));
-                }
-                // ⓘ The founder is the policy authority `mayMint: creator` reads. They are the same DID
-                // until D6's transfer separates governing a channel from having founded it; the chain
-                // rule will read the founder either way, which is why the state keys on it.
-                verify_epoch_transition(&head.bundle, bundle, &founded_by)?
+            Some(parent_cid) => {
+                let previous = self
+                    .channels
+                    .get(&channel)
+                    .and_then(|s| s.branches.get(parent_cid))
+                    .map(|b| b.located.bundle.clone())
+                    .ok_or(EngineError::Invalid(
+                        "it names a predecessor this engine has not accepted",
+                    ))?;
+                // ⓘ The founder is the policy authority `mayMint: creator` reads. They are the same
+                // DID until D6's transfer separates governing a channel from having founded it; the
+                // chain rule will read the founder either way, which is why the state keys on it.
+                let delta = verify_epoch_transition(&previous, bundle, &founded_by)?;
+                (delta, Some(previous))
             }
         };
+        // ⚡⚡ **What entitled the minter, which is [[D62.1]]'s whole input.** A DID the parent's own
+        // signed member set names is minting on the parent's policy: a claim on *that slot*, which
+        // dies with it. A DID it does not name got here through `selfAdmit` (D31) — an admission — and
+        // an admission is a claim on **the channel**, so it is portable and rebases rather than
+        // contesting a height somebody else has already settled.
+        let authority = match &parent {
+            Some(previous)
+                if !previous
+                    .member_set
+                    .iter()
+                    .any(|m| m.did == bundle.created_by) =>
+            {
+                MintAuthority::Admission
+            }
+            _ => MintAuthority::Policy,
+        };
+        let may_mint_next = may_mint_of(bundle, &founded_by)?;
 
         // 3 · Evidence: every record verified, continued from the identity this engine has already
         // established for that member, and every fact derived from what survived.
@@ -339,7 +351,64 @@ impl Engine {
             ));
         }
 
-        // 7 · Last of the checks, because nothing above it depends on this engine being a member at
+        // 7 · ⚡⚡ **[[Q21]], and the distinction that closes it is one only the branch model has.** A
+        // retired signing key still satisfies every check in a channel whose D43 floor never reached
+        // the rotation — and the reason it could not simply be refused was that an engine cannot tell
+        // *walking history* from *being handed a new epoch*, because `createdAt` is self-asserted. It
+        // can now: **a canonical advance is by construction not history being walked.** A record built
+        // on the record this engine is currently working from is an advance; anything else is a branch
+        // or a backfill, and those keep reading exactly as [[D56.2]] requires.
+        //
+        // ⓘ Judged against the anchor as it stood **before** this call, so an acceptance that carries
+        // the rotation chain itself is not refused by the rotation it is delivering.
+        let advances = self.channels.get(&channel).map_or(parent.is_none(), |s| {
+            s.branches.canonical().tip.as_deref() == bundle.previous_bundle_cid.as_deref()
+        });
+        if advances
+            && self
+                .identities
+                .get(&bundle.created_by)
+                .is_some_and(|anchor| anchor.has_retired(&minter.identity_fp))
+        {
+            return Err(EngineError::Invalid(
+                "this epoch is signed by an identity this engine has watched its owner replace, and it advances the chain",
+            ));
+        }
+
+        // 8 · ⚠⚠ **What the canonicalization says with this record in it — asked before anything
+        // moves.** Three answers, and only one of them is *accepted*: it joins the branch set, or it
+        // is a valid join that landed on a height somebody else has already settled and must be minted
+        // again on the canonical tip ([[D62.1]]), or the whole evidence set is more than this engine
+        // will read.
+        let shadow = BranchRecord {
+            cid: next.cid.clone(),
+            height: bundle.epoch_number,
+            parent: bundle.previous_bundle_cid.clone(),
+            minter: bundle.created_by.clone(),
+            authority,
+            may_mint_next: may_mint_next.clone(),
+        };
+        let reading = match self.channels.get(&channel) {
+            Some(state) => state.branches.reading_with(&shadow)?,
+            None => Branches::new(&founded_by).reading_with(&shadow)?,
+        };
+        if reading.rebase.contains(&next.cid) {
+            // ⚡ Nothing is held and nothing is stored: the record is not part of this chain, and the
+            // caller's answer is *mint the same join again, on the tip this names*. ⓘ Which is the one
+            // place `rebase` is a live outcome rather than an arithmetic category — see [[D62.1]].
+            return Ok(EngineAcceptedEpoch {
+                epoch_id: bundle.epoch_id.clone(),
+                delta,
+                confirmed: seq_floor(verified.confirmed()),
+                unverified: verified.unverified().to_vec(),
+                seq_floor: seq_floor(&floor),
+                first_contact: Vec::new(),
+                held: false,
+                rebase_onto: reading.tip.clone(),
+            });
+        }
+
+        // 9 · Last of the checks, because nothing above it depends on this engine being a member at
         // all: a reader walking a chain for a channel it is not in accepts every epoch and holds none.
         // ⓘ [`Engine::open_epoch`] reads; it installs nothing.
         let root = self.open_epoch(&founded_by, bundle, &next.rkey)?;
@@ -372,11 +441,6 @@ impl Engine {
         // before the offending one, and written their device keys, for a chain it then declined to
         // advance. A caller cannot undo any of that, and the retry meets the wreckage of the attempt.
         let fresh = self.stage_devices(rows)?;
-        if let Some(key) = root {
-            self.hold(&channel, &bundle.epoch_id, key, Some(&next))?;
-        }
-        self.install_devices(fresh);
-        self.identities.extend(anchors);
         let last = AcceptedRecord {
             epoch_id: bundle.epoch_id.clone(),
             delta,
@@ -385,28 +449,30 @@ impl Engine {
             seq_floor: seq_floor(&floor),
             first_contact,
         };
-        // ⓘ Answered from the key store like every other acceptance, rather than from what this call
-        // happened to do: a joiner who redeemed a gate holds the root without any wrap addressing them,
-        // and *did this bundle carry a wrap for me* is not the question the caller asked.
-        let accepted = self.answer(&channel, &last);
         // ⓘ The chains carry across the height, because they are per **branch** and not per head: a
         // message of epoch `N` can still arrive after `N+1` is accepted, and its chain is the one that
         // knows which of its positions have already been spent.
-        let chains = self
+        let state = self
             .channels
-            .remove(&channel)
-            .map(|s| s.chains)
-            .unwrap_or_default();
-        self.channels.insert(
-            channel,
-            ChannelState {
-                head: next,
-                floor,
-                last,
-                chains,
-            },
-        );
-        Ok(accepted)
+            .entry(channel.clone())
+            .or_insert_with(|| ChannelState {
+                branches: Branches::new(&founded_by),
+                floor: BTreeMap::new(),
+                chains: Chains::default(),
+            });
+        state.floor = floor;
+        state.branches.adopt(AcceptedBranch {
+            located: next.clone(),
+            last,
+            authority,
+            may_mint_next,
+        })?;
+        if let Some(key) = root {
+            self.hold(&channel, &bundle.epoch_id, key, Some(&next))?;
+        }
+        self.install_devices(fresh);
+        self.identities.extend(anchors);
+        Ok(self.answer(&channel, &next.cid))
     }
 
     /// Open the wraps this device is addressed by, if this epoch addressed any.
@@ -498,24 +564,35 @@ impl Engine {
         epoch_id: &str,
         key: Zeroizing<[u8; EPOCH_KEY_LEN]>,
     ) -> Result<()> {
-        let head = self
+        let at = self
             .channels
             .get(channel)
-            .map(|s| s.head.clone())
-            .filter(|h| h.bundle.epoch_id == epoch_id)
             .ok_or(EngineError::Invalid(
-                "this epoch is not the accepted head of that channel, so nothing can vouch for the key",
-            ))?;
-        if !commits_to(&channel.founded_by, &head.bundle, &key)? {
+                "no epoch of that channel has been accepted, so nothing can vouch for the key",
+            ))?
+            .branches
+            .by_epoch_id(epoch_id)?
+            .ok_or(EngineError::Invalid(
+                "this epoch is not one this engine has accepted a record for, so nothing can vouch for the key",
+            ))?
+            .located
+            .clone();
+        if !commits_to(&channel.founded_by, &at.bundle, &key)? {
             return Err(EngineError::Invalid(
                 "a redeemed gate key does not commit to this epoch",
             ));
         }
-        self.hold(channel, epoch_id, key, Some(&head))
+        self.hold(channel, epoch_id, key, Some(&at))
     }
 
-    /// Take up the root of a channel's accepted head, if this session can now open it and does not
-    /// already hold it. Answers whether it is held afterwards.
+    /// Take up the roots of **every** record this engine has accepted for one channel, if this
+    /// session can now open them.
+    ///
+    /// ⚡⚡ **Every record, because a channel is a set of branches and not a head.** Sweeping only the
+    /// head would leave a rival's root shut — and a losing branch's messages staying readable is the
+    /// whole reason both rivals' wraps are taken up, since holding a key is not a decision. It would
+    /// also leave every epoch below the head shut after a restart, which is what a cumulative key
+    /// schedule exists to prevent.
     ///
     /// ⚡⚡ **Because `held` is a fact about a key store and acceptance is a fact about a chain, and a
     /// checkpoint carries only the second.** A restored session has the whole accepted head — the
@@ -543,15 +620,51 @@ impl Engine {
         let Some(state) = self.channels.get(channel) else {
             return Ok(false);
         };
-        let epoch_id = state.head.bundle.epoch_id.clone();
-        let head = state.head.clone();
-        match self.open_epoch(&channel.founded_by, &head.bundle, &head.rkey)? {
-            Some(key) => {
-                self.hold(channel, &epoch_id, key, Some(&head))?;
-                Ok(true)
+        let records: Vec<String> = state
+            .branches
+            .all()
+            .map(|b| b.located.cid.clone())
+            .collect();
+        let tip = state.branches.canonical().tip.clone();
+        // ⚡ One record's fault does not stop the sweep, and it is still reported: the roots of the
+        // other branches are owed to this call regardless of which one is broken.
+        let mut fault = None;
+        for cid in &records {
+            if let Err(e) = self.take_up_record(channel, cid) {
+                fault.get_or_insert(e);
             }
-            None => Ok(self.holds_epoch(channel, &epoch_id)),
         }
+        if let Some(e) = fault {
+            return Err(e);
+        }
+        Ok(tip.is_some_and(|cid| self.holds_branch(channel, &cid)))
+    }
+
+    /// Take up the root of one accepted record.
+    pub(super) fn take_up_record(
+        &mut self,
+        channel: &EngineChannelIdentity,
+        cid: &str,
+    ) -> Result<()> {
+        let Some(at) = self
+            .channels
+            .get(channel)
+            .and_then(|s| s.branches.get(cid))
+            .map(|b| b.located.clone())
+        else {
+            return Ok(());
+        };
+        if let Some(key) = self.open_epoch(&channel.founded_by, &at.bundle, &at.rkey)? {
+            self.hold(channel, &at.bundle.epoch_id, key, Some(&at))?;
+        }
+        Ok(())
+    }
+
+    /// Whether the root of one accepted record is held. ⓘ Keyed on the address, so two rivals sharing
+    /// an `epochId` are two answers rather than one.
+    pub(super) fn holds_branch(&self, channel: &EngineChannelIdentity, cid: &str) -> bool {
+        self.epoch_keys
+            .contains_key(&(channel.clone(), EpochSlot::Published(cid.to_string())))
     }
 
     /// Add verified device verify keys to the catalog, refusing a second and different key under a
@@ -623,14 +736,18 @@ impl Engine {
     fn enrich(
         &mut self,
         channel: &EngineChannelIdentity,
+        cid: &str,
         resolved: &[EngineLocatedIdentity],
     ) -> Result<EngineAcceptedEpoch> {
         let state = self.channels.get(channel).ok_or(EngineError::Invalid(
             "no acceptance state is held for this channel",
         ))?;
-        let bundle = state.head.bundle.clone();
+        let branch = state.branches.get(cid).ok_or(EngineError::Invalid(
+            "this record is not one this engine has accepted for that channel",
+        ))?;
+        let bundle = branch.located.bundle.clone();
         let mut floor = state.floor.clone();
-        let mut last = state.last.clone();
+        let mut last = branch.last.clone();
 
         let Evidence {
             readings,
@@ -694,27 +811,42 @@ impl Engine {
         last.first_contact.sort();
         last.seq_floor = seq_floor(&floor);
 
-        let accepted = self.answer(channel, &last);
         let state = self.channels.get_mut(channel).expect("looked up above");
         state.floor = floor;
-        state.last = last;
-        Ok(accepted)
+        if let Some(branch) = state.branches.get_mut(cid) {
+            branch.last = last;
+        }
+        Ok(self.answer(channel, cid))
     }
 
     /// One acceptance's result with `held` read off the key store rather than off what was recorded.
-    pub(super) fn answer(
-        &self,
-        channel: &EngineChannelIdentity,
-        last: &AcceptedRecord,
-    ) -> EngineAcceptedEpoch {
+    ///
+    /// ⚡ Keyed on the record's own address rather than on its `epochId`: two rivals can share an
+    /// `epochId`, so *is this one held* has to name the record and not the epoch's own account of
+    /// itself (D57).
+    pub(super) fn answer(&self, channel: &EngineChannelIdentity, cid: &str) -> EngineAcceptedEpoch {
+        let last = self
+            .channels
+            .get(channel)
+            .and_then(|s| s.branches.get(cid))
+            .map(|b| b.last.clone())
+            .unwrap_or_else(|| AcceptedRecord {
+                epoch_id: String::new(),
+                delta: EngineTransitionDelta::default(),
+                confirmed: Vec::new(),
+                unverified: Vec::new(),
+                seq_floor: Vec::new(),
+                first_contact: Vec::new(),
+            });
         EngineAcceptedEpoch {
-            epoch_id: last.epoch_id.clone(),
-            delta: last.delta.clone(),
-            confirmed: last.confirmed.clone(),
-            unverified: last.unverified.clone(),
-            seq_floor: last.seq_floor.clone(),
-            first_contact: last.first_contact.clone(),
-            held: self.holds_epoch(channel, &last.epoch_id),
+            epoch_id: last.epoch_id,
+            delta: last.delta,
+            confirmed: last.confirmed,
+            unverified: last.unverified,
+            seq_floor: last.seq_floor,
+            first_contact: last.first_contact,
+            held: self.holds_branch(channel, cid),
+            rebase_onto: None,
         }
     }
 
@@ -726,12 +858,17 @@ impl Engine {
     /// something else under a name already taken is refused. ⚠ Without it, a root arriving by any
     /// route at all silently replaces one that arrived by a checked one.
     ///
-    /// ⚠⚠ The name is **the channel and the epoch**, never the epoch alone — see [`Engine::epoch_keys`]
-    /// for the denial that keying on a minter-chosen string invites.
-    /// ⚡ `at` is the record this epoch was accepted at, when there is one. Re-holding what is already
-    /// held is a no-op **except** for the branch: a root minted before its record was published gets
-    /// the address the first time an acceptance supplies it, which is the whole of how a minter becomes
-    /// able to send into their own epoch.
+    /// ⚠⚠ The name is **the channel and the slot**, never the `epochId` alone — see
+    /// [`Engine::epoch_keys`] for the denial that keying on a minter-chosen string invites, and
+    /// [`EpochSlot`] for why the slot has two shapes.
+    ///
+    /// ⚡⚡ **`at` is where the promotion happens, and it is the knot phase 5.1 had to untie.** A
+    /// minter holds a root *before* its record has an address, so it goes in under `Pending(epochId)`;
+    /// the first acceptance that supplies an address **moves** it to `Published(cid)`, which is how a
+    /// minter becomes able to send into its own epoch. ⇒ two rivals at one height land in two slots
+    /// even where their minters chose the same `epochId`, and the rule *an epoch has one key* stops
+    /// refusing the second of them — which is what it was doing before, having been shipped on purpose
+    /// for a different reason.
     pub(super) fn hold(
         &mut self,
         channel: &EngineChannelIdentity,
@@ -745,7 +882,24 @@ impl Engine {
             senders: admissible_senders(&located.bundle),
             protocol_version: located.bundle.protocol_version,
         });
-        let slot = (channel.clone(), epoch_id.to_string());
+        let pending = (channel.clone(), EpochSlot::Pending(epoch_id.to_string()));
+        let slot = match at {
+            Some(located) => (channel.clone(), EpochSlot::Published(located.cid.clone())),
+            None => pending.clone(),
+        };
+        // ⚡ The promotion: whatever this minter was holding under the name it chose is now filed
+        // under the address the repository assigned, and the chosen name is gone. ⓘ Only for the
+        // record it was minted as — a *different* record of the same `epochId` is a rival, and its
+        // root is its own.
+        if at.is_some() {
+            if let Some(held) = self.epoch_keys.remove(&pending) {
+                if bool::from(held.root.as_slice().ct_eq(key.as_slice())) {
+                    self.epoch_keys.insert(slot.clone(), held);
+                } else {
+                    self.epoch_keys.insert(pending, held);
+                }
+            }
+        }
         if let Some(existing) = self.epoch_keys.get_mut(&slot) {
             if !bool::from(existing.root.as_slice().ct_eq(key.as_slice())) {
                 return Err(EngineError::Invalid(
@@ -763,9 +917,13 @@ impl Engine {
     }
 
     /// Whether this engine currently holds the key for one channel's epoch.
+    ///
+    /// ⓘ Named by `epochId` because that is what a caller has — off a channel record, off a gate
+    /// envelope. Two accepted records carrying one `epochId` make the question unanswerable rather
+    /// than false; [`Engine::holds_branch`] is the form with no such ambiguity.
     pub fn holds_epoch(&self, channel: &EngineChannelIdentity, epoch_id: &str) -> bool {
-        self.epoch_keys
-            .contains_key(&(channel.clone(), epoch_id.to_string()))
+        self.slot_of(channel, epoch_id)
+            .is_ok_and(|slot| self.epoch_keys.contains_key(&(channel.clone(), slot)))
     }
 
     /// Drop a single held epoch key **and every secret derived from it** (all zeroized on drop).
@@ -783,9 +941,12 @@ impl Engine {
     /// [`Engine::seal_message`] refuses to send on, because a chain that restarts at zero writes a
     /// second message at a coordinate this key has already used.
     pub fn forget_epoch(&mut self, channel: &EngineChannelIdentity, epoch_id: &str) {
+        let Ok(slot) = self.slot_of(channel, epoch_id) else {
+            return;
+        };
         let branch = self
             .epoch_keys
-            .remove(&(channel.clone(), epoch_id.to_string()))
+            .remove(&(channel.clone(), slot))
             .and_then(|held| held.branch)
             .map(|b| b.cid);
         if let (Some(cid), Some(state)) = (branch, self.channels.get_mut(channel)) {

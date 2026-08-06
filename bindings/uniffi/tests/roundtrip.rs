@@ -116,13 +116,14 @@ fn provision_and_message_round_trip() {
         .seal_message(
             ALICE.to_string(),
             "chan".to_string(),
-            "ep1".to_string(),
             "devA".to_string(),
             b"through uniffi".to_vec(),
         )
         .unwrap_err();
     assert!(
-        refused.to_string().contains("no branch to send on"),
+        refused
+            .to_string()
+            .contains("no canonical record to send on"),
         "{refused}"
     );
 }
@@ -325,7 +326,6 @@ fn an_epoch_is_accepted_through_the_bridge_and_refused_when_the_minter_key_is_no
         .seal_message(
             ALICE.to_string(),
             "chan".to_string(),
-            "ep1".to_string(),
             params.members[1].device_keys[0].key_id.clone(),
             b"through uniffi".to_vec(),
         )

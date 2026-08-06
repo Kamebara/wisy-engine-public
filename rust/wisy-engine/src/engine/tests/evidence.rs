@@ -454,16 +454,20 @@ fn a_record_of_an_identity_this_did_has_retired_is_still_recognised() {
 }
 
 #[test]
-fn a_retired_signing_key_still_mints_where_the_rotation_never_reached() {
-    // ⚠⚠ **A fault this test states rather than prevents.** The other half of the rule above: an
-    // identity this engine watched retire is one whose *records* it must keep reading, and that is
-    // liveness. But nothing distinguishes reading an old record from **authorising a new
-    // transition with the key that signed it** — so the retired key mints the next epoch of a
-    // channel whose floor never reached the rotation, and every check passes.
+fn a_retired_signing_key_no_longer_advances_a_chain_the_rotation_never_reached() {
+    // ⚡⚡ **[[Q21]], closed — and this test used to assert the fault it closes.** An identity this
+    // engine watched retire is one whose *records* it must keep reading, because every chain older
+    // than the rotation cites one; but nothing distinguished reading an old record from
+    // **authorising a new transition with the key that signed it**, so the retired key minted the
+    // next epoch of a channel whose D43 floor never reached the rotation and every check passed. A
+    // rotation is very often *because* the old key leaked.
     //
-    // ⚡⚡ The sharp part is the last assertion: **the engine is holding the fact that would refuse
-    // it.** It knows this identity was replaced; it has no rule that says a replaced identity may
-    // no longer speak for the future. A rotation is very often *because* the old key leaked.
+    // ⚡⚡ **What was missing was a distinction, not a rule**, and the branch model supplies it: a
+    // record built on the record this engine is currently working from is a **canonical advance**,
+    // and an advance is by construction not history being walked. ⇒ refuse a replaced identity on
+    // an advance; keep reading its records everywhere else, which is exactly what [[D56.2]] bought.
+    // ⓘ No authority is involved, and no counterparty: the answer is a fact this engine already
+    // held, which is what made the fault so sharp when it was one.
     let mut alice = engine("did:plc:alice", 1);
     let mut bob = engine("did:plc:bob", 2);
     let mut mallory = engine("did:plc:mallory", 9);
@@ -505,7 +509,7 @@ fn a_retired_signing_key_still_mints_where_the_rotation_never_reached() {
     )
     .unwrap();
 
-    // ⚠ And the key Alice retired mints that channel's next epoch, for a set it chooses.
+    // ⚠ And the key Alice retired tries to mint that channel's next epoch, for a set it chooses.
     let stolen = provision_naming(
         &mut alice,
         founded("did:plc:mallory", "hers"),
@@ -514,7 +518,7 @@ fn a_retired_signing_key_still_mints_where_the_rotation_never_reached() {
         Some("bafy-chan_epoch_1-1".into()),
         vec![mm.clone(), am.clone(), bm],
     );
-    let accepted = bob
+    let refused = bob
         .accept_epoch(EngineAcceptParams {
             next: EngineLocatedBundle {
                 bundle: stolen,
@@ -524,14 +528,28 @@ fn a_retired_signing_key_still_mints_where_the_rotation_never_reached() {
             founded_by: "did:plc:mallory".into(),
             resolved: vec![reading_of(&mallory, &mm), reading_of(&alice, &am), bobs],
         })
-        .unwrap();
-    assert!(accepted.held);
+        .err();
+    assert_eq!(
+        refused,
+        Some(EngineError::Invalid(
+            "this epoch is signed by an identity this engine has watched its owner replace, and it advances the chain"
+        ))
+    );
 
-    // ⚡⚡ What the engine knew while it accepted: this DID's current identity is the one that
-    // replaced the minter's, and the minter's is on the retired list.
+    // ⚡⚡ The fact that refused it, and the engine was already holding it: this DID's current
+    // identity is the one that replaced the minter's, and the minter's is on the retired list.
     let anchor = &bob.identities["did:plc:alice"];
     assert_eq!(anchor.head.identity_seq, 2);
     assert_eq!(anchor.retired, vec![alice.fingerprints().identity]);
+
+    // ⚠⚠ **And the channel is unharmed, which is the half that makes this liveness rather than a
+    // ban.** Mallory's genesis was minted under the retired identity too, and it is still read: the
+    // record already accepted is still there, still held, still the record the chain stands on.
+    let head = bob
+        .channel_head(&founded("did:plc:mallory", "hers"))
+        .unwrap();
+    assert_eq!(head.cid, "bafy-chan_epoch_1-1");
+    assert!(bob.holds_epoch(&founded("did:plc:mallory", "hers"), "chan_epoch_1"));
 }
 
 #[test]

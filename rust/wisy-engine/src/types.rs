@@ -403,6 +403,18 @@ pub struct EngineAcceptedEpoch {
     /// in accepts every epoch and holds none of them. A wrap that *was* addressed to this device and did
     /// not open is not this — that is an error, and [`EngineRecoveryFault`] is where it surfaces late.
     pub held: bool,
+    /// The record this one must be minted again on, when it is a **valid join that landed on a height
+    /// somebody else has already settled**. `None` in every ordinary acceptance.
+    ///
+    /// ⚡⚡ **The third thing a record can be, and it is neither accepted nor refused.** A newcomer is
+    /// outside the parent's `mayMint` set by construction, so no withdrawal at that slot speaks about
+    /// them — their record cannot contest a settled height without dragging `settledHeight` backwards,
+    /// and it cannot be discarded either, because nothing about the join was wrong. ⇒ admission is
+    /// **portable**: the claim is on the channel rather than on a slot, so it is made again on the
+    /// canonical tip ([[D62.1]]). ⓘ Nothing was held and nothing was stored — re-minting is a decision
+    /// somebody takes again, which is why it is a rebase and never a union.
+    #[serde(default)]
+    pub rebase_onto: Option<String>,
 }
 
 /// One channel where a device key that has just arrived was addressed by the accepted head, and the
@@ -425,6 +437,34 @@ pub struct EngineRecoveryFault {
     pub reason: String,
 }
 
+/// One signed statement about a contested height: a withdrawal, or a vote.
+///
+/// ⚡⚡ **One type for both, because they are the same shape and differ only in the domain they were
+/// signed under** — `wisy|v5|fork-withdrawal` against `wisy|v5|fork-vote`, which is a difference the
+/// *transcript* makes and not a field. Two structs would be two places to get the slot wrong, and the
+/// slot is the whole of what either statement is about.
+///
+/// ⚠⚠ **`by` is a name written inside the bytes, and the signature does not prove it.** What binds the
+/// two is the identity this engine has established for that DID — see `Engine::accept_withdrawal`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineForkStatement {
+    /// The channel whose height is being spoken about.
+    pub channel: EngineChannelIdentity,
+    /// The contested height.
+    pub height: u64,
+    /// The address of the record the rivals at that height were built on. `None` only at genesis.
+    pub parent: Option<String>,
+    /// The record being yielded to, or voted for.
+    pub target: String,
+    /// Whose statement it is.
+    pub by: String,
+    /// The identity signing key it was made with, 32 bytes.
+    pub signing_public_key: Vec<u8>,
+    /// The signature over the statement's transcript, 64 bytes.
+    pub signature: Vec<u8>,
+}
+
 /// Where one channel's accepted chain currently ends, as this engine holds it.
 ///
 /// Returned by [`crate::Engine::channel_head`] and by a checkpoint import, so a caller knows which
@@ -440,9 +480,37 @@ pub struct EngineChannelHead {
     /// The accepted head's height.
     pub epoch_number: u64,
     /// The content address the head was read at — what the next epoch must name as its predecessor.
+    /// Empty when the chain is contested at its lowest open height and has no canonical record.
     pub cid: String,
     /// The channel's identity-sequence floor after the head, DID-sorted.
     pub seq_floor: Vec<EngineSeqFloor>,
+    /// The highest height no admissible rival can ever appear at again. `0` when even the first is
+    /// open.
+    ///
+    /// ⚡⚡ **Irreversible, and the only field here that is.** `cid` is expected to retreat — it is
+    /// where this reader is *working*, and epoch keys are cumulative so retreating costs no reader
+    /// anything. This one never moves down, because it moves only when every authorised minter but
+    /// the winner's has signed the height away ([[D62]]).
+    pub settled_height: u64,
+    /// The record settled at that height, if any height is.
+    pub settled_cid: Option<String>,
+    /// Whether some height of this chain is an argument nobody has resolved.
+    ///
+    /// ⚠⚠ **This is the field a client owes the person an explanation from — and the explanation is
+    /// narrower than it sounds.** Reading and **sending both continue**: the tip falls back to the
+    /// highest record reached without an argument, and epoch keys are cumulative so nobody loses
+    /// access by the retreat. What stalls is **membership** — join, leave, re-key and device
+    /// revocation — until a withdrawal or a quorum lands. That is the whole of what phase 5.1 costs,
+    /// and it falls in exactly one place.
+    pub contested: bool,
+    /// Every live record above the settled height, address-sorted.
+    pub branches: Vec<String>,
+    /// Every record a withdrawal killed, address-sorted. ⓘ Reported because *dead* and *never seen*
+    /// must not look alike to a caller either.
+    pub withdrawn: Vec<String>,
+    /// Every admission-minted record that landed on a settled slot it did not win: **valid joins that
+    /// must be minted again on `cid`**.
+    pub rebase: Vec<String>,
 }
 
 /// Inputs to provision a new epoch. The provisioner is always the engine's own identity.

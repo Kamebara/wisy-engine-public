@@ -31,7 +31,10 @@ impl Engine {
         ))?;
         let payload = CheckpointPayload {
             channel: channel.clone(),
-            head: state.head.clone(),
+            records: state.branches.sealed(),
+            withdrawals: state.branches.withdrawals().to_vec(),
+            votes: state.branches.votes().to_vec(),
+            fork_floor: state.branches.floor().cloned(),
             floor: seq_floor(&state.floor),
             // ⓘ Derived rather than tracked: an anchor is only ever established for a member coverage
             // confirmed, and confirming a member is what raises their floor — so the floor's DIDs are
@@ -54,7 +57,6 @@ impl Engine {
                     signing_public: key.to_vec(),
                 })
                 .collect(),
-            last: state.last.clone(),
             chains: state.chains.clone(),
         };
         // ⚠⚠ **One buffer is not enough on its own, because a buffer that grows is several.** The
@@ -116,11 +118,13 @@ impl Engine {
         }
         let CheckpointPayload {
             channel,
-            head,
+            records,
+            withdrawals,
+            votes,
+            fork_floor,
             floor,
             anchors,
             devices,
-            last,
             chains,
         } = serde_json::from_slice(&bytes[CHECKPOINT_VERSION_LEN..])
             .map_err(|_| EngineError::Invalid("checkpoint does not parse"))?;
@@ -166,20 +170,33 @@ impl Engine {
         // so it can stay above the line; `hold` is the first mutation and everything under it is
         // infallible.
         let fresh = self.stage_devices(restored)?;
-        let root = self.open_epoch(&channel.founded_by, &head.bundle, &head.rkey)?;
-        if let Some(key) = root {
-            self.hold(&channel, &head.bundle.epoch_id, key, Some(&head))?;
+        // ⚡⚡ **The answer is re-derived rather than restored**, because it is `f(evidence)` and a
+        // sealed verdict is a second answer to a question the function already answers. A build whose
+        // canonicalization was corrected would otherwise come back from a checkpoint still believing
+        // the old one — [[I13]] failing across a restart instead of across a network.
+        let branches =
+            Branches::restore(&channel.founded_by, records, withdrawals, votes, fork_floor)?;
+        // ⚠ Every branch's root, not the tip's: a losing branch's messages stay readable, and every
+        // epoch below the tip is one this device is still expected to be able to open.
+        let mut roots = Vec::new();
+        for branch in branches.all() {
+            let at = &branch.located;
+            if let Some(key) = self.open_epoch(&channel.founded_by, &at.bundle, &at.rkey)? {
+                roots.push((at.clone(), key));
+            }
         }
         self.install_devices(fresh);
         let state = ChannelState {
-            head,
+            branches,
             floor: floor.iter().map(|f| (f.did.clone(), f.seq)).collect(),
-            last,
             chains,
         };
         let summary = head_of(&channel, &state);
         self.identities = identities;
-        self.channels.insert(channel, state);
+        self.channels.insert(channel.clone(), state);
+        for (at, key) in roots {
+            self.hold(&channel, &at.bundle.epoch_id, key, Some(&at))?;
+        }
         Ok(summary)
     }
 }

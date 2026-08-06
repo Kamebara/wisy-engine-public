@@ -306,19 +306,23 @@ impl NodeEngine {
     ///
     /// ⚠⚠ `channelId` names the key and is deliberately **not** carried on the returned message: a
     /// channel id beside a ciphertext is the identifier `branchTag` exists to keep off a record.
+    ///
+    /// ⚠⚠ **No `epochId` argument either, and there must not be one.** The branch a message is sealed
+    /// on is a content address the engine derived from its own canonicalization; a caller naming an
+    /// epoch was a caller choosing the key schedule its own message would be judged under, which is
+    /// the input the receive side has refused since the `branchTag` selector landed (D57).
     #[napi(js_name = "sealMessage")]
     pub fn seal_message(
         &mut self,
         env: Env,
         channel: JsUnknown,
-        epoch_id: String,
         key_id: String,
         plaintext: Buffer,
     ) -> Result<JsUnknown> {
         let channel: engine::EngineChannelIdentity = env.from_js_value(channel)?;
         let sealed = self
             .inner
-            .seal_message(&channel, &epoch_id, &key_id, &plaintext)
+            .seal_message(&channel, &key_id, &plaintext)
             .map_err(to_napi)?;
         env.to_js_value(&sealed)
     }

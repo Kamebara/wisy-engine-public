@@ -269,20 +269,20 @@ impl WasmEngine {
     ///
     /// ⚠⚠ `channelId` names the key and is deliberately **not** carried on the returned message: a
     /// channel id beside a ciphertext is the identifier `branchTag` exists to keep off a record.
+    ///
+    /// ⚠⚠ **No `epochId` argument either, and there must not be one.** The branch a message is sealed
+    /// on is a content address the engine derived from its own canonicalization; a caller naming an
+    /// epoch was a caller choosing the key schedule its own message would be judged under, which is
+    /// the input the receive side has refused since the `branchTag` selector landed (D57).
     #[wasm_bindgen(js_name = sealMessage)]
     pub fn seal_message(
         &mut self,
         channel: JsValue,
-        epoch_id: String,
         key_id: String,
         plaintext: &[u8],
     ) -> Result<JsValue, JsError> {
         let channel: EngineChannelIdentity = from_js(channel)?;
-        to_js(
-            &self
-                .inner
-                .seal_message(&channel, &epoch_id, &key_id, plaintext)?,
-        )
+        to_js(&self.inner.seal_message(&channel, &key_id, plaintext)?)
     }
 
     /// Open a sealed message. Throws if no held root of this channel answers the tag the message was
@@ -664,12 +664,7 @@ mod tests {
         // exist until it is published and read back (D57). The round trip is in the test below, where
         // an engine has accepted something.
         assert!(alice
-            .seal_message(
-                chan(),
-                "chan_epoch_1".into(),
-                "a-key-id".into(),
-                b"through wasm",
-            )
+            .seal_message(chan(), "a-key-id".into(), b"through wasm",)
             .is_err());
     }
 
@@ -762,12 +757,7 @@ mod tests {
         // ⚡ The message round trip, and it lives here because an engine can only send on a branch it
         // accepted: the full marshalling path, getrandom-in-wasm, and the ratchet.
         let msg = next
-            .seal_message(
-                chan(),
-                "chan_epoch_1".into(),
-                mint.key.key_id.clone(),
-                b"through wasm",
-            )
+            .seal_message(chan(), mint.key.key_id.clone(), b"through wasm")
             .unwrap();
         let sealed: wisy_engine::EngineSealedMessage =
             serde_wasm_bindgen::from_value(msg.clone()).unwrap();
@@ -786,12 +776,7 @@ mod tests {
         // ⚡ Authentication before anything is remembered, across the wasm boundary: a tampered
         // ciphertext is refused and the real message behind it still opens.
         let good = next
-            .seal_message(
-                chan(),
-                "chan_epoch_1".into(),
-                mint.key.key_id.clone(),
-                b"and again",
-            )
+            .seal_message(chan(), mint.key.key_id.clone(), b"and again")
             .unwrap();
         let mut tampered: wisy_engine::EngineSealedMessage =
             serde_wasm_bindgen::from_value(good.clone()).unwrap();

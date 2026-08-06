@@ -197,7 +197,6 @@ fn two_channels_at_one_rkey_founded_by_two_people_are_two_channels() {
     let msg = alice
         .seal_message(
             &chan(),
-            "chan_epoch_1",
             &device_of(&real, "did:plc:alice"),
             b"still reachable",
         )

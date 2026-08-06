@@ -26,9 +26,7 @@ fn a_hostile_position_is_refused_before_a_single_derivation() {
     let (mut alice, mut bob, _bundle, dev) = talking();
     assert_eq!(bob.chain_cost(&chan()), (0, 0));
 
-    let mut hostile = alice
-        .seal_message(&chan(), "chan_epoch_1", &dev, b"unreachable")
-        .unwrap();
+    let mut hostile = alice.seal_message(&chan(), &dev, b"unreachable").unwrap();
     hostile.pos = wisy_protocol::message::MAX_CHAIN_POSITION;
     // ⓘ Re-signed, because since Q24 a rewritten position is refused for the signature before the
     // gap is ever consulted — so the bound is now only reachable by the member whose own device is
@@ -53,9 +51,7 @@ fn a_hostile_position_is_refused_before_a_single_derivation() {
     // doing — the refused message was a real seal at position 0 whose `pos` was then rewritten, so
     // this one is at 1 and the chain keeps the hole under it. Which is the rule working: a
     // retained key is forward secrecy traded on purpose, and it is bounded by the gap.
-    let honest = alice
-        .seal_message(&chan(), "chan_epoch_1", &dev, b"hello")
-        .unwrap();
+    let honest = alice.seal_message(&chan(), &dev, b"hello").unwrap();
     assert_eq!(honest.pos, 1);
     assert_eq!(bob.open_message(&chan(), &honest).unwrap(), b"hello");
     assert_eq!(bob.chain_cost(&chan()), (1, 4));
@@ -68,9 +64,7 @@ fn a_sender_this_branch_never_named_creates_no_chain() {
     // per-chain cap becomes the attack's multiplier instead of its bound. ⇒ a chain exists only
     // for a sender the branch's own signed member set names, on a key id it lists as live.
     let (mut alice, mut bob, bundle, dev) = talking();
-    let real = alice
-        .seal_message(&chan(), "chan_epoch_1", &dev, b"hello")
-        .unwrap();
+    let real = alice.seal_message(&chan(), &dev, b"hello").unwrap();
 
     let mut forged_sender = real.clone();
     forged_sender.sender_did = "did:plc:mallory".into();
@@ -103,7 +97,7 @@ fn a_position_inside_the_gap_is_kept_once_and_a_replay_is_refused() {
     let msgs: Vec<_> = (0..3)
         .map(|i| {
             alice
-                .seal_message(&chan(), "chan_epoch_1", &dev, format!("m{i}").as_bytes())
+                .seal_message(&chan(), &dev, format!("m{i}").as_bytes())
                 .unwrap()
         })
         .collect();
@@ -129,9 +123,7 @@ fn the_branch_is_chosen_from_the_key_store_and_a_label_cannot_steer_it() {
     // `channelTag` is `HKDF(epochRootKey, …)`, so producing one is proof of holding the root, and
     // a message is answered by matching its tag against the tags of the roots this engine HOLDS.
     let (mut alice, mut bob, _bundle, dev) = talking();
-    let msg = alice
-        .seal_message(&chan(), "chan_epoch_1", &dev, b"hello")
-        .unwrap();
+    let msg = alice.seal_message(&chan(), &dev, b"hello").unwrap();
     // ⓘ And it is the *branch* tag, not the channel tag the epoch record itself is filed under —
     // two derivations, because a record cannot be filed under a name containing its own address.
     assert_ne!(
@@ -183,9 +175,7 @@ fn a_restart_keeps_the_send_counter_and_every_position_already_consumed() {
     sending(&mut alice, &bundle, &readings);
     let dev = device_of(&bundle, "did:plc:alice");
 
-    let first = alice
-        .seal_message(&chan(), "chan_epoch_1", &dev, b"one")
-        .unwrap();
+    let first = alice.seal_message(&chan(), &dev, b"one").unwrap();
     assert_eq!(bob.open_message(&chan(), &first).unwrap(), b"one");
 
     // Alice's own counter survives her restart: the next position is 1, not 0 again.
@@ -196,10 +186,7 @@ fn a_restart_keeps_the_send_counter_and_every_position_already_consumed() {
         .unwrap();
     alice_back.import_channel_checkpoint(&alice_state).unwrap();
     assert_eq!(
-        alice_back
-            .seal_message(&chan(), "chan_epoch_1", &dev, b"two")
-            .unwrap()
-            .pos,
+        alice_back.seal_message(&chan(), &dev, b"two").unwrap().pos,
         1
     );
 
@@ -224,9 +211,7 @@ fn a_forged_ciphertext_cannot_burn_the_position_of_a_real_one() {
     // advance and the real message behind it arrived as *already consumed*. ⓘ It needs no key: the
     // coordinates are public, and rule 0 only asks that the sender NAMED is a member.
     let (mut alice, mut bob, _bundle, dev) = talking();
-    let real = alice
-        .seal_message(&chan(), "chan_epoch_1", &dev, b"hello")
-        .unwrap();
+    let real = alice.seal_message(&chan(), &dev, b"hello").unwrap();
 
     let mut forged = real.clone();
     *forged.ciphertext.last_mut().expect("a ciphertext") ^= 1;
@@ -244,9 +229,7 @@ fn a_forged_ciphertext_cannot_burn_the_position_of_a_real_one() {
 
     // ⇒ And the same holds inside an established chain, where a forgery could otherwise consume a
     // position the chain has already reached and leave the honest message with no key at all.
-    let second = alice
-        .seal_message(&chan(), "chan_epoch_1", &dev, b"again")
-        .unwrap();
+    let second = alice.seal_message(&chan(), &dev, b"again").unwrap();
     let mut forged_ahead = second.clone();
     forged_ahead.iv[0] ^= 1;
     let forged_ahead = re_signed(&alice, forged_ahead);
@@ -273,16 +256,12 @@ fn two_branches_that_share_a_root_do_not_share_a_key_schedule() {
     for reader in [&mut alice, &mut bob] {
         accept(reader, &first, readings.clone()).unwrap();
     }
-    let on_first = alice
-        .seal_message(&chan(), "chan_epoch_1", &dev, b"older")
-        .unwrap();
+    let on_first = alice.seal_message(&chan(), &dev, b"older").unwrap();
     for reader in [&mut alice, &mut bob] {
         accept(reader, &second, readings.clone()).unwrap();
         reader.force_shared_root(&chan(), "chan_epoch_1", "chan_epoch_2");
     }
-    let on_second = alice
-        .seal_message(&chan(), "chan_epoch_2", &dev, b"newer")
-        .unwrap();
+    let on_second = alice.seal_message(&chan(), &dev, b"newer").unwrap();
 
     // ⇒ Each opens on its own branch's schedule, and neither arrival order changes which.
     assert_eq!(bob.open_message(&chan(), &on_second).unwrap(), b"newer");

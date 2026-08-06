@@ -6,9 +6,11 @@ fn message_needs_the_held_key() {
     // No epoch provisioned/unwrapped yet.
     assert_eq!(
         alice
-            .seal_message(&chan(), "chan_epoch_1", "dev", b"x")
+            .seal_message(&chan(),"dev", b"x")
             .unwrap_err(),
-        EngineError::Invalid("epoch key not held")
+        EngineError::Invalid(
+            "this channel has no canonical record to send on: its chain is contested, or nothing has been accepted"
+        )
     );
 }
 
@@ -44,9 +46,11 @@ fn forget_epoch_drops_the_key() {
     assert!(!alice.holds_epoch(&chan(), "chan_epoch_1"));
     assert_eq!(
         alice
-            .seal_message(&chan(), "chan_epoch_1", "dev", b"x")
+            .seal_message(&chan(),"dev", b"x")
             .unwrap_err(),
-        EngineError::Invalid("epoch key not held")
+        EngineError::Invalid(
+            "this channel has no canonical record to send on: its chain is contested, or nothing has been accepted"
+        )
     );
 }
 

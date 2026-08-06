@@ -134,8 +134,8 @@ test('provision and message through the binding', () => {
   // until it is published and read back (D57). The round trip is in the test below, where an engine
   // has accepted something.
   assert.throws(
-    () => alice.sealMessage(CHAN, 'chan_epoch_1', 'a-key-id', Buffer.from('through napi')),
-    /no branch to send on/,
+    () => alice.sealMessage(CHAN, 'a-key-id', Buffer.from('through napi')),
+    /no canonical record to send on/,
   );
 });
 
@@ -175,7 +175,7 @@ test('a device key loaded from its stored seed opens the wrap', () => {
 
   // ⚡ The message round trip, and it lives here because an engine can only send on a branch it
   // accepted: the full N-API marshalling path plus the ratchet.
-  const msg = next.sealMessage(CHAN, 'chan_epoch_1', mint.key.keyId, Buffer.from('through napi'));
+  const msg = next.sealMessage(CHAN, mint.key.keyId,Buffer.from('through napi'));
   assert.ok(Buffer.isBuffer(msg.ciphertext));
   assert.equal(msg.pos, 0, 'the engine owns the counter, and starts it');
   assert.equal(msg.epochId, undefined, 'no epoch id on the wire');
@@ -187,7 +187,7 @@ test('a device key loaded from its stored seed opens the wrap', () => {
   // message at that position still opens afterwards. ⓘ Across the ABI, because a binding that copied
   // the message could otherwise hide state the engine kept.
   const forged = { ...msg, ciphertext: Buffer.from([...msg.ciphertext.subarray(0, msg.ciphertext.length - 1), msg.ciphertext[msg.ciphertext.length - 1] ^ 1]) };
-  const again = next.sealMessage(CHAN, 'chan_epoch_1', mint.key.keyId, Buffer.from('and again'));
+  const again = next.sealMessage(CHAN, mint.key.keyId,Buffer.from('and again'));
   assert.throws(() => next.openMessage(CHAN, forged));
   assert.equal(Buffer.from(next.openMessage(CHAN, again)).toString('utf8'), 'and again');
 

@@ -124,7 +124,6 @@ fn a_stranger_cannot_take_the_slot_of_an_epoch_in_somebody_elses_channel() {
     let msg = alice
         .seal_message(
             &chan(),
-            "chan_epoch_1",
             &device_of(&real, "did:plc:alice"),
             b"still reachable",
         )
@@ -344,7 +343,7 @@ fn a_checkpoint_carries_retained_message_keys_and_they_still_open_their_messages
     let sealed_messages: Vec<_> = (0..3)
         .map(|i| {
             alice
-                .seal_message(&chan(), "chan_epoch_1", &dev, format!("m{i}").as_bytes())
+                .seal_message(&chan(), &dev, format!("m{i}").as_bytes())
                 .unwrap()
         })
         .collect();

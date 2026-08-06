@@ -342,11 +342,15 @@ impl Engine {
     ///
     /// ⚠⚠ `channel_id` names the key and is deliberately **not** carried on the returned message: a
     /// channel id beside a ciphertext is the identifier `branch_tag` exists to keep off a record.
+    ///
+    /// ⚠⚠ **No `epoch_id` argument either, and there must not be one.** The branch a message is
+    /// sealed on is a content address the engine derived from its own canonicalization; a caller
+    /// naming an epoch was a caller choosing the key schedule its own message would be judged under,
+    /// which is the input the receive side has refused since the `branch_tag` selector landed (D57).
     pub fn seal_message(
         &self,
         founded_by: String,
         channel_id: String,
-        epoch_id: String,
         key_id: String,
         plaintext: Vec<u8>,
     ) -> Result<String, WisyError> {
@@ -354,7 +358,7 @@ impl Engine {
         let sealed = self
             .inner
             .lock()
-            .seal_message(&channel, &epoch_id, &key_id, &plaintext)?;
+            .seal_message(&channel, &key_id, &plaintext)?;
         dump(&sealed)
     }
 

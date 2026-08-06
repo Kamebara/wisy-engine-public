@@ -77,9 +77,7 @@ fn only_the_sender_a_message_names_can_have_sealed_it() {
 #[test]
 fn a_tampered_signature_leaves_the_chain_exactly_where_it_was() {
     let (mut alice, mut bob, _bundle, dev) = talking();
-    let real = alice
-        .seal_message(&chan(), "chan_epoch_1", &dev, b"hello")
-        .unwrap();
+    let real = alice.seal_message(&chan(), &dev, b"hello").unwrap();
 
     let mut tampered = real.clone();
     tampered.signature[0] ^= 1;
@@ -110,15 +108,11 @@ fn a_signature_does_not_carry_to_another_branch() {
     for reader in [&mut alice, &mut bob] {
         accept(reader, &first, readings.clone()).unwrap();
     }
-    let on_first = alice
-        .seal_message(&chan(), "chan_epoch_1", &dev, b"older")
-        .unwrap();
+    let on_first = alice.seal_message(&chan(), &dev, b"older").unwrap();
     for reader in [&mut alice, &mut bob] {
         accept(reader, &second, readings.clone()).unwrap();
     }
-    let on_second = alice
-        .seal_message(&chan(), "chan_epoch_2", &dev, b"newer")
-        .unwrap();
+    let on_second = alice.seal_message(&chan(), &dev, b"newer").unwrap();
 
     // Everything the forger controls is kept: the same author, device, position, nonce and
     // ciphertext. Only the branch it claims to belong to is rewritten.
@@ -168,10 +162,10 @@ fn a_message_still_opens_after_its_sender_rotates_their_whole_identity() {
     // history is not a field the present overwrites.
     let (mut alice, mut bob, first, (_am, bm), readings, dev) = talking_with_records();
     let early = alice
-        .seal_message(&chan(), "chan_epoch_1", &dev, b"before the rotation")
+        .seal_message(&chan(), &dev, b"before the rotation")
         .unwrap();
     let delayed = alice
-        .seal_message(&chan(), "chan_epoch_1", &dev, b"delayed in the network")
+        .seal_message(&chan(), &dev, b"delayed in the network")
         .unwrap();
     assert_eq!(
         bob.open_message(&chan(), &early).unwrap(),
@@ -199,12 +193,7 @@ fn a_message_still_opens_after_its_package_leaves_the_current_record() {
     // the messages it signed stop being checkable — so the catalog keeps what the record drops.
     let (mut alice, mut bob, _first, _members, _readings, dev) = talking_with_records();
     let mine = alice
-        .seal_message(
-            &chan(),
-            "chan_epoch_1",
-            &dev,
-            b"signed by a package since pruned",
-        )
+        .seal_message(&chan(), &dev, b"signed by a package since pruned")
         .unwrap();
     assert!(bob.open_message(&chan(), &mine).is_ok());
 
@@ -228,7 +217,7 @@ fn a_message_still_opens_after_its_package_leaves_the_current_record() {
         .devices
         .contains_key(&("did:plc:alice".to_string(), dev.clone())));
     let again = alice
-        .seal_message(&chan(), "chan_epoch_1", &dev, b"and this one too")
+        .seal_message(&chan(), &dev, b"and this one too")
         .unwrap();
     assert!(bob.open_message(&chan(), &again).is_ok());
 }
@@ -240,9 +229,7 @@ fn the_head_signing_key_cannot_stand_in_for_a_branchs_historical_one() {
     // Alice minted today verifies a message claiming a key id from a month ago, which is exactly
     // the substitution a signature is supposed to make impossible.
     let (mut alice, mut bob, _bundle, _members, _readings, dev) = talking_with_records();
-    let real = alice
-        .seal_message(&chan(), "chan_epoch_1", &dev, b"hello")
-        .unwrap();
+    let real = alice.seal_message(&chan(), &dev, b"hello").unwrap();
 
     // Alice's *newer* device, established for her but named by no branch of this epoch.
     let newer = alice.mint_device_key("laptop", NOW + 1).unwrap();
@@ -296,9 +283,7 @@ fn a_sender_whose_identity_was_never_established_cannot_be_attributed() {
     accept(&mut alice, &bundle, everyone.clone()).unwrap();
 
     let bob_dev = device_of(&bundle, "did:plc:bob");
-    let real = bob
-        .seal_message(&chan(), "chan_epoch_1", &bob_dev, b"hello")
-        .unwrap();
+    let real = bob.seal_message(&chan(), &bob_dev, b"hello").unwrap();
     assert_eq!(alice.open_message(&chan(), &real).unwrap(), b"hello");
 
     // ⇒ Carol accepted the same epoch and holds the same root, having resolved only its minter.
@@ -347,7 +332,7 @@ fn evidence_that_arrives_late_makes_a_sender_readable_without_a_new_epoch() {
     accept(&mut bob, &bundle, readings.clone()).unwrap();
     let bobs_dev = device_of(&bundle, "did:plc:bob");
     let his = bob
-        .seal_message(&chan(), "chan_epoch_1", &bobs_dev, b"hello from bob")
+        .seal_message(&chan(), &bobs_dev, b"hello from bob")
         .unwrap();
     // Bob's message is unattributable while his record is missing — refused by name, and before a
     // single derivation runs.
@@ -418,12 +403,7 @@ fn a_device_this_branch_never_named_cannot_send_and_the_counter_does_not_move() 
 
     assert_eq!(
         alice
-            .seal_message(
-                &chan(),
-                "chan_epoch_1",
-                &unlisted.key.key_id,
-                b"from a stranger"
-            )
+            .seal_message(&chan(), &unlisted.key.key_id, b"from a stranger")
             .unwrap_err(),
         EngineError::Invalid(
             "this branch's member set does not name this identity on that device key"
@@ -431,7 +411,7 @@ fn a_device_this_branch_never_named_cannot_send_and_the_counter_does_not_move() 
     );
     // ⇒ And the position the honest device would have used is untouched: the next message is 0.
     let real = alice
-        .seal_message(&chan(), "chan_epoch_1", &dev, b"from the device it names")
+        .seal_message(&chan(), &dev, b"from the device it names")
         .unwrap();
     assert_eq!(real.pos, 0);
     assert_eq!(
@@ -445,22 +425,38 @@ fn a_branch_the_chain_has_left_is_not_one_to_send_on() {
     // ⚠⚠ **A chain that restarts writes a second message at a coordinate one key has already
     // used.** Which is exactly what an old branch does once its chain state has been erased — or
     // once its root has come back out of the History Vault, where no chain state comes with it.
-    // ⇒ the rule is derived rather than flagged: you send into the epoch the chain arrived at.
+    //
+    // ⇒ **The rule is no longer enforced, it is unexpressible.** `seal_message` used to take an
+    // epoch, so *send on the one the chain has left* was a sentence a caller could say and the
+    // engine had to refuse. Since [[D57]] reached the sending side the engine reads its own
+    // canonicalization and there is no argument to get wrong: what a caller can still do is forget
+    // the tip's root, and then there is nothing to send with.
     let (mut alice, _bob, first, (am, bm), readings, dev) = talking_with_records();
-    assert!(alice
-        .seal_message(&chan(), "chan_epoch_1", &dev, b"while it is the head")
-        .is_ok());
+    let one = alice
+        .seal_message(&chan(), &dev, b"while it is the head")
+        .unwrap();
 
     let second = provision_at(&mut alice, 2, Some(&first), vec![am, bm]);
     accept(&mut alice, &second, readings).unwrap();
+    let two = alice
+        .seal_message(&chan(), &dev, b"after moving on")
+        .unwrap();
+    // ⇒ A different branch, so a different tag and a chain of its own starting at zero — which is
+    // the correct answer, where reusing the old chain's counter under a new root would not be.
+    assert_ne!(one.branch_tag, two.branch_tag);
+    assert_eq!(two.pos, 0);
+
+    // ⚠ And forgetting the root the channel is working on stops the sending rather than silently
+    // falling back to a branch whose chain state is gone.
+    alice.forget_epoch(&chan(), "chan_epoch_2");
     assert_eq!(
-            alice
-                .seal_message(&chan(), "chan_epoch_1", &dev, b"after moving on")
-                .unwrap_err(),
-            EngineError::Invalid(
-                "this epoch is not the channel's accepted head, and a chain that has been left is not one to send on"
-            )
-        );
+        alice
+            .seal_message(&chan(), &dev, b"with nothing to send under")
+            .unwrap_err(),
+        EngineError::Invalid(
+            "this engine does not hold the key of the record this channel is working on"
+        )
+    );
 }
 
 #[test]
@@ -472,9 +468,7 @@ fn forgetting_an_epoch_takes_every_key_derived_from_it() {
     let (mut alice, mut bob, bundle, _members, _readings, dev) = talking_with_records();
     let cid = format!("bafy-{}", bundle.epoch_id);
     for text in [b"one".as_slice(), b"two".as_slice()] {
-        let msg = alice
-            .seal_message(&chan(), "chan_epoch_1", &dev, text)
-            .unwrap();
+        let msg = alice.seal_message(&chan(), &dev, text).unwrap();
         bob.open_message(&chan(), &msg).unwrap();
     }
     assert!(bob.channels[&chan()]
@@ -500,10 +494,13 @@ fn forgetting_an_epoch_takes_every_key_derived_from_it() {
     )
     .unwrap();
     let text = String::from_utf8_lossy(&bytes);
+    // ⓘ Twice, and both are the record rather than a chain: format 8 seals the accepted record and
+    // the settled floor separately, and at genesis the floor **is** that record. A chain would be a
+    // third.
     assert_eq!(
         text.matches(cid.as_str()).count(),
-        1,
-        "only the head bundle names the branch; no chain does"
+        2,
+        "the accepted record and the floor it settled; no chain does"
     );
     assert!(!text.contains("\"skipped\""));
 }
@@ -519,19 +516,15 @@ fn a_message_is_checked_under_the_version_its_branch_was_written_at() {
     // changes: the same root, the same record, the same device.
     let older = PROTOCOL_VERSION - 1;
     for e in [&mut alice, &mut bob] {
+        let slot = e.slot_of(&chan(), "chan_epoch_1").expect("one such record");
         e.epoch_keys
-            .get_mut(&(chan(), "chan_epoch_1".to_string()))
+            .get_mut(&(chan(), slot))
             .and_then(|h| h.branch.as_mut())
             .expect("a branch")
             .protocol_version = older;
     }
     let msg = alice
-        .seal_message(
-            &chan(),
-            "chan_epoch_1",
-            &dev,
-            b"written under an older rule",
-        )
+        .seal_message(&chan(), &dev, b"written under an older rule")
         .unwrap();
     // The signature really is over the older transcript, and not the compile-time one.
     let key = bob.devices[&("did:plc:alice".to_string(), dev.clone())];
@@ -614,10 +607,7 @@ fn chains_and_skipped_keys_grow_with_every_admitted_device_and_nothing_caps_them
         for key_id in &members[i + 1].device_keys {
             let mut last = None;
             for _ in 0..=GAP {
-                last = Some(
-                    s.seal_message(&chan(), "chan_epoch_1", &key_id.key_id, b"x")
-                        .unwrap(),
-                );
+                last = Some(s.seal_message(&chan(), &key_id.key_id, b"x").unwrap());
             }
             alice
                 .open_message(&chan(), &last.expect("one message"))
@@ -665,12 +655,12 @@ fn a_nonce_that_could_not_be_drawn_leaves_the_send_counter_where_it_was() {
     // counter only goes forward.
     let (mut alice, mut bob, _bundle, _members, _readings, dev) = talking_with_records();
     wisy_crypto::random::fault::fail_after(0);
-    let refused = alice.seal_message(&chan(), "chan_epoch_1", &dev, b"never written");
+    let refused = alice.seal_message(&chan(), &dev, b"never written");
     wisy_crypto::random::fault::restore();
     assert_eq!(refused.err(), Some(EngineError::RandomnessUnavailable));
 
     let real = alice
-        .seal_message(&chan(), "chan_epoch_1", &dev, b"the first thing said here")
+        .seal_message(&chan(), &dev, b"the first thing said here")
         .unwrap();
     assert_eq!(real.pos, 0);
     assert_eq!(

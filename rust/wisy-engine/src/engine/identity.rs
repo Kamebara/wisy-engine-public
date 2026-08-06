@@ -124,7 +124,11 @@ impl Engine {
         for channel in self.channels.keys().cloned().collect::<Vec<_>>() {
             if let Err(reason) = self.take_up(&channel) {
                 faults.push(EngineRecoveryFault {
-                    epoch_id: self.channels[&channel].head.bundle.epoch_id.clone(),
+                    epoch_id: self.channels[&channel]
+                        .branches
+                        .tip()
+                        .map(|b| b.located.bundle.epoch_id.clone())
+                        .unwrap_or_default(),
                     channel,
                     reason: reason.to_string(),
                 });
@@ -482,6 +486,23 @@ impl IdentityAnchor {
             head: IdentityLink::of(record, fingerprints, cid),
             retired: Vec::new(),
         }
+    }
+
+    /// The signing key of the identity this DID **is now**. ⓘ The head's, never a retired one's: what
+    /// this answers is *may this key act*, and a replaced identity may not.
+    pub(super) fn signing_public(&self) -> &[u8] {
+        &self.head.signing_public
+    }
+
+    /// Whether this engine has watched that identity be **replaced**.
+    ///
+    /// ⚡⚡ **[[Q21]]'s question, and it is not *is this key valid*.** A retired identity's records must
+    /// stay readable — every chain older than the rotation cites one, and refusing them is the
+    /// liveness [[D56.2]] bought. What must never happen is a replaced identity **advancing** a chain,
+    /// and telling the two apart is the branch model's job, not this one's. Here the answer is only
+    /// *this DID has moved on from that fingerprint*.
+    pub(super) fn has_retired(&self, identity_fp: &str) -> bool {
+        self.retired.iter().any(|fp| fp == identity_fp)
     }
 
     /// Every identity this DID has been, oldest first.

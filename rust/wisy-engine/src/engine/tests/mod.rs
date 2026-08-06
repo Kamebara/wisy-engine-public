@@ -15,6 +15,7 @@ mod bundle;
 mod dna;
 mod epoch_keys;
 mod evidence;
+mod fork;
 mod gates;
 mod identity;
 mod messages;

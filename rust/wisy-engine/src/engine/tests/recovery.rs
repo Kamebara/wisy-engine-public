@@ -24,12 +24,7 @@ fn a_restored_session_recovers_access_and_never_replays_it() {
     let sealed = bob.export_channel_checkpoint(&chan()).unwrap();
     sending(&mut alice, &first, &readings);
     let msg = alice
-        .seal_message(
-            &chan(),
-            "chan_epoch_1",
-            &device_of(&first, "did:plc:alice"),
-            b"history",
-        )
+        .seal_message(&chan(), &device_of(&first, "did:plc:alice"), b"history")
         .unwrap();
 
     // Without the device key the acceptance restores and the access does not — and it says so.

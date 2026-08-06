@@ -31,28 +31,23 @@ fn full_provision_unwrap_and_message_roundtrip() {
     // ⚡ Alice accepts her own published record before she can send into it. The branch a message
     // is sealed on is that record's address, and an address is assigned by the repository that
     // stored it — so a minter sealing beforehand would be sealing under a name they chose (D57).
+    // ⓘ Since the tip drives the send, the refusal now names the channel rather than the epoch:
+    // there is no canonical record because there is no accepted record at all.
     let dev = device_of(&bundle, "did:plc:alice");
     assert_eq!(
-        alice
-            .seal_message(&chan(), "chan_epoch_1", &dev, b"too early")
-            .unwrap_err(),
+        alice.seal_message(&chan(), &dev, b"too early").unwrap_err(),
         EngineError::Invalid(
-            "this epoch has not been accepted at a record yet, so there is no branch to send on"
+            "this channel has no canonical record to send on: its chain is contested, or nothing has been accepted"
         )
     );
     accept(&mut alice, &bundle, readings).unwrap();
 
     // Alice sends, Bob reads. Neither states a position: the counter is the engine's.
-    let msg = alice
-        .seal_message(&chan(), "chan_epoch_1", &dev, b"hello bob")
-        .unwrap();
+    let msg = alice.seal_message(&chan(), &dev, b"hello bob").unwrap();
     assert_eq!(msg.pos, 0);
     assert_eq!(bob.open_message(&chan(), &msg).unwrap(), b"hello bob");
     assert_eq!(
-        alice
-            .seal_message(&chan(), "chan_epoch_1", &dev, b"and again")
-            .unwrap()
-            .pos,
+        alice.seal_message(&chan(), &dev, b"and again").unwrap().pos,
         1
     );
 
@@ -124,15 +119,25 @@ fn a_root_that_does_not_commit_to_this_epoch_is_refused_after_it_decrypts() {
 #[test]
 fn a_second_and_different_root_never_replaces_one_already_held() {
     // ⚡⚡ The overwrite this closes. Mallory wraps a root of her own choosing to Bob's *published*
-    // device key — she can, it is public — and hands him a bundle naming the epoch he already
-    // holds. Every route into the engine goes through one hold, and the channel and the epoch are
-    // the only things the two roots have to agree on.
+    // device key — she can, it is public — and offers it for the record he already holds.
+    //
+    // ⚠⚠ **And what the record is has changed, which narrows this rule rather than weakening it.**
+    // The slot used to be `(channel, epochId)`, so two *different records* sharing a minter-chosen
+    // string collided — that is the rule refusing an honest rival, which is what phase 5.1 removed.
+    // A record is now its content address, so what is left is the rule as it was meant: **one
+    // record, one root**, and a second answer for the same address is a fault.
     let (_alice, mut bob, real, readings) = genesis();
     assert!(accept(&mut bob, &real, readings).unwrap().held);
+    let at = located(&real);
 
     assert_eq!(
-        bob.hold(&chan(), "chan_epoch_1", generate_epoch_key().unwrap(), None)
-            .err(),
+        bob.hold(
+            &chan(),
+            "chan_epoch_1",
+            generate_epoch_key().unwrap(),
+            Some(&at)
+        )
+        .err(),
         Some(EngineError::Invalid(
             "a different key is already held for this epoch"
         ))
@@ -142,7 +147,7 @@ fn a_second_and_different_root_never_replaces_one_already_held() {
         .open_epoch("did:plc:alice", &real, "3kbundle1")
         .unwrap()
         .unwrap();
-    bob.hold(&chan(), "chan_epoch_1", same, None).unwrap();
+    bob.hold(&chan(), "chan_epoch_1", same, Some(&at)).unwrap();
     assert!(bob.holds_epoch(&chan(), "chan_epoch_1"));
 }
 
@@ -206,10 +211,13 @@ fn an_epoch_built_on_a_rival_at_the_same_height_is_refused() {
         Some("bafy-the-other-one".into()),
         vec![am.clone(), bm.clone()],
     );
+    // ⓘ The refusal is now *this predecessor is not one I have* rather than *this is not **the**
+    // head*: a channel is a set of records, so naming a record it holds is the whole question, and
+    // naming one it does not is a gap in the walk rather than a rival being turned away.
     assert_eq!(
         accept(&mut bob, &on_the_rival, readings.clone()).err(),
         Some(EngineError::Invalid(
-            "it does not name the record its predecessor was read at"
+            "it names a predecessor this engine has not accepted"
         ))
     );
 
@@ -222,13 +230,17 @@ fn an_epoch_built_on_a_rival_at_the_same_height_is_refused() {
 }
 
 #[test]
-fn a_rival_of_an_accepted_height_is_refused_and_the_head_stands() {
-    // ⚡⚡ The other face of the contested height: the rival is offered not as a predecessor but as
-    // the epoch itself. The engine accepted one record at this height; re-presenting that record
-    // answers with what acceptance answered, and presenting the other one is refused — a decision
-    // taken is not retaken because somebody re-asks.
+fn a_rival_at_genesis_is_refused_by_the_founders_own_exclusivity() {
+    // ⚡⚡ **The refusal that is left after `first-seen` is gone, and it is a different refusal.** A
+    // second record at height 1 used to be turned away because *this height is already accepted* —
+    // true of whichever arrived first, and therefore not a fact about the channel at all. Now the
+    // height is **settled**: the only party who could mint a genesis is the founder, so *every
+    // authorised minter but the winner's has yielded* holds at height 1 without anybody signing
+    // anything, and the settlement is what closes it. ⓘ Re-presenting the accepted record still
+    // answers with what acceptance answered — an at-least-once delivery is not a fault.
     let (_alice, mut bob, bundle, readings) = genesis();
     let accepted = accept(&mut bob, &bundle, readings.clone()).unwrap();
+    assert_eq!(bob.channel_head(&chan()).unwrap().settled_height, 1);
 
     let again = accept(&mut bob, &bundle, readings.clone()).unwrap();
     assert_eq!(again, accepted);
@@ -244,10 +256,12 @@ fn a_rival_of_an_accepted_height_is_refused_and_the_head_stands() {
         })
         .err(),
         Some(EngineError::Invalid(
-            "this height is already accepted, and this is not the record it was accepted at"
+            "this record sits under a height this channel has already settled"
         ))
     );
-    assert_eq!(bob.channel_head(&chan()).unwrap().cid, "bafy-chan_epoch_1");
+    let head = bob.channel_head(&chan()).unwrap();
+    assert_eq!(head.cid, "bafy-chan_epoch_1");
+    assert!(!head.contested);
 }
 
 /// A rival: the same height on the same predecessor, under an epoch id of its own — which is the
@@ -277,20 +291,16 @@ fn provision_rival(
 }
 
 #[test]
-fn two_readers_served_different_rivals_first_split_the_channel_for_ever() {
-    // ⚠⚠ **This test asserts a fault, not a guarantee, and nothing here fixes it.** It is written
-    // so the fault is a thing the suite states rather than a paragraph somebody has to believe;
-    // when the canonicalization question is answered it is this test that inverts.
+fn two_readers_served_different_rivals_first_reach_the_same_answer() {
+    // ⚡⚡ **This test used to assert the fault and now asserts the guarantee, and it is the same
+    // scenario in both.** Two members mint the height after a head they both accepted —
+    // `mayMint: anyMember` says they may — and the two records agree on every field either can
+    // state. Under `first-seen` each reader kept whichever reached it first and refused the other
+    // **for ever**, so one channel became two under one name with no rejoin.
     //
-    // ⚡⚡ **`first-seen` is a rule about the reader, not about the chain.** Two members may both
-    // mint the height after a head they both accepted — `mayMint: anyMember` says so — and the two
-    // records agree on every field either can state: same height, same predecessor CID, same
-    // member set. What settles which one continues the chain is which one reached *this engine*
-    // first, so two honest readers can settle it differently.
-    //
-    // ⚠ And the split is **permanent**, which is the part a `first-seen` rule hides: the successor
-    // must name the CID its predecessor was read at, so from here every epoch either reader accepts
-    // is unacceptable to the other. One channel becomes two, under one name, with no rejoin.
+    // ⇒ A rival now **joins the set**. `contested` is absorbing: a reader that learns of the second
+    // record afterwards goes back into the argument, so two readers who have seen the same records
+    // are in the same state whatever the order they arrived in ([[I13]]).
     let mut alice = engine("did:plc:alice", 1);
     let mut bob = engine("did:plc:bob", 2);
     let (am, bm) = (member_of(&mut alice, true), member_of(&mut bob, false));
@@ -317,56 +327,92 @@ fn two_readers_served_different_rivals_first_split_the_channel_for_ever() {
     assert_eq!(a2.member_set_hash, b2.member_set_hash);
 
     // Each reader is served one of them first, and each is right to take it.
-    assert!(accept(&mut alice, &a2, readings.clone()).unwrap().held);
-    assert!(accept(&mut bob, &b2, readings.clone()).unwrap().held);
+    accept(&mut alice, &a2, readings.clone()).unwrap();
+    accept(&mut bob, &b2, readings.clone()).unwrap();
 
-    // The other one now arrives, and is refused as a rival of a settled height — on both sides.
-    let settled = Some(EngineError::Invalid(
-        "this height is already accepted, and this is not the record it was accepted at",
-    ));
-    assert_eq!(accept(&mut alice, &b2, readings.clone()).err(), settled);
-    assert_eq!(accept(&mut bob, &a2, readings.clone()).err(), settled);
+    // ⇒ And the other one is **accepted**, in the opposite order on each side.
+    accept(&mut alice, &b2, readings.clone()).unwrap();
+    accept(&mut bob, &a2, readings.clone()).unwrap();
 
-    // ⚠⚠ And it does not end at the contested height. Each reader continues its own branch, and
-    // each refuses the other's continuation for ever — for naming a predecessor it never read.
+    // ⚡⚡ The two engines now say the same thing, and what they say is *this is an argument*: the
+    // tip has retreated to the record under it, which costs no reader anything because epoch keys
+    // are cumulative.
+    let (a, b) = (
+        alice.channel_head(&chan()).unwrap(),
+        bob.channel_head(&chan()).unwrap(),
+    );
+    assert_eq!(a.cid, head);
+    assert_eq!(b.cid, head);
+    assert!(a.contested && b.contested);
+    assert_eq!(a.settled_height, 1);
+    assert_eq!(a.branches, b.branches);
+    assert_eq!(
+        a.branches,
+        vec![
+            "bafy-chan_epoch_1",
+            "bafy-chan_epoch_2a",
+            "bafy-chan_epoch_2b"
+        ]
+    );
+
+    // ⚡ Both rivals' roots are up on both sides — **holding a key is not a decision**, and it is
+    // what keeps the losing branch's messages readable once the argument is over.
+    for e in [&alice, &bob] {
+        assert!(e.holds_epoch(&chan(), "chan_epoch_2a"));
+        assert!(e.holds_epoch(&chan(), "chan_epoch_2b"));
+    }
+
+    // ⚠⚠ **And what a contested height costs is narrower than *the channel stops*: sending
+    // continues, on the record the tip retreated to.** Every member of the contested height is a
+    // member of the one below it and still holds its root, because epoch keys are cumulative — which
+    // is precisely why the tip is allowed to retreat. What stalls is membership: join, leave, re-key
+    // and revocation all need a height nobody is arguing about.
+    let dev = device_of(&first, "did:plc:alice");
+    let msg = alice.seal_message(&chan(), &dev, b"still talking").unwrap();
+    assert_eq!(bob.open_message(&chan(), &msg).unwrap(), b"still talking");
+
+    // ⇒ Bob withdraws, yielding to Alice's record, and both readers move on together. ⓘ One
+    // signature from a party who is online by definition — the cheap tier, and the common one.
+    let yielded = bob.withdraw_at(&chan(), "bafy-chan_epoch_2a").unwrap();
+    alice.accept_withdrawal(&yielded).unwrap();
+    // ⓘ `withdrawn` is empty on both sides rather than naming the loser, and that is compaction
+    // rather than forgetting: the withdrawal **settled** height 2, so everything at and below it is
+    // finished argument and is dropped. What `branches` and `withdrawn` report is the **live**
+    // argument above the settled height, which is all a reader can still act on. ⚡ The loser's root
+    // is still held, which is the part that matters for reading its messages.
+    for e in [&alice, &bob] {
+        let head = e.channel_head(&chan()).unwrap();
+        assert_eq!(head.cid, "bafy-chan_epoch_2a");
+        assert!(!head.contested);
+        assert!(head.withdrawn.is_empty());
+        assert!(e.holds_epoch(&chan(), "chan_epoch_2b"));
+    }
+    // ⚡⚡ And in a two-member channel that one signature **settles** the height, which is [[D62]]
+    // rather than a special case: the authorised set is `{alice, bob}`, the winner's own minter is
+    // not asked to yield to herself, and that leaves bob — who just did. ⇒ no admissible rival can
+    // ever appear at height 2 again, and `settledHeight` is irreversible from here.
+    assert_eq!(alice.channel_head(&chan()).unwrap().settled_height, 2);
+    assert_eq!(
+        alice.channel_head(&chan()).unwrap().settled_cid.as_deref(),
+        Some("bafy-chan_epoch_2a")
+    );
+
+    // And the chain climbs again, on the branch both of them now read as canonical.
     let a3 = provision_rival(
         &mut alice,
-        "chan_epoch_3a",
+        "chan_epoch_3",
         3,
         &a2,
         "bafy-chan_epoch_2a",
-        members.clone(),
-    );
-    let b3 = provision_rival(
-        &mut bob,
-        "chan_epoch_3b",
-        3,
-        &b2,
-        "bafy-chan_epoch_2b",
         members,
     );
-
-    // ⓘ Offered at a height neither reader has yet reached — so this is not the contested-height
-    // rule speaking. It is **ancestry**: a height nobody is arguing about is unreachable because
-    // of a record read one step earlier.
-    let unreachable = Some(EngineError::Invalid(
-        "it does not name the record its predecessor was read at",
-    ));
-    assert_eq!(accept(&mut alice, &b3, readings.clone()).err(), unreachable);
-    assert_eq!(accept(&mut bob, &a3, readings.clone()).err(), unreachable);
-
-    assert!(accept(&mut alice, &a3, readings.clone()).unwrap().held);
-    assert!(accept(&mut bob, &b3, readings).unwrap().held);
-
-    // Two heads, two histories, one channel identity — and no message either sends is readable by
-    // the other, because they no longer hold an epoch in common.
+    accept(&mut alice, &a3, readings.clone()).unwrap();
+    accept(&mut bob, &a3, readings).unwrap();
     assert_eq!(
         alice.channel_head(&chan()).unwrap().cid,
-        "bafy-chan_epoch_3a"
+        bob.channel_head(&chan()).unwrap().cid
     );
-    assert_eq!(bob.channel_head(&chan()).unwrap().cid, "bafy-chan_epoch_3b");
-    assert!(!alice.holds_epoch(&chan(), "chan_epoch_3b"));
-    assert!(!bob.holds_epoch(&chan(), "chan_epoch_3a"));
+    assert_eq!(bob.channel_head(&chan()).unwrap().cid, "bafy-chan_epoch_3");
 }
 
 #[test]
@@ -384,7 +430,7 @@ fn the_chain_position_is_the_engines_state_and_not_the_callers_account() {
     assert_eq!(
         accept(&mut bob, &second, readings.clone()).err(),
         Some(EngineError::Invalid(
-            "an epoch after the first cannot be accepted before the chain that leads to it"
+            "it names a predecessor this engine has not accepted"
         ))
     );
 
@@ -394,7 +440,7 @@ fn the_chain_position_is_the_engines_state_and_not_the_callers_account() {
     assert_eq!(
         accept(&mut bob, &fourth, readings.clone()).err(),
         Some(EngineError::Invalid(
-            "it is built above the accepted head, and the chain between them is missing"
+            "it names a predecessor this engine has not accepted"
         ))
     );
     assert!(accept(&mut bob, &second, readings).unwrap().held);
@@ -423,7 +469,7 @@ fn the_founder_anchor_is_the_channels_name_and_not_a_field_to_re_state() {
         })
         .err(),
         Some(EngineError::Invalid(
-            "an epoch after the first cannot be accepted before the chain that leads to it"
+            "it names a predecessor this engine has not accepted"
         ))
     );
     // ⓘ And the real chain is untouched by the attempt — nothing was rolled back or re-anchored.
