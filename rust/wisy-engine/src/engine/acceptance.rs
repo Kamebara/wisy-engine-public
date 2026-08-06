@@ -1,0 +1,434 @@
+//! What a reader checks before an epoch is allowed to move a chain: the bundle on its own bytes, the
+//! transition against the predecessor, and the readings that say who each member is.
+//!
+//! ⚡⚡ **Only what coverage CONFIRMED establishes anything** — a record fetched at an address the epoch
+//! never cites comes back `unverified` and establishes nobody.
+
+use super::*;
+
+/// Verify a signed epoch bundle end to end: its member set and its wrap list hash to the values the
+/// header claims, and the provisioner's signature covers that header.
+///
+/// The signature covers two *hashes*, not the two lists themselves — which means a signature that
+/// checks out proves nothing on its own about the member set attached beside it. Both are recomputed
+/// here first, so a swapped member set is a failure rather than a bundle that still verifies. That
+/// member set is the thing a reader acts on: it decides who is allowed to mint the next epoch.
+///
+/// ⚠ This is cryptography, not authorization. It proves the bundle is intact and that whoever holds
+/// `signing_public_key` produced it. Whether that key belongs to `created_by`, and whether
+/// `created_by` was entitled to mint this epoch, are decisions a trust layer makes with the previous
+/// epoch's member set — the engine has no opinion on either.
+///
+/// Refuses any protocol version other than the current one. Versions 3 and 4 exist in pre-release data
+/// and sign different bytes; this build cannot reproduce them, and pretending otherwise would turn
+/// "cannot check" into "checked".
+///
+/// ⚡⚡ **The coverage rule runs here as far as it can go offline, and no further.** Steps that need the
+/// network — did the member's cited identity record really list these keys — need what the *reader*
+/// fetched, which this function is not given and must not invent. Everything checkable from the
+/// bundle's own bytes runs: each member claimed exactly once and in exactly one list, no claim about a
+/// non-member, every wrap addressed to a key the epoch itself lists, and every listed key wrapped for.
+/// ⓘ That ordering is deliberate — a client offline on a train refuses a malformed epoch instead of
+/// deferring the whole verdict.
+pub fn verify_epoch_bundle(bundle: &EngineBundle) -> Result<()> {
+    if bundle.protocol_version != PROTOCOL_VERSION {
+        return Err(EngineError::UnsupportedVersion(bundle.protocol_version));
+    }
+
+    let signing = to_array::<32>(
+        &bundle.signing_public_key,
+        "bundle signing public must be 32 bytes",
+    )?;
+    let signature = to_array::<64>(&bundle.signature, "bundle signature must be 64 bytes")?;
+
+    names_its_predecessor(
+        bundle.epoch_number,
+        bundle.previous_member_set_hash.as_deref(),
+        bundle.previous_bundle_cid.as_deref(),
+    )?;
+
+    let entries = entries_of(bundle);
+    // ⚡⚡ Order is asserted, not inferred from the hash agreeing. The hash is taken over the entries as
+    // they arrive, so a minter that never sorted signs the hash of what it published and every check
+    // that recomputes it agrees — with itself. ⚠ Strictly ascending, which is also what makes one DID
+    // twice, in two roles, a shape the member set cannot represent.
+    if !is_canonical(&entries) {
+        return Err(EngineError::Invalid(
+            "member set is not in canonical order, or names somebody twice",
+        ));
+    }
+    if member_set_hash(&entries) != bundle.member_set_hash {
+        return Err(EngineError::Invalid(
+            "member set does not hash to the signed memberSetHash",
+        ));
+    }
+
+    let (wraps_digest, claims_digest) = digests(
+        &bundle.device_wraps,
+        &bundle.device_snapshot,
+        &bundle.not_wrapped,
+    )?;
+    if wraps_digest != bundle.device_wraps_digest {
+        return Err(EngineError::Invalid(
+            "device wraps do not hash to the signed deviceWrapsDigest",
+        ));
+    }
+    if claims_digest != bundle.device_claims_digest {
+        return Err(EngineError::Invalid(
+            "device claims do not hash to the signed deviceClaimsDigest",
+        ));
+    }
+
+    let policy = to_policy(&bundle.policy)?;
+    let header = DeviceBundleHeader {
+        protocol_version: bundle.protocol_version,
+        channel_id: &bundle.channel_id,
+        epoch_id: &bundle.epoch_id,
+        epoch_number: bundle.epoch_number,
+        previous_epoch_id: bundle.previous_epoch_id.as_deref(),
+        created_by: &bundle.created_by,
+        created_at: bundle.created_at,
+        member_set_hash: &bundle.member_set_hash,
+        previous_member_set_hash: bundle.previous_member_set_hash.as_deref(),
+        previous_bundle_cid: bundle.previous_bundle_cid.as_deref(),
+        epoch_key_commitment: &bundle.epoch_key_commitment,
+        policy: &policy,
+        device_wraps_digest: &bundle.device_wraps_digest,
+        device_claims_digest: &bundle.device_claims_digest,
+    };
+    wire::verify_device_bundle(&signing, &header, &signature)?;
+
+    check_coverage(bundle, &entries, &Default::default(), &Default::default())?;
+    Ok(())
+}
+
+/// The coverage rule over a bundle, with whatever the reader established about its members.
+///
+/// ⚡⚡ **And the lists must be the same list.** Everything the caller checked before this proves the
+/// bundle is intact — and intact is exactly what a bundle wrapping a key for a device its own snapshot
+/// never mentions would be, because the signature covers the digests and every one of them would be
+/// correct. Every roster in the system is drawn from the member set, so a passenger admitted this way
+/// reads the channel while appearing in no list of who can.
+///
+/// ⓘ One function for the offline call and the resolved one, differing only in what is passed: two
+/// copies of a rule are two rules, and the second one is discovered by a client that disagrees.
+pub(super) fn check_coverage(
+    bundle: &EngineBundle,
+    entries: &[MemberSetEntry],
+    resolved: &BTreeMap<&str, ResolvedIdentity>,
+    floor: &BTreeMap<String, u64>,
+) -> Result<VerifiedCoverage> {
+    let recipients: Vec<DeviceRecipient> = bundle
+        .device_wraps
+        .iter()
+        .map(|w| DeviceRecipient {
+            did: &w.member_did,
+            key_id: &w.key_id,
+        })
+        .collect();
+    let key_ids: Vec<Vec<&str>> = bundle
+        .device_snapshot
+        .iter()
+        .map(|s| s.key_ids.iter().map(String::as_str).collect())
+        .collect();
+    let snapshots: Vec<DeviceSnapshot> = bundle
+        .device_snapshot
+        .iter()
+        .zip(&key_ids)
+        .map(|(s, ids)| DeviceSnapshot {
+            did: &s.did,
+            identity_cid: &s.identity_cid,
+            identity_seq: s.identity_seq,
+            key_ids: ids,
+        })
+        .collect();
+    let missed: Vec<NotWrapped> = bundle
+        .not_wrapped
+        .iter()
+        .map(|n| NotWrapped {
+            did: &n.did,
+            identity_cid: &n.identity_cid,
+            identity_seq: n.identity_seq,
+        })
+        .collect();
+    coverage::verify_device_coverage(
+        &CoverageView {
+            members: entries,
+            recipients: &recipients,
+            snapshots: &snapshots,
+            not_wrapped: &missed,
+        },
+        resolved,
+        floor,
+    )
+    .map_err(coverage_refused)
+}
+
+/// A DID-keyed sequence map as the boundary's sorted list.
+pub(super) fn seq_floor(map: &BTreeMap<String, u64>) -> Vec<EngineSeqFloor> {
+    map.iter()
+        .map(|(did, seq)| EngineSeqFloor {
+            did: did.clone(),
+            seq: *seq,
+        })
+        .collect()
+}
+
+/// What one verified identity record establishes, in the shape the acceptance rules read.
+pub(super) struct Reading {
+    pub(super) did: String,
+    pub(super) cid: String,
+    pub(super) seq: u64,
+    pub(super) live: Vec<String>,
+    pub(super) signing: [u8; 32],
+}
+
+/// What one DID's records would establish — pending the coverage verdict that decides whether this
+/// acceptance may credit them at all.
+pub(super) struct Established {
+    pub(super) anchor: IdentityAnchor,
+    /// Whether this engine had never established an identity for that DID before.
+    pub(super) first_contact: bool,
+    /// Every device verify key named by **every** record of the walk, not only its last.
+    ///
+    /// ⚡ A rotation hands in the records in between, and each of them is a verified statement about
+    /// devices that were live under it. Reading only the record the walk ends at would learn the
+    /// present and drop precisely the history a late reader came for.
+    pub(super) devices: Vec<CatalogRow>,
+}
+
+/// Everything the resolved records established, including what the *next* acceptance will judge
+/// against — kept together because the anchors are only true of a walk that finished.
+pub(super) struct Evidence {
+    pub(super) readings: BTreeMap<String, Reading>,
+    pub(super) established: BTreeMap<String, Established>,
+}
+
+/// Verify every resolved record and derive the acceptance facts from what survived.
+///
+/// ⚡⚡ **Nothing here is taken from an argument that a record can answer.** The signing key, the
+/// sequence, and which device keys are live at the epoch's signed instant used to be five loose
+/// fields a caller asserted; each is now read off a record that passed [`verify_identity_record`] —
+/// signature, fingerprints, device set, rotation chain. A record that fails refuses the whole
+/// acceptance: a corrupt exhibit is a fault, where an honest reader that could not resolve somebody
+/// simply says nothing.
+///
+/// ⚠⚠ **One DID, one record.** A member answered for twice used to split — one lookup took the first
+/// exhibit, another kept the last — so one "evidence" could answer the minter rule with one key and
+/// the coverage rule with another. Two exhibits for one question is a refusal, not a choice.
+///
+/// ⚠⚠ **And a record is judged against the identity this chain already established for that DID, not
+/// on its own.** A record proves things about its own author and nothing about who that author is
+/// (D56), so a server that can write into somebody's repository publishes a whole new identity under
+/// their DID — new signing key, new device set — and every one-record check passes. What that buys is
+/// not academic: the new key then satisfies the minter join, so the epoch it mints is accepted **in
+/// that member's name**, and the device set it publishes is who the next epoch is wrapped for. ⇒ the
+/// anchor, and a rotation is the one way past it — proved, not asserted.
+///
+/// ⓘ The `cid` stays the caller's statement, exactly as a bundle's is: a record cannot carry its own
+/// hash, and *where it was fetched from* — the fact that makes it **that DID's** record at all — is a
+/// fact about the fetch, which an engine with no network can carry but never establish. That is the
+/// one oath the boundary still administers instead of checking, and the anchor is what bounds it to
+/// **one** moment per DID instead of every epoch for ever.
+///
+/// ⚠⚠ **And nothing here is committed.** Whether the record answered the question this epoch asked is
+/// the coverage rule's verdict, and it has not been reached yet — so what a walk arrives at is handed
+/// back for the caller to credit or drop, never written where the next acceptance will read it.
+pub(super) fn verify_readings(
+    resolved: &[EngineLocatedIdentity],
+    created_at: u64,
+    identities: &BTreeMap<String, IdentityAnchor>,
+) -> Result<Evidence> {
+    let mut readings = BTreeMap::new();
+    let mut established: BTreeMap<String, Established> = BTreeMap::new();
+    for located in resolved {
+        // The links this record must attach to, oldest first. ⓘ Only the last carries an address:
+        // the rest are a rotation's intermediate records, which are proved by their signatures.
+        let mut walk: Vec<(&EngineIdentityRecord, Option<&str>)> =
+            located.chain.iter().map(|r| (r, None)).collect();
+        walk.push((&located.record, Some(located.cid.as_str())));
+        let mut devices = Vec::new();
+        let (mut anchor, first_contact) = match identities.get(&located.record.did) {
+            Some(known) => (known.clone(), false),
+            None => {
+                // ⚠⚠ **First contact, named as its own case because it is one.** There is nothing
+                // behind the oldest record handed in, so it is *adopted* rather than checked — and
+                // the caller is told, because a client that cannot tell this moment from the others
+                // is one that can never know when to ask for a Shadow Seal.
+                let (oldest, cid) = walk.remove(0);
+                let fp = verify_identity_record(oldest)?;
+                devices.extend(devices_of(oldest)?);
+                (IdentityAnchor::adopt(oldest, &fp, cid), true)
+            }
+        };
+        for (next, cid) in walk {
+            let fp = verify_identity_record(next)?;
+            anchor.admit(next, &fp, cid)?;
+            devices.extend(devices_of(next)?);
+        }
+        established.insert(
+            located.record.did.clone(),
+            Established {
+                anchor,
+                first_contact,
+                devices,
+            },
+        );
+
+        let packages = to_device_packages(&located.record.device_keys)?;
+        let live = packages
+            .iter()
+            .filter(|p| p.is_live_at(created_at))
+            .map(|p| p.key_id.clone())
+            .collect();
+        let signing = to_array::<32>(
+            &located.record.signing_public,
+            "identity signing public must be 32 bytes",
+        )?;
+        let reading = Reading {
+            did: located.record.did.clone(),
+            cid: located.cid.clone(),
+            seq: located.record.identity_seq,
+            live,
+            signing,
+        };
+        if readings
+            .insert(located.record.did.clone(), reading)
+            .is_some()
+        {
+            return Err(EngineError::Invalid(
+                "one member is answered for by two resolved identity records",
+            ));
+        }
+    }
+    Ok(Evidence {
+        readings,
+        established,
+    })
+}
+
+/// Whether a key reproduces this epoch's published root commitment (manifest item 11).
+///
+/// One function for every path a root can arrive by — the device wrap and a gate candidate — because
+/// two copies of the vouching rule are two rules.
+///
+/// ⓘ `founded_by` comes in separately because a bundle does not carry it and must not: the founder is
+/// established by which repository the channel record was read from and by the genesis anchor this
+/// engine holds, and a self-asserted `foundedBy` field would let an impostor copy a whole chain and
+/// declare it theirs (D6).
+pub(super) fn commits_to(
+    founded_by: &str,
+    bundle: &EngineBundle,
+    key: &[u8; EPOCH_KEY_LEN],
+) -> Result<bool> {
+    let commitment = epoch_key_commitment(
+        key,
+        &EpochKeyCommitCtx {
+            channel: ChannelIdentity::new(founded_by, &bundle.channel_id),
+            epoch_number: bundle.epoch_number,
+            previous_bundle_cid: bundle.previous_bundle_cid.as_deref(),
+            member_set_hash: &bundle.member_set_hash,
+        },
+    )?;
+    Ok(b64(&commitment) == bundle.epoch_key_commitment)
+}
+
+/// One channel's acceptance state as the boundary reports it.
+pub(super) fn head_of(channel: &EngineChannelIdentity, state: &ChannelState) -> EngineChannelHead {
+    EngineChannelHead {
+        channel: channel.clone(),
+        epoch_id: state.head.bundle.epoch_id.clone(),
+        epoch_number: state.head.bundle.epoch_number,
+        cid: state.head.cid.clone(),
+        seq_floor: seq_floor(&state.floor),
+    }
+}
+
+/// Whether `next` is the chain's height after `previous`, and what it changed.
+///
+/// ⚡ **The other half of [`verify_epoch_bundle`], and neither is the other.** That one proves a
+/// bundle is intact and self-consistent; a stranger can produce one of those for a channel they have
+/// never been in, because an ECDH wrap is addressed to a *published* public key. This one says
+/// whether the chain accepts it: the right height, a minter the previous signed set names, and roles
+/// nobody restated on the way through.
+///
+/// ⚡⚡ **It verifies both bundles itself, and that is the point.** This reads two member sets, and a
+/// member set nobody checked is a list its own author chose — so an earlier draft asked the caller to
+/// verify first. A rule whose safety depends on four callers each remembering a second call is the
+/// same divergence this function exists to end, one indirection further along. The cost is one extra
+/// signature check per step of a sweep, which is nothing beside the fetch that produced the record.
+///
+/// ⚠ It is not an identity check. That the signing key belongs to `createdBy` is the identity
+/// record's job and is out of band by design.
+///
+/// `creator_did` is the channel's creator, which a caller walking a chain already established with
+/// [`verify_epoch_genesis`]. It is what `mayMint`/`mayAdmit: creator` are measured against.
+pub fn verify_epoch_transition(
+    previous: &EngineBundle,
+    next: &EngineBundle,
+    creator_did: &str,
+) -> Result<EngineTransitionDelta> {
+    verify_epoch_bundle(previous)?;
+    verify_epoch_bundle(next)?;
+    let before = entries_of(previous);
+    let after = entries_of(next);
+    let (before_policy, after_policy) = (to_policy(&previous.policy)?, to_policy(&next.policy)?);
+    let delta = transition::verify_epoch_transition(
+        &view(previous, &before, &before_policy),
+        &view(next, &after, &after_policy),
+        creator_did,
+    )
+    .map_err(refused)?;
+    Ok(delta_of(delta))
+}
+
+/// Whether a channel's first epoch is one a chain may start from: minted by the channel's creator,
+/// and naming them.
+///
+/// A channel's identifier is the rkey of a record in its creator's own repository, so who the creator
+/// is cannot be moved by an index. That anchor is the whole of the genesis rule.
+///
+/// Verifies the bundle itself first, for the reason given on [`verify_epoch_transition`].
+pub fn verify_epoch_genesis(first: &EngineBundle, creator_did: &str) -> Result<()> {
+    verify_epoch_bundle(first)?;
+    let entries = entries_of(first);
+    let policy = to_policy(&first.policy)?;
+    transition::verify_epoch_genesis(&view(first, &entries, &policy), creator_did).map_err(refused)
+}
+
+pub(super) fn view<'a>(
+    bundle: &'a EngineBundle,
+    entries: &'a [MemberSetEntry],
+    policy: &'a Policy,
+) -> EpochView<'a> {
+    EpochView {
+        channel_id: &bundle.channel_id,
+        epoch_id: &bundle.epoch_id,
+        epoch_number: bundle.epoch_number,
+        previous_epoch_id: bundle.previous_epoch_id.as_deref(),
+        created_by: &bundle.created_by,
+        created_at: bundle.created_at,
+        member_set: entries,
+        member_set_hash: &bundle.member_set_hash,
+        previous_member_set_hash: bundle.previous_member_set_hash.as_deref(),
+        policy,
+    }
+}
+
+pub(super) fn entries_of(bundle: &EngineBundle) -> Vec<MemberSetEntry> {
+    bundle
+        .member_set
+        .iter()
+        .map(|e| MemberSetEntry {
+            did: e.did.clone(),
+            role: role_of(e.is_operator),
+        })
+        .collect()
+}
+
+pub(super) fn delta_of(delta: TransitionDelta) -> EngineTransitionDelta {
+    EngineTransitionDelta {
+        added: delta.added,
+        removed: delta.removed,
+    }
+}

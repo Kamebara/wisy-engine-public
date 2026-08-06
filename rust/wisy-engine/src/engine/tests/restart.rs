@@ -1,0 +1,264 @@
+use super::*;
+
+// --- acceptance state across a restart ----------------------------------
+
+#[test]
+fn acceptance_state_survives_a_restart_through_a_sealed_checkpoint() {
+    let mut alice = engine("did:plc:alice", 1);
+    let mut bob = engine("did:plc:bob", 2);
+    let (am, bm) = (member_of(&mut alice, true), member_of(&mut bob, false));
+    let readings = vec![reading_of(&alice, &am), reading_of(&bob, &bm)];
+    let first = provision(&mut alice, vec![am.clone(), bm.clone()]);
+    let second = provision_at(&mut alice, 2, Some(&first), vec![am.clone(), bm.clone()]);
+    accept(&mut bob, &first, readings.clone()).unwrap();
+    accept(&mut bob, &second, readings.clone()).unwrap();
+    let sealed = bob.export_channel_checkpoint(&chan()).unwrap();
+
+    // A fresh engine from the same DNA loads the checkpoint and continues from the head — no
+    // re-walk, and the third epoch needs no account of the first two.
+    let mut next_session = engine("did:plc:bob", 2);
+    let head = next_session.import_channel_checkpoint(&sealed).unwrap();
+    assert_eq!(head.epoch_number, 2);
+    assert_eq!(head.cid, "bafy-chan_epoch_2");
+    assert_eq!(head.channel, chan());
+
+    let third = provision_at(&mut alice, 3, Some(&second), vec![am, bm]);
+    let accepted = accept(&mut next_session, &third, readings).unwrap();
+    assert_eq!(accepted.epoch_id, "chan_epoch_3");
+    assert_eq!(next_session.channel_head(&chan()).unwrap().epoch_number, 3);
+
+    // And an import cannot roll a live chain back: the engine that accepted past the checkpoint
+    // refuses to forget that it did.
+    assert_eq!(
+        next_session.import_channel_checkpoint(&sealed).err(),
+        Some(EngineError::Invalid(
+            "acceptance state for this channel is already held"
+        ))
+    );
+}
+
+#[test]
+fn a_checkpoint_is_the_identitys_own() {
+    let (_alice, mut bob, bundle, readings) = genesis();
+    accept(&mut bob, &bundle, readings).unwrap();
+    let sealed = bob.export_channel_checkpoint(&chan()).unwrap();
+
+    // Another identity cannot load it, and an altered byte fails closed — the same refusal for
+    // both, on purpose.
+    let mut mallory = engine("did:plc:mallory", 9);
+    assert_eq!(
+        mallory.import_channel_checkpoint(&sealed).err(),
+        Some(EngineError::Crypto("decryption failed"))
+    );
+
+    let mut torn = sealed.clone();
+    let mut raw = b64_decode(&torn.ciphertext).unwrap();
+    raw[0] ^= 0x01;
+    torn.ciphertext = b64(&raw);
+    let mut next_session = engine("did:plc:bob", 2);
+    assert_eq!(
+        next_session.import_channel_checkpoint(&torn).err(),
+        Some(EngineError::Crypto("decryption failed"))
+    );
+
+    // And exporting a channel this engine never accepted is refused rather than invented.
+    assert_eq!(
+        bob.export_channel_checkpoint(&founded("did:plc:alice", "not-a-chan"))
+            .err(),
+        Some(EngineError::Invalid(
+            "no acceptance state is held for this channel"
+        ))
+    );
+}
+
+#[test]
+fn a_stranger_cannot_take_the_slot_of_an_epoch_in_somebody_elses_channel() {
+    // ⚡⚡ The denial that keying on `epochId` alone invites. An epoch id is a string its minter
+    // chooses and nothing makes it unique, so Mallory mints a channel of her own, names its
+    // genesis with the id of an epoch in Bob's REAL channel, and adds Bob — she can, his device
+    // key is published. Bob walks her chain and holds her root. Under a map keyed on the id alone
+    // the one-key rule then refuses his real channel's root **for ever**, for the price of one
+    // record. ⇒ the slot is the pair, and the two roots never meet.
+    let mut alice = engine("did:plc:alice", 1);
+    let mut bob = engine("did:plc:bob", 2);
+    let mut mallory = engine("did:plc:mallory", 9);
+    let (am, bm) = (member_of(&mut alice, true), member_of(&mut bob, false));
+    let mm = member_of(&mut mallory, true);
+    let real = provision(&mut alice, vec![am.clone(), bm.clone()]);
+    let readings = vec![reading_of(&alice, &am), reading_of(&bob, &bm)];
+
+    let hers = mallory
+        .provision_epoch(EngineProvisionParams {
+            channel: founded("did:plc:mallory", "hers"),
+            epoch_id: "chan_epoch_1".into(), // ⚠ Bob's real channel's epoch id, chosen freely.
+            bundle_rkey: "3kbundle1".into(),
+            epoch_number: 1,
+            previous_epoch_id: None,
+            previous_member_set_hash: None,
+            previous_bundle_cid: None,
+            created_at: NOW,
+            policy: default_policy(),
+            members: vec![mm.clone(), bm.clone()],
+        })
+        .unwrap();
+    let her_readings = vec![reading_of(&mallory, &mm), reading_of(&bob, &bm)];
+    assert!(
+        bob.accept_epoch(EngineAcceptParams {
+            next: EngineLocatedBundle {
+                bundle: hers,
+                rkey: "3kbundle1".into(),
+                cid: "bafy-hers-1".into(),
+            },
+            founded_by: "did:plc:mallory".into(),
+            resolved: her_readings,
+        })
+        .unwrap()
+        .held
+    );
+
+    // Bob's real channel is untouched, and both roots are held side by side.
+    assert!(accept(&mut bob, &real, readings.clone()).unwrap().held);
+    assert!(bob.holds_epoch(&chan(), "chan_epoch_1"));
+    assert!(bob.holds_epoch(&founded("did:plc:mallory", "hers"), "chan_epoch_1"));
+    sending(&mut alice, &real, &readings);
+    let msg = alice
+        .seal_message(
+            &chan(),
+            "chan_epoch_1",
+            &device_of(&real, "did:plc:alice"),
+            b"still reachable",
+        )
+        .unwrap();
+    assert_eq!(bob.open_message(&chan(), &msg).unwrap(), b"still reachable");
+    // ⓘ And the key is found by the pair, not by the name: the other channel's root does not open
+    // this message, and asking under the wrong channel is *not held* rather than a wrong answer.
+    assert!(bob
+        .open_message(&founded("did:plc:mallory", "hers"), &msg)
+        .is_err());
+}
+
+#[test]
+fn minting_a_second_channel_is_not_blocked_by_an_epoch_id_already_in_use() {
+    // ⓘ The same collision from the minter's side: before the slot was a pair, an honest second
+    // channel that happened to name its genesis the same way could not be minted at all.
+    let mut alice = engine("did:plc:alice", 1);
+    let mut bob = engine("did:plc:bob", 2);
+    let (am, bm) = (member_of(&mut alice, true), member_of(&mut bob, false));
+    provision(&mut alice, vec![am.clone(), bm.clone()]);
+
+    let elsewhere = alice
+        .provision_epoch(EngineProvisionParams {
+            channel: founded("did:plc:alice", "other"),
+            epoch_id: "chan_epoch_1".into(),
+            bundle_rkey: "3kbundle1".into(),
+            epoch_number: 1,
+            previous_epoch_id: None,
+            previous_member_set_hash: None,
+            previous_bundle_cid: None,
+            created_at: NOW,
+            policy: default_policy(),
+            members: vec![am, bm],
+        })
+        .unwrap();
+    assert_eq!(elsewhere.channel_id, "other");
+    assert!(alice.holds_epoch(&chan(), "chan_epoch_1"));
+    assert!(alice.holds_epoch(&founded("did:plc:alice", "other"), "chan_epoch_1"));
+}
+
+#[test]
+fn a_member_with_no_live_device_key_is_stated_rather_than_skipped() {
+    // ⚡⚡ The difference D35 rests on. Bob published a key that expired before this epoch: he is
+    // not wrapped for, and the epoch *says so* under its own signature. A minter that quietly
+    // omitted him would be indistinguishable from one that never read his record.
+    let mut alice = engine("did:plc:alice", 1);
+    let mut bob = engine("did:plc:bob", 2);
+    let stale = bob
+        .mint_device_key("old", NOW - 60 * 24 * 60 * 60 * 1000)
+        .unwrap();
+
+    let members = vec![
+        member_of(&mut alice, true),
+        EngineMember {
+            did: bob.did().to_string(),
+            is_operator: false,
+            identity_cid: "bafy-bob".into(),
+            identity_seq: 1,
+            device_keys: vec![stale.key.clone()],
+        },
+    ];
+    let bundle = provision(&mut alice, members);
+
+    assert_eq!(bundle.device_wraps.len(), 1);
+    assert_eq!(bundle.not_wrapped.len(), 1);
+    assert_eq!(bundle.not_wrapped[0].did, "did:plc:bob");
+    assert_eq!(bundle.member_set.len(), 2);
+    verify_epoch_bundle(&bundle).unwrap();
+    assert!(bob
+        .open_epoch("did:plc:alice", &bundle, "3kbundle1")
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn an_epoch_its_minter_is_not_a_member_of_is_refused() {
+    let mut alice = engine("did:plc:alice", 1);
+    let mut bob = engine("did:plc:bob", 2);
+    let members = vec![member_of(&mut bob, false)];
+    assert_eq!(
+        alice
+            .provision_epoch(EngineProvisionParams {
+                channel: chan(),
+                epoch_id: "chan_epoch_1".into(),
+                bundle_rkey: RKEY.into(),
+                epoch_number: 1,
+                previous_epoch_id: None,
+                previous_member_set_hash: None,
+                previous_bundle_cid: None,
+                created_at: NOW,
+                policy: default_policy(),
+                members,
+            })
+            .err(),
+        Some(EngineError::Invalid(
+            "an epoch's minter must be one of its members"
+        ))
+    );
+}
+
+#[test]
+fn a_device_key_reloaded_from_its_stored_seed_opens_the_same_wrap() {
+    // ⚡ The lifecycle D45 describes, end to end: the host keeps one value, hands it back next
+    // session, and the same wraps open. Nothing else about the device is persisted.
+    let mut alice = engine("did:plc:alice", 1);
+    let mut bob = engine("did:plc:bob", 2);
+    let mint = bob.mint_device_key("phone", NOW).unwrap();
+    let members = vec![
+        member_of(&mut alice, true),
+        EngineMember {
+            did: bob.did().to_string(),
+            is_operator: false,
+            identity_cid: "bafy-bob".into(),
+            identity_seq: 1,
+            device_keys: vec![mint.key.clone()],
+        },
+    ];
+    let bundle = provision(&mut alice, members);
+
+    let mut next_session = engine("did:plc:bob", 2);
+    assert!(!next_session.holds_device_key(&mint.key.key_id));
+    next_session
+        .load_device_key(&mint.key.key_id, &mint.seed)
+        .unwrap();
+    let key = next_session
+        .open_epoch("did:plc:alice", &bundle, "3kbundle1")
+        .unwrap();
+    assert!(key.is_some());
+
+    // And forgetting the device key is what makes the epoch unreachable again.
+    next_session.forget_device_key(&mint.key.key_id);
+    let third = engine("did:plc:bob", 2);
+    assert!(third
+        .open_epoch("did:plc:alice", &bundle, "3kbundle1")
+        .unwrap()
+        .is_none());
+}

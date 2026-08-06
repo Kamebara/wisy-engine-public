@@ -1,0 +1,389 @@
+//! Plain translation between the protocol's borrowed types and the engine's owned boundary types, and
+//! between a protocol refusal and an [`EngineError`].
+//!
+//! ⓘ Nothing here decides anything — every function is total or fails on a length. The refusal
+//! mappings drop the DID a refusal names on purpose: [`EngineError`] carries `&'static str`, so
+//! nothing it returns can be a channel for data.
+
+use super::*;
+
+/// A refusal as an engine error.
+///
+/// ⓘ The DID inside a refusal is dropped here on purpose: [`EngineError`] carries `&'static str` by
+/// design, so nothing it returns can be a channel for data. The message names *what* was wrong, and a
+/// caller that needs *who* has both member sets in hand already.
+pub(super) fn refused(refusal: Refusal) -> EngineError {
+    EngineError::Invalid(match refusal {
+        Refusal::NotThisChannel => "the two epochs are not about the same channel",
+        Refusal::NotTheNextNumber { .. } => "it is not the next epoch number",
+        Refusal::DoesNotFollowThePredecessor => "it does not name the epoch before it",
+        Refusal::MinterNotNamed => "it was minted by somebody the previous epoch did not name",
+        Refusal::GenesisNotByTheCreator => {
+            "the first epoch was not minted by the channel's creator"
+        }
+        Refusal::CreatorNotInGenesis => "the first epoch does not name its own creator",
+        Refusal::MintedBeforeItsPredecessor { .. } => "it is dated before the epoch it follows",
+        Refusal::BuiltOnADifferentPredecessor { .. } => {
+            "it was built on a different member set from the epoch before it"
+        }
+        Refusal::RulesVersionUnsupported { .. } => {
+            "it is judged by a rules version this build does not implement"
+        }
+        Refusal::RulesVersionWentBackwards { .. } => "it moves the channel's rules backwards",
+        Refusal::NotPermittedToMint(_) => "its minter is not allowed to mint in this channel",
+        Refusal::NotPermittedToChangeTheRules(_) => {
+            "its minter is not allowed to change this channel's rules"
+        }
+        Refusal::NotPermittedToAdmit(_) => "its minter is not allowed to admit anybody here",
+        Refusal::ChannelIsClosed => "the channel is closed and this epoch adds someone",
+        Refusal::SelfAdmissionIsNotJustThemselves(_) => {
+            "a newcomer's own admission changed something besides admitting them"
+        }
+        Refusal::DuplicateMember(_) => "a member set names somebody twice",
+        Refusal::RoleChanged(_) => "a member's role changed in a mint",
+        Refusal::NewcomerIsOperator(_) => "a newcomer arrived as an operator",
+        Refusal::RecipientNotNamed(_) => {
+            "a key is wrapped for somebody the member set does not name"
+        }
+        Refusal::MemberNotWrappedFor(_) => "a named member has no wrapped key",
+        Refusal::DuplicateRecipient(_) => "somebody is wrapped for more than once",
+        _ => "the epoch was refused",
+    })
+}
+
+/// A device refusal as an engine error. The key id is dropped for the same reason a DID is above.
+pub(super) fn device_refused(refusal: device::DeviceRefusal) -> EngineError {
+    use device::DeviceRefusal as D;
+    EngineError::Invalid(match refusal {
+        D::NotSignedByTheIdentity(_) => "a device key is not signed by this identity",
+        D::KeyIdIsNotItsContents { .. } => "a device key does not match its own id",
+        D::WrongSubject(_) => "a device key belongs to a different account",
+        D::ImpossibleWindow(_) => "a device key expires no later than it begins",
+        D::LifetimeTooLong { .. } => "a device key claims a longer life than the protocol allows",
+        D::BackdatedWindow(_) => "a device key is valid from before it was made",
+        D::MalformedPublicKey(_) => "a device key carries a public key nobody can wrap to",
+        D::TooManyDeviceKeys { .. } => {
+            "this identity lists more device keys than the protocol allows"
+        }
+        D::DuplicateKeyId(_) => "a device key is listed twice",
+        D::RevokedBeforeIssued(_) => "a device key was revoked before it was made",
+        _ => "a device key was refused",
+    })
+}
+
+/// Rebuild the protocol-layer packages from the record's own device list.
+pub(super) fn to_device_packages(keys: &[EngineDeviceKey]) -> Result<Vec<DeviceKeyPackage>> {
+    keys.iter()
+        .map(|d| {
+            Ok(DeviceKeyPackage {
+                key_id: d.key_id.clone(),
+                did: d.did.clone(),
+                device_id: d.device_id.clone(),
+                ecdh_public: to_array::<65>(&d.ecdh_public, "device ecdh public must be 65 bytes")?,
+                mlkem_public: d.mlkem_public.clone(),
+                signing_public: to_array::<32>(
+                    &d.signing_public,
+                    "device signing public must be 32 bytes",
+                )?,
+                not_before: d.not_before,
+                not_after: d.not_after,
+                created_at: d.created_at,
+                revoked_at: d.revoked_at,
+                signature: to_array::<64>(&d.signature, "device signature must be 64 bytes")?,
+            })
+        })
+        .collect()
+}
+
+pub(super) fn to_engine_device_key(pkg: &DeviceKeyPackage) -> EngineDeviceKey {
+    EngineDeviceKey {
+        key_id: pkg.key_id.clone(),
+        did: pkg.did.clone(),
+        device_id: pkg.device_id.clone(),
+        ecdh_public: pkg.ecdh_public.to_vec(),
+        mlkem_public: pkg.mlkem_public.clone(),
+        signing_public: pkg.signing_public.to_vec(),
+        not_before: pkg.not_before,
+        not_after: pkg.not_after,
+        created_at: pkg.created_at,
+        revoked_at: pkg.revoked_at,
+        signature: pkg.signature.to_vec(),
+    }
+}
+
+pub(super) fn role_of(is_operator: bool) -> Role {
+    if is_operator {
+        Role::Operator
+    } else {
+        Role::Member
+    }
+}
+
+pub(super) fn member_set_entry(e: MemberSetEntry) -> EngineMemberSetEntry {
+    EngineMemberSetEntry {
+        did: e.did,
+        is_operator: matches!(e.role, Role::Operator),
+    }
+}
+
+pub(super) fn device_wrap(
+    member_did: String,
+    key_id: String,
+    w: WrappedEpochKey,
+) -> EngineWrappedKey {
+    EngineWrappedKey {
+        member_did,
+        key_id,
+        ephemeral_public: w.ephemeral_public.to_vec(),
+        iv: w.iv.to_vec(),
+        encrypted_key: w.encrypted_key,
+        kem_ciphertext: w.kem_ciphertext,
+    }
+}
+
+/// The two digests a protocol-5 bundle signs, computed from the boundary types.
+///
+/// ⓘ One function, used by the minter and by the verifier. Two copies of a canonicalisation are two
+/// canonicalisations, and the second one is discovered by a signature that stops checking out.
+pub(super) fn digests(
+    wraps: &[EngineWrappedKey],
+    snapshot: &[EngineDeviceSnapshot],
+    not_wrapped: &[EngineNotWrapped],
+) -> Result<(String, String)> {
+    let recipients: Vec<DeviceRecipient> = wraps
+        .iter()
+        .map(|w| DeviceRecipient {
+            did: &w.member_did,
+            key_id: &w.key_id,
+        })
+        .collect();
+    let converted: Vec<WrappedEpochKey> = wraps
+        .iter()
+        .cloned()
+        .map(to_wrapped_epoch_key)
+        .collect::<Result<_>>()?;
+    let entries: Vec<DeviceWrapDigestEntry> = recipients
+        .iter()
+        .zip(&converted)
+        .map(|(recipient, wrapped)| DeviceWrapDigestEntry { recipient, wrapped })
+        .collect();
+    let wraps_digest = wire::device_wraps_digest(&entries);
+
+    let key_ids: Vec<Vec<&str>> = snapshot
+        .iter()
+        .map(|s| s.key_ids.iter().map(String::as_str).collect())
+        .collect();
+    let snapshots: Vec<DeviceSnapshot> = snapshot
+        .iter()
+        .zip(&key_ids)
+        .map(|(s, ids)| DeviceSnapshot {
+            did: &s.did,
+            identity_cid: &s.identity_cid,
+            identity_seq: s.identity_seq,
+            key_ids: ids,
+        })
+        .collect();
+    let missed: Vec<NotWrapped> = not_wrapped
+        .iter()
+        .map(|n| NotWrapped {
+            did: &n.did,
+            identity_cid: &n.identity_cid,
+            identity_seq: n.identity_seq,
+        })
+        .collect();
+    Ok((
+        wraps_digest,
+        wire::device_claims_digest(&snapshots, &missed),
+    ))
+}
+
+/// Read the boundary policy into the protocol's own type.
+///
+/// ⚠ Every token is refused rather than defaulted. A policy field that fell back to a value when it
+/// could not be read would be the *"no field ⇒ no check"* failure with an extra step: the epoch would
+/// verify under rules nobody wrote.
+pub(super) fn to_policy(p: &EnginePolicy) -> Result<Policy> {
+    Ok(Policy {
+        rules_version: p.rules_version,
+        join: match p.join.as_str() {
+            "open" => Join::Open,
+            "invite" => Join::Invite,
+            "gated" => Join::Gated,
+            "closed" => Join::Closed,
+            _ => return Err(EngineError::Invalid("unknown join policy")),
+        },
+        gate: match &p.gate {
+            None => None,
+            // ⚡ The pairing is checked here because the protocol type cannot express a wrong one: an
+            // epoch-code gate has no public key and a question gate is nothing without one.
+            Some(g) => Some(match (g.kind.as_str(), g.public_key.as_deref()) {
+                ("epoch-code", None) => Gate::EpochCode,
+                ("question", Some(key)) => Gate::Question {
+                    public_key: key.to_string(),
+                },
+                _ => return Err(EngineError::Invalid("unknown or malformed gate")),
+            }),
+        },
+        may_mint: to_authority(&p.may_mint)?,
+        may_admit: to_authority(&p.may_admit)?,
+        may_change_policy: to_authority(&p.may_change_policy)?,
+        self_admit: p.self_admit,
+    })
+}
+
+/// A protocol-5 bundle above genesis names the predecessor it was built on, both ways.
+///
+/// ⚡⚡ **`Option` is genesis's, not a writer's.** Both fields exist as options because height 1 has no
+/// predecessor and no encoding can supply a statement nobody made — the same rule the epoch-key
+/// commitment applies to `previousBundleCid`. What they must never be is *optional to state*: an
+/// optional field is a check a writer can decline, and the rule checks a claim rather than deciding
+/// whether the claim was worth making.
+///
+/// ⓘ The two are not duplicates of each other. The member-set hash is what a verifier can check
+/// offline against a predecessor already in hand; the CID is what pins *which* of two rivals at that
+/// height — and the engine can only carry it, because computing a record's address is the host's.
+pub(super) fn names_its_predecessor(
+    epoch_number: u64,
+    previous_member_set_hash: Option<&str>,
+    previous_bundle_cid: Option<&str>,
+) -> Result<()> {
+    let genesis = epoch_number == 1;
+    let named = previous_member_set_hash.is_some() && previous_bundle_cid.is_some();
+    let silent = previous_member_set_hash.is_none() && previous_bundle_cid.is_none();
+    match (genesis, named, silent) {
+        (true, _, true) => Ok(()),
+        (true, _, _) => Err(EngineError::Invalid(
+            "the genesis epoch names a predecessor",
+        )),
+        (false, true, _) => Ok(()),
+        (false, _, _) => Err(EngineError::Invalid(
+            "an epoch above genesis must name the epoch it was built on",
+        )),
+    }
+}
+
+pub(super) fn to_authority(token: &str) -> Result<Authority> {
+    match token {
+        "any-member" => Ok(Authority::AnyMember),
+        "operators" => Ok(Authority::Operators),
+        "creator" => Ok(Authority::Creator),
+        _ => Err(EngineError::Invalid("unknown authority")),
+    }
+}
+
+/// The rules a new channel is created with, so a caller does not have to spell out seven fields to say
+/// *the ordinary thing*. ⓘ `mayChangePolicy: creator` is D42.3's default, and the one value here that
+/// is a decision rather than a convenience.
+pub fn default_policy() -> EnginePolicy {
+    EnginePolicy {
+        rules_version: wisy_protocol::policy::RULES_VERSION_FLOOR,
+        join: Join::Open.as_wire().to_string(),
+        gate: None,
+        may_mint: Authority::AnyMember.as_wire().to_string(),
+        may_admit: Authority::AnyMember.as_wire().to_string(),
+        may_change_policy: Authority::Creator.as_wire().to_string(),
+        self_admit: false,
+    }
+}
+
+/// A coverage refusal as an engine error. The DID and key id are dropped for the reason [`refused`]
+/// gives: [`EngineError`] carries `&'static str` so nothing it returns can be a channel for data.
+pub(super) fn coverage_refused(refusal: CoverageRefusal) -> EngineError {
+    use CoverageRefusal as C;
+    EngineError::Invalid(match refusal {
+        C::RecipientDeviceNotNamed { .. } => {
+            "a key is wrapped for a device this epoch does not list"
+        }
+        C::DeviceNotWrappedFor { .. } => "a device this epoch lists as live has no wrapped key",
+        C::DuplicateDeviceRecipient { .. } => "a device key is wrapped for more than once",
+        C::ContradictoryDeviceClaim { .. } => "a member is claimed about twice",
+        C::ClaimAboutANonMember { .. } => "the epoch claims something about a non-member",
+        C::IncompleteDeviceCoverage { .. } => {
+            "a member of the epoch is claimed about in neither list"
+        }
+        C::RevokedDeviceWrapped { .. } => "a key is wrapped for a device that was not live",
+        C::UnjustifiedNotWrapped { .. } => {
+            "a member was called unaddressable while their record had a live key"
+        }
+        C::SequenceIsNotTheRecords { .. } => {
+            "a cited identity sequence is not the one that record carries"
+        }
+        C::StaleIdentitySnapshot { .. } => {
+            "it cites an identity record older than one the chain already cited"
+        }
+        C::MinterKeyIsNotTheirs { .. } => {
+            "the bundle's signing key is not the one its minter publishes"
+        }
+        _ => "the epoch's device coverage was refused",
+    })
+}
+
+pub(super) fn to_wrapped_epoch_key(w: EngineWrappedKey) -> Result<WrappedEpochKey> {
+    Ok(WrappedEpochKey {
+        ephemeral_public: to_array::<65>(
+            &w.ephemeral_public,
+            "ephemeral public key must be 65 bytes",
+        )?,
+        iv: to_array::<NONCE_LEN>(&w.iv, "wrapped-key iv must be 12 bytes")?,
+        encrypted_key: w.encrypted_key,
+        kem_ciphertext: w.kem_ciphertext,
+    })
+}
+
+pub(super) fn to_epoch_ref(r: &EngineEpochRef) -> EpochRef {
+    EpochRef {
+        founded_by: r.channel.founded_by.clone(),
+        channel_id: r.channel.channel_id.clone(),
+        epoch_id: r.epoch_id.clone(),
+        epoch_number: r.epoch_number,
+        previous_epoch_id: r.previous_epoch_id.clone(),
+    }
+}
+
+pub(super) fn from_epoch_ref(r: EpochRef) -> EngineEpochRef {
+    EngineEpochRef {
+        channel: EngineChannelIdentity {
+            founded_by: r.founded_by,
+            channel_id: r.channel_id,
+        },
+        epoch_id: r.epoch_id,
+        epoch_number: r.epoch_number,
+        previous_epoch_id: r.previous_epoch_id,
+    }
+}
+
+pub(super) fn to_array<const N: usize>(bytes: &[u8], err: &'static str) -> Result<[u8; N]> {
+    bytes.try_into().map_err(|_| EngineError::Invalid(err))
+}
+
+pub(super) fn to_engine_fp(fp: Fingerprints) -> EngineFingerprints {
+    EngineFingerprints {
+        ecdh: fp.ecdh,
+        signing: fp.signing,
+        identity: fp.identity,
+    }
+}
+
+pub(super) fn from_engine_fp(fp: &EngineFingerprints) -> Fingerprints {
+    Fingerprints {
+        ecdh: fp.ecdh.clone(),
+        signing: fp.signing.clone(),
+        identity: fp.identity.clone(),
+    }
+}
+
+pub(super) fn to_engine_env(env: admission::PassphraseEnvelope) -> EnginePassphraseEnvelope {
+    EnginePassphraseEnvelope {
+        salt: env.salt,
+        iv: env.iv,
+        ciphertext: env.ciphertext,
+    }
+}
+
+pub(super) fn from_engine_env(env: &EnginePassphraseEnvelope) -> admission::PassphraseEnvelope {
+    admission::PassphraseEnvelope {
+        salt: env.salt.clone(),
+        iv: env.iv.clone(),
+        ciphertext: env.ciphertext.clone(),
+    }
+}

@@ -1,0 +1,173 @@
+//! What this engine has established about a channel, and how it survives a restart.
+//!
+//! ⚠⚠ **A checkpoint restores the decision and never the key** — the acceptance state is sealed to the
+//! identity, and the root comes back by opening the head's own wrap.
+
+use super::*;
+
+impl Engine {
+    // --- channel acceptance state ------------------------------------------
+
+    /// Where one channel's accepted chain currently ends, if this engine has accepted any of it.
+    pub fn channel_head(&self, channel: &EngineChannelIdentity) -> Option<EngineChannelHead> {
+        self.channels
+            .get(channel)
+            .map(|state| head_of(channel, state))
+    }
+
+    /// Seal one channel's acceptance state to this identity, for reload after a restart.
+    ///
+    /// ⚡ The alternative is re-walking the chain from genesis, which stays correct and stays
+    /// available; this is the honest shortcut. The seal is the identity's own
+    /// ([`wisy_protocol::checkpoint`]): another identity cannot load it and an altered byte fails
+    /// closed. ⚠ It is authenticated, never fresh — see that module for what replaying an old one can
+    /// and cannot do.
+    pub fn export_channel_checkpoint(
+        &self,
+        channel: &EngineChannelIdentity,
+    ) -> Result<EngineSealedField> {
+        let state = self.channels.get(channel).ok_or(EngineError::Invalid(
+            "no acceptance state is held for this channel",
+        ))?;
+        let payload = CheckpointPayload {
+            channel: channel.clone(),
+            head: state.head.clone(),
+            floor: seq_floor(&state.floor),
+            // ⓘ Derived rather than tracked: an anchor is only ever established for a member coverage
+            // confirmed, and confirming a member is what raises their floor — so the floor's DIDs are
+            // exactly the people this channel taught this engine about.
+            anchors: state
+                .floor
+                .keys()
+                .filter_map(|did| self.identities.get(did))
+                .cloned()
+                .collect(),
+            // ⓘ Derived from the same DIDs, for the same reason: what this channel taught the engine
+            // about a member is what this channel's checkpoint owes back.
+            devices: self
+                .devices
+                .iter()
+                .filter(|((did, _), _)| state.floor.contains_key(did))
+                .map(|((did, key_id), key)| CatalogEntry {
+                    did: did.clone(),
+                    key_id: key_id.clone(),
+                    signing_public: key.to_vec(),
+                })
+                .collect(),
+            last: state.last.clone(),
+            chains: state.chains.clone(),
+        };
+        // ⚠⚠ One buffer, wiped when it goes: the chain keys and the head's wrap are both inside it.
+        let mut bytes = Zeroizing::new(CHECKPOINT_FORMAT.to_le_bytes().to_vec());
+        serde_json::to_writer(&mut *bytes, &payload)
+            .map_err(|_| EngineError::Invalid("checkpoint does not serialize"))?;
+        let scalar = self.identity.ecdh().scalar_bytes();
+        let sealed = checkpoint::seal_checkpoint(&scalar, &bytes)?;
+        Ok(EngineSealedField {
+            iv: b64(&sealed.iv),
+            ciphertext: b64(&sealed.ciphertext),
+        })
+    }
+
+    /// Load a channel's acceptance state this identity sealed earlier, and resume the chain from it.
+    ///
+    /// Refused when the engine already holds state for the channel: a live chain is not rolled back
+    /// by an import, whatever the import says. An engine that should prefer a checkpoint over what it
+    /// has accepted since is a fresh engine.
+    ///
+    /// ⚡ **Nothing is installed unless the whole import succeeds, access included.** The head's root is
+    /// taken up *before* the state goes in, so a checkpoint whose head carries a broken wrap for this
+    /// device is refused entire and can be handed in again once the fault is fixed — rather than half
+    /// applied, with a second attempt answered *acceptance state for this channel is already held*. ⓘ
+    /// The same head walked from genesis refuses for the same reason, so neither route is the lucky one.
+    pub fn import_channel_checkpoint(
+        &mut self,
+        field: &EngineSealedField,
+    ) -> Result<EngineChannelHead> {
+        let iv = b64_decode(&field.iv).map_err(EngineError::from)?;
+        let ciphertext = b64_decode(&field.ciphertext).map_err(EngineError::from)?;
+        let sealed = sealing::SealedField {
+            iv: to_array::<12>(&iv, "checkpoint iv must be 12 bytes")?,
+            ciphertext,
+        };
+        let scalar = self.identity.ecdh().scalar_bytes();
+        let bytes = checkpoint::open_checkpoint(&scalar, &sealed)?;
+        // ⚡⚡ The version is **looked at**, not parsed out of the payload — four leading bytes, before
+        // anything decides what shape the rest is. A number a decoder has to succeed at to read is a
+        // number that only works when it is not needed.
+        let version = bytes
+            .get(..CHECKPOINT_VERSION_LEN)
+            .and_then(|head| <[u8; CHECKPOINT_VERSION_LEN]>::try_from(head).ok())
+            .map(u32::from_le_bytes)
+            .ok_or(EngineError::Invalid(
+                "this checkpoint was written in a format this engine does not know",
+            ))?;
+        // ⚠ Refused rather than read hopefully. The seal proves this identity wrote it; it says
+        // nothing about which shape was written, and a newer host's layout decoded as this one is a
+        // silently wrong chain position.
+        if version != CHECKPOINT_FORMAT {
+            return Err(EngineError::Invalid(
+                "this checkpoint was written in a format this engine does not know",
+            ));
+        }
+        let CheckpointPayload {
+            channel,
+            head,
+            floor,
+            anchors,
+            devices,
+            last,
+            chains,
+        } = serde_json::from_slice(&bytes[CHECKPOINT_VERSION_LEN..])
+            .map_err(|_| EngineError::Invalid("checkpoint does not parse"))?;
+        if self.channels.contains_key(&channel) {
+            return Err(EngineError::Invalid(
+                "acceptance state for this channel is already held",
+            ));
+        }
+        // ⚡ And the head's root comes back with it where this session can open it — the wrap is inside
+        // the state being loaded, so a restore that left it shut would have made `holdsEpoch` false
+        // about an epoch this engine had accepted and could read.
+        // ⚠ Folded into a copy first: a checkpoint that disagrees with this session about who somebody
+        // is refuses the whole import, and a refusal that had already rewritten half the address book
+        // would be a refusal in name only.
+        let mut identities = self.identities.clone();
+        for incoming in anchors {
+            match identities.get_mut(&incoming.did) {
+                Some(mine) => mine.merge(incoming)?,
+                None => {
+                    identities.insert(incoming.did.clone(), incoming);
+                }
+            }
+        }
+        // ⓘ The catalog is merged before anything is installed, for the reason the anchors are: a
+        // checkpoint that contradicts this session about what a device key **is** refuses the whole
+        // import rather than half of it.
+        let restored: Vec<CatalogRow> = devices
+            .into_iter()
+            .map(|e| {
+                Ok((
+                    (e.did, e.key_id),
+                    to_array::<SIGN_KEY_LEN>(
+                        &e.signing_public,
+                        "device signing public must be 32 bytes",
+                    )?,
+                ))
+            })
+            .collect::<Result<_>>()?;
+        if let Some(key) = self.open_epoch(&channel.founded_by, &head.bundle, &head.rkey)? {
+            self.hold(&channel, &head.bundle.epoch_id, key, Some(&head))?;
+        }
+        self.adopt_devices(restored)?;
+        let state = ChannelState {
+            head,
+            floor: floor.iter().map(|f| (f.did.clone(), f.seq)).collect(),
+            last,
+            chains,
+        };
+        let summary = head_of(&channel, &state);
+        self.identities = identities;
+        self.channels.insert(channel, state);
+        Ok(summary)
+    }
+}

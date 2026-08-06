@@ -1,0 +1,413 @@
+//! The stateful engine: an identity plus the epoch keys it currently holds.
+//!
+//! This is the object a client owns for a session. The private identity key and every raw epoch key
+//! live INSIDE it and never cross the boundary — only ciphertext, signatures, and public metadata come
+//! out. That is what makes the "the key was erased" claim honest: dropping the [`Engine`] zeroizes the
+//! held keys, and a host language never held a copy to leak.
+//!
+//! ⚠⚠ **Positions on the message ratchet used to be the caller's state and are now the engine's.** The
+//! doc here said *the app owns the send counter*, which made a counter that restarts an ordinary event
+//! rather than a bug — two messages at one coordinate under one key, a coordinate that stops
+//! identifying a message, and one key's birthday margin spent twice as fast. Both directions live in
+//! [`crate::chains`] now, and both are sealed into the checkpoint, because a restart that forgot them
+//! would reopen exactly what they close.
+
+use core::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use subtle::ConstantTimeEq;
+use zeroize::Zeroizing;
+
+use crate::chains::Chains;
+use serde::{Deserialize, Serialize};
+use wisy_crypto::aead::NONCE_LEN;
+use wisy_crypto::ecdh::EcdhKeyPair;
+use wisy_crypto::encoding::{b64, b64_decode};
+use wisy_crypto::sign::{verify, KEY_LEN as SIGN_KEY_LEN};
+use wisy_protocol::admission;
+use wisy_protocol::channel::ChannelIdentity;
+use wisy_protocol::checkpoint;
+use wisy_protocol::coverage::{
+    self, CoverageRefusal, CoverageView, DeviceRecipient, DeviceSnapshot, NotWrapped,
+    ResolvedIdentity, VerifiedCoverage,
+};
+use wisy_protocol::device::{self, DeviceKeyPackage, DeviceKeyPair};
+use wisy_protocol::dna;
+use wisy_protocol::epoch::{
+    epoch_key_commitment, generate_epoch_key, unwrap_epoch_key_for_device,
+    wrap_epoch_key_for_device, DeviceWrapContext, WrappedEpochKey, EPOCH_KEY_LEN,
+};
+use wisy_protocol::identity::{
+    fingerprints_from_public, Fingerprints, Identity, CRYPTO_IDENTITY_VERSION, CRYPTO_SUITE,
+};
+use wisy_protocol::info::EpochKeyCommitCtx;
+use wisy_protocol::member_set::{
+    compute_member_set, is_canonical, member_set_hash, MemberSetEntry, Role,
+};
+use wisy_protocol::message::{self, open_v2, seal_v2, RatchetPos, SealedMessage};
+use wisy_protocol::policy::{Authority, Gate, Join, Policy};
+use wisy_protocol::refs::{self, derive_branch_tag, derive_channel_tag};
+use wisy_protocol::sealing;
+use wisy_protocol::self_index;
+use wisy_protocol::transition::{self, EpochView, Refusal, TransitionDelta};
+use wisy_protocol::wire::{
+    self, DeviceBundleHeader, DeviceListEntry, DeviceWrapDigestEntry, EpochRef, EpochRefEnvelope,
+    IdentityHeader, RotationHeader,
+};
+use wisy_protocol::PROTOCOL_VERSION;
+
+use crate::error::{EngineError, Result};
+use crate::types::{
+    EngineAcceptParams, EngineAcceptedEpoch, EngineBundle, EngineChannelHead,
+    EngineChannelIdentity, EngineDeviceKey, EngineDeviceKeyMint, EngineDeviceList,
+    EngineDeviceSnapshot, EngineDna, EngineEncryptedRef, EngineEpochRef, EngineFingerprints,
+    EngineGateEnvelope, EngineIdentityRecord, EngineLocatedBundle, EngineLocatedIdentity,
+    EngineMemberSetEntry, EngineNotWrapped, EnginePassphraseEnvelope, EnginePolicy,
+    EngineProvisionParams, EngineQuestionGate, EngineRecoveryFault, EngineRotationProof,
+    EngineSealedField, EngineSealedMessage, EngineSeqFloor, EngineShadowSeal,
+    EngineTransitionDelta, EngineWrappedKey,
+};
+
+/// A session identity, the device keys it can open wraps with, and the epoch keys it holds.
+pub struct Engine {
+    identity: Identity,
+    did: String,
+    /// This device's key pairs, by key id.
+    ///
+    /// ⚡⚡ **More than one, and that is the design rather than a convenience.** A rotation does not
+    /// retire the old key: it stays `superseded`, a required recipient until `notAfter`, because a
+    /// minter working from a snapshot that predates the rotation must still be able to reach this
+    /// device. ⇒ a device that dropped its predecessor the moment it minted a successor would lock
+    /// itself out of exactly the epochs handshake-free delivery exists to deliver.
+    device_keys: HashMap<String, DeviceKeyPair>,
+    /// Held epoch roots, by the channel they belong to and the epoch inside it.
+    ///
+    /// ⚠⚠ **The channel is half the key, because an `epochId` is a string its minter chooses and
+    /// nothing makes it unique.** Keyed on the epoch id alone, a stranger mints a channel of their
+    /// own, names its genesis with the id of an epoch in *your* channel, and adds you — they can, your
+    /// device key is published. You walk their chain, hold their root under that name, and the rule
+    /// that an epoch has one key then refuses your real channel's root **for ever**. ⇒ an epoch is
+    /// identified by the pair, which is what it always was: an epoch belongs to a channel.
+    ///
+    /// ⚠⚠ And the channel half is `(foundedBy, channelId)`, never the rkey alone — an rkey is unique
+    /// in one repository, so the same denial arrives one level up otherwise (D10, see
+    /// [`EngineChannelIdentity`]).
+    epoch_keys: HashMap<(EngineChannelIdentity, String), HeldEpoch>,
+    /// Per-channel acceptance state: which genesis the chain started from, where its head was read,
+    /// and how high each member's identity sequence has ratcheted.
+    ///
+    /// ⚡⚡ **This is what makes acceptance a trust boundary instead of a stateless check.** A stateless
+    /// `accept_epoch` verified one transition and had to be *told* the predecessor and the floor — so
+    /// a caller could hand it a self-made "epoch 1" in place of the genesis the chain really started
+    /// from, or reset the ratchet by passing an empty floor. Both facts are things this engine
+    /// established by accepting, and neither is anybody's to state.
+    channels: BTreeMap<EngineChannelIdentity, ChannelState>,
+    /// Who each DID this engine has established an identity for **is**, across every channel.
+    ///
+    /// ⚡⚡ **A person is not a person once per place.** Held per channel, the same reader met the same
+    /// DID a second time in a second channel and called it first contact — so an attacker who could
+    /// not get past the anchor in the channel where the real identity was established only had to open
+    /// a channel of their own, name that DID a member, and be believed. The identity layer answers
+    /// *who* and the channel answers *where*, and the first question has no second answer.
+    ///
+    /// ⚠ Which is also why the sequence rollback rule is **not** here: an old chain cites old records,
+    /// and a walk of a second channel's history from its genesis would refuse every one of them. What a
+    /// chain cited is [`ChannelState::floor`], per channel, shared with every reader of it.
+    identities: BTreeMap<String, IdentityAnchor>,
+    /// Every device verify key this engine has ever established, by `(did, keyId)` — and never
+    /// forgotten.
+    ///
+    /// ⚡⚡ **A verify key was held on the identity's *head* link, and a head is the wrong shape for
+    /// it.** The head moves: a rotation replaces the device list, and a later record may legitimately
+    /// prune a package whose window has closed. Both are correct as statements about *who this person
+    /// is now* — and both silently destroyed the ability to check a signature written a month ago, on a
+    /// message whose branch still names that key id. ⇒ history is not a fact about the present, so it
+    /// does not live in a field the present overwrites.
+    ///
+    /// ⚡ **Immutable, and that costs nothing to enforce, because a key id is the hash of the package's
+    /// own signed transcript and that transcript contains the verify key.** `(did, keyId)` therefore
+    /// *determines* the key — so the conflict refusal below is not a security boundary but the assertion
+    /// that the binding still holds: it can only fire if [`device::verify_device_set`] stopped checking
+    /// that a key id is its package's hash, or if SHA-256 did. That is exactly the regression worth
+    /// having an alarm on.
+    ///
+    /// ⚠⚠ **It answers *what key*, never *whose turn to speak*.** Admissibility stays where it was — the
+    /// branch's own pinned member set and device snapshot ([`Branch::senders`]) — so a catalog entry for
+    /// a key the branch does not name opens nothing. ⓘ Which is what makes filling it liberally safe and
+    /// keeping it for ever correct.
+    devices: BTreeMap<(String, String), [u8; SIGN_KEY_LEN]>,
+}
+
+/// A held epoch root, and the record it was accepted at if it has been.
+///
+/// ⚡⚡ **The two travel together because the second is what names the first on the wire.** A message is
+/// sealed under a chain hung off `(branchCid, sender, device)`, and the branch is the content address
+/// of the record this epoch was accepted at — never its `epochId`, which is a string its minter chose
+/// (D57). ⇒ the same lookup that finds the key finds the coordinate it is used at, and there is no
+/// second copy of either for a caller to be wrong about.
+struct HeldEpoch {
+    root: Zeroizing<[u8; EPOCH_KEY_LEN]>,
+    /// `None` while this engine has the root but has not accepted a record naming it — the case a
+    /// minter is in between provisioning an epoch and reading its own published record back.
+    ///
+    /// ⚡ **Which is a rule, not a gap: you cannot send into an epoch before the record naming it
+    /// exists.** The address is assigned by the repository that stored it, so a minter who could seal
+    /// under it beforehand would be sealing under an address they had chosen — the exact input D57
+    /// refuses. ⓘ The gate-redemption path has always had the same shape for the same reason.
+    branch: Option<Branch>,
+}
+
+/// What one accepted record says about the epoch it carries, beyond the key.
+struct Branch {
+    /// The record's content address — the chain coordinate, and the one value in it nobody chooses.
+    cid: String,
+    /// `branchTag` for this root **at this record**, derived once and compared against, never trusted
+    /// from a message.
+    ///
+    /// ⚡⚡ **The tag is proof of possession, which is what makes it safe as a selector.** Only a holder
+    /// of the root can compute it, so a message filed under a tag is answered by matching it against
+    /// the tags of the roots this engine **holds** — a hostile host that mislabels a message finds no
+    /// match, and one that invents a label finds no match either.
+    ///
+    /// ⚠⚠ **And it is derived over the CID, because possession of the root does not distinguish the
+    /// record it arrived in.** A minter draws its own epoch key and can reuse one across two records;
+    /// under `HKDF(root, channel)` both answered one tag, and an engine holding both then selected a
+    /// key schedule by whichever entry it happened to reach first — which is not even deterministic.
+    tag: String,
+    /// Rule 0's admissible senders: each member of this record's signed member set, mapped to the key
+    /// ids its device snapshot lists as live for them.
+    senders: BTreeMap<String, BTreeSet<String>>,
+    /// The protocol version the record carrying this epoch was written under.
+    ///
+    /// ⚡⚡ **A message's signature covers the version it was written at, and the compile-time constant
+    /// is the version this build *reads* at.** They are the same number today and will not be after the
+    /// next break — at which point every message of every epoch minted before it would fail to verify,
+    /// including the ones a History Vault restore exists to give back. ⇒ the number travels with the
+    /// branch, because that is where it was signed.
+    ///
+    /// ⓘ Nothing is loosened by this: a bundle whose version this build does not implement is refused
+    /// at acceptance, so the only values that ever reach here are ones a verifier vouched for.
+    protocol_version: u16,
+}
+
+/// What this engine has established about one channel's chain.
+struct ChannelState {
+    /// The accepted head, exactly as it was read — the whole bundle, because verifying the next
+    /// transition needs the predecessor's member set, policy and height, not a digest of them.
+    head: EngineLocatedBundle,
+    /// The identity-sequence floor the chain's acceptances have raised (D43).
+    ///
+    /// ⚠⚠ **Not [`Engine::identities`] with fewer fields, and the two must not be merged.** This is
+    /// what the *chain* cited and every reader of it agrees on; that is what *this* reader fetched, and
+    /// only it knows. Ratcheting the shared number on a private fetch would have one reader refusing an
+    /// epoch another accepts, which is a chain split dressed as a security check — and reading the
+    /// private one as a floor would refuse every honest older citation in the next channel along.
+    floor: BTreeMap<String, u64>,
+    /// The result the head's acceptance produced, so re-accepting the head is idempotent: a re-walked
+    /// chain or an at-least-once delivery re-presents records, and a refusal would make every caller
+    /// keep its own bookkeeping of what it already handed in.
+    last: AcceptedRecord,
+    /// The message chains this channel's branches carry, in both directions ([`crate::chains`]).
+    chains: Chains,
+}
+
+/// What one acceptance established, as the engine keeps and seals it.
+///
+/// ⚡⚡ **[`EngineAcceptedEpoch`] minus `held`, and that is the whole point of the type.** Whether a
+/// root is in hand is a fact about *this session's key store*, and everything here is a fact about a
+/// chain. Keeping the two together meant a stale answer sat in memory and in the durable bytes, waiting
+/// for some later code path to read it — and a field that has to be overwritten on the way out is one
+/// the record should never have carried. ⇒ `held` exists in exactly one place, the value handed to the
+/// caller, computed there from the store ([`Engine::answer`]).
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AcceptedRecord {
+    epoch_id: String,
+    delta: EngineTransitionDelta,
+    confirmed: Vec<EngineSeqFloor>,
+    unverified: Vec<String>,
+    seq_floor: Vec<EngineSeqFloor>,
+    first_contact: Vec<String>,
+}
+
+/// The shape a [`CheckpointEnvelope`]'s payload is written and read at.
+///
+/// ⚠⚠ **Its own number, and `PROTOCOL_VERSION` cannot stand in for it.** The protocol version governs
+/// the public chain arithmetic every party must agree on; this governs how one host decodes a durable
+/// local blob it wrote itself. They move for different reasons and at different times — a checkpoint
+/// whose layout changed under an unchanged protocol would otherwise be read as the old shape, which is
+/// the failure a version exists to make impossible.
+const CHECKPOINT_FORMAT: u32 = 7;
+
+/// How many leading bytes of a sealed checkpoint are the format number.
+///
+/// ⚡⚡ **A version inside the thing it versions is not a version**, and a version *parsed out of* the
+/// thing it versions is barely better. The number used to be one field of a JSON envelope whose other
+/// field was the payload — so reading it meant running a JSON parser over the whole blob, and a later
+/// format was rejected only if it still happened to be JSON. ⓘ Worse for what is inside: the envelope
+/// held the payload as a [`serde_json::Value`], so every chain key in it was copied into a tree of
+/// heap strings nothing was going to wipe.
+///
+/// ⇒ four little-endian bytes, then the payload, in **one** buffer that zeroizes. The number is read by
+/// looking at it, and everything after it is secret until the number says this build can read it.
+const CHECKPOINT_VERSION_LEN: usize = 4;
+
+/// A channel's acceptance state as it is sealed to the identity (D48). Private on purpose: the sealed
+/// bytes cross the boundary, their shape does not.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CheckpointPayload {
+    channel: EngineChannelIdentity,
+    head: EngineLocatedBundle,
+    floor: Vec<EngineSeqFloor>,
+    /// ⚠⚠ **Restored with the head, and the restart is worthless without it.** A checkpoint that
+    /// carried the chain position and forgot whose keys the chain had established would come back
+    /// treating every member as first contact — so a compromised repository's answer is to wait for a
+    /// restart, and the ratchet reopens exactly where it cannot be watched.
+    anchors: Vec<IdentityAnchor>,
+    /// The device verify keys this channel taught the engine, so a restored session can still check a
+    /// signature written before the restart ([`Engine::devices`]).
+    ///
+    /// ⚠ Carried per channel like the anchors, and merged rather than replaced on import: the catalog
+    /// is engine-wide and append-only, so a checkpoint is a *subset* of it and never an account of it.
+    #[serde(default)]
+    devices: Vec<CatalogEntry>,
+    last: AcceptedRecord,
+    /// The message chains, both directions, positions and keys.
+    ///
+    /// ⚠⚠ **A restart that forgot these would reopen what corrections 3 and 4 close** — the send
+    /// counter would restart at 0 and spend a key's coordinates twice, and every receive chain would
+    /// come back at `next = 0` and treat an already-consumed position as a fresh one.
+    ///
+    /// ⓘ **And sealing chain keys here discloses nothing the checkpoint did not already imply**: the
+    /// head bundle inside these same bytes carries the wrap this device opens the epoch root with, and
+    /// the root is what every chain key is derived from.
+    chains: Chains,
+}
+
+/// One row of the device catalog in memory: the pair that names a device key, and the key.
+type CatalogRow = ((String, String), [u8; SIGN_KEY_LEN]);
+
+/// One `(did, keyId) → verify key` row of the device catalog, as it is sealed.
+///
+/// ⓘ A list of named fields rather than a map, for [`crate::chains::Chains`]' reason: the key is a
+/// pair, and rendering a pair as one string means choosing a separator.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CatalogEntry {
+    did: String,
+    key_id: String,
+    #[serde(with = "serde_bytes")]
+    signing_public: Vec<u8>,
+}
+
+impl Engine {
+    /// Load an identity from the `identitySeed` half of its DNA backup: 32 bytes from which the
+    /// Ed25519 signing key and the P-256 self-seal key are both derived.
+    ///
+    /// ⓘ What this refuses is the length, and — at about 2⁻²⁰⁴⁸ — a rejection search that ran out of
+    /// draws. The v2 constructor took a stored P-256 scalar and an independent ML-KEM root, and could
+    /// fail on an out-of-range scalar; a seed is 32 bytes of anything, and the scalar is drawn from it
+    /// rather than handed in.
+    pub fn from_identity_seed(did: impl Into<String>, identity_seed: &[u8]) -> Result<Self> {
+        let seed = to_array::<32>(identity_seed, "identity seed must be 32 bytes")?;
+        Ok(Self::new(did.into(), Identity::from_seed(&seed)?))
+    }
+
+    fn new(did: String, identity: Identity) -> Self {
+        Self {
+            identity,
+            did,
+            device_keys: HashMap::new(),
+            epoch_keys: HashMap::new(),
+            channels: BTreeMap::new(),
+            identities: BTreeMap::new(),
+            devices: BTreeMap::new(),
+        }
+    }
+
+    // --- internals ---------------------------------------------------------
+
+    fn epoch_key(
+        &self,
+        channel: &EngineChannelIdentity,
+        epoch_id: &str,
+    ) -> Result<&Zeroizing<[u8; EPOCH_KEY_LEN]>> {
+        self.held(channel, epoch_id).map(|h| &h.root)
+    }
+
+    fn held(&self, channel: &EngineChannelIdentity, epoch_id: &str) -> Result<&HeldEpoch> {
+        self.epoch_keys
+            .get(&(channel.clone(), epoch_id.to_string()))
+            .ok_or(EngineError::Invalid("epoch key not held"))
+    }
+
+    /// Give one held epoch the same root bytes as another, the way a minter reusing a key would.
+    ///
+    /// ⚠⚠ **Test-only, and what it simulates is outside this engine entirely.** A minter draws the
+    /// epoch key on its own machine, so nothing here can stop it drawing the same one twice — that is
+    /// the threat-model boundary already ruled. What is *inside* the boundary is what this engine then
+    /// does when two roots it holds are equal, and that is the question the test asks.
+    #[cfg(test)]
+    fn force_shared_root(&mut self, channel: &EngineChannelIdentity, from: &str, to: &str) {
+        let root = self.epoch_keys[&(channel.clone(), from.to_string())]
+            .root
+            .clone();
+        let held = self
+            .epoch_keys
+            .get_mut(&(channel.clone(), to.to_string()))
+            .expect("the epoch to re-root is held");
+        if let Some(branch) = held.branch.as_mut() {
+            branch.tag = branch_tag_of(root.as_slice(), channel, &branch.cid);
+        }
+        held.root = root;
+    }
+
+    /// How many receive chains one channel has allocated, and how many HKDF invocations its chains
+    /// have cost. ⓘ Test-only, and it exists because *nothing was allocated* and *no derivation ran*
+    /// are the two halves of what a bounded refusal has to prove.
+    #[cfg(test)]
+    fn chain_cost(&self, channel: &EngineChannelIdentity) -> (usize, u64) {
+        self.channels
+            .get(channel)
+            .map(|s| (s.chains.recv_chains(), s.chains.derivations()))
+            .unwrap_or((0, 0))
+    }
+}
+
+// ⚡ **One import surface, and the submodules take it whole.** Each file below opens with
+// `use super::*`, so the protocol imports at the top of this module are the engine's vocabulary in
+// every one of them — rather than ten `use` lists that drift apart and then disagree about which
+// `CryptoService` was meant.
+use acceptance::*;
+use convert::*;
+use identity::{devices_of, IdentityAnchor};
+use messaging::{admissible_senders, branch_tag_of};
+use naming::channel_of;
+// ⓘ Reached only by the test that re-signs a rewritten message.
+#[cfg(test)]
+use messaging::signed_view;
+
+// ⓘ **None of these is named for the protocol module it wraps** — `dna_code` rather than `dna`,
+// `messaging` rather than `message`, `session` rather than `checkpoint`. A child module shadows the
+// `use wisy_protocol::…` of its parent, so a same-named pair would silently make every `dna::` in this
+// crate mean the wrapper instead of the protocol.
+mod acceptance;
+mod convert;
+mod dna_code;
+mod epoch;
+mod gates;
+mod identity;
+mod messaging;
+mod naming;
+mod session;
+
+#[cfg(test)]
+mod tests;
+
+pub use acceptance::{verify_epoch_bundle, verify_epoch_genesis, verify_epoch_transition};
+pub use convert::default_policy;
+pub use dna_code::{create_dna, decode_dna, encode_dna};
+pub use gates::create_question_gate;
+pub use identity::{verify_identity_record, verify_identity_successor};
+pub use naming::{derive_channel_ref, derive_invitee_ref, open_channel_field, seal_channel_field};
