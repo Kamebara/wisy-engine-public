@@ -24,6 +24,13 @@ pub enum CryptoError {
     /// ran out, which is a different sentence for whoever reads it. Reaching it needs about 2⁻²⁰⁴⁸ of
     /// luck; it exists so the impossible case is a value a caller can hold rather than a dead process.
     DerivationExhausted,
+    /// The platform could not supply randomness.
+    ///
+    /// ⚡ **Coarse on purpose: there is nothing a caller does differently for one failed draw than for
+    /// another.** What it replaces is a panic — and in a release build compiled with `panic = "abort"`
+    /// a panic inside a key mint is not something a client can report, it is the process ending
+    /// mid-operation. See [`crate::random`].
+    RandomnessUnavailable,
 }
 
 impl fmt::Display for CryptoError {
@@ -34,6 +41,7 @@ impl fmt::Display for CryptoError {
             CryptoError::InvalidEncoding => "invalid base64 encoding",
             CryptoError::BadSignature => "signature verification failed",
             CryptoError::DerivationExhausted => "no valid scalar within the bounded search",
+            CryptoError::RandomnessUnavailable => "operating-system randomness is unavailable",
         };
         f.write_str(msg)
     }

@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use wisy_crypto::aead::NONCE_LEN;
 use wisy_crypto::ecdh::EcdhKeyPair;
 use wisy_crypto::encoding::{b64, b64_decode};
-use wisy_crypto::sign::verify;
+use wisy_crypto::sign::{verify, KEY_LEN as SIGN_KEY_LEN};
 use wisy_protocol::admission;
 use wisy_protocol::channel::ChannelIdentity;
 use wisy_protocol::checkpoint;
@@ -114,6 +114,28 @@ pub struct Engine {
     /// and a walk of a second channel's history from its genesis would refuse every one of them. What a
     /// chain cited is [`ChannelState::floor`], per channel, shared with every reader of it.
     identities: BTreeMap<String, IdentityAnchor>,
+    /// Every device verify key this engine has ever established, by `(did, keyId)` — and never
+    /// forgotten.
+    ///
+    /// ⚡⚡ **A verify key was held on the identity's *head* link, and a head is the wrong shape for
+    /// it.** The head moves: a rotation replaces the device list, and a later record may legitimately
+    /// prune a package whose window has closed. Both are correct as statements about *who this person
+    /// is now* — and both silently destroyed the ability to check a signature written a month ago, on a
+    /// message whose branch still names that key id. ⇒ history is not a fact about the present, so it
+    /// does not live in a field the present overwrites.
+    ///
+    /// ⚡ **Immutable, and that costs nothing to enforce, because a key id is the hash of the package's
+    /// own signed transcript and that transcript contains the verify key.** `(did, keyId)` therefore
+    /// *determines* the key — so the conflict refusal below is not a security boundary but the assertion
+    /// that the binding still holds: it can only fire if [`device::verify_device_set`] stopped checking
+    /// that a key id is its package's hash, or if SHA-256 did. That is exactly the regression worth
+    /// having an alarm on.
+    ///
+    /// ⚠⚠ **It answers *what key*, never *whose turn to speak*.** Admissibility stays where it was — the
+    /// branch's own pinned member set and device snapshot ([`Branch::senders`]) — so a catalog entry for
+    /// a key the branch does not name opens nothing. ⓘ Which is what makes filling it liberally safe and
+    /// keeping it for ever correct.
+    devices: BTreeMap<(String, String), [u8; SIGN_KEY_LEN]>,
 }
 
 /// A held epoch root, and the record it was accepted at if it has been.
@@ -155,6 +177,17 @@ struct Branch {
     /// Rule 0's admissible senders: each member of this record's signed member set, mapped to the key
     /// ids its device snapshot lists as live for them.
     senders: BTreeMap<String, BTreeSet<String>>,
+    /// The protocol version the record carrying this epoch was written under.
+    ///
+    /// ⚡⚡ **A message's signature covers the version it was written at, and the compile-time constant
+    /// is the version this build *reads* at.** They are the same number today and will not be after the
+    /// next break — at which point every message of every epoch minted before it would fail to verify,
+    /// including the ones a History Vault restore exists to give back. ⇒ the number travels with the
+    /// branch, because that is where it was signed.
+    ///
+    /// ⓘ Nothing is loosened by this: a bundle whose version this build does not implement is refused
+    /// at acceptance, so the only values that ever reach here are ones a verifier vouched for.
+    protocol_version: u16,
 }
 
 /// What this engine has established about one channel's chain.
@@ -204,22 +237,20 @@ struct AcceptedRecord {
 /// local blob it wrote itself. They move for different reasons and at different times — a checkpoint
 /// whose layout changed under an unchanged protocol would otherwise be read as the old shape, which is
 /// the failure a version exists to make impossible.
-const CHECKPOINT_FORMAT: u32 = 6;
+const CHECKPOINT_FORMAT: u32 = 7;
 
-/// The stable outside of a sealed checkpoint: a number, and bytes that are nobody's business until the
-/// number has been read.
+/// How many leading bytes of a sealed checkpoint are the format number.
 ///
-/// ⚡⚡ **A version inside the thing it versions is not a version.** With `formatVersion` as one field
-/// of the payload, reading it meant parsing the whole payload first — so a later format that moved or
-/// dropped a field failed as *does not parse*, and the number only ever worked when it was not needed.
-/// ⓘ Which is why `payload` is a [`serde_json::Value`] here: this struct has to keep parsing across
-/// every format there will ever be, and it can only do that by not knowing what is inside.
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct CheckpointEnvelope {
-    format_version: u32,
-    payload: serde_json::Value,
-}
+/// ⚡⚡ **A version inside the thing it versions is not a version**, and a version *parsed out of* the
+/// thing it versions is barely better. The number used to be one field of a JSON envelope whose other
+/// field was the payload — so reading it meant running a JSON parser over the whole blob, and a later
+/// format was rejected only if it still happened to be JSON. ⓘ Worse for what is inside: the envelope
+/// held the payload as a [`serde_json::Value`], so every chain key in it was copied into a tree of
+/// heap strings nothing was going to wipe.
+///
+/// ⇒ four little-endian bytes, then the payload, in **one** buffer that zeroizes. The number is read by
+/// looking at it, and everything after it is secret until the number says this build can read it.
+const CHECKPOINT_VERSION_LEN: usize = 4;
 
 /// A channel's acceptance state as it is sealed to the identity (D48). Private on purpose: the sealed
 /// bytes cross the boundary, their shape does not.
@@ -234,6 +265,13 @@ struct CheckpointPayload {
     /// treating every member as first contact — so a compromised repository's answer is to wait for a
     /// restart, and the ratchet reopens exactly where it cannot be watched.
     anchors: Vec<IdentityAnchor>,
+    /// The device verify keys this channel taught the engine, so a restored session can still check a
+    /// signature written before the restart ([`Engine::devices`]).
+    ///
+    /// ⚠ Carried per channel like the anchors, and merged rather than replaced on import: the catalog
+    /// is engine-wide and append-only, so a checkpoint is a *subset* of it and never an account of it.
+    #[serde(default)]
+    devices: Vec<CatalogEntry>,
     last: AcceptedRecord,
     /// The message chains, both directions, positions and keys.
     ///
@@ -245,6 +283,22 @@ struct CheckpointPayload {
     /// head bundle inside these same bytes carries the wrap this device opens the epoch root with, and
     /// the root is what every chain key is derived from.
     chains: Chains,
+}
+
+/// One row of the device catalog in memory: the pair that names a device key, and the key.
+type CatalogRow = ((String, String), [u8; SIGN_KEY_LEN]);
+
+/// One `(did, keyId) → verify key` row of the device catalog, as it is sealed.
+///
+/// ⓘ A list of named fields rather than a map, for [`crate::chains::Chains`]' reason: the key is a
+/// pair, and rendering a pair as one string means choosing a separator.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CatalogEntry {
+    did: String,
+    key_id: String,
+    #[serde(with = "serde_bytes")]
+    signing_public: Vec<u8>,
 }
 
 impl Engine {
@@ -268,6 +322,7 @@ impl Engine {
             epoch_keys: HashMap::new(),
             channels: BTreeMap::new(),
             identities: BTreeMap::new(),
+            devices: BTreeMap::new(),
         }
     }
 
@@ -367,10 +422,13 @@ impl Engine {
         let seed = to_array::<{ device::DEVICE_SEED_LEN }>(&raw, "device seed must be 32 bytes")?;
         let pair = DeviceKeyPair::from_seed(&seed)?;
         match self.device_keys.get(key_id) {
-            Some(held)
-                if held.ecdh_public() != pair.ecdh_public()
-                    || held.mlkem_public() != pair.mlkem_public() =>
-            {
+            // ⚡ **Every half a device key has**, and the comparison is one value rather than a list of
+            // `||`s: [`DeviceKeyPair::public_halves`] destructures the pair, so a fourth key added
+            // later fails to compile instead of being quietly excluded. What the list had left out was
+            // the signing half — the one that says *who wrote this message*, and the one part with no
+            // wrap to fail afterwards: the epoch would still open, and every message would go out
+            // signed by a key nobody's record names.
+            Some(held) if held.public_halves() != pair.public_halves() => {
                 return Err(EngineError::Invalid(
                     "a different device key is already loaded under this key id",
                 ));
@@ -462,13 +520,13 @@ impl Engine {
     ///
     /// ⚠ A fresh nonce per call: the bytes differ every time over identical input, so a caller
     /// deciding whether a record needs rewriting must compare this field's presence, not its value.
-    pub fn seal_self_index(&self, plaintext: &str) -> EngineSealedField {
+    pub fn seal_self_index(&self, plaintext: &str) -> Result<EngineSealedField> {
         let scalar = self.identity.ecdh().scalar_bytes();
-        let sealed = self_index::seal_self_index(&scalar, plaintext);
-        EngineSealedField {
+        let sealed = self_index::seal_self_index(&scalar, plaintext)?;
+        Ok(EngineSealedField {
             iv: b64(&sealed.iv),
             ciphertext: b64(&sealed.ciphertext),
-        }
+        })
     }
 
     /// Recover a value this identity sealed to itself.
@@ -586,7 +644,7 @@ impl Engine {
             params.previous_bundle_cid.as_deref(),
         )?;
         let policy = to_policy(&params.policy)?;
-        let epoch_key = generate_epoch_key();
+        let epoch_key = generate_epoch_key()?;
         let created_by = self.did.clone();
 
         let descriptors: Vec<MemberSetEntry> = params
@@ -775,7 +833,12 @@ impl Engine {
                     // up is refused here exactly as it would be on a first acceptance — the record
                     // being one this engine has seen before does not make its wrap any less broken.
                     self.take_up(&channel)?;
-                    return Ok(self.answer(&channel, &self.channels[&channel].last));
+                    // ⚡⚡ **And the evidence beside it is read, which it used to not be.** Returning
+                    // here on the strength of *I have seen this record* threw away every identity
+                    // record the caller had just fetched — so a member unresolvable at acceptance
+                    // stayed unattributable for the life of the epoch, and the only ways out were a
+                    // new epoch or a fresh engine re-walking the chain. See [`Engine::enrich`].
+                    return self.enrich(&channel, &resolved);
                 }
                 if bundle.epoch_number <= head.bundle.epoch_number {
                     // ⚡⚡ A rival. At a contested height every field the two records can state about
@@ -894,6 +957,7 @@ impl Engine {
             if e.first_contact {
                 first_contact.push(did.clone());
             }
+            self.adopt_devices(e.devices)?;
             // ⚡ Only the members this epoch confirmed move; a member it said nothing about keeps the
             // identity this engine last established for them. An acceptance is not an occasion to
             // forget.
@@ -1076,6 +1140,123 @@ impl Engine {
         }
     }
 
+    /// Add verified device verify keys to the catalog, refusing a second and different key under a
+    /// name already taken.
+    ///
+    /// ⚡ **Nothing here ever overwrites**, and the refusal is an alarm rather than a gate: a key id is
+    /// the hash of the package's own signed transcript, and the verify key is inside that transcript,
+    /// so two different keys under one `(did, keyId)` means either a verifier stopped checking that a
+    /// key id is its package's hash, or SHA-256 collided. Both are worth a name.
+    fn adopt_devices(&mut self, entries: Vec<CatalogRow>) -> Result<()> {
+        for (name, key) in entries {
+            match self.devices.get(&name) {
+                Some(known) if *known != key => {
+                    return Err(EngineError::Invalid(
+                        "two different device verify keys are claimed under one key id",
+                    ))
+                }
+                Some(_) => {}
+                None => {
+                    self.devices.insert(name, key);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Fold evidence that arrived **after** an epoch was accepted into what this engine knows, without
+    /// touching the chain it accepted.
+    ///
+    /// ⚡⚡ **Re-presenting the head used to return before the evidence beside it was looked at, and
+    /// that made an ordinary outage permanent.** A member the reader could not resolve at acceptance is
+    /// recorded `unverified`, and since [[D60]] their messages cannot be attributed at all — so a
+    /// channel accepted while one PDS was down stayed unreadable for that member until a *new* epoch
+    /// was minted, or the whole chain was re-walked from genesis into a fresh engine. Neither is
+    /// something a reader can cause, and both are absurd answers to *their server came back*.
+    ///
+    /// ⚠⚠ **What may move and what may not.** This adds confirmed identities, raises the sequence
+    /// floor, and fills the device catalog — every one of them a fact the same records would have
+    /// established at acceptance. It does **not** touch the head, the branch, the held roots or the
+    /// message chains: evidence answers *who*, and *which record the chain continued from* was settled
+    /// by the acceptance and is not re-opened by somebody producing a document afterwards.
+    ///
+    /// ⓘ The minter join is not re-run and does not need to be — it was established when this record
+    /// became the head, and its answer is in [`ChannelState::last`]. What re-runs is coverage, which is
+    /// what decides whether a record answers the question *this epoch* asked.
+    fn enrich(
+        &mut self,
+        channel: &EngineChannelIdentity,
+        resolved: &[EngineLocatedIdentity],
+    ) -> Result<EngineAcceptedEpoch> {
+        let state = self.channels.get(channel).ok_or(EngineError::Invalid(
+            "no acceptance state is held for this channel",
+        ))?;
+        let bundle = state.head.bundle.clone();
+        let mut floor = state.floor.clone();
+        let mut last = state.last.clone();
+
+        let Evidence {
+            readings,
+            established,
+        } = verify_readings(resolved, bundle.created_at, &self.identities)?;
+        let live: Vec<Vec<&str>> = readings
+            .values()
+            .map(|r| r.live.iter().map(String::as_str).collect())
+            .collect();
+        let resolved_view: BTreeMap<&str, ResolvedIdentity> = readings
+            .values()
+            .zip(&live)
+            .map(|(r, keys)| {
+                (
+                    r.did.as_str(),
+                    ResolvedIdentity::Seen {
+                        identity_cid: &r.cid,
+                        identity_seq: r.seq,
+                        live_key_ids: keys,
+                        signing_public: &r.signing,
+                    },
+                )
+            })
+            .collect();
+        let entries = entries_of(&bundle);
+        let verified = check_coverage(&bundle, &entries, &resolved_view, &floor)?;
+        coverage::raise_seq_floor(&mut floor, &verified);
+
+        for (did, e) in established {
+            if !verified.confirmed().contains_key(&did) {
+                continue;
+            }
+            self.adopt_devices(e.devices)?;
+            if e.first_contact && !last.first_contact.contains(&did) {
+                last.first_contact.push(did.clone());
+            }
+            self.identities.insert(did, e.anchor);
+        }
+
+        // ⓘ The answer is rebuilt from the union rather than replaced by this call's view: a caller
+        // that resolves one straggler has said nothing about the members the acceptance already
+        // confirmed, and an answer that forgot them would report a channel going backwards.
+        let mut confirmed: BTreeMap<String, u64> = last
+            .confirmed
+            .iter()
+            .map(|c| (c.did.clone(), c.seq))
+            .collect();
+        for (did, seq) in verified.confirmed() {
+            let entry = confirmed.entry(did.clone()).or_insert(*seq);
+            *entry = (*entry).max(*seq);
+        }
+        last.unverified.retain(|did| !confirmed.contains_key(did));
+        last.confirmed = seq_floor(&confirmed);
+        last.first_contact.sort();
+        last.seq_floor = seq_floor(&floor);
+
+        let accepted = self.answer(channel, &last);
+        let state = self.channels.get_mut(channel).expect("looked up above");
+        state.floor = floor;
+        state.last = last;
+        Ok(accepted)
+    }
+
     /// One acceptance's result with `held` read off the key store rather than off what was recorded.
     fn answer(
         &self,
@@ -1118,6 +1299,7 @@ impl Engine {
             cid: located.cid.clone(),
             tag: branch_tag_of(key.as_slice(), channel, &located.cid),
             senders: admissible_senders(&located.bundle),
+            protocol_version: located.bundle.protocol_version,
         });
         let slot = (channel.clone(), epoch_id.to_string());
         if let Some(existing) = self.epoch_keys.get_mut(&slot) {
@@ -1142,15 +1324,37 @@ impl Engine {
             .contains_key(&(channel.clone(), epoch_id.to_string()))
     }
 
-    /// Drop a single held epoch key (zeroized on drop). No-op if not held.
+    /// Drop a single held epoch key **and every secret derived from it** (all zeroized on drop).
+    /// No-op if not held.
+    ///
+    /// ⚠⚠ **The root was never the only thing to erase.** Each branch of that epoch carries a send
+    /// chain key and a receive chain key — each of which opens every position from where it stands
+    /// onwards — plus the retained keys of positions that never arrived. Removing the root and leaving
+    /// those is not an erasure, and the checkpoint written afterwards would have carried them all
+    /// forward into the next session.
+    ///
+    /// ⓘ **What that costs, said plainly:** history this device already read stays read, and history it
+    /// has not is only reachable by replaying the records in order under a root that has come back —
+    /// from a re-walk or from the History Vault. ⚡ And a branch whose chains were dropped is one
+    /// [`Engine::seal_message`] refuses to send on, because a chain that restarts at zero writes a
+    /// second message at a coordinate this key has already used.
     pub fn forget_epoch(&mut self, channel: &EngineChannelIdentity, epoch_id: &str) {
-        self.epoch_keys
-            .remove(&(channel.clone(), epoch_id.to_string()));
+        let branch = self
+            .epoch_keys
+            .remove(&(channel.clone(), epoch_id.to_string()))
+            .and_then(|held| held.branch)
+            .map(|b| b.cid);
+        if let (Some(cid), Some(state)) = (branch, self.channels.get_mut(channel)) {
+            state.chains.forget_branch(&cid);
+        }
     }
 
-    /// Drop every held epoch key (each zeroized on drop).
+    /// Drop every held epoch key and every message chain derived from any of them.
     pub fn forget_all_epochs(&mut self) {
         self.epoch_keys.clear();
+        for state in self.channels.values_mut() {
+            state.chains.forget_all();
+        }
     }
 
     // --- channel acceptance state ------------------------------------------
@@ -1189,18 +1393,27 @@ impl Engine {
                 .filter_map(|did| self.identities.get(did))
                 .cloned()
                 .collect(),
+            // ⓘ Derived from the same DIDs, for the same reason: what this channel taught the engine
+            // about a member is what this channel's checkpoint owes back.
+            devices: self
+                .devices
+                .iter()
+                .filter(|((did, _), _)| state.floor.contains_key(did))
+                .map(|((did, key_id), key)| CatalogEntry {
+                    did: did.clone(),
+                    key_id: key_id.clone(),
+                    signing_public: key.to_vec(),
+                })
+                .collect(),
             last: state.last.clone(),
             chains: state.chains.clone(),
         };
-        let envelope = CheckpointEnvelope {
-            format_version: CHECKPOINT_FORMAT,
-            payload: serde_json::to_value(&payload)
-                .map_err(|_| EngineError::Invalid("checkpoint does not serialize"))?,
-        };
-        let bytes = serde_json::to_vec(&envelope)
+        // ⚠⚠ One buffer, wiped when it goes: the chain keys and the head's wrap are both inside it.
+        let mut bytes = Zeroizing::new(CHECKPOINT_FORMAT.to_le_bytes().to_vec());
+        serde_json::to_writer(&mut *bytes, &payload)
             .map_err(|_| EngineError::Invalid("checkpoint does not serialize"))?;
         let scalar = self.identity.ecdh().scalar_bytes();
-        let sealed = checkpoint::seal_checkpoint(&scalar, &bytes);
+        let sealed = checkpoint::seal_checkpoint(&scalar, &bytes)?;
         Ok(EngineSealedField {
             iv: b64(&sealed.iv),
             ciphertext: b64(&sealed.ciphertext),
@@ -1230,15 +1443,20 @@ impl Engine {
         };
         let scalar = self.identity.ecdh().scalar_bytes();
         let bytes = checkpoint::open_checkpoint(&scalar, &sealed)?;
-        // ⚡⚡ The version is read off the envelope, which is the only shape this engine promises to be
-        // able to parse for ever. Reading it out of the payload would mean parsing a format this build
-        // does not know before it is allowed to say it does not know it.
-        let envelope: CheckpointEnvelope = serde_json::from_slice(&bytes)
-            .map_err(|_| EngineError::Invalid("checkpoint does not parse"))?;
+        // ⚡⚡ The version is **looked at**, not parsed out of the payload — four leading bytes, before
+        // anything decides what shape the rest is. A number a decoder has to succeed at to read is a
+        // number that only works when it is not needed.
+        let version = bytes
+            .get(..CHECKPOINT_VERSION_LEN)
+            .and_then(|head| <[u8; CHECKPOINT_VERSION_LEN]>::try_from(head).ok())
+            .map(u32::from_le_bytes)
+            .ok_or(EngineError::Invalid(
+                "this checkpoint was written in a format this engine does not know",
+            ))?;
         // ⚠ Refused rather than read hopefully. The seal proves this identity wrote it; it says
         // nothing about which shape was written, and a newer host's layout decoded as this one is a
         // silently wrong chain position.
-        if envelope.format_version != CHECKPOINT_FORMAT {
+        if version != CHECKPOINT_FORMAT {
             return Err(EngineError::Invalid(
                 "this checkpoint was written in a format this engine does not know",
             ));
@@ -1248,9 +1466,10 @@ impl Engine {
             head,
             floor,
             anchors,
+            devices,
             last,
             chains,
-        } = serde_json::from_value(envelope.payload)
+        } = serde_json::from_slice(&bytes[CHECKPOINT_VERSION_LEN..])
             .map_err(|_| EngineError::Invalid("checkpoint does not parse"))?;
         if self.channels.contains_key(&channel) {
             return Err(EngineError::Invalid(
@@ -1272,9 +1491,25 @@ impl Engine {
                 }
             }
         }
+        // ⓘ The catalog is merged before anything is installed, for the reason the anchors are: a
+        // checkpoint that contradicts this session about what a device key **is** refuses the whole
+        // import rather than half of it.
+        let restored: Vec<CatalogRow> = devices
+            .into_iter()
+            .map(|e| {
+                Ok((
+                    (e.did, e.key_id),
+                    to_array::<SIGN_KEY_LEN>(
+                        &e.signing_public,
+                        "device signing public must be 32 bytes",
+                    )?,
+                ))
+            })
+            .collect::<Result<_>>()?;
         if let Some(key) = self.open_epoch(&channel.founded_by, &head.bundle, &head.rkey)? {
             self.hold(&channel, &head.bundle.epoch_id, key, Some(&head))?;
         }
+        self.adopt_devices(restored)?;
         let state = ChannelState {
             head,
             floor: floor.iter().map(|f| (f.did.clone(), f.seq)).collect(),
@@ -1312,6 +1547,35 @@ impl Engine {
         let branch = held.branch.as_ref().ok_or(EngineError::Invalid(
             "this epoch has not been accepted at a record yet, so there is no branch to send on",
         ))?;
+        // ⚡⚡ **You send into the epoch the chain has arrived at, never into one it has left.** Which
+        // is derived rather than flagged: an epoch whose chain state was dropped by
+        // [`Engine::forget_epoch`] — or whose root came back out of the History Vault — restarts its
+        // send counter at zero, and a restarted counter writes a second message at a coordinate one
+        // key has already used. There is no field saying *this branch was forgotten*; there is the
+        // head, and a branch that is not the head is one this device has no business sending on.
+        let at_head = self
+            .channels
+            .get(channel)
+            .is_some_and(|s| s.head.cid == branch.cid);
+        if !at_head {
+            return Err(EngineError::Invalid(
+                "this epoch is not the channel's accepted head, and a chain that has been left is not one to send on",
+            ));
+        }
+        // ⛔ Rule 0, on the sending side, and it runs before the counter moves. A key this engine
+        // holds is not the same fact as a key this branch admits: a device that was revoked, has
+        // expired, or was minted after the epoch was cut is loaded here and named by nothing the
+        // branch signed — so every recipient would refuse the message, at a position this chain had
+        // already spent. ⓘ The same two set lookups the receive side runs, against the same map.
+        if !branch
+            .senders
+            .get(&self.did)
+            .is_some_and(|keys| keys.contains(key_id))
+        {
+            return Err(EngineError::Invalid(
+                "this branch's member set does not name this identity on that device key",
+            ));
+        }
         // ⚡ **A device this engine does not hold cannot be sent from**, which used to be true only by
         // accident: `key_id` was a string nobody read, so a caller could name any device at all and
         // the message went out under a coordinate its supposed author never touched. Now the key that
@@ -1319,6 +1583,18 @@ impl Engine {
         let device = self.device_keys.get(key_id).ok_or(EngineError::Invalid(
             "this device key is not loaded, so nothing here can sign as it",
         ))?;
+        // ⚠⚠ **The nonce is drawn before the counter moves.** A platform out of randomness on the
+        // draw *after* `send_at` would burn a position on a message that was never written — every
+        // reader keeps that position as a hole for the life of the epoch, and the sender can never
+        // fill it. ⇒ everything that can fail happens before anything is spent.
+        let mut iv = [0u8; NONCE_LEN];
+        wisy_crypto::random::fill(&mut iv)?;
+        let (root, tag, cid, version) = (
+            held.root.clone(),
+            branch.tag.clone(),
+            branch.cid.clone(),
+            branch.protocol_version,
+        );
         let chains = &mut self
             .channels
             .get_mut(channel)
@@ -1326,17 +1602,15 @@ impl Engine {
                 "no acceptance state is held for this channel",
             ))?
             .chains;
-        let (pos, key) = chains.send_at(held.root.as_slice(), &branch.cid, &self.did, key_id)?;
-        let mut iv = [0u8; NONCE_LEN];
-        getrandom::fill(&mut iv).map_err(|_| EngineError::Crypto("randomness unavailable"))?;
+        let (pos, key) = chains.send_at(root.as_slice(), &cid, &self.did, key_id)?;
         let coord = RatchetPos {
-            branch_cid: &branch.cid,
+            branch_cid: &cid,
             sender_did: &self.did,
             key_id,
             pos,
         };
         let mut sealed = EngineSealedMessage {
-            branch_tag: branch.tag.clone(),
+            branch_tag: tag,
             sender_did: self.did.clone(),
             sender_key_id: key_id.to_string(),
             pos,
@@ -1344,7 +1618,7 @@ impl Engine {
             ciphertext: seal_v2(&key, &coord, &iv, plaintext),
             signature: Vec::new(),
         };
-        sealed.signature = message::sign_message(device, &signed_view(&sealed)).to_vec();
+        sealed.signature = message::sign_message(device, &signed_view(&sealed, version)).to_vec();
         Ok(sealed)
     }
 
@@ -1394,19 +1668,25 @@ impl Engine {
         // the root — so the ratchet authenticates the channel and the signature authenticates the
         // person (Q24). ⚡ Running it *first* also costs a forgery one Ed25519 verification instead of
         // up to `MAX_FORWARD_GAP` HKDF derivations, which is the residual D58 left open.
-        let verify_key = self
-            .identities
-            .get(&msg.sender_did)
-            .and_then(|anchor| anchor.head.devices.get(&msg.sender_key_id))
+        //
+        // ⚡⚡ **The key comes out of the catalog, which is keyed by the device and not by the person.**
+        // Reading it off the sender's *current* identity link made a rotation — or a pruned package —
+        // destroy the ability to check a signature that was valid when it was written, and made the
+        // head's key the answer to a question about a key id the head no longer lists. The branch
+        // decides admissibility; the catalog only says what that key **is**.
+        let verify_key = *self
+            .devices
+            .get(&(msg.sender_did.clone(), msg.sender_key_id.clone()))
             .ok_or(EngineError::Invalid(
                 "no identity record this engine has established for that sender names the device key it claims",
             ))?;
-        let verify_key = to_array::<32>(
-            &b64_decode(verify_key).map_err(EngineError::from)?,
-            "device signing public must be 32 bytes",
-        )?;
         let signature = to_array::<64>(&msg.signature, "message signature must be 64 bytes")?;
-        message::verify_message(&verify_key, &signed_view(msg), &signature).map_err(|_| {
+        message::verify_message(
+            &verify_key,
+            &signed_view(msg, branch.protocol_version),
+            &signature,
+        )
+        .map_err(|_| {
             EngineError::Invalid("this message is not signed by the device it says wrote it")
         })?;
         let coord = RatchetPos {
@@ -1455,7 +1735,7 @@ impl Engine {
         reference: &EngineEpochRef,
     ) -> Result<EngineEncryptedRef> {
         let key = self.epoch_key(channel, epoch_id)?;
-        let env = wire::encrypt_epoch_ref(key, &to_epoch_ref(reference));
+        let env = wire::encrypt_epoch_ref(key, &to_epoch_ref(reference))?;
         Ok(EngineEncryptedRef {
             iv: env.iv.to_vec(),
             ciphertext: env.ciphertext,
@@ -1493,7 +1773,7 @@ impl Engine {
         code: &str,
     ) -> Result<EnginePassphraseEnvelope> {
         let key = self.epoch_key(channel, epoch_id)?;
-        Ok(to_engine_env(admission::build_epoch_code_gate(key, code)))
+        Ok(to_engine_env(admission::build_epoch_code_gate(key, code)?))
     }
 
     /// Joiner side: recover an epoch key from an epoch-code gate and hold it — **once that epoch has
@@ -1629,9 +1909,9 @@ fn admissible_senders(bundle: &EngineBundle) -> BTreeMap<String, BTreeSet<String
 /// ⚡ **One wiring, three callers** — sealing, opening, and the test that re-signs a rewritten message.
 /// A second copy of *which fields are signed* is a second answer to that question, and the copies only
 /// ever disagree in the direction that verifies something.
-fn signed_view(msg: &EngineSealedMessage) -> SealedMessage<'_> {
+fn signed_view(msg: &EngineSealedMessage, protocol_version: u16) -> SealedMessage<'_> {
     SealedMessage {
-        protocol_version: PROTOCOL_VERSION,
+        protocol_version,
         branch_tag: &msg.branch_tag,
         sender_did: &msg.sender_did,
         sender_key_id: &msg.sender_key_id,
@@ -1680,16 +1960,18 @@ pub fn derive_invitee_ref(channel: &EngineChannelIdentity, invitee_did: &str) ->
 /// ⚠⚠ The returned seeds are secrets. `identitySeed` goes to [`Engine::from_identity_seed`] and is what
 /// a device keeps; the whole value goes to [`encode_dna`] once, to be written down. Neither is a value
 /// to log, and the DNA code is the only form either is meant to be stored in outside the engine.
-pub fn create_dna(did: &str) -> EngineDna {
+/// ⚠ Fallible, and this is the call where a panic would have been worst: an account is drawn once, and
+/// a process that dies here dies in front of somebody who was signing up.
+pub fn create_dna(did: &str) -> Result<EngineDna> {
     let mut identity_seed = Zeroizing::new([0u8; dna::SEED_LEN]);
     let mut vault_seed = Zeroizing::new([0u8; dna::SEED_LEN]);
-    getrandom::fill(identity_seed.as_mut_slice()).expect("OS randomness is available");
-    getrandom::fill(vault_seed.as_mut_slice()).expect("OS randomness is available");
-    EngineDna {
+    wisy_crypto::random::fill(identity_seed.as_mut_slice())?;
+    wisy_crypto::random::fill(vault_seed.as_mut_slice())?;
+    Ok(EngineDna {
         did: did.to_string(),
         identity_seed: identity_seed.to_vec(),
         vault_seed: vault_seed.to_vec(),
-    }
+    })
 }
 
 /// Write the DNA code a person keeps: `WISY-KEY-2.` and the two seeds under it.
@@ -1737,13 +2019,13 @@ fn to_backup(dna: &EngineDna) -> Result<dna::DnaBackup> {
 /// under the human answer. The raw private key is generated, wrapped, and dropped — never returned. The
 /// provisioner publishes [`EngineQuestionGate::gate_public`] on the channel record and wraps each epoch
 /// for it with [`Engine::wrap_epoch_for_gate`]; a joiner redeems with [`Engine::redeem_question_gate`].
-pub fn create_question_gate(answer: &str) -> EngineQuestionGate {
-    let gate = admission::generate_gate_keypair();
-    let wrapped_private = admission::wrap_gate_private(&gate, answer);
-    EngineQuestionGate {
+pub fn create_question_gate(answer: &str) -> Result<EngineQuestionGate> {
+    let gate = admission::generate_gate_keypair()?;
+    let wrapped_private = admission::wrap_gate_private(&gate, answer)?;
+    Ok(EngineQuestionGate {
         gate_public: gate.public_raw().to_vec(),
         wrapped_private: to_engine_env(wrapped_private),
-    }
+    })
 }
 
 /// Seal one display field of a channel record — its name, description, tags or note.
@@ -1753,12 +2035,12 @@ pub fn create_question_gate(answer: &str) -> EngineQuestionGate {
 ///
 /// ⚠ This is metadata privacy, **not** message secrecy: it keeps the field out of an index, a log or
 /// a relay, and anyone holding the record can open it. See [`wisy_protocol::sealing`].
-pub fn seal_channel_field(channel_id: &str, plaintext: &str) -> EngineSealedField {
-    let sealed = sealing::seal_channel_field(channel_id, plaintext);
-    EngineSealedField {
+pub fn seal_channel_field(channel_id: &str, plaintext: &str) -> Result<EngineSealedField> {
+    let sealed = sealing::seal_channel_field(channel_id, plaintext)?;
+    Ok(EngineSealedField {
         iv: b64(&sealed.iv),
         ciphertext: b64(&sealed.ciphertext),
-    }
+    })
 }
 
 /// Recover one sealed display field. Needs only the `channel_id`.
@@ -1899,20 +2181,6 @@ struct IdentityLink {
     /// is: a rotation is proved by signatures, and a link in it is evidence rather than an address. A
     /// walk always ends at the record the caller located, so what is kept is always an address.
     cid: Option<String>,
-    /// This identity's device verify keys at this link: key id → Base64 Ed25519 public key.
-    ///
-    /// ⚡⚡ **A verify key is a fact about a person, which is why it lives here and not on a branch.**
-    /// The identity layer answers *who* and a channel answers *where* — so a device established in one
-    /// channel is the same device in the next one, and a message is checked against the key the
-    /// **member's own signed record** binds to its key id rather than against anything the epoch's
-    /// minter said about them.
-    ///
-    /// ⚠ Of *this* link, so it moves with the head: an older record admitted behind the head does not
-    /// pull its list forward, and a rotation brings its own. ⓘ Which means a package pruned from a
-    /// later record stops being verifiable here — its key expired at least thirty days earlier, and a
-    /// reader opening history that old is one re-reading the record the branch cites.
-    #[serde(default)]
-    devices: BTreeMap<String, String>,
 }
 
 impl IdentityLink {
@@ -1926,22 +2194,29 @@ impl IdentityLink {
             signing_public: record.signing_public.clone(),
             identity_seq: record.identity_seq,
             cid: cid.map(str::to_string),
-            devices: devices_of(record),
         }
     }
 }
 
-/// One record's device verify keys, key id → Base64 Ed25519 public key.
+/// One record's device verify keys as catalog entries: `(did, keyId) → Ed25519 public key`.
 ///
 /// ⓘ Read off the record rather than off a package list a caller assembled, and only ever from one
 /// [`verify_identity_record`] has already put through [`device::verify_device_set`] — which is what
 /// checks that each key id really is the hash of the package claiming it, and that the identity signed
 /// the package at all.
-fn devices_of(record: &EngineIdentityRecord) -> BTreeMap<String, String> {
+fn devices_of(record: &EngineIdentityRecord) -> Result<Vec<CatalogRow>> {
     record
         .device_keys
         .iter()
-        .map(|d| (d.key_id.clone(), b64(&d.signing_public)))
+        .map(|d| {
+            Ok((
+                (record.did.clone(), d.key_id.clone()),
+                to_array::<SIGN_KEY_LEN>(
+                    &d.signing_public,
+                    "device signing public must be 32 bytes",
+                )?,
+            ))
+        })
         .collect()
 }
 
@@ -2031,10 +2306,6 @@ impl IdentityAnchor {
                 Ordering::Greater => {
                     self.head.identity_seq = next.identity_seq;
                     self.head.cid = next_cid.map(str::to_string);
-                    // ⓘ The device list moves with the sequence it is numbered by — that pairing is
-                    // the whole of D43, and a list left behind at a bumped sequence would be the
-                    // second of its two mistakes.
-                    self.head.devices = devices_of(next);
                 }
                 // ⚠ An earlier revision of the identity that is already established. Admissible on
                 // purpose: an epoch is entitled to cite an older record (D43), and refusing it here
@@ -2330,6 +2601,12 @@ struct Established {
     anchor: IdentityAnchor,
     /// Whether this engine had never established an identity for that DID before.
     first_contact: bool,
+    /// Every device verify key named by **every** record of the walk, not only its last.
+    ///
+    /// ⚡ A rotation hands in the records in between, and each of them is a verified statement about
+    /// devices that were live under it. Reading only the record the walk ends at would learn the
+    /// present and drop precisely the history a late reader came for.
+    devices: Vec<CatalogRow>,
 }
 
 /// Everything the resolved records established, including what the *next* acceptance will judge
@@ -2382,6 +2659,7 @@ fn verify_readings(
         let mut walk: Vec<(&EngineIdentityRecord, Option<&str>)> =
             located.chain.iter().map(|r| (r, None)).collect();
         walk.push((&located.record, Some(located.cid.as_str())));
+        let mut devices = Vec::new();
         let (mut anchor, first_contact) = match identities.get(&located.record.did) {
             Some(known) => (known.clone(), false),
             None => {
@@ -2391,18 +2669,21 @@ fn verify_readings(
                 // is one that can never know when to ask for a Shadow Seal.
                 let (oldest, cid) = walk.remove(0);
                 let fp = verify_identity_record(oldest)?;
+                devices.extend(devices_of(oldest)?);
                 (IdentityAnchor::adopt(oldest, &fp, cid), true)
             }
         };
         for (next, cid) in walk {
             let fp = verify_identity_record(next)?;
             anchor.admit(next, &fp, cid)?;
+            devices.extend(devices_of(next)?);
         }
         established.insert(
             located.record.did.clone(),
             Established {
                 anchor,
                 first_contact,
+                devices,
             },
         );
 
@@ -3112,7 +3393,8 @@ mod tests {
             .device_keys
             .get(&msg.sender_key_id)
             .expect("a device this engine holds");
-        msg.signature = message::sign_message(device, &signed_view(&msg)).to_vec();
+        msg.signature =
+            message::sign_message(device, &signed_view(&msg, PROTOCOL_VERSION)).to_vec();
         msg
     }
 
@@ -3263,7 +3545,7 @@ mod tests {
         assert!(accept(&mut bob, &real, readings).unwrap().held);
 
         assert_eq!(
-            bob.hold(&chan(), "chan_epoch_1", generate_epoch_key(), None)
+            bob.hold(&chan(), "chan_epoch_1", generate_epoch_key().unwrap(), None)
                 .err(),
             Some(EngineError::Invalid(
                 "a different key is already held for this epoch"
@@ -4845,16 +5127,20 @@ mod tests {
         let readings = vec![reading_of(&alice, &am), reading_of(&bob, &bm)];
         let first = provision(&mut alice, vec![am.clone(), bm.clone()]);
         let second = provision_at(&mut alice, 2, Some(&first), vec![am, bm]);
-        for reader in [&mut alice, &mut bob] {
-            accept(reader, &first, readings.clone()).unwrap();
-            accept(reader, &second, readings.clone()).unwrap();
-            reader.force_shared_root(&chan(), "chan_epoch_1", "chan_epoch_2");
-        }
         let dev = device_of(&first, "did:plc:alice");
 
+        // ⓘ Alice writes on each branch **while it is her head**, which is the only time she may —
+        // a chain she has moved on from is not one to send on ([`Engine::seal_message`]).
+        for reader in [&mut alice, &mut bob] {
+            accept(reader, &first, readings.clone()).unwrap();
+        }
         let on_first = alice
             .seal_message(&chan(), "chan_epoch_1", &dev, b"older")
             .unwrap();
+        for reader in [&mut alice, &mut bob] {
+            accept(reader, &second, readings.clone()).unwrap();
+            reader.force_shared_root(&chan(), "chan_epoch_1", "chan_epoch_2");
+        }
         let on_second = alice
             .seal_message(&chan(), "chan_epoch_2", &dev, b"newer")
             .unwrap();
@@ -4964,14 +5250,18 @@ mod tests {
         let readings = vec![reading_of(&alice, &am), reading_of(&bob, &bm)];
         let first = provision(&mut alice, vec![am.clone(), bm.clone()]);
         let second = provision_at(&mut alice, 2, Some(&first), vec![am, bm]);
+        let dev = device_of(&first, "did:plc:alice");
+        // ⓘ Each message is written while its own epoch is the head — see the note in
+        // `two_branches_that_share_a_root_do_not_share_a_key_schedule`.
         for reader in [&mut alice, &mut bob] {
             accept(reader, &first, readings.clone()).unwrap();
-            accept(reader, &second, readings.clone()).unwrap();
         }
-        let dev = device_of(&first, "did:plc:alice");
         let on_first = alice
             .seal_message(&chan(), "chan_epoch_1", &dev, b"older")
             .unwrap();
+        for reader in [&mut alice, &mut bob] {
+            accept(reader, &second, readings.clone()).unwrap();
+        }
         let on_second = alice
             .seal_message(&chan(), "chan_epoch_2", &dev, b"newer")
             .unwrap();
@@ -4989,6 +5279,142 @@ mod tests {
         // Each on its own branch opens, which is what makes the refusal above about the branch.
         assert_eq!(bob.open_message(&chan(), &on_first).unwrap(), b"older");
         assert_eq!(bob.open_message(&chan(), &on_second).unwrap(), b"newer");
+    }
+
+    /// Alice's channel with Bob reading it, both members' records resolved, and Alice able to send.
+    ///
+    /// ⓘ Returns the pieces a rotation test needs: the member descriptors and the readings, so a
+    /// second epoch can be minted under a *new* identity for Alice.
+    #[allow(clippy::type_complexity)]
+    fn talking_with_records() -> (
+        Engine,
+        Engine,
+        EngineBundle,
+        (EngineMember, EngineMember),
+        Vec<EngineLocatedIdentity>,
+        String,
+    ) {
+        let mut alice = engine("did:plc:alice", 1);
+        let mut bob = engine("did:plc:bob", 2);
+        let (am, bm) = (member_of(&mut alice, true), member_of(&mut bob, false));
+        let readings = vec![reading_of(&alice, &am), reading_of(&bob, &bm)];
+        let bundle = provision(&mut alice, vec![am.clone(), bm.clone()]);
+        accept(&mut bob, &bundle, readings.clone()).unwrap();
+        sending(&mut alice, &bundle, &readings);
+        let dev = device_of(&bundle, "did:plc:alice");
+        (alice, bob, bundle, (am, bm), readings, dev)
+    }
+
+    #[test]
+    fn a_message_still_opens_after_its_sender_rotates_their_whole_identity() {
+        // ⚠⚠ **A verify key used to live on the identity's *head* link, and a rotation replaces the
+        // head.** So the moment Alice re-keyed, every message she had already written became
+        // unreadable — not refused as a forgery, refused as *no record names that device key*, which is
+        // the same sentence a real impostor gets. ⇒ what a signature was written under is history, and
+        // history is not a field the present overwrites.
+        let (mut alice, mut bob, first, (_am, bm), readings, dev) = talking_with_records();
+        let early = alice
+            .seal_message(&chan(), "chan_epoch_1", &dev, b"before the rotation")
+            .unwrap();
+        let delayed = alice
+            .seal_message(&chan(), "chan_epoch_1", &dev, b"delayed in the network")
+            .unwrap();
+        assert_eq!(
+            bob.open_message(&chan(), &early).unwrap(),
+            b"before the rotation"
+        );
+
+        // Alice re-keys, and the epoch after it carries her new identity and her new device — so what
+        // Bob knows about *who Alice is* is now the new record, and the old package is behind him.
+        let mut alice2 = engine("did:plc:alice", 9);
+        let (am2, alices) = rotate(&alice, &mut alice2, 2, "2026-07-26T00:00:00.000Z");
+        let second = provision_at(&mut alice2, 2, Some(&first), vec![am2, bm]);
+        accept(&mut bob, &second, vec![alices, readings[1].clone()]).unwrap();
+
+        // ⇒ The message that was still in flight when she re-keyed is still hers, and still opens.
+        assert_eq!(
+            bob.open_message(&chan(), &delayed).unwrap(),
+            b"delayed in the network"
+        );
+    }
+
+    #[test]
+    fn a_message_still_opens_after_its_package_leaves_the_current_record() {
+        // ⚡ A package may be pruned from a later identity record once it is past `notAfter`
+        // (`device.rs`'s `MAX_DEVICE_KEYS` note), and that is legitimate. What must not follow is that
+        // the messages it signed stop being checkable — so the catalog keeps what the record drops.
+        let (mut alice, mut bob, _first, _members, _readings, dev) = talking_with_records();
+        let mine = alice
+            .seal_message(
+                &chan(),
+                "chan_epoch_1",
+                &dev,
+                b"signed by a package since pruned",
+            )
+            .unwrap();
+        assert!(bob.open_message(&chan(), &mine).is_ok());
+
+        // Alice publishes a record that no longer lists that package at all.
+        let pruned = alice.sign_identity_record(
+            "2026-08-26T00:00:00.000Z",
+            None,
+            EngineDeviceList {
+                identity_seq: 7,
+                keys: Vec::new(),
+            },
+        );
+        bob.identities
+            .get_mut("did:plc:alice")
+            .expect("Alice is established")
+            .admit(&pruned, &verify_identity_record(&pruned).unwrap(), None)
+            .unwrap();
+
+        // ⇒ The key id is gone from who she is now, and the catalog still says what it was.
+        assert!(bob
+            .devices
+            .contains_key(&("did:plc:alice".to_string(), dev.clone())));
+        let again = alice
+            .seal_message(&chan(), "chan_epoch_1", &dev, b"and this one too")
+            .unwrap();
+        assert!(bob.open_message(&chan(), &again).is_ok());
+    }
+
+    #[test]
+    fn the_head_signing_key_cannot_stand_in_for_a_branchs_historical_one() {
+        // ⚠⚠ **The catalog answers *what is this key*, and the branch answers *may this key speak*.**
+        // Collapse the two — look the verify key up by *person* rather than by key id — and a device
+        // Alice minted today verifies a message claiming a key id from a month ago, which is exactly
+        // the substitution a signature is supposed to make impossible.
+        let (mut alice, mut bob, _bundle, _members, _readings, dev) = talking_with_records();
+        let real = alice
+            .seal_message(&chan(), "chan_epoch_1", &dev, b"hello")
+            .unwrap();
+
+        // Alice's *newer* device, established for her but named by no branch of this epoch.
+        let newer = alice.mint_device_key("laptop", NOW + 1).unwrap();
+        bob.adopt_devices(vec![(
+            ("did:plc:alice".to_string(), newer.key.key_id.clone()),
+            to_array::<SIGN_KEY_LEN>(&newer.key.signing_public, "32").unwrap(),
+        )])
+        .unwrap();
+
+        // The forgery keeps the historical key id — the one the branch admits — and signs with the
+        // newer key. It is refused because the key id names the key, not the person.
+        let mut moved = real.clone();
+        moved.signature = message::sign_message(
+            alice
+                .device_keys
+                .get(&newer.key.key_id)
+                .expect("just minted"),
+            &signed_view(&moved, PROTOCOL_VERSION),
+        )
+        .to_vec();
+        assert_eq!(
+            bob.open_message(&chan(), &moved).unwrap_err(),
+            EngineError::Invalid("this message is not signed by the device it says wrote it")
+        );
+        assert_eq!(bob.chain_cost(&chan()), (0, 0));
+        assert_eq!(bob.open_message(&chan(), &real).unwrap(), b"hello");
     }
 
     #[test]
@@ -5028,6 +5454,370 @@ mod tests {
             EngineError::Invalid(
                 "no identity record this engine has established for that sender names the device key it claims"
             )
+        );
+    }
+
+    #[test]
+    fn evidence_that_arrives_late_makes_a_sender_readable_without_a_new_epoch() {
+        // ⚡⚡ **An outage on one member's PDS used to be permanent for the life of the epoch.** Bob
+        // accepts a genesis he could not resolve Alice for — legitimate, and recorded as `unverified`.
+        // Since [[D60]] her messages then have no verify key, so they are refused by name. Handing the
+        // record in afterwards did nothing at all: re-presenting the head returned early, before the
+        // evidence beside it was looked at. ⇒ the only ways back were a new epoch or a fresh engine.
+        let mut alice = engine("did:plc:alice", 1);
+        let mut bob = engine("did:plc:bob", 2);
+        let mut carol = engine("did:plc:carol", 3);
+        let (am, bm, cm) = (
+            member_of(&mut alice, true),
+            member_of(&mut bob, false),
+            member_of(&mut carol, false),
+        );
+        let readings = vec![
+            reading_of(&alice, &am),
+            reading_of(&bob, &bm),
+            reading_of(&carol, &cm),
+        ];
+        let bundle = provision(&mut alice, vec![am, bm, cm]);
+        sending(&mut alice, &bundle, &readings);
+
+        // Carol accepts having resolved only the minter's own record — which is all acceptance
+        // requires — because Bob's PDS was down when the epoch arrived.
+        let accepted = accept(&mut carol, &bundle, vec![readings[0].clone()]).unwrap();
+        assert_eq!(
+            accepted.unverified,
+            vec!["did:plc:bob".to_string(), "did:plc:carol".to_string()]
+        );
+
+        accept(&mut bob, &bundle, readings.clone()).unwrap();
+        let bobs_dev = device_of(&bundle, "did:plc:bob");
+        let his = bob
+            .seal_message(&chan(), "chan_epoch_1", &bobs_dev, b"hello from bob")
+            .unwrap();
+        // Bob's message is unattributable while his record is missing — refused by name, and before a
+        // single derivation runs.
+        assert_eq!(
+            carol.open_message(&chan(), &his).unwrap_err(),
+            EngineError::Invalid(
+                "no identity record this engine has established for that sender names the device key it claims"
+            )
+        );
+        assert_eq!(carol.chain_cost(&chan()), (0, 0));
+
+        // ⇒ His PDS answers, the caller re-presents **the same record** with the evidence beside it,
+        // and that is the whole of the recovery: no new epoch, no restart, no re-walk.
+        let before = carol.channel_head(&chan()).unwrap();
+        let enriched = accept(&mut carol, &bundle, readings.clone()).unwrap();
+        assert!(enriched.unverified.is_empty());
+        assert_eq!(
+            enriched
+                .confirmed
+                .iter()
+                .map(|c| c.did.as_str())
+                .collect::<Vec<_>>(),
+            vec!["did:plc:alice", "did:plc:bob", "did:plc:carol"]
+        );
+        assert_eq!(
+            carol.open_message(&chan(), &his).unwrap(),
+            b"hello from bob"
+        );
+
+        // ⚠⚠ And the chain it accepted did not move: evidence answers *who*, and *which record this
+        // channel continued from* was settled by the acceptance.
+        let after = carol.channel_head(&chan()).unwrap();
+        assert_eq!(
+            (after.cid, after.epoch_number),
+            (before.cid, before.epoch_number)
+        );
+        // ⓘ Nor did it forget what it had already heard — a position consumed stays consumed.
+        assert_eq!(
+            carol.open_message(&chan(), &his).unwrap_err(),
+            EngineError::Invalid("this position has already been consumed")
+        );
+    }
+
+    #[test]
+    fn late_evidence_about_somebody_this_epoch_does_not_cite_establishes_nothing() {
+        // ⚠ The enrichment path runs the same coverage rule as an acceptance, and for the same reason:
+        // a record resolved at some other address than the one the epoch cites answers a different
+        // question. ⇒ it is `unverified` there and it is nothing here.
+        let (_alice, bob, bundle, (_am, bm), readings, _dev) = talking_with_records();
+        let mut carol = engine("did:plc:carol", 3);
+        accept(&mut carol, &bundle, vec![readings[0].clone()]).unwrap();
+
+        let mut elsewhere = reading_of(&bob, &bm);
+        elsewhere.cid = "bafy-some-other-record".into();
+        let answered = accept(&mut carol, &bundle, vec![elsewhere]).unwrap();
+        assert_eq!(answered.unverified, vec!["did:plc:bob".to_string()]);
+        assert!(!carol.identities.contains_key("did:plc:bob"));
+    }
+
+    #[test]
+    fn a_device_this_branch_never_named_cannot_send_and_the_counter_does_not_move() {
+        // ⚡⚡ **Holding a device key and being admitted on it are two facts, and only one of them was
+        // checked.** A key minted after the epoch was cut — or revoked, or expired — is loaded here and
+        // named by nothing the branch signed, so every recipient refuses the message by rule 0. Sending
+        // it anyway spends a position on the chain that nobody will ever be able to fill.
+        let (mut alice, mut bob, _bundle, _members, _readings, dev) = talking_with_records();
+        let unlisted = alice.mint_device_key("laptop", NOW + 1).unwrap();
+
+        assert_eq!(
+            alice
+                .seal_message(
+                    &chan(),
+                    "chan_epoch_1",
+                    &unlisted.key.key_id,
+                    b"from a stranger"
+                )
+                .unwrap_err(),
+            EngineError::Invalid(
+                "this branch's member set does not name this identity on that device key"
+            )
+        );
+        // ⇒ And the position the honest device would have used is untouched: the next message is 0.
+        let real = alice
+            .seal_message(&chan(), "chan_epoch_1", &dev, b"from the device it names")
+            .unwrap();
+        assert_eq!(real.pos, 0);
+        assert_eq!(
+            bob.open_message(&chan(), &real).unwrap(),
+            b"from the device it names"
+        );
+    }
+
+    #[test]
+    fn a_branch_the_chain_has_left_is_not_one_to_send_on() {
+        // ⚠⚠ **A chain that restarts writes a second message at a coordinate one key has already
+        // used.** Which is exactly what an old branch does once its chain state has been erased — or
+        // once its root has come back out of the History Vault, where no chain state comes with it.
+        // ⇒ the rule is derived rather than flagged: you send into the epoch the chain arrived at.
+        let (mut alice, _bob, first, (am, bm), readings, dev) = talking_with_records();
+        assert!(alice
+            .seal_message(&chan(), "chan_epoch_1", &dev, b"while it is the head")
+            .is_ok());
+
+        let second = provision_at(&mut alice, 2, Some(&first), vec![am, bm]);
+        accept(&mut alice, &second, readings).unwrap();
+        assert_eq!(
+            alice
+                .seal_message(&chan(), "chan_epoch_1", &dev, b"after moving on")
+                .unwrap_err(),
+            EngineError::Invalid(
+                "this epoch is not the channel's accepted head, and a chain that has been left is not one to send on"
+            )
+        );
+    }
+
+    #[test]
+    fn forgetting_an_epoch_takes_every_key_derived_from_it() {
+        // ⚡⚡ **`forget_epoch` reached the root and stopped there.** A receive chain key opens every
+        // position from where it stands onwards and the skipped map is a pile of message keys held on
+        // purpose — so the erasure left behind precisely the secrets the root was erased to destroy,
+        // and sealed them into every checkpoint written afterwards.
+        let (mut alice, mut bob, bundle, _members, _readings, dev) = talking_with_records();
+        let cid = format!("bafy-{}", bundle.epoch_id);
+        for text in [b"one".as_slice(), b"two".as_slice()] {
+            let msg = alice
+                .seal_message(&chan(), "chan_epoch_1", &dev, text)
+                .unwrap();
+            bob.open_message(&chan(), &msg).unwrap();
+        }
+        assert!(bob.channels[&chan()]
+            .chains
+            .branches()
+            .contains(cid.as_str()));
+
+        bob.forget_epoch(&chan(), "chan_epoch_1");
+        assert!(!bob.holds_epoch(&chan(), "chan_epoch_1"));
+        assert!(bob.channels[&chan()].chains.branches().is_empty());
+
+        // ⚠⚠ And the checkpoint written after it carries nothing of that branch either — asserted on
+        // the sealed bytes, because *the field is gone from the struct* is a claim about a struct.
+        let sealed = bob.export_channel_checkpoint(&chan()).unwrap();
+        let iv = b64_decode(&sealed.iv).unwrap();
+        let ciphertext = b64_decode(&sealed.ciphertext).unwrap();
+        let bytes = checkpoint::open_checkpoint(
+            &bob.identity.ecdh().scalar_bytes(),
+            &sealing::SealedField {
+                iv: to_array::<12>(&iv, "iv").unwrap(),
+                ciphertext,
+            },
+        )
+        .unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert_eq!(
+            text.matches(cid.as_str()).count(),
+            1,
+            "only the head bundle names the branch; no chain does"
+        );
+        assert!(!text.contains("\"skipped\""));
+    }
+
+    #[test]
+    fn a_message_is_checked_under_the_version_its_branch_was_written_at() {
+        // ⚠⚠ **A signature covers the protocol version, and the constant is the version this build
+        // *reads* at.** They agree today and will not after the next break — at which point every
+        // message of every earlier epoch, including the ones a History Vault restore exists to give
+        // back, would fail to verify. ⇒ the number travels with the branch, where it was signed.
+        let (mut alice, mut bob, _bundle, _members, _readings, dev) = talking_with_records();
+        // Both parties pin this branch at a version that is not the compile-time one. Nothing else
+        // changes: the same root, the same record, the same device.
+        let older = PROTOCOL_VERSION - 1;
+        for e in [&mut alice, &mut bob] {
+            e.epoch_keys
+                .get_mut(&(chan(), "chan_epoch_1".to_string()))
+                .and_then(|h| h.branch.as_mut())
+                .expect("a branch")
+                .protocol_version = older;
+        }
+        let msg = alice
+            .seal_message(
+                &chan(),
+                "chan_epoch_1",
+                &dev,
+                b"written under an older rule",
+            )
+            .unwrap();
+        // The signature really is over the older transcript, and not the compile-time one.
+        let key = bob.devices[&("did:plc:alice".to_string(), dev.clone())];
+        assert!(message::verify_message(
+            &key,
+            &signed_view(&msg, older),
+            &to_array::<64>(&msg.signature, "sig").unwrap()
+        )
+        .is_ok());
+        assert!(message::verify_message(
+            &key,
+            &signed_view(&msg, PROTOCOL_VERSION),
+            &to_array::<64>(&msg.signature, "sig").unwrap()
+        )
+        .is_err());
+        // ⇒ And the engine reads it under the branch's number, so it opens.
+        assert_eq!(
+            bob.open_message(&chan(), &msg).unwrap(),
+            b"written under an older rule"
+        );
+    }
+
+    #[test]
+    fn chains_and_skipped_keys_grow_with_every_admitted_device_and_nothing_caps_them() {
+        // ⚠⚠ **This test asserts a FAULT, not a guarantee, and it inverts the day a total bound
+        // lands.** Rule 0 bounds the chain map *per branch* by the signed member set — which is a real
+        // bound and the right one, because it takes an admission to move it. What it is not is a bound
+        // on **memory**: on an `open` channel an adversary admits themselves as many times as they
+        // like, and each admitted DID may publish up to `MAX_DEVICE_KEYS` packages. ⇒ chains ×
+        // (32 KiB of retained holes each) is a product of two numbers this engine does not choose.
+        //
+        // ⓘ **Counted, never timed.** An allocator's clock measures the machine; a length measures the
+        // claim. See the analysis in `DESIGN_REVIEW` — the honest minimal boundary is a ceiling that
+        // **refuses a new chain** rather than an eviction policy, because any eviction an attacker can
+        // steer drops an honest chain, and the member limit that keeps the ceiling out of reach is a
+        // product decision rather than the engine's.
+        const SYBILS: usize = 3;
+        const DEVICES_PER_SYBIL: usize = 2;
+        const GAP: u64 = 20;
+
+        let mut alice = engine("did:plc:alice", 1);
+        let mut sybils: Vec<Engine> = (0..SYBILS)
+            .map(|i| engine(&format!("did:plc:sybil{i}"), 40 + i as u8))
+            .collect();
+        let mut members = vec![member_of(&mut alice, true)];
+        for (i, s) in sybils.iter_mut().enumerate() {
+            let keys: Vec<EngineDeviceKey> = (0..DEVICES_PER_SYBIL)
+                .map(|d| {
+                    s.mint_device_key(&format!("dev{d}"), NOW)
+                        .unwrap()
+                        .key
+                        .clone()
+                })
+                .collect();
+            members.push(EngineMember {
+                did: format!("did:plc:sybil{i}"),
+                is_operator: false,
+                identity_cid: format!("bafy-did:plc:sybil{i}"),
+                identity_seq: 1,
+                device_keys: keys,
+            });
+        }
+        let readings: Vec<EngineLocatedIdentity> =
+            core::iter::once(reading_of(&alice, &members[0]))
+                .chain(
+                    sybils
+                        .iter()
+                        .zip(&members[1..])
+                        .map(|(s, m)| reading_of(s, m)),
+                )
+                .collect();
+        let bundle = provision(&mut alice, members.clone());
+        sending(&mut alice, &bundle, &readings);
+        for s in sybils.iter_mut() {
+            accept(s, &bundle, readings.clone()).unwrap();
+        }
+
+        // Every sybil device speaks once, at a position `GAP` ahead of its chain — which is ordinary
+        // behaviour for a device catching up, and leaves `GAP` retained keys behind it.
+        for (i, s) in sybils.iter_mut().enumerate() {
+            for key_id in &members[i + 1].device_keys {
+                let mut last = None;
+                for _ in 0..=GAP {
+                    last = Some(
+                        s.seal_message(&chan(), "chan_epoch_1", &key_id.key_id, b"x")
+                            .unwrap(),
+                    );
+                }
+                alice
+                    .open_message(&chan(), &last.expect("one message"))
+                    .unwrap();
+            }
+        }
+
+        let chains = alice.channels[&chan()].chains.recv_chains();
+        let skipped = alice.channels[&chan()].chains.skipped_keys();
+        assert_eq!(chains, SYBILS * DEVICES_PER_SYBIL);
+        assert_eq!(skipped as u64, chains as u64 * GAP);
+        // ⛔ The assertion that is the fault: nothing anywhere refused, and both numbers are a linear
+        // function of how many identities a channel admitted. When the bound lands, this becomes a
+        // refusal with a name and this test is rewritten to assert it.
+        assert!(
+            chains > 0 && skipped > 0,
+            "no ceiling exists yet — see DESIGN_REVIEW's resource-bound analysis"
+        );
+    }
+
+    #[test]
+    fn a_platform_with_no_randomness_refuses_rather_than_ending_the_process() {
+        // ⚠⚠ **`expect("OS randomness is available")` is the assumption, not the fact.** A sandbox with
+        // no `getrandom(2)`, a browser with no `crypto` on the global, a container out of descriptors —
+        // and in a release build with `panic = "abort"` the answer was the process, gone, mid-mint.
+        let mut alice = engine("did:plc:alice", 1);
+        wisy_crypto::random::fault::fail_after(0);
+        let minted = alice.mint_device_key("phone", NOW);
+        let drawn = create_dna("did:plc:alice");
+        wisy_crypto::random::fault::restore();
+        assert_eq!(minted.err(), Some(EngineError::RandomnessUnavailable));
+        assert_eq!(drawn.err(), Some(EngineError::RandomnessUnavailable));
+        // ⓘ And nothing was installed by the mint that failed.
+        assert!(alice.device_keys.is_empty());
+    }
+
+    #[test]
+    fn a_nonce_that_could_not_be_drawn_leaves_the_send_counter_where_it_was() {
+        // ⚡⚡ **The order inside `seal_message` is the whole assertion.** Drawing the nonce *after*
+        // `send_at` would burn a position on a message that was never written — every reader keeps that
+        // position as a hole for the life of the epoch, and the sender can never fill it, because the
+        // counter only goes forward.
+        let (mut alice, mut bob, _bundle, _members, _readings, dev) = talking_with_records();
+        wisy_crypto::random::fault::fail_after(0);
+        let refused = alice.seal_message(&chan(), "chan_epoch_1", &dev, b"never written");
+        wisy_crypto::random::fault::restore();
+        assert_eq!(refused.err(), Some(EngineError::RandomnessUnavailable));
+
+        let real = alice
+            .seal_message(&chan(), "chan_epoch_1", &dev, b"the first thing said here")
+            .unwrap();
+        assert_eq!(real.pos, 0);
+        assert_eq!(
+            bob.open_message(&chan(), &real).unwrap(),
+            b"the first thing said here"
         );
     }
 
@@ -5097,7 +5887,7 @@ mod tests {
 
     #[test]
     fn a_dna_code_restores_the_same_account_and_nothing_else() {
-        let dna = create_dna("did:plc:alice");
+        let dna = create_dna("did:plc:alice").unwrap();
         assert_ne!(
             dna.identity_seed, dna.vault_seed,
             "the two seeds are independent draws"
@@ -5115,7 +5905,7 @@ mod tests {
         assert_eq!(original.shadow_seal().code, elsewhere.shadow_seal().code);
 
         // ⓘ And a second draw under the same DID is a different account — the DID is not the identity.
-        let again = create_dna("did:plc:alice");
+        let again = create_dna("did:plc:alice").unwrap();
         assert_ne!(again.identity_seed, dna.identity_seed);
     }
 
@@ -5142,14 +5932,14 @@ mod tests {
     fn a_dna_value_the_host_built_wrong_is_refused_rather_than_written() {
         // ⓘ `EngineDna` crosses the boundary, so its fields are a caller's to get wrong — and a code
         // written over a 31-byte seed is a backup that restores nothing.
-        let mut dna = create_dna("did:plc:alice");
+        let mut dna = create_dna("did:plc:alice").unwrap();
         dna.identity_seed.pop();
         assert_eq!(
             encode_dna(&dna).err(),
             Some(EngineError::Invalid("identity seed must be 32 bytes"))
         );
 
-        let mut nameless = create_dna("");
+        let mut nameless = create_dna("").unwrap();
         nameless.did = String::new();
         assert_eq!(
             encode_dna(&nameless).err(),
@@ -5162,7 +5952,7 @@ mod tests {
         // ⚠⚠ A derived `Debug` puts a whole account into any log line, and it takes no mistake to
         // reach one: `unwrap()` on a `Result` holding either of these prints it, and CI output is
         // public. ⓘ These two types are the only ones on this boundary that carry a secret at all.
-        let dna = create_dna("did:plc:alice");
+        let dna = create_dna("did:plc:alice").unwrap();
         let shown = format!("{dna:?}");
         assert!(shown.contains("did:plc:alice"));
         for byte in dna.identity_seed.iter().chain(dna.vault_seed.iter()) {
@@ -5184,7 +5974,7 @@ mod tests {
         // the engine's own copy — once a seed has crossed into a `Uint8Array` or a Swift `Data` its
         // lifetime belongs to the host, and no Rust type can reach it. That is a reason to leave
         // nothing behind on this side rather than a reason to leave both.
-        let dna = create_dna("did:plc:alice");
+        let dna = create_dna("did:plc:alice").unwrap();
         let mut copy = dna.clone();
         assert_eq!(copy.identity_seed.len(), 32);
         // Exactly what the `Drop` impl runs — called here so the result is observable rather than
@@ -5204,7 +5994,9 @@ mod tests {
     fn a_self_index_value_comes_back_on_a_new_engine_from_the_same_scalar() {
         // The claim the whole primitive exists for: restore the identity somewhere that has never
         // seen this channel, and the address on your own record still reads.
-        let sealed = engine("did:plc:a", 1).seal_self_index("at://did:plc:a/coll/rkey");
+        let sealed = engine("did:plc:a", 1)
+            .seal_self_index("at://did:plc:a/coll/rkey")
+            .unwrap();
         assert_eq!(
             engine("did:plc:a", 1).open_self_index(&sealed).unwrap(),
             "at://did:plc:a/coll/rkey"
@@ -5213,7 +6005,9 @@ mod tests {
 
     #[test]
     fn another_identity_cannot_open_a_self_index_value() {
-        let sealed = engine("did:plc:a", 1).seal_self_index("at://did:plc:a/coll/rkey");
+        let sealed = engine("did:plc:a", 1)
+            .seal_self_index("at://did:plc:a/coll/rkey")
+            .unwrap();
         assert!(engine("did:plc:b", 2).open_self_index(&sealed).is_err());
     }
 
@@ -5759,7 +6553,7 @@ mod tests {
         let bundle = provision(&mut alice, vec![am]);
 
         // Channel mints a question-gate; Alice wraps the held epoch for its public key (no answer).
-        let q = create_question_gate("favorite color?blue");
+        let q = create_question_gate("favorite color?blue").unwrap();
         let env = alice
             .wrap_epoch_for_gate(&chan(), "chan_epoch_1", &q.gate_public)
             .unwrap();
@@ -6491,7 +7285,7 @@ mod tests {
         })
         .unwrap();
 
-        let q = create_question_gate("favorite color?blue");
+        let q = create_question_gate("favorite color?blue").unwrap();
         let env = mallory
             .wrap_epoch_for_gate(&hers_id, "chan_epoch_1", &q.gate_public)
             .unwrap();
@@ -6602,7 +7396,7 @@ mod tests {
         let packages = to_device_packages(std::slice::from_ref(key)).unwrap();
         let p = &packages[0];
         let elsewhere = wrap_epoch_key_for_device(
-            &generate_epoch_key(),
+            &generate_epoch_key().unwrap(),
             &p.ecdh_public,
             &p.mlkem_public,
             &DeviceWrapContext {
@@ -6901,42 +7695,56 @@ mod tests {
         accept(&mut bob, &bundle, readings).unwrap();
 
         // ⚡⚡ And the payload is nothing this build has ever been able to read — which is the whole
-        // test. A version field inside the payload is read only after the payload parses, so it answers
-        // exactly when the shape did not change and goes quiet the moment it does: the later format
-        // would come back as *does not parse*, and a host would be told its own checkpoint was corrupt.
-        let unknown = serde_json::json!({
-            "formatVersion": CHECKPOINT_FORMAT + 1,
-            "payload": {"chain": ["a shape this build has never seen"], "at": 3},
-        });
+        // test. A version field *inside* the payload is read only after the payload parses, so it
+        // answers exactly when the shape did not change and goes quiet the moment it does: the later
+        // format would come back as *does not parse*, and a host would be told its own checkpoint was
+        // corrupt. ⓘ Since format 7 the number is four leading bytes, so it is **looked at**.
         let scalar = bob.identity.ecdh().scalar_bytes();
-        let sealed = checkpoint::seal_checkpoint(&scalar, &serde_json::to_vec(&unknown).unwrap());
+        let stamped = |version: u32, body: &str| {
+            let mut bytes = version.to_le_bytes().to_vec();
+            bytes.extend_from_slice(body.as_bytes());
+            let sealed = checkpoint::seal_checkpoint(&scalar, &bytes).unwrap();
+            EngineSealedField {
+                iv: b64(&sealed.iv),
+                ciphertext: b64(&sealed.ciphertext),
+            }
+        };
+        let named = Some(EngineError::Invalid(
+            "this checkpoint was written in a format this engine does not know",
+        ));
 
         let mut next_session = engine("did:plc:bob", 2);
+        // A later host's layout, and a format this engine has retired: refused by number, both ways.
+        for version in [CHECKPOINT_FORMAT + 1, CHECKPOINT_FORMAT - 1] {
+            assert_eq!(
+                next_session
+                    .import_channel_checkpoint(&stamped(version, r#"{"anything":true}"#))
+                    .err(),
+                named
+            );
+        }
+        // ⚠ And a blob too short to carry a number is the same refusal rather than a slice panic —
+        // the bytes are authenticated, so this is only reachable by this identity, and it is still not
+        // a reason for the engine to index past the end of a buffer.
+        let short = checkpoint::seal_checkpoint(&scalar, b"ab").unwrap();
         assert_eq!(
             next_session
                 .import_channel_checkpoint(&EngineSealedField {
-                    iv: b64(&sealed.iv),
-                    ciphertext: b64(&sealed.ciphertext),
+                    iv: b64(&short.iv),
+                    ciphertext: b64(&short.ciphertext),
                 })
                 .err(),
-            Some(EngineError::Invalid(
-                "this checkpoint was written in a format this engine does not know"
-            ))
+            named
         );
 
         // ⓘ The other half of the promise: at a version it does know, the payload is this engine's own
         // business again, and a payload that is not one is a parse failure and says so.
-        let mine = serde_json::json!({
-            "formatVersion": CHECKPOINT_FORMAT,
-            "payload": {"chain": ["a shape this build has never seen"], "at": 3},
-        });
-        let sealed = checkpoint::seal_checkpoint(&scalar, &serde_json::to_vec(&mine).unwrap());
         assert_eq!(
             next_session
-                .import_channel_checkpoint(&EngineSealedField {
-                    iv: b64(&sealed.iv),
-                    ciphertext: b64(&sealed.ciphertext),
-                })
+                .import_channel_checkpoint(&stamped(
+                    CHECKPOINT_FORMAT,
+                    r#"{"chain":["a shape this build has never seen"],"at":3}"#
+                ))
                 .err(),
             Some(EngineError::Invalid("checkpoint does not parse"))
         );
@@ -6961,6 +7769,6 @@ mod tests {
         )
         .unwrap();
 
-        assert!(!String::from_utf8(bytes).unwrap().contains("held"));
+        assert!(!String::from_utf8_lossy(&bytes).contains("held"));
     }
 }

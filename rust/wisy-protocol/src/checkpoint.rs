@@ -25,6 +25,7 @@ use crate::sealing::SealedField;
 use wisy_crypto::aead::{self, KEY_LEN, NONCE_LEN};
 use wisy_crypto::error::Result;
 use wisy_crypto::kdf::hkdf_sha256;
+use wisy_crypto::random;
 use zeroize::Zeroizing;
 
 /// AES-256-GCM key for a channel checkpoint, derived from the ECDH private scalar alone.
@@ -36,20 +37,30 @@ fn checkpoint_key(scalar: &[u8; 32]) -> Zeroizing<[u8; KEY_LEN]> {
 }
 
 /// Seal a serialized acceptance state so that only this identity can load it back.
-pub fn seal_checkpoint(scalar: &[u8; 32], payload: &[u8]) -> SealedField {
+pub fn seal_checkpoint(scalar: &[u8; 32], payload: &[u8]) -> Result<SealedField> {
     let key = checkpoint_key(scalar);
     let mut iv = [0u8; NONCE_LEN];
-    getrandom::fill(&mut iv).expect("OS randomness is available");
+    random::fill(&mut iv)?;
     let ciphertext = aead::seal(&key, &iv, payload, &[]);
-    SealedField { iv, ciphertext }
+    Ok(SealedField { iv, ciphertext })
 }
 
 /// Recover a sealed acceptance state. Fails closed on another identity's checkpoint and on any
 /// altered byte — the two refusals D48 buys, and the same refusal for both on purpose: which one it
 /// was is not something an attacker gets told.
-pub fn open_checkpoint(scalar: &[u8; 32], field: &SealedField) -> Result<Vec<u8>> {
+///
+/// ⚠⚠ **The plaintext comes back zeroizing, because of what is inside it.** A checkpoint carries the
+/// message chain keys in both directions and the wrap the head's root is opened from — so a caller that
+/// dropped this buffer without wiping it would leave every one of those in freed memory, on every
+/// restore, for the lifetime of the process.
+pub fn open_checkpoint(scalar: &[u8; 32], field: &SealedField) -> Result<Zeroizing<Vec<u8>>> {
     let key = checkpoint_key(scalar);
-    aead::open(&key, &field.iv, &field.ciphertext, &[])
+    Ok(Zeroizing::new(aead::open(
+        &key,
+        &field.iv,
+        &field.ciphertext,
+        &[],
+    )?))
 }
 
 #[cfg(test)]
@@ -67,36 +78,46 @@ mod tests {
 
     #[test]
     fn a_checkpoint_comes_back_under_the_same_scalar() {
-        let sealed = seal_checkpoint(&scalar(1), b"{\"channelId\":\"chan\"}");
+        let sealed = seal_checkpoint(&scalar(1), b"{\"channelId\":\"chan\"}").unwrap();
         assert_eq!(
-            open_checkpoint(&scalar(1), &sealed).unwrap(),
+            open_checkpoint(&scalar(1), &sealed).unwrap().as_slice(),
             b"{\"channelId\":\"chan\"}"
         );
     }
 
     #[test]
     fn another_identity_cannot_load_it() {
-        let sealed = seal_checkpoint(&scalar(1), b"state");
+        let sealed = seal_checkpoint(&scalar(1), b"state").unwrap();
         assert_eq!(
-            open_checkpoint(&scalar(2), &sealed),
-            Err(CryptoError::Decryption)
+            open_checkpoint(&scalar(2), &sealed).err(),
+            Some(CryptoError::Decryption)
         );
     }
 
     #[test]
     fn an_altered_checkpoint_fails_closed() {
-        let mut sealed = seal_checkpoint(&scalar(1), b"state");
+        let mut sealed = seal_checkpoint(&scalar(1), b"state").unwrap();
         sealed.ciphertext[0] ^= 0x01;
         assert_eq!(
-            open_checkpoint(&scalar(1), &sealed),
-            Err(CryptoError::Decryption)
+            open_checkpoint(&scalar(1), &sealed).err(),
+            Some(CryptoError::Decryption)
         );
     }
 
     #[test]
     fn the_label_separates_it_from_the_self_index_key() {
         // Same scalar, same construction — the label is the only thing keeping these two keys two.
-        let sealed = seal_checkpoint(&scalar(1), b"state");
+        let sealed = seal_checkpoint(&scalar(1), b"state").unwrap();
         assert!(crate::self_index::open_self_index(&scalar(1), &sealed).is_err());
+    }
+
+    #[test]
+    fn a_platform_with_no_randomness_refuses_rather_than_ending_the_process() {
+        // ⚡ The nonce is the only draw here, and a checkpoint sealed under a nonce that was never
+        // drawn would be a checkpoint sealed under twelve zero bytes — twice, under one key.
+        wisy_crypto::random::fault::fail_after(0);
+        let sealed = seal_checkpoint(&scalar(1), b"state");
+        wisy_crypto::random::fault::restore();
+        assert_eq!(sealed.err(), Some(CryptoError::RandomnessUnavailable));
     }
 }

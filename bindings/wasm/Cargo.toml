@@ -26,3 +26,8 @@ getrandom_v04 = { package = "getrandom", version = "0.4", features = ["wasm_js"]
 wasm-bindgen-test = "0.3"
 # Only to read the pinned conformance catalog in the binding test; nothing in the binding parses JSON.
 serde_json = "1"
+# ⚠ Dev only. Lets the binding suite assert what a browser with no `crypto` on the global gets back —
+# which is a real deployment, not a hypothetical, and used to be a panic across the wasm boundary.
+wisy-crypto = { path = "../../rust/wisy-crypto", features = ["fault-injection"] }
+# Only to read a thrown Error's `message` back in that test — the binding itself throws `JsError`.
+js-sys = "0.3"

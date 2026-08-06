@@ -16,3 +16,7 @@ getrandom.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_bytes.workspace = true
+
+[dev-dependencies]
+# ⚠ Dev only — see `wisy-protocol`'s note.
+wisy-crypto = { path = "../wisy-crypto", features = ["fault-injection"] }

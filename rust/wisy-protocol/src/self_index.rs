@@ -23,6 +23,7 @@ use crate::sealing::SealedField;
 use wisy_crypto::aead::{self, KEY_LEN, NONCE_LEN};
 use wisy_crypto::error::{CryptoError, Result};
 use wisy_crypto::kdf::hkdf_sha256;
+use wisy_crypto::random;
 use zeroize::Zeroizing;
 
 /// AES-256-GCM key for a member's own index, derived from the ECDH private scalar alone.
@@ -41,12 +42,12 @@ fn self_index_key(scalar: &[u8; 32]) -> Zeroizing<[u8; KEY_LEN]> {
 /// A fresh random nonce per call, so re-asserting the same membership produces different bytes. ⚠ A
 /// caller comparing a record against what it is about to write must therefore compare the field's
 /// *presence*, never its value.
-pub fn seal_self_index(scalar: &[u8; 32], plaintext: &str) -> SealedField {
+pub fn seal_self_index(scalar: &[u8; 32], plaintext: &str) -> Result<SealedField> {
     let key = self_index_key(scalar);
     let mut iv = [0u8; NONCE_LEN];
-    getrandom::fill(&mut iv).expect("OS randomness is available");
+    random::fill(&mut iv)?;
     let ciphertext = aead::seal(&key, &iv, plaintext.as_bytes(), &[]);
-    SealedField { iv, ciphertext }
+    Ok(SealedField { iv, ciphertext })
 }
 
 /// Recover a value sealed to this identity.
@@ -78,7 +79,7 @@ mod tests {
 
     #[test]
     fn seals_and_opens_under_the_same_scalar() {
-        let sealed = seal_self_index(&scalar(1), URI);
+        let sealed = seal_self_index(&scalar(1), URI).unwrap();
         assert_eq!(open_self_index(&scalar(1), &sealed).unwrap(), URI);
     }
 
@@ -86,7 +87,7 @@ mod tests {
     fn another_identity_cannot_open_it() {
         // The whole claim in one assertion: a repository is world-readable, so a value sealed here is
         // in front of everyone, and the only thing keeping it a member's own business is the scalar.
-        let sealed = seal_self_index(&scalar(1), URI);
+        let sealed = seal_self_index(&scalar(1), URI).unwrap();
         assert_eq!(
             open_self_index(&scalar(2), &sealed),
             Err(CryptoError::Decryption)
@@ -95,7 +96,7 @@ mod tests {
 
     #[test]
     fn tampered_ciphertext_fails_closed() {
-        let mut sealed = seal_self_index(&scalar(1), URI);
+        let mut sealed = seal_self_index(&scalar(1), URI).unwrap();
         sealed.ciphertext[0] ^= 0x01;
         assert_eq!(
             open_self_index(&scalar(1), &sealed),
@@ -105,8 +106,8 @@ mod tests {
 
     #[test]
     fn the_nonce_is_fresh_every_time() {
-        let a = seal_self_index(&scalar(1), URI);
-        let b = seal_self_index(&scalar(1), URI);
+        let a = seal_self_index(&scalar(1), URI).unwrap();
+        let b = seal_self_index(&scalar(1), URI).unwrap();
         assert_ne!(a.iv, b.iv);
         assert_ne!(a.ciphertext, b.ciphertext);
     }
@@ -116,7 +117,7 @@ mod tests {
     fn the_label_separates_it_from_the_channel_field_key() {
         use crate::sealing::open_channel_field;
 
-        let sealed = seal_self_index(&scalar(1), URI);
+        let sealed = seal_self_index(&scalar(1), URI).unwrap();
         assert!(open_channel_field("nyjbadqeeirow", &sealed).is_err());
     }
 
@@ -131,7 +132,7 @@ mod tests {
     fn a_value_survives_a_restore_and_nothing_else_about_the_machine() {
         // ⓘ The claim the primitive exists for, with nothing left over: the key is a function of the
         // scalar alone, so a fresh engine on a machine that has never seen the channel reads it.
-        let sealed = seal_self_index(&scalar(1), URI);
+        let sealed = seal_self_index(&scalar(1), URI).unwrap();
         assert_eq!(open_self_index(&scalar(1), &sealed).unwrap(), URI);
         assert!(open_self_index(&scalar(2), &sealed).is_err());
     }

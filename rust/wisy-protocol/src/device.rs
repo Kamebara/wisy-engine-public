@@ -57,6 +57,7 @@ use wisy_crypto::error::Result as CryptoResult;
 use wisy_crypto::hybrid::hybrid_from_seed;
 use wisy_crypto::kdf::hkdf_sha256;
 use wisy_crypto::mlkem::{self, MlKemKeyPair, SHARED_LEN as MLKEM_SHARED_LEN};
+use wisy_crypto::random;
 use wisy_crypto::sign::{self, Ed25519KeyPair, KEY_LEN as SIGN_KEY_LEN, SIG_LEN};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -133,10 +134,10 @@ pub struct DeviceKeyPair {
 impl DeviceKeyPair {
     /// Draw a fresh device seed from operating-system randomness. The caller stores this, and nothing
     /// else, in whatever secret store the host provides.
-    pub fn generate_seed() -> Zeroizing<[u8; DEVICE_SEED_LEN]> {
+    pub fn generate_seed() -> CryptoResult<Zeroizing<[u8; DEVICE_SEED_LEN]>> {
         let mut seed = Zeroizing::new([0u8; DEVICE_SEED_LEN]);
-        getrandom::fill(seed.as_mut_slice()).expect("OS randomness is available");
-        seed
+        random::fill(seed.as_mut_slice())?;
+        Ok(seed)
     }
 
     /// Reproduce a device key from its stored seed.
@@ -165,7 +166,7 @@ impl DeviceKeyPair {
 
     /// Mint a fresh device key and hand back the seed that reproduces it.
     pub fn generate() -> CryptoResult<(Self, Zeroizing<[u8; DEVICE_SEED_LEN]>)> {
-        let seed = Self::generate_seed();
+        let seed = Self::generate_seed()?;
         Ok((Self::from_seed(&seed)?, seed))
     }
 
@@ -182,6 +183,26 @@ impl DeviceKeyPair {
     /// The Ed25519 verifying key this device's messages are signed under.
     pub fn signing_public(&self) -> [u8; SIGN_KEY_LEN] {
         self.signing.public_bytes()
+    }
+
+    /// Every public half this pair has, as one comparable value.
+    ///
+    /// ⚡⚡ **For the callers that ask *are these two the same device key*, and it destructures.** Asked
+    /// as a list of `||`s that question is answered by whoever wrote the list, and the list had left
+    /// the signing half out — which is the one half a wrong seed can replace with no wrap failing
+    /// afterwards. ⇒ a fourth key added to this type is a compile error here rather than a check
+    /// somebody forgets to widen. ⓘ Public values, so no constant time is owed.
+    pub fn public_halves(&self) -> ([u8; ECDH_PUBLIC_LEN], Vec<u8>, [u8; SIGN_KEY_LEN]) {
+        let Self {
+            ecdh,
+            mlkem,
+            signing,
+        } = self;
+        (
+            ecdh.public_raw(),
+            mlkem.public_bytes(),
+            signing.public_bytes(),
+        )
     }
 
     /// Sign one transcript with this device's own signing key.

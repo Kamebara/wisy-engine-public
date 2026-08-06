@@ -348,7 +348,7 @@ impl WasmEngine {
     /// ⚠ Fresh bytes on every call over identical input: compare this field's presence, not its value.
     #[wasm_bindgen(js_name = sealSelfIndex)]
     pub fn seal_self_index(&self, plaintext: String) -> Result<JsValue, JsError> {
-        to_js(&self.inner.seal_self_index(&plaintext))
+        to_js(&self.inner.seal_self_index(&plaintext)?)
     }
 
     /// Recover a value sealed to this identity. Throws under another identity's key, which is an
@@ -440,7 +440,7 @@ impl WasmEngine {
 /// public key and the wrapped blob are returned.
 #[wasm_bindgen(js_name = createQuestionGate)]
 pub fn create_question_gate(answer: String) -> Result<JsValue, JsError> {
-    to_js(&engine::create_question_gate(&answer))
+    to_js(&engine::create_question_gate(&answer)?)
 }
 
 /// The rules a new channel is created with — so a caller says what it wants to differ, not all seven.
@@ -525,7 +525,7 @@ pub fn verify_epoch_genesis(first: JsValue, creator_did: String) -> Result<(), J
 /// ⚠ Metadata privacy, not message secrecy: anyone holding the record can open it.
 #[wasm_bindgen(js_name = sealChannelField)]
 pub fn seal_channel_field(channel_id: String, plaintext: String) -> Result<JsValue, JsError> {
-    to_js(&engine::seal_channel_field(&channel_id, &plaintext))
+    to_js(&engine::seal_channel_field(&channel_id, &plaintext)?)
 }
 
 /// Recover one sealed display field. Fails on a wrong channelId or tampered bytes — to a caller both
@@ -567,7 +567,7 @@ pub fn conformance_catalog() -> Result<JsValue, JsError> {
 /// the whole value goes to `encodeDna` once, for a person to write down.
 #[wasm_bindgen(js_name = createDna)]
 pub fn create_dna(did: String) -> Result<JsValue, JsError> {
-    to_js(&engine::create_dna(&did))
+    to_js(&engine::create_dna(&did)?)
 }
 
 /// Write the `WISY-KEY-2.` code a person keeps. ⚠⚠ The returned string is the account.
@@ -990,6 +990,25 @@ mod tests {
         let got: Vec<wisy_engine::CatalogEntry> =
             serde_wasm_bindgen::from_value(conformance_catalog().unwrap()).unwrap();
         assert_eq!(got, want);
+    }
+
+    // ⚠⚠ **A browser with no `crypto` on the global is a real deployment**, not a hypothetical: an
+    // insecure origin, a sandboxed iframe, an embedded webview. Drawing an account there used to end
+    // in `expect("OS randomness is available")` — a panic across the wasm boundary, which a JS caller
+    // cannot report and cannot recover from. ⇒ it is a thrown Error with a fixed, secret-free message.
+    #[wasm_bindgen_test]
+    fn a_platform_with_no_randomness_throws_rather_than_trapping() {
+        wisy_crypto::random::fault::fail_after(0);
+        let refused = create_dna("did:plc:alice".into());
+        wisy_crypto::random::fault::restore();
+        let err: JsValue = refused.unwrap_err().into();
+        assert_eq!(
+            js_sys::Error::from(err).message(),
+            "operating-system randomness is unavailable"
+        );
+        // The positive control: the very next draw succeeds, so the refusal was the platform and not
+        // a state this binding got into.
+        assert!(create_dna("did:plc:alice".into()).is_ok());
     }
 
     // The DNA code is the only form either seed is meant to exist in outside the engine, so the

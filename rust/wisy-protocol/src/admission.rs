@@ -28,6 +28,7 @@ use wisy_crypto::ecdh::EcdhKeyPair;
 use wisy_crypto::encoding::{b64, b64_decode};
 use wisy_crypto::error::{CryptoError, Result};
 use wisy_crypto::kdf::pbkdf2_passphrase_sha256;
+use wisy_crypto::random;
 use zeroize::Zeroizing;
 
 /// PBKDF2 iteration count for passphrase gates (OWASP 2023 floor for a world-readable envelope).
@@ -50,20 +51,20 @@ pub struct PassphraseEnvelope {
 }
 
 /// Wrap arbitrary bytes under a passphrase (fresh salt + nonce; PBKDF2 then AES-256-GCM).
-pub fn wrap_with_passphrase(raw: &[u8], passphrase: &str) -> PassphraseEnvelope {
+pub fn wrap_with_passphrase(raw: &[u8], passphrase: &str) -> Result<PassphraseEnvelope> {
     let mut salt = [0u8; SALT_LEN];
     let mut iv = [0u8; NONCE_LEN];
-    getrandom::fill(&mut salt).expect("OS randomness is available");
-    getrandom::fill(&mut iv).expect("OS randomness is available");
+    random::fill(&mut salt)?;
+    random::fill(&mut iv)?;
 
     let key = pbkdf2_passphrase_sha256(passphrase, &salt, PASSPHRASE_KDF_ITERATIONS);
     let ciphertext = aead::seal(&key, &iv, raw, &[]);
 
-    PassphraseEnvelope {
+    Ok(PassphraseEnvelope {
         salt: b64(&salt),
         iv: b64(&iv),
         ciphertext: b64(&ciphertext),
-    }
+    })
 }
 
 /// Unwrap a passphrase envelope. [`CryptoError::Decryption`] on a wrong passphrase (fail-closed);
@@ -88,7 +89,10 @@ pub fn unwrap_with_passphrase(
 // --- epoch-code gate --------------------------------------------------------
 
 /// Provisioner side: wrap the current epoch key under a one-time code.
-pub fn build_epoch_code_gate(epoch_key: &[u8; EPOCH_KEY_LEN], code: &str) -> PassphraseEnvelope {
+pub fn build_epoch_code_gate(
+    epoch_key: &[u8; EPOCH_KEY_LEN],
+    code: &str,
+) -> Result<PassphraseEnvelope> {
     wrap_with_passphrase(epoch_key, code)
 }
 
@@ -115,12 +119,12 @@ pub struct GateEnvelope {
 }
 
 /// Mint a fresh gate keypair (the channel's stable ECDH pseudo-member).
-pub fn generate_gate_keypair() -> EcdhKeyPair {
+pub fn generate_gate_keypair() -> Result<EcdhKeyPair> {
     EcdhKeyPair::generate()
 }
 
 /// Store a gate's private key under the answer (v4 canonical form: the raw 32-byte scalar).
-pub fn wrap_gate_private(gate: &EcdhKeyPair, answer: &str) -> PassphraseEnvelope {
+pub fn wrap_gate_private(gate: &EcdhKeyPair, answer: &str) -> Result<PassphraseEnvelope> {
     wrap_with_passphrase(gate.scalar_bytes().as_slice(), answer)
 }
 
@@ -141,13 +145,13 @@ pub fn wrap_epoch_for_gate(
     channel: &ChannelIdentity,
     epoch_id: &str,
 ) -> Result<GateEnvelope> {
-    let ephemeral = EcdhKeyPair::generate();
+    let ephemeral = EcdhKeyPair::generate()?;
     let ecdh_shared = ephemeral.diffie_hellman(gate_public)?;
     let info = gate_wrap_info(channel, epoch_id);
     let wrapping_key = hybrid_wrapping_key(ecdh_shared.as_slice(), None, &info);
 
     let mut iv = [0u8; NONCE_LEN];
-    getrandom::fill(&mut iv).expect("OS randomness is available");
+    random::fill(&mut iv)?;
     let ciphertext = aead::seal(&wrapping_key, &iv, epoch_key, &[]);
 
     Ok(GateEnvelope {
@@ -183,7 +187,7 @@ mod tests {
 
     #[test]
     fn passphrase_wrap_roundtrip_and_wrong_passphrase() {
-        let env = wrap_with_passphrase(b"secret bytes", "correct horse");
+        let env = wrap_with_passphrase(b"secret bytes", "correct horse").unwrap();
         assert_eq!(
             unwrap_with_passphrase(&env, "correct horse")
                 .unwrap()
@@ -199,7 +203,7 @@ mod tests {
     #[test]
     fn epoch_code_gate_roundtrip_and_wrong_code() {
         let key = [0x42u8; EPOCH_KEY_LEN];
-        let gate = build_epoch_code_gate(&key, "J4K7-Q2ZP");
+        let gate = build_epoch_code_gate(&key, "J4K7-Q2ZP").unwrap();
         assert_eq!(*redeem_epoch_code_gate(&gate, "J4K7-Q2ZP").unwrap(), key);
         assert_eq!(
             redeem_epoch_code_gate(&gate, "WRONG").err(),
@@ -210,7 +214,7 @@ mod tests {
     #[test]
     fn question_gate_ecdh_roundtrip_and_context_binding() {
         let mine = ChannelIdentity::new("did:plc:alice", "chan");
-        let gate = generate_gate_keypair();
+        let gate = generate_gate_keypair().unwrap();
         let key = [0x7u8; EPOCH_KEY_LEN];
         let env = wrap_epoch_for_gate(&key, &gate.public_raw(), &mine, "ep1").unwrap();
         assert_eq!(
@@ -234,8 +238,8 @@ mod tests {
     #[test]
     fn full_question_gate_flow() {
         // Setup: mint the gate, store its private key under the answer.
-        let gate = generate_gate_keypair();
-        let wrapped_priv = wrap_gate_private(&gate, "favorite color?blue");
+        let gate = generate_gate_keypair().unwrap();
+        let wrapped_priv = wrap_gate_private(&gate, "favorite color?blue").unwrap();
 
         // Provision: wrap the epoch key for the gate public key (no answer needed).
         let mine = ChannelIdentity::new("did:plc:alice", "chan");

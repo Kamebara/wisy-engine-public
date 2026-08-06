@@ -33,6 +33,7 @@ use crate::info::channel_name_key_info;
 use wisy_crypto::aead::{self, KEY_LEN, NONCE_LEN};
 use wisy_crypto::error::{CryptoError, Result};
 use wisy_crypto::kdf::hkdf_sha256;
+use wisy_crypto::random;
 use zeroize::Zeroizing;
 
 /// A sealed display field, as it sits on the record.
@@ -65,12 +66,12 @@ fn channel_field_key(channel_id: &str) -> Zeroizing<[u8; KEY_LEN]> {
 /// A fresh random nonce per call — never derived, never reused. Callers seal each field separately
 /// (name, description, tags, note), which is what lets a reader recover the ones it can and drop the
 /// ones it cannot.
-pub fn seal_channel_field(channel_id: &str, plaintext: &str) -> SealedField {
+pub fn seal_channel_field(channel_id: &str, plaintext: &str) -> Result<SealedField> {
     let key = channel_field_key(channel_id);
     let mut iv = [0u8; NONCE_LEN];
-    getrandom::fill(&mut iv).expect("OS randomness is available");
+    random::fill(&mut iv)?;
     let ciphertext = aead::seal(&key, &iv, plaintext.as_bytes(), &[]);
-    SealedField { iv, ciphertext }
+    Ok(SealedField { iv, ciphertext })
 }
 
 /// Recover one display field. Needs only the channelId, which every participant already has.
@@ -89,7 +90,7 @@ mod tests {
 
     #[test]
     fn seals_and_opens_with_the_channel_id() {
-        let sealed = seal_channel_field("nyjbadqeeirow", "Ghost Market");
+        let sealed = seal_channel_field("nyjbadqeeirow", "Ghost Market").unwrap();
         assert_eq!(
             open_channel_field("nyjbadqeeirow", &sealed).unwrap(),
             "Ghost Market"
@@ -98,7 +99,7 @@ mod tests {
 
     #[test]
     fn a_wrong_channel_id_fails_closed() {
-        let sealed = seal_channel_field("nyjbadqeeirow", "Ghost Market");
+        let sealed = seal_channel_field("nyjbadqeeirow", "Ghost Market").unwrap();
         assert_eq!(
             open_channel_field("someotherchannel", &sealed),
             Err(CryptoError::Decryption)
@@ -107,7 +108,7 @@ mod tests {
 
     #[test]
     fn tampered_ciphertext_fails_closed() {
-        let mut sealed = seal_channel_field("chan", "a name");
+        let mut sealed = seal_channel_field("chan", "a name").unwrap();
         sealed.ciphertext[0] ^= 0x01;
         assert_eq!(
             open_channel_field("chan", &sealed),
@@ -119,8 +120,8 @@ mod tests {
     fn the_nonce_is_fresh_every_time() {
         // Same input twice must not produce the same bytes; a derived or reused nonce under one key
         // is the classic AES-GCM break, so this is worth asserting rather than assuming.
-        let a = seal_channel_field("chan", "a name");
-        let b = seal_channel_field("chan", "a name");
+        let a = seal_channel_field("chan", "a name").unwrap();
+        let b = seal_channel_field("chan", "a name").unwrap();
         assert_ne!(a.iv, b.iv);
         assert_ne!(a.ciphertext, b.ciphertext);
     }
@@ -128,7 +129,7 @@ mod tests {
     #[test]
     fn holds_text_a_channel_name_actually_contains() {
         for name in ["ნიკა", "🔒 שלום", "a".repeat(200).as_str()] {
-            let sealed = seal_channel_field("chan", name);
+            let sealed = seal_channel_field("chan", name).unwrap();
             assert_eq!(open_channel_field("chan", &sealed).unwrap(), name);
         }
     }
@@ -146,7 +147,7 @@ mod tests {
     fn a_wrong_channel_id_is_the_same_answer_as_a_tampered_field() {
         // ⓘ The property left to assert here: the two failures are indistinguishable, which is what
         // lets a sweep over a world-readable repository drop what it cannot name without saying why.
-        let sealed = seal_channel_field("nyjbadqeeirow", "Ghost Market");
+        let sealed = seal_channel_field("nyjbadqeeirow", "Ghost Market").unwrap();
         let mut tampered = sealed.clone();
         tampered.ciphertext[0] ^= 0xff;
         assert_eq!(

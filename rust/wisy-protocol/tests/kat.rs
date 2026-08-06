@@ -94,6 +94,8 @@ struct Protocol5 {
     identity: Vec<IdentityVec>,
     #[serde(rename = "messageSignature")]
     message_signature: Vec<MessageSignatureVec>,
+    #[serde(rename = "deviceSignature")]
+    device_signature: Vec<DeviceSignatureVec>,
     #[serde(rename = "sealedField")]
     sealed_field: Vec<SealedFieldVec>,
 }
@@ -183,6 +185,37 @@ struct MessageSignatureVec {
     ciphertext_hex: String,
     #[serde(rename = "transcriptHex")]
     transcript_hex: String,
+}
+
+/// The whole chain from a stored device seed to a signature over one message.
+///
+/// ⚡⚡ **The first vector here that pins a SIGNATURE and not a transcript.** Everything above proves
+/// two implementations agree on *what to hash*, which says nothing about the scheme underneath. This
+/// one is produced by OpenSSL in `reference.mts` and reproduced by `ed25519-dalek` here — two
+/// independent implementations of RFC 8032, over bytes both of them derived from the same seed.
+#[derive(Deserialize)]
+struct DeviceSignatureVec {
+    #[serde(rename = "deviceSeedHex")]
+    device_seed_hex: String,
+    #[serde(rename = "signingPublicHex")]
+    signing_public_hex: String,
+    #[serde(rename = "protocolVersion")]
+    protocol_version: u16,
+    #[serde(rename = "branchTag")]
+    branch_tag: String,
+    #[serde(rename = "senderDid")]
+    sender_did: String,
+    #[serde(rename = "senderKeyId")]
+    sender_key_id: String,
+    pos: u64,
+    #[serde(rename = "ivHex")]
+    iv_hex: String,
+    #[serde(rename = "ciphertextHex")]
+    ciphertext_hex: String,
+    #[serde(rename = "transcriptHex")]
+    transcript_hex: String,
+    #[serde(rename = "signatureHex")]
+    signature_hex: String,
 }
 
 #[derive(Deserialize)]
@@ -592,6 +625,55 @@ fn the_message_signature_transcript_is_pinned() {
             "message signature transcript for {} pos {}",
             c.branch_tag,
             c.pos
+        );
+    }
+}
+
+/// ⚡⚡ **Seed → signing key → transcript → signature, end to end, against a second implementation.**
+/// The reference file produces the signature with Node's OpenSSL; this reproduces it with
+/// `ed25519-dalek`. ⓘ A signature *can* be a fixed vector because RFC 8032 is deterministic — there is
+/// no nonce to differ on, which is the property that makes this pinnable at all.
+#[test]
+fn a_device_signature_is_pinned_end_to_end() {
+    use wisy_protocol::device::DeviceKeyPair;
+    use wisy_protocol::message::sign_message;
+
+    let v = protocol5();
+    assert!(!v.device_signature.is_empty());
+    for c in &v.device_signature {
+        let seed: [u8; 32] = from_hex(&c.device_seed_hex)
+            .try_into()
+            .expect("32-byte seed");
+        let device = DeviceKeyPair::from_seed(&seed).unwrap();
+        assert_eq!(
+            device.signing_public().as_slice(),
+            from_hex(&c.signing_public_hex).as_slice(),
+            "device signing public for {}",
+            c.sender_key_id
+        );
+
+        let iv = from_hex(&c.iv_hex);
+        let ciphertext = from_hex(&c.ciphertext_hex);
+        let message = SealedMessage {
+            protocol_version: c.protocol_version,
+            branch_tag: &c.branch_tag,
+            sender_did: &c.sender_did,
+            sender_key_id: &c.sender_key_id,
+            pos: c.pos,
+            iv: &iv,
+            ciphertext: &ciphertext,
+        };
+        assert_eq!(
+            message_signing_transcript(&message).as_slice(),
+            from_hex(&c.transcript_hex).as_slice(),
+            "device signature transcript for {}",
+            c.sender_key_id
+        );
+        assert_eq!(
+            sign_message(&device, &message).as_slice(),
+            from_hex(&c.signature_hex).as_slice(),
+            "device signature for {}",
+            c.sender_key_id
         );
     }
 }

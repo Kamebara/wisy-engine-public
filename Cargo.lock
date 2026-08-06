@@ -1850,6 +1850,7 @@ dependencies = [
  "serde_json",
  "thiserror",
  "uniffi",
+ "wisy-crypto",
  "wisy-engine",
 ]
 
@@ -1859,11 +1860,13 @@ version = "0.4.0"
 dependencies = [
  "getrandom 0.3.4",
  "getrandom 0.4.3",
+ "js-sys",
  "serde",
  "serde-wasm-bindgen",
  "serde_json",
  "wasm-bindgen",
  "wasm-bindgen-test",
+ "wisy-crypto",
  "wisy-engine",
 ]
 

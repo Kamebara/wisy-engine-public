@@ -50,14 +50,18 @@ pub struct EcdhKeyPair {
 
 impl EcdhKeyPair {
     /// Generate a fresh key pair from operating-system randomness.
-    pub fn generate() -> Self {
+    ///
+    /// ⚠ Fallible for one reason only: the platform may have no randomness to give
+    /// ([`CryptoError::RandomnessUnavailable`]). The rejection retry below cannot fail — a uniformly
+    /// random 32-byte value outside `[1, n-1]` is astronomically rare, and unlike the seed-derived
+    /// search there is no counter to run out of, because each retry is a fresh draw.
+    pub fn generate() -> Result<Self> {
         loop {
             let mut bytes = Zeroizing::new([0u8; SCALAR_LEN]);
-            getrandom::fill(bytes.as_mut_slice()).expect("OS randomness is available");
+            crate::random::fill(bytes.as_mut_slice())?;
             if let Ok(pair) = Self::from_scalar(&bytes) {
-                return pair;
+                return Ok(pair);
             }
-            // A uniformly random 32-byte value outside [1, n-1] is astronomically rare; retry.
         }
     }
 
@@ -174,8 +178,8 @@ mod tests {
 
     #[test]
     fn ecdh_is_symmetric() {
-        let a = EcdhKeyPair::generate();
-        let b = EcdhKeyPair::generate();
+        let a = EcdhKeyPair::generate().unwrap();
+        let b = EcdhKeyPair::generate().unwrap();
         let ab = a.diffie_hellman(&b.public_raw()).unwrap();
         let ba = b.diffie_hellman(&a.public_raw()).unwrap();
         assert_eq!(ab.as_slice(), ba.as_slice());
@@ -183,7 +187,7 @@ mod tests {
 
     #[test]
     fn scalar_reconstruction_is_deterministic() {
-        let a = EcdhKeyPair::generate();
+        let a = EcdhKeyPair::generate().unwrap();
         let scalar = a.scalar_bytes();
         let b = EcdhKeyPair::from_scalar(&scalar).unwrap();
         assert_eq!(a.public_raw(), b.public_raw());

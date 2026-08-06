@@ -23,7 +23,7 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
-import { createECDH, createPrivateKey, createPublicKey, webcrypto } from 'node:crypto';
+import { createECDH, createPrivateKey, createPublicKey, sign, webcrypto } from 'node:crypto';
 
 const subtle = webcrypto.subtle;
 
@@ -88,6 +88,7 @@ const msgNextInfo = () => fixed('wisy|v5|msg-next');
 const channelNameKeyInfo = () => fixed('wisy|v5|channel-name');
 const selfIndexKeyInfo = () => fixed('wisy|v5|self-index');
 const identitySigningSeedInfo = () => fixed('wisy|v5|identity-signing-seed');
+const deviceSigningSeedInfo = () => fixed('wisy|v5|device-signing-seed');
 const identityEcdhScalarInfo = (counter: number) =>
   parameterised('wisy|v5|identity-ecdh-scalar', u64(counter));
 
@@ -184,12 +185,23 @@ function p256Point(scalar: Uint8Array): Uint8Array | null {
 
 // Ed25519 seed -> public key, through a hand-built PKCS#8 wrapper. The 16-byte prefix is the fixed
 // SEQUENCE/OID/OCTET-STRING header for an Ed25519 private key; the seed is the only variable part.
-function ed25519Public(seed: Uint8Array): Uint8Array {
+function ed25519Private(seed: Uint8Array) {
   const der = Buffer.concat([Buffer.from('302e020100300506032b657004220420', 'hex'), Buffer.from(seed)]);
-  const priv = createPrivateKey({ key: der, format: 'der', type: 'pkcs8' });
-  const spki = createPublicKey(priv).export({ format: 'der', type: 'spki' });
+  return createPrivateKey({ key: der, format: 'der', type: 'pkcs8' });
+}
+
+function ed25519Public(seed: Uint8Array): Uint8Array {
+  const spki = createPublicKey(ed25519Private(seed)).export({ format: 'der', type: 'spki' });
   return new Uint8Array(spki.subarray(spki.length - 32));
 }
+
+// ⚡⚡ **A real signature, not another transcript.** Every vector before this one pinned *bytes to be
+// signed* — which proves both implementations agree on what to hash and nothing at all about the
+// signature scheme underneath it. This produces one with OpenSSL, through Node's own Ed25519, and the
+// engine reproduces it with `ed25519-dalek`: two independent implementations of RFC 8032 over one
+// message. ⓘ Deterministic by RFC 8032, which is why a signature can be a fixed vector at all.
+const ed25519Sign = (seed: Uint8Array, message: Uint8Array): Uint8Array =>
+  new Uint8Array(sign(null, Buffer.from(message), ed25519Private(seed)));
 
 const EMPTY = new Uint8Array(0);
 
@@ -278,6 +290,9 @@ type MessageSignatureVec = {
   protocolVersion: number; branchTag: string; senderDid: string; senderKeyId: string;
   pos: number; ivHex: string; ciphertextHex: string; transcriptHex: string;
 };
+type DeviceSignatureVec = MessageSignatureVec & {
+  deviceSeedHex: string; signingPublicHex: string; signatureHex: string;
+};
 
 const here = dirname(fileURLToPath(import.meta.url));
 const vectors = JSON.parse(readFileSync(join(here, 'protocol5.json'), 'utf8')) as {
@@ -286,6 +301,7 @@ const vectors = JSON.parse(readFileSync(join(here, 'protocol5.json'), 'utf8')) a
   ratchetChain: RatchetChainVec[]; ratchetSeal: RatchetSealVec[];
   identity: IdentityVec[];
   messageSignature: MessageSignatureVec[];
+  deviceSignature: DeviceSignatureVec[];
   sealedField: SealedFieldVec[];
 };
 
@@ -349,6 +365,22 @@ for (const c of vectors.messageSignature) {
       c.protocolVersion, c.branchTag, c.senderDid, c.senderKeyId, c.pos,
       fromHex(c.ivHex), fromHex(c.ciphertextHex))),
     c.transcriptHex);
+}
+
+// ⚡⚡ The whole chain in one vector: a stored device seed becomes a signing key, that key's public half
+// is what a package publishes and a key id hashes, and the signature over the message transcript is
+// produced here by OpenSSL and by `ed25519-dalek` in the engine. Every step before this pinned bytes to
+// be signed; this is the first that pins a **signature**.
+for (const c of vectors.deviceSignature) {
+  const seed = await hkdf(fromHex(c.deviceSeedHex), EMPTY, deviceSigningSeedInfo(), 32);
+  expect(`deviceSignature signingPublic ${c.senderKeyId}`,
+    toHex(ed25519Public(seed)), c.signingPublicHex);
+  const transcript = messageSignatureTranscript(
+    c.protocolVersion, c.branchTag, c.senderDid, c.senderKeyId, c.pos,
+    fromHex(c.ivHex), fromHex(c.ciphertextHex));
+  expect(`deviceSignature transcript ${c.senderKeyId}`, toHex(transcript), c.transcriptHex);
+  expect(`deviceSignature signature ${c.senderKeyId}`,
+    toHex(ed25519Sign(seed, transcript)), c.signatureHex);
 }
 
 // --- the transcript heads, against the catalog ------------------------------------------------------

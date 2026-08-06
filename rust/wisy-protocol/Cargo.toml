@@ -13,3 +13,8 @@ zeroize.workspace = true
 getrandom.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+# ⚠ Dev only. The `fault-injection` branch exists for the tests that assert what happens when the
+# platform has no randomness, and is not compiled into anything a binding ships.
+wisy-crypto = { path = "../wisy-crypto", features = ["fault-injection"] }

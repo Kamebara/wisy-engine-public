@@ -15,6 +15,9 @@
 pub mod encoding;
 pub mod error;
 
+/// Operating-system randomness — the one door every draw in the engine comes in by.
+pub mod random;
+
 /// AES-256-GCM authenticated encryption.
 pub mod aead;
 

@@ -21,8 +21,28 @@ use napi_derive::napi;
 use wisy_engine as engine;
 
 /// Map any engine error into a JS `Error`. The engine's messages are fixed and secret-free.
+///
+/// ⚠ **The message is the contract on this boundary**, `UnsupportedVersion`'s already was, and N-API's
+/// `Status` is a closed enum with no room for a code of our own. ⇒ a caller that wants to tell *the
+/// device has no randomness* from *your input was wrong* matches
+/// `"operating-system randomness is unavailable"`, which is a fixed string this crate's tests pin.
 fn to_napi(err: impl std::fmt::Display) -> Error {
     Error::from_reason(err.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// ⚡ The mapping, asserted where it can be — a JS test cannot make the platform lose its
+    /// randomness, so what is pinned here is the sentence a JS caller will be matching on.
+    #[test]
+    fn a_platform_with_no_randomness_crosses_as_its_own_fixed_sentence() {
+        assert_eq!(
+            to_napi(engine::EngineError::RandomnessUnavailable).reason,
+            "operating-system randomness is unavailable"
+        );
+    }
 }
 
 /// A session identity plus the epoch keys it currently holds. The private key material lives in native
@@ -374,7 +394,7 @@ impl NodeEngine {
     /// ⚠ Fresh bytes on every call over identical input: compare this field's presence, not its value.
     #[napi(js_name = "sealSelfIndex")]
     pub fn seal_self_index(&self, env: Env, plaintext: String) -> Result<JsUnknown> {
-        env.to_js_value(&self.inner.seal_self_index(&plaintext))
+        env.to_js_value(&self.inner.seal_self_index(&plaintext).map_err(to_napi)?)
     }
 
     /// Recover a value sealed to this identity. Throws under another identity's key, which is an
@@ -471,7 +491,7 @@ impl NodeEngine {
 /// public key and the wrapped blob are returned.
 #[napi(js_name = "createQuestionGate")]
 pub fn create_question_gate(env: Env, answer: String) -> Result<JsUnknown> {
-    env.to_js_value(&engine::create_question_gate(&answer))
+    env.to_js_value(&engine::create_question_gate(&answer).map_err(to_napi)?)
 }
 
 /// The rules a new channel is created with — so a caller says what it wants to differ, not all seven.
@@ -555,7 +575,7 @@ pub fn verify_epoch_genesis(env: Env, first: JsUnknown, creator_did: String) -> 
 /// ⚠ Metadata privacy, not message secrecy: anyone holding the record can open it.
 #[napi(js_name = "sealChannelField")]
 pub fn seal_channel_field(env: Env, channel_id: String, plaintext: String) -> Result<JsUnknown> {
-    env.to_js_value(&engine::seal_channel_field(&channel_id, &plaintext))
+    env.to_js_value(&engine::seal_channel_field(&channel_id, &plaintext).map_err(to_napi)?)
 }
 
 /// Recover one sealed display field. Fails on a wrong channelId or tampered bytes — to a caller both
@@ -596,7 +616,7 @@ pub fn conformance_catalog(env: Env) -> Result<JsUnknown> {
 /// the whole value goes to `encodeDna` once, for a person to write down.
 #[napi(js_name = "createDna")]
 pub fn create_dna(env: Env, did: String) -> Result<JsUnknown> {
-    env.to_js_value(&engine::create_dna(&did))
+    env.to_js_value(&engine::create_dna(&did).map_err(to_napi)?)
 }
 
 /// Write the `WISY-KEY-2.` code a person keeps. ⚠⚠ The returned string is the account.

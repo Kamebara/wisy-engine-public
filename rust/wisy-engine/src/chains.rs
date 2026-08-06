@@ -349,11 +349,50 @@ impl Chains {
         }
     }
 
+    /// Drop every chain of one branch, in both directions, zeroizing what it held.
+    ///
+    /// ⚡⚡ **Erasing an epoch used to reach the root and stop there**, and the root is not the only
+    /// secret it fathered: a chain key at position `n` opens every message from `n` onwards, and the
+    /// skipped map is a pile of message keys held on purpose. ⇒ forgetting the root while leaving those
+    /// behind is forgetting the lock and keeping the keys — and they were being sealed into every
+    /// checkpoint written afterwards, so the erasure did not survive one restore.
+    ///
+    /// ⓘ Removal *is* the wipe: every key here is a `Zeroizing`, so dropping the entry zeroizes it.
+    pub(crate) fn forget_branch(&mut self, branch_cid: &str) {
+        self.send.retain(|(cid, _), _| cid != branch_cid);
+        self.recv.retain(|(cid, _, _), _| cid != branch_cid);
+    }
+
+    /// Drop every chain of every branch.
+    pub(crate) fn forget_all(&mut self) {
+        self.send.clear();
+        self.recv.clear();
+    }
+
+    /// Every branch these chains still hold state for, in either direction.
+    #[cfg(test)]
+    pub(crate) fn branches(&self) -> std::collections::BTreeSet<&str> {
+        self.send
+            .keys()
+            .map(|(cid, _)| cid.as_str())
+            .chain(self.recv.keys().map(|(cid, _, _)| cid.as_str()))
+            .collect()
+    }
+
     /// How many receive chains are allocated. ⓘ *Nothing was allocated* is half of what a refusal has
     /// to prove, and a length is the only way to say it that a passing test cannot fake.
     #[cfg(test)]
     pub(crate) fn recv_chains(&self) -> usize {
         self.recv.len()
+    }
+
+    /// How many retained message keys are held across every receive chain.
+    ///
+    /// ⓘ The second half of the memory an attacker can cause to be allocated: a chain is a fixed cost
+    /// and a hole is 32 bytes on top of it, up to [`MAX_FORWARD_GAP`] of them per chain.
+    #[cfg(test)]
+    pub(crate) fn skipped_keys(&self) -> usize {
+        self.recv.values().map(|c| c.skipped.len()).sum()
     }
 
     /// How many HKDF invocations these chains have cost.

@@ -7,6 +7,12 @@ license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 
+[features]
+# Makes `random::fill` refusable on purpose, for the tests that assert what an engine does when the
+# platform has no randomness. ⚠ A dev-dependency of the other crates and never a build input: in a
+# release binding the branch is not compiled at all.
+fault-injection = []
+
 [dependencies]
 zeroize.workspace = true
 subtle.workspace = true

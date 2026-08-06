@@ -61,6 +61,7 @@ use wisy_crypto::error::{CryptoError, Result};
 use wisy_crypto::hybrid::hybrid_from_seed;
 use wisy_crypto::kdf::hkdf_sha256;
 use wisy_crypto::mlkem::{self, MlKemKeyPair};
+use wisy_crypto::random;
 use wisy_crypto::sign::Ed25519KeyPair;
 use zeroize::Zeroizing;
 
@@ -319,7 +320,7 @@ pub fn archive_epoch(
 ) -> Result<ArchiveRecord> {
     let body = archive_body_transcript(epoch, root);
 
-    let ephemeral = EcdhKeyPair::generate();
+    let ephemeral = EcdhKeyPair::generate()?;
     let ecdh_shared = ephemeral.diffie_hellman(&vault.ecdh_public)?;
     let (kem_ciphertext, kem_shared) = mlkem::encapsulate(&vault.mlkem_public)?;
     let wrapping_key = hybrid_wrapping_key(
@@ -329,7 +330,7 @@ pub fn archive_epoch(
     );
 
     let mut iv = [0u8; NONCE_LEN];
-    getrandom::fill(&mut iv).expect("OS randomness is available");
+    random::fill(&mut iv)?;
     let wrap = WrappedEpochKey {
         ephemeral_public: ephemeral.public_raw(),
         iv,
@@ -461,7 +462,7 @@ mod tests {
     fn an_archived_epoch_comes_back_with_its_own_name() {
         let vault = vault(1);
         let me = identity(2);
-        let root = generate_epoch_key();
+        let root = generate_epoch_key().unwrap();
         let record =
             archive_epoch(&me, &vault.write_only(), &epoch(), &root, 1_700_000_000_000).unwrap();
 
@@ -527,7 +528,7 @@ mod tests {
         let elsewhere = vault(8);
         let me = identity(7);
         let working = mine.write_only();
-        let root = generate_epoch_key();
+        let root = generate_epoch_key().unwrap();
         let record = archive_epoch(&me, &working, &epoch(), &root, 1).unwrap();
 
         // The write-only half can name the entry it just wrote...
@@ -572,7 +573,7 @@ mod tests {
         let vault = vault(12);
         let old = identity(13);
         let new = identity(14);
-        let root = generate_epoch_key();
+        let root = generate_epoch_key().unwrap();
         let record = archive_epoch(&old, &vault.write_only(), &epoch(), &root, 1).unwrap();
         assert!(restore_epoch(
             &record.entry,
@@ -590,7 +591,7 @@ mod tests {
         // their rotation chain was unreachable.
         let vault = vault(15);
         let me = identity(16);
-        let root = generate_epoch_key();
+        let root = generate_epoch_key().unwrap();
         let record = archive_epoch(&me, &vault.write_only(), &epoch(), &root, 1).unwrap();
         assert_eq!(
             restore_epoch(&record.entry, &[], &vault).err(),
@@ -603,7 +604,7 @@ mod tests {
     fn a_tampered_entry_is_refused_before_anything_is_opened() {
         let vault = vault(17);
         let me = identity(18);
-        let root = generate_epoch_key();
+        let root = generate_epoch_key().unwrap();
         let record = archive_epoch(&me, &vault.write_only(), &epoch(), &root, 1).unwrap();
 
         // Every signed field, one at a time.
@@ -647,7 +648,7 @@ mod tests {
     fn a_protocol_five_entry_restores_whatever_version_this_build_is() {
         let vault = vault(31);
         let me = identity(32);
-        let key = generate_epoch_key();
+        let key = generate_epoch_key().unwrap();
         let record = archive_epoch(&me, &vault.write_only(), &epoch(), &key, 1).unwrap();
 
         let mut five = record.entry.clone();
@@ -675,14 +676,26 @@ mod tests {
         // that is honestly the other epoch, which is what it always was.
         let vault = vault(19);
         let me = identity(20);
-        let seven =
-            archive_epoch(&me, &vault.write_only(), &epoch(), &generate_epoch_key(), 1).unwrap();
+        let seven = archive_epoch(
+            &me,
+            &vault.write_only(),
+            &epoch(),
+            &generate_epoch_key().unwrap(),
+            1,
+        )
+        .unwrap();
         let eight = ArchivedEpoch {
             epoch_number: 8,
             ..epoch()
         };
-        let other =
-            archive_epoch(&me, &vault.write_only(), &eight, &generate_epoch_key(), 1).unwrap();
+        let other = archive_epoch(
+            &me,
+            &vault.write_only(),
+            &eight,
+            &generate_epoch_key().unwrap(),
+            1,
+        )
+        .unwrap();
 
         let mut grafted = seven.entry.clone();
         grafted.wrap = other.entry.wrap.clone();

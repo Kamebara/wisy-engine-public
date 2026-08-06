@@ -22,16 +22,21 @@ use wisy_crypto::ecdh::EcdhKeyPair;
 use wisy_crypto::error::{CryptoError, Result};
 use wisy_crypto::kdf::hkdf_sha256;
 use wisy_crypto::mlkem;
+use wisy_crypto::random;
 use zeroize::Zeroizing;
 
 /// Length of an epoch key.
 pub const EPOCH_KEY_LEN: usize = 32;
 
 /// Generate a fresh random AES-256 epoch key.
-pub fn generate_epoch_key() -> Zeroizing<[u8; EPOCH_KEY_LEN]> {
+///
+/// ⚠⚠ **Drawn, never derived** — the epoch-key commitment is published, and publishing a commitment to
+/// a secret is safe only because that secret is 32 CSPRNG bytes. ⇒ a failed draw has to be a refusal
+/// and can never be a fallback.
+pub fn generate_epoch_key() -> Result<Zeroizing<[u8; EPOCH_KEY_LEN]>> {
     let mut key = Zeroizing::new([0u8; EPOCH_KEY_LEN]);
-    getrandom::fill(key.as_mut_slice()).expect("OS randomness is available");
-    key
+    random::fill(key.as_mut_slice())?;
+    Ok(key)
 }
 
 /// One recipient's wrapped epoch key.
@@ -84,7 +89,7 @@ pub fn wrap_epoch_key_for_device(
     device_mlkem_public: &[u8],
     ctx: &DeviceWrapContext,
 ) -> Result<WrappedEpochKey> {
-    let ephemeral = EcdhKeyPair::generate();
+    let ephemeral = EcdhKeyPair::generate()?;
     let ecdh_shared = ephemeral.diffie_hellman(device_ecdh_public)?;
     let (kem_ciphertext, kem_shared) = mlkem::encapsulate(device_mlkem_public)?;
 
@@ -93,7 +98,7 @@ pub fn wrap_epoch_key_for_device(
         hybrid_wrapping_key(ecdh_shared.as_slice(), Some(kem_shared.as_slice()), &info);
 
     let mut iv = [0u8; NONCE_LEN];
-    getrandom::fill(&mut iv).expect("OS randomness is available");
+    random::fill(&mut iv)?;
     let encrypted_key = aead::seal(&wrapping_key, &iv, epoch_key, &[]);
 
     Ok(WrappedEpochKey {
@@ -184,7 +189,7 @@ mod tests {
     #[test]
     fn a_device_wrap_roundtrips_and_is_always_hybrid() {
         let device = DeviceKeyPair::from_seed(&[11u8; 32]).unwrap();
-        let key = generate_epoch_key();
+        let key = generate_epoch_key().unwrap();
         let wrapped = wrap_to(&device, &key, "bobs-phone-key");
         assert!(wrapped.kem_ciphertext.is_some());
         let recovered =
@@ -198,7 +203,7 @@ mod tests {
         // recipients, and a wrap for the phone is not a wrap for the laptop.
         let phone = DeviceKeyPair::from_seed(&[12u8; 32]).unwrap();
         let laptop = DeviceKeyPair::from_seed(&[13u8; 32]).unwrap();
-        let key = generate_epoch_key();
+        let key = generate_epoch_key().unwrap();
         let for_phone = wrap_to(&phone, &key, "phone-key");
         assert_eq!(
             unwrap_epoch_key_for_device(&laptop, &for_phone, &device_ctx("phone-key")).err(),
@@ -209,7 +214,7 @@ mod tests {
     #[test]
     fn the_key_id_is_bound_so_a_wrap_cannot_be_relabelled() {
         let device = DeviceKeyPair::from_seed(&[14u8; 32]).unwrap();
-        let key = generate_epoch_key();
+        let key = generate_epoch_key().unwrap();
         let wrapped = wrap_to(&device, &key, "phone-key");
         // Same device, same bytes, a different claimed key id -> different HKDF info -> auth failure.
         assert_eq!(
@@ -224,7 +229,7 @@ mod tests {
         // device key it can only mean somebody removed it, and opening anyway would make the hybrid a
         // suggestion. The positive control is the untouched wrap, which opens.
         let device = DeviceKeyPair::from_seed(&[15u8; 32]).unwrap();
-        let key = generate_epoch_key();
+        let key = generate_epoch_key().unwrap();
         let wrapped = wrap_to(&device, &key, "phone-key");
         assert!(unwrap_epoch_key_for_device(&device, &wrapped, &device_ctx("phone-key")).is_ok());
 
@@ -241,7 +246,7 @@ mod tests {
         // ⓘ The key id has its own test above; this covers the other three, one at a time, so a
         // failure names which binding was lost rather than only that one was.
         let device = DeviceKeyPair::from_seed(&[16u8; 32]).unwrap();
-        let key = generate_epoch_key();
+        let key = generate_epoch_key().unwrap();
         let wrapped = wrap_to(&device, &key, "phone-key");
         assert!(unwrap_epoch_key_for_device(&device, &wrapped, &device_ctx("phone-key")).is_ok());
 

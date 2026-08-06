@@ -39,6 +39,7 @@ use wisy_crypto::aead::{self, NONCE_LEN};
 use wisy_crypto::error::{CryptoError, Result};
 use wisy_crypto::hash::sha256_b64;
 use wisy_crypto::kdf::hkdf_sha256;
+use wisy_crypto::random;
 use wisy_crypto::sign::{verify, Ed25519KeyPair};
 use zeroize::Zeroizing;
 
@@ -611,7 +612,7 @@ fn epoch_ref_key(epoch_key: &[u8; 32]) -> Zeroizing<[u8; 32]> {
 }
 
 /// Encrypt the channel reference under the epoch key → opaque blob for the public record.
-pub fn encrypt_epoch_ref(epoch_key: &[u8; 32], r: &EpochRef) -> EpochRefEnvelope {
+pub fn encrypt_epoch_ref(epoch_key: &[u8; 32], r: &EpochRef) -> Result<EpochRefEnvelope> {
     let key = epoch_ref_key(epoch_key);
     let body = transcript(epoch_ref_body_domain())
         .text(&r.founded_by)
@@ -621,9 +622,9 @@ pub fn encrypt_epoch_ref(epoch_key: &[u8; 32], r: &EpochRef) -> EpochRefEnvelope
         .opt_text(r.previous_epoch_id.as_deref())
         .into_bytes();
     let mut iv = [0u8; NONCE_LEN];
-    getrandom::fill(&mut iv).expect("OS randomness is available");
+    random::fill(&mut iv)?;
     let ciphertext = aead::seal(&key, &iv, &body, &[]);
-    EpochRefEnvelope { iv, ciphertext }
+    Ok(EpochRefEnvelope { iv, ciphertext })
 }
 
 /// Recover the channel reference (members-only: needs the epoch key). [`CryptoError::Decryption`] on a
@@ -1161,7 +1162,7 @@ mod tests {
             epoch_number: 2,
             previous_epoch_id: Some("ep1".into()),
         };
-        let env = encrypt_epoch_ref(&key, &reference);
+        let env = encrypt_epoch_ref(&key, &reference).unwrap();
         assert_eq!(decrypt_epoch_ref(&key, &env).unwrap(), reference);
 
         // A non-member (wrong epoch key) cannot recover it.
@@ -1182,7 +1183,7 @@ mod tests {
             epoch_number: 1,
             previous_epoch_id: None,
         };
-        let env = encrypt_epoch_ref(&key, &reference);
+        let env = encrypt_epoch_ref(&key, &reference).unwrap();
         let recovered = decrypt_epoch_ref(&key, &env).unwrap();
         assert_eq!(recovered.previous_epoch_id, None);
         assert_eq!(recovered, reference);

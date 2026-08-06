@@ -501,8 +501,24 @@ fn malformed_json_is_rejected_generically() {
     let err = alice
         .provision_epoch("{ not valid json".to_string())
         .unwrap_err();
-    let wisy_uniffi::WisyError::Engine { message } = err;
+    let wisy_uniffi::WisyError::Engine { message } = err else {
+        panic!("a marshalling failure is an engine error, not a platform one");
+    };
     assert_eq!(message, "invalid parameters");
+}
+
+/// ⚡ **A platform with no randomness is its own case on this boundary**, so a Swift or Kotlin caller
+/// can catch *the device cannot do this right now* separately from *what you handed in was wrong* —
+/// the only failure here that is worth retrying and worth a sentence of its own.
+#[test]
+fn a_platform_with_no_randomness_is_its_own_error_case() {
+    wisy_crypto::random::fault::fail_after(0);
+    let refused = wisy_uniffi::create_dna("did:plc:alice".to_string());
+    wisy_crypto::random::fault::restore();
+    assert!(matches!(
+        refused.unwrap_err(),
+        wisy_uniffi::WisyError::RandomnessUnavailable
+    ));
 }
 
 // The key-free channel reference is deterministic and independent of any identity.

@@ -35,12 +35,23 @@ pub enum WisyError {
         /// Human-readable, secret-free description.
         message: String,
     },
+    /// The platform could not supply randomness, so nothing was generated, sealed or minted.
+    ///
+    /// ⚡ **Its own case, because it is the one failure here a caller acts on differently.** Every
+    /// other error on this boundary means *what you handed in was wrong*; this one means *the device
+    /// cannot do it right now*, which is the only one worth retrying and the only one worth telling
+    /// a person about in those words. ⓘ Coarse on purpose — which draw failed is nobody's business.
+    #[error("operating-system randomness is unavailable")]
+    RandomnessUnavailable,
 }
 
 impl From<engine::EngineError> for WisyError {
     fn from(e: engine::EngineError) -> Self {
-        WisyError::Engine {
-            message: e.to_string(),
+        match e {
+            engine::EngineError::RandomnessUnavailable => WisyError::RandomnessUnavailable,
+            other => WisyError::Engine {
+                message: other.to_string(),
+            },
         }
     }
 }
@@ -408,7 +419,7 @@ impl Engine {
     ///
     /// ⚠ Fresh bytes on every call over identical input: compare this field's presence, not its value.
     pub fn seal_self_index(&self, plaintext: String) -> Result<String, WisyError> {
-        dump(&self.inner.lock().seal_self_index(&plaintext))
+        dump(&self.inner.lock().seal_self_index(&plaintext)?)
     }
 
     /// Recover a value sealed to this identity. `field_json` is an `EngineSealedField`. Fails under
@@ -509,7 +520,7 @@ impl Engine {
 /// the public key and the wrapped blob are returned (as an `EngineQuestionGate`, JSON).
 #[uniffi::export]
 pub fn create_question_gate(answer: String) -> Result<String, WisyError> {
-    dump(&engine::create_question_gate(&answer))
+    dump(&engine::create_question_gate(&answer)?)
 }
 
 /// The rules a new channel is created with, as an `EnginePolicy` (JSON) — so a caller says what it
@@ -600,7 +611,7 @@ pub fn verify_epoch_genesis(first_json: String, creator_did: String) -> Result<(
 /// ⚠ Metadata privacy, not message secrecy: anyone holding the record can open it.
 #[uniffi::export]
 pub fn seal_channel_field(channel_id: String, plaintext: String) -> Result<String, WisyError> {
-    dump(&engine::seal_channel_field(&channel_id, &plaintext))
+    dump(&engine::seal_channel_field(&channel_id, &plaintext)?)
 }
 
 /// Recover one sealed display field. `field_json` is an `EngineSealedField`. Fails on a wrong
@@ -640,7 +651,7 @@ pub fn conformance_catalog() -> Result<String, WisyError> {
 /// in its keychain; the whole value goes to `encodeDna` once, for a person to write down.
 #[uniffi::export]
 pub fn create_dna(did: String) -> Result<String, WisyError> {
-    dump(&engine::create_dna(&did))
+    dump(&engine::create_dna(&did)?)
 }
 
 /// Write the `WISY-KEY-2.` code a person keeps. ⚠⚠ The returned string is the account.

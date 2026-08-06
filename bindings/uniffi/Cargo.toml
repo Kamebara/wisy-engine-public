@@ -42,3 +42,8 @@ parking_lot = "0.12"
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = "2"
+
+[dev-dependencies]
+# ⚠ Dev only — the round-trip suite asserts what this binding does when the platform has no
+# randomness, and that failure has to be reachable to be asserted.
+wisy-crypto = { path = "../../rust/wisy-crypto", features = ["fault-injection"] }
