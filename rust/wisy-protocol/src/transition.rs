@@ -41,6 +41,7 @@
 //! the system is drawn from the member set, so without this the list on the screen is not the list
 //! that can read.
 
+use crate::capability::{capability_id, AdmitCapability, AdmitMode, Redemption};
 use crate::member_set::{MemberSetEntry, Role};
 use crate::policy::{Join, Policy, RULES_VERSION_CEILING, RULES_VERSION_FLOOR};
 use std::collections::BTreeMap;
@@ -84,6 +85,33 @@ pub struct EpochView<'a> {
     /// ⚠ A verifier judges a transition by the *predecessor's* policy; this one is only ever read as
     /// a claim about what the rules become next.
     pub policy: &'a Policy,
+    /// One admission exhibit per DID this epoch adds (D32.1a).
+    ///
+    /// ⚡⚡ **The field that makes a `join` mode a verifier rule instead of a description.** Every mode
+    /// but `open` used to be *"expected to follow an invite"* — a sentence in a doc comment, checkable
+    /// by nobody, which is what let a member with `mayAdmit` add anyone to a `gated` channel with no
+    /// proof at all. A gate is an **authority** now, its verify key is inside the predecessor's signed
+    /// policy, and so the chain can see the door being used.
+    ///
+    /// ⓘ Empty for a transition that adds nobody, which is most of them.
+    pub admissions: &'a [Admission<'a>],
+}
+
+/// One newcomer's proof of entry: the capability that authorised them and the redemption that spends
+/// it at exactly this transition.
+///
+/// ⚠⚠ **Two documents, and neither is sufficient.** A capability alone is a bearer token good at every
+/// height for ever; a redemption alone is somebody asserting their own admission. ⓘ Which is also what
+/// makes the replay rule and the rebase rule compatible — see [`crate::capability`].
+pub struct Admission<'a> {
+    /// Who may enter, through which door, inside which window.
+    pub capability: AdmitCapability<'a>,
+    /// The issuer's signature over it — the gate's key, or the inviting member's.
+    pub capability_signature: &'a [u8; 64],
+    /// This one spending of it.
+    pub redemption: Redemption<'a>,
+    /// The **joiner's own** signature over it, and nobody else's.
+    pub redemption_signature: &'a [u8; 64],
 }
 
 /// What one accepted transition changed, oldest set to newest.
@@ -179,6 +207,40 @@ pub enum Refusal {
     MemberNotWrappedFor(String),
     /// The same DID is wrapped for twice.
     DuplicateRecipient(String),
+    /// A DID is being added and this epoch carries no admission proof for them.
+    ///
+    /// ⚡⚡ **The refusal `join` never had.** Three of the four modes were documentation until D32.1a
+    /// made a gate an authority whose key the predecessor's policy signs.
+    AdmissionProofMissing(String),
+    /// The policy says newcomers arrive through a gate and names no gate.
+    ///
+    /// ⚠ Not merely a useless state: under D32.1a it is a policy no capability can satisfy, announcing
+    /// that newcomers are expected. ⓘ Refused wherever it appears, not only where somebody is added,
+    /// because a door with no lock reads as locked for as long as nobody tries it.
+    GatedWithoutAGate,
+    /// An admission proof does not match the door the predecessor's policy opens.
+    AdmissionModeMismatch(String),
+    /// An admission proof was issued under different admission arithmetic than it is redeemed under.
+    AdmissionRulesVersionMismatch(String),
+    /// The bundle's own signed instant falls outside the capability's window.
+    AdmissionOutsideItsWindow(String),
+    /// A redemption names a predecessor, a height or a resulting membership that is not this one.
+    ///
+    /// ⚡ Which is the replay rule and the bundled-removal rule at once: a redemption good at one
+    /// height cannot be re-presented at the next, and a valid one cannot be carried inside a mint that
+    /// also removes somebody.
+    AdmissionNotForThisTransition(String),
+    /// An admission proof authorises somebody other than the DID being added, or was signed by
+    /// somebody other than the joiner.
+    AdmissionNamesSomebodyElse(String),
+    /// The capability names an issuer the predecessor's policy does not authorise.
+    AdmissionIssuerNotAuthorised(String),
+    /// The epoch carries an admission proof for a DID it does not add.
+    ///
+    /// ⚠ The `verify_recipients` shape, for the same reason: an exhibit nobody is admitted by is one a
+    /// reader has to decide what to do with, and *ignore it* is how a proof for the wrong person ends
+    /// up being the one somebody checks.
+    AdmissionForANonNewcomer(String),
 }
 
 impl core::fmt::Display for Refusal {
@@ -253,6 +315,37 @@ impl core::fmt::Display for Refusal {
             }
             Refusal::MemberNotWrappedFor(did) => write!(f, "{did} is named but has no wrapped key"),
             Refusal::DuplicateRecipient(did) => write!(f, "{did} is wrapped for more than once"),
+            Refusal::AdmissionProofMissing(did) => {
+                write!(f, "{did} is being added with no proof of admission")
+            }
+            Refusal::GatedWithoutAGate => write!(
+                f,
+                "the rules say newcomers arrive through a gate and name no gate"
+            ),
+            Refusal::AdmissionModeMismatch(did) => write!(
+                f,
+                "{did}'s proof opens a different door than this channel's rules"
+            ),
+            Refusal::AdmissionRulesVersionMismatch(did) => write!(
+                f,
+                "{did}'s proof was issued under different admission arithmetic"
+            ),
+            Refusal::AdmissionOutsideItsWindow(did) => {
+                write!(f, "{did}'s proof is not valid at the instant this was minted")
+            }
+            Refusal::AdmissionNotForThisTransition(did) => {
+                write!(f, "{did}'s proof was not spent on this transition")
+            }
+            Refusal::AdmissionNamesSomebodyElse(did) => {
+                write!(f, "{did}'s proof authorises or was signed by somebody else")
+            }
+            Refusal::AdmissionIssuerNotAuthorised(did) => write!(
+                f,
+                "{did}'s proof names an issuer this channel's rules do not authorise"
+            ),
+            Refusal::AdmissionForANonNewcomer(did) => {
+                write!(f, "a proof was carried for {did}, whom this epoch does not add")
+            }
         }
     }
 }
@@ -270,10 +363,16 @@ impl core::fmt::Display for Refusal {
 /// ⚠⚠ **The policy applied is `previous.policy`** (D42) — never `next`'s and never local
 /// configuration. A bundle that authorised itself could unlock itself, which is the same rule the
 /// chain already applies to membership.
+/// ⚡⚡ **`previous_branch_id` is computed by the caller from the predecessor it holds, and is never a
+/// value the record under test supplied.** A redemption names the one transition it may be spent on,
+/// and naming it by the predecessor's derived branch id ([`crate::wire::branch_id`]) means the
+/// comparison is against something nobody else had a hand in — where an address would have been the
+/// caller's account of where it looked (D64.1).
 pub fn verify_epoch_transition(
     previous: &EpochView,
     next: &EpochView,
     creator_did: &str,
+    previous_branch_id: &str,
 ) -> Result<TransitionDelta, Refusal> {
     if previous.channel_id != next.channel_id {
         return Err(Refusal::NotThisChannel);
@@ -348,13 +447,14 @@ pub fn verify_epoch_transition(
     let after = indexed(next.member_set)?;
 
     // ⚡⚡ `mayMint` and `mayAdmit` are predicates over the **previous** set's roles, so for somebody
-    // the previous set does not name they have no value — not false, undefined. `selfAdmit` is the
-    // rule for exactly that case rather than an exception to those two, which is why there is no
-    // precedence question to get wrong: the two branches below are disjoint.
+    // the previous set does not name they have no value — not false, undefined. ⇒ the two branches
+    // below are disjoint and there is no precedence question to get wrong.
+    //
+    // ⚠⚠ **And there is no `selfAdmit` here any more.** It was never a mode: `join: open` with
+    // `selfAdmit: false` **is `invite` with the signature left off** — *the absence of a proof,
+    // promoted to a policy value* — which is exactly why it was a bypass. What authorises a newcomer
+    // to carry their own mint is now the proof itself, for exactly one transition.
     let minters_role = before.get(next.created_by).copied();
-    if minters_role.is_none() && !policy.self_admit {
-        return Err(Refusal::MinterNotNamed);
-    }
 
     let mut added = Vec::new();
     for (did, role) in &after {
@@ -399,19 +499,20 @@ pub fn verify_epoch_transition(
                 ));
             }
             if !added.is_empty() {
-                if policy.join == Join::Closed {
-                    return Err(Refusal::ChannelIsClosed);
-                }
+                // ⚠⚠ **`mayAdmit` is ANDed with the door, never substituted for it.** They answer
+                // different questions — *who may carry an admission* and *what a newcomer must show*
+                // — and letting either stand in for the other is the bypass this phase exists to
+                // close: a member with `mayAdmit: any-member` adding anyone to a `gated` channel.
                 if !policy.may_admit.permits(next.created_by, role, creator_did) {
                     return Err(Refusal::NotPermittedToAdmit(next.created_by.to_string()));
                 }
             }
         }
-        // A newcomer minting their own admission (D31). `self_admit` was already required above.
+        // ⚡⚡ A newcomer carrying their own mint (D31), and **the proof is the mint authority** — for
+        // exactly one transition. `mayMint` and `mayAdmit` are not waived for them, they are
+        // *undefined*: both are predicates over the predecessor's member set, and a newcomer is
+        // outside its domain.
         None => {
-            if policy.join == Join::Closed {
-                return Err(Refusal::ChannelIsClosed);
-            }
             // ⚡ Unconditional, and not a second reading of `mayChangePolicy`: every authority in a
             // policy is a predicate over a set this minter is not in, so for them **none of it has a
             // value** — the same sentence that made `selfAdmit` this branch's rule rather than an
@@ -434,9 +535,142 @@ pub fn verify_epoch_transition(
         }
     }
 
+    // ⚡⚡ **The door, checked last and checked for everybody.** It runs whoever minted: a member
+    // carrying somebody in and a newcomer carrying themselves face the same question, because *what a
+    // newcomer must show* is a fact about the channel's rules and not about who is holding the pen.
+    check_admissions(policy, next, previous_branch_id, &added)?;
+
     // `BTreeMap` iterates in key order, so both lists are already DID-sorted and two clients that
     // agree on the sets agree on the delta byte for byte.
     Ok(TransitionDelta { added, removed })
+}
+
+/// Every newcomer shows a proof the predecessor's own signed rules authorise — D32.1a's half of the
+/// transition, and the half `join` never had.
+///
+/// ⚠⚠ **Signatures are deliberately not verified here.** This function has no key store and cannot get
+/// one honestly: the gate's verify key comes off the predecessor's signed policy, but an inviter's and
+/// a joiner's come off identity records a *reader* resolved. ⇒ this establishes that a proof exists,
+/// says what it must say, and is spent on **this** transition; [`crate::capability::verify_capability`]
+/// and [`crate::capability::verify_redemption`] establish that the right parties made the bytes. ⓘ The
+/// same three-way split `verify_device_bundle` / `verify_minter_key` / [`verify_epoch_transition`]
+/// already uses — all of them, or none of them means anything.
+fn check_admissions(
+    policy: &Policy,
+    next: &EpochView,
+    previous_branch_id: &str,
+    added: &[String],
+) -> Result<(), Refusal> {
+    // ⛔ Checked before anybody is admitted **and before anybody is not**, because a door with no lock
+    // reads as locked for exactly as long as nobody tries it. An epoch carrying this policy is refused
+    // whether or not it adds a soul.
+    if policy.join == Join::Gated && policy.gate.is_none() {
+        return Err(Refusal::GatedWithoutAGate);
+    }
+
+    // ⚠ An exhibit for somebody this epoch does not add. The `verify_recipients` shape and the same
+    // reason: ignoring it is how a proof for the wrong person becomes the one somebody checks.
+    for a in next.admissions {
+        if !added.iter().any(|did| did == a.capability.joiner_did) {
+            return Err(Refusal::AdmissionForANonNewcomer(
+                a.capability.joiner_did.to_string(),
+            ));
+        }
+    }
+
+    if added.is_empty() {
+        return Ok(());
+    }
+    // ⓘ Reached only when somebody is being added, which is what makes `closed` a rule about admission
+    // rather than about minting.
+    if policy.join == Join::Closed {
+        return Err(Refusal::ChannelIsClosed);
+    }
+
+    for did in added {
+        let found = next
+            .admissions
+            .iter()
+            .find(|a| a.capability.joiner_did == did);
+        let a = match (found, policy.join) {
+            // ⚡ **`open` needs nothing**, per the authority matrix: the door is not locked, so there
+            // is nothing to have passed.
+            (None, Join::Open) => continue,
+            (None, _) => return Err(Refusal::AdmissionProofMissing(did.clone())),
+            // ⓘ A proof carried under `open` is still checked. Not required and not ignored either —
+            // a badge saying *authorised by X* is something a reader will be shown, and an exhibit
+            // nobody validates is one anybody can write.
+            (Some(a), _) => a,
+        };
+        let (cap, redeem) = (&a.capability, &a.redemption);
+
+        // 1 · The door.
+        let expected = match policy.join {
+            Join::Gated => AdmitMode::Gate,
+            Join::Invite => AdmitMode::Invite,
+            // ⓘ Under `open` either kind is honest: a capability issued while the channel was gated
+            // still says something true about the person, and refusing it would make opening a
+            // channel invalidate every invitation outstanding.
+            Join::Open => cap.mode,
+            Join::Closed => unreachable!("refused above"),
+        };
+        if cap.mode != expected {
+            return Err(Refusal::AdmissionModeMismatch(did.clone()));
+        }
+
+        // 2 · The arithmetic it was issued under. ⇒ a capability issued under one `rulesVersion` is
+        // never redeemed under another.
+        if cap.rules_version != policy.rules_version {
+            return Err(Refusal::AdmissionRulesVersionMismatch(did.clone()));
+        }
+
+        // 3 · The window, judged against the **bundle's signed instant** — the clock D43 already uses,
+        // so a verifier needs none of its own.
+        if next.created_at < cap.not_before || next.created_at > cap.not_after {
+            return Err(Refusal::AdmissionOutsideItsWindow(did.clone()));
+        }
+
+        // 4 · Who it authorises, and who spent it. ⚠ The joiner signs their own redemption and nobody
+        // signs it for them, which is what makes `gated`/`invite` mean *nobody enters who has not
+        // themselves signed*.
+        if cap.channel_id != next.channel_id
+            || redeem.channel_id != next.channel_id
+            || redeem.founded_by != cap.founded_by
+            || redeem.joiner_did != cap.joiner_did
+        {
+            return Err(Refusal::AdmissionNamesSomebodyElse(did.clone()));
+        }
+
+        // 5 · ⚡⚡ **The redemption is spent here and nowhere else.** The predecessor is named by the
+        // branch id **this verifier computed** from the record it holds — not by an address anybody
+        // reported (D64.1) — and the height and the exact resulting membership come with it. ⇒ the
+        // replay rule and the bundled-removal rule are one comparison: a redemption good at height N
+        // cannot be re-presented at N+1, and a valid one cannot ride inside a mint that also removes
+        // somebody.
+        if redeem.capability_id != capability_id(cap)
+            || redeem.previous_branch_id != previous_branch_id
+            || redeem.epoch_number != next.epoch_number
+            || redeem.next_member_set_hash != next.member_set_hash
+        {
+            return Err(Refusal::AdmissionNotForThisTransition(did.clone()));
+        }
+
+        // 6 · The issuer, which is **mandatory and never inferred**. ⓘ An optional issuer would mean
+        // *if absent, assume the gate* — a verifier reading an authority off a missing field, which is
+        // the shape of every downgrade in this protocol. It can be mandatory because a gate has an
+        // issuer: the gate.
+        if cap.mode == AdmitMode::Gate {
+            let gate_fp = policy
+                .gate
+                .as_ref()
+                .map(|g| g.verify_key.as_str())
+                .ok_or_else(|| Refusal::AdmissionIssuerNotAuthorised(did.clone()))?;
+            if cap.issuer != gate_fp {
+                return Err(Refusal::AdmissionIssuerNotAuthorised(did.clone()));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Whether a channel's first epoch is one this chain may start from.
@@ -522,7 +756,7 @@ fn indexed(entries: &[MemberSetEntry]) -> Result<BTreeMap<String, Role>, Refusal
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::policy::{Authority, Gate};
+    use crate::policy::{Authority, Gate, GateKind};
 
     /// The channel's creator in every test below, and the DID `Authority::Creator` names.
     const CREATOR: &str = "did:plc:aaa";
@@ -570,12 +804,18 @@ mod tests {
             },
             previous_member_set_hash: None,
             policy,
+            admissions: &[],
         }
     }
 
+    /// The predecessor's branch id in every test here. ⓘ A fixed string rather than a derived one:
+    /// these tests are about the transition rules, and what a redemption must match is *the value the
+    /// verifier computed*, whatever it happens to be.
+    const PARENT: &str = "branch-of-the-predecessor";
+
     /// A transition under protocol 4's rules — the shape almost every test here wants.
     fn step(previous: &EpochView, next: &EpochView) -> Result<TransitionDelta, Refusal> {
-        verify_epoch_transition(previous, next, CREATOR)
+        verify_epoch_transition(previous, next, CREATOR, PARENT)
     }
 
     #[test]
@@ -757,10 +997,9 @@ mod tests {
     #[test]
     fn a_channel_outlives_its_creator() {
         // ⚡⚡ The point of the split, stated as the behaviour it buys. With the creator gone, members
-        // keep minting under `mayMint`, a newcomer still admits themselves under `selfAdmit`, and the
-        // only thing that stops is the rules moving.
-        let mut policy = open();
-        policy.self_admit = true;
+        // keep minting under `mayMint`, a newcomer still carries their own admission through the
+        // channel's open door, and the only thing that stops is the rules moving.
+        let policy = open();
         let members = [entry("did:plc:bbb", Role::Member)];
         let with_newcomer = [
             entry("did:plc:bbb", Role::Member),
@@ -801,9 +1040,8 @@ mod tests {
     #[test]
     fn a_newcomer_arrives_under_the_rules_that_admitted_them() {
         // ⚡ For somebody the previous set does not name, no authority in the policy has a value —
-        // the same sentence that made `selfAdmit` this branch's rule. So they change none of it.
-        let mut allowed = open();
-        allowed.self_admit = true;
+        // the same sentence that makes the proof their mint authority. So they change none of it.
+        let allowed = open();
         let before = [entry(CREATOR, Role::Operator)];
         let with_them = [
             entry(CREATOR, Role::Operator),
@@ -943,40 +1181,44 @@ mod tests {
     }
 
     #[test]
-    fn a_newcomer_admits_themselves_only_where_the_channel_says_so() {
-        let mut allowed = open();
-        allowed.self_admit = true;
+    fn a_newcomer_carries_their_own_admission_through_whichever_door_the_channel_opened() {
+        // ⚡⚡ **`selfAdmit` is gone and this test is what it becomes.** It used to be its own switch,
+        // and `join: open` with `selfAdmit: false` was **`invite` with the signature left off** — the
+        // absence of a proof promoted to a policy value, and the reason a bypass existed at all. ⇒ one
+        // question, asked of the door: `open` needs nothing, `gated`/`invite` need the proof, `closed`
+        // refuses. ⓘ A channel that wants a signature from its newcomers now says `invite`, which is
+        // the sentence it always meant.
         let before = [entry(CREATOR, Role::Operator)];
         let with_them = [
             entry(CREATOR, Role::Operator),
             entry("did:plc:zzz", Role::Member),
         ];
 
-        // Under protocol 4's rules a stranger is refused for the plain reason: nobody named them.
-        let strict = open();
-        assert_eq!(
-            step(
-                &view(1, None, CREATOR, &before, &strict),
-                &view(2, Some("chan_epoch_1"), "did:plc:zzz", &with_them, &strict)
-            ),
-            Err(Refusal::MinterNotNamed)
-        );
-
-        // With `selfAdmit`, exactly this shape is accepted.
-        let previous = view(1, None, CREATOR, &before, &allowed);
+        let policy = open();
         let delta = step(
-            &previous,
-            &view(2, Some("chan_epoch_1"), "did:plc:zzz", &with_them, &allowed),
+            &view(1, None, CREATOR, &before, &policy),
+            &view(2, Some("chan_epoch_1"), "did:plc:zzz", &with_them, &policy),
         )
         .unwrap();
         assert_eq!(delta.added, vec!["did:plc:zzz".to_string()]);
+
+        // ⛔ And through a door that asks for one, the same mint with no proof is refused — which is
+        // the whole of what `selfAdmit: false` was reaching for, said where it is checkable.
+        let mut invite = open();
+        invite.join = Join::Invite;
+        assert_eq!(
+            step(
+                &view(1, None, CREATOR, &before, &invite),
+                &view(2, Some("chan_epoch_1"), "did:plc:zzz", &with_them, &invite)
+            ),
+            Err(Refusal::AdmissionProofMissing("did:plc:zzz".into()))
+        );
     }
 
     #[test]
     fn a_self_admission_admits_exactly_its_own_minter() {
         // ⚠⚠ The three ways a stranger's mint stops being an admission of themselves.
-        let mut allowed = open();
-        allowed.self_admit = true;
+        let allowed = open();
         let before = [
             entry(CREATOR, Role::Operator),
             entry("did:plc:bbb", Role::Member),
@@ -1044,7 +1286,6 @@ mod tests {
     #[test]
     fn a_closed_channel_refuses_a_self_admission_too() {
         let mut closed = open();
-        closed.self_admit = true;
         closed.join = Join::Closed;
         let before = [entry(CREATOR, Role::Operator)];
         let with_them = [
@@ -1061,24 +1302,65 @@ mod tests {
     }
 
     #[test]
-    fn a_gate_is_carried_and_never_consulted() {
-        // ⓘ Stated as a test because it is the kind of thing a reader assumes is checked. A gate is a
-        // shortcut for delivering a key, and a shortcut being taken is not visible to a chain.
+    fn a_member_may_not_add_a_stranger_to_a_gated_channel_with_no_proof() {
+        // ⛔ **Attack test, phase 5.2 · the bypass — and it passes today.** This is the test the one
+        // directly above asserts the *inverse* of. `a_gate_is_carried_and_never_consulted` is not a
+        // description of a limitation, it is [[D32]] being contradicted by a green test: D32 was
+        // settled 2026-08-04 and never built, and what shipped instead was a paragraph in `policy.rs`
+        // explaining why the check that was ruled for is impossible.
+        //
+        // ⚡⚡ **A gate is not a shortcut for delivering a key. It is an admission authority** (D32.1a).
+        // Under that reading the chain can see everything it needs to: the newcomer must show a
+        // capability signed by the gate's key, and the gate's verify key is inside the predecessor's
+        // *signed* policy. ⇒ a member with `mayAdmit` adding a stranger to a `gated` channel with no
+        // proof is `gated` meaning nothing at all.
         let mut gated = open();
         gated.join = Join::Gated;
-        gated.gate = Some(Gate::Question {
-            public_key: "not-a-real-key".into(),
+        gated.gate = Some(Gate {
+            kind: GateKind::Question,
+            verify_key: "not-a-real-key".into(),
         });
         let before = [entry(CREATOR, Role::Operator)];
         let after = [
             entry(CREATOR, Role::Operator),
             entry("did:plc:ccc", Role::Member),
         ];
+        assert_eq!(
+            step(
+                &view(1, None, CREATOR, &before, &gated),
+                &view(2, Some("chan_epoch_1"), CREATOR, &after, &gated)
+            ),
+            Err(Refusal::AdmissionProofMissing("did:plc:ccc".into()))
+        );
+
+        // ⚡ The positive control, and it is the whole reason the refusal above has to be about the
+        // *proof* rather than about the mode: an ordinary rotation that adds nobody is untouched by
+        // the door being locked.
         assert!(step(
             &view(1, None, CREATOR, &before, &gated),
-            &view(2, Some("chan_epoch_1"), CREATOR, &after, &gated)
+            &view(2, Some("chan_epoch_1"), CREATOR, &before, &gated)
         )
         .is_ok());
+    }
+
+    #[test]
+    fn a_gated_channel_with_no_gate_is_refused_rather_than_left_meaning_nothing() {
+        // ⛔ **Attack test, phase 5.2 · the unfillable field.** `Join::Gated` with `gate: None` is
+        // representable and enforced nowhere, so today it is a door with no lock that reads as locked
+        // — which is worse than `open`, because `open` is honest. ⚠ Once a gate is an authority the
+        // state is not merely useless: it is a policy under which **no** capability can verify and no
+        // newcomer can ever arrive, announced as though newcomers were expected.
+        let mut hollow = open();
+        hollow.join = Join::Gated;
+        hollow.gate = None;
+        let before = [entry(CREATOR, Role::Operator)];
+        assert_eq!(
+            step(
+                &view(1, None, CREATOR, &before, &hollow),
+                &view(2, Some("chan_epoch_1"), CREATOR, &before, &hollow)
+            ),
+            Err(Refusal::GatedWithoutAGate)
+        );
     }
 
     #[test]
@@ -1103,19 +1385,46 @@ mod tests {
     }
 
     #[test]
-    fn a_stranger_may_not_mint() {
-        let policy = open();
+    fn a_stranger_mints_only_their_own_arrival_and_only_where_the_door_allows_it() {
+        // ⚠⚠ **A deliberate loosening, and it is the ruling rather than a side effect.** This used to
+        // be `MinterNotNamed` under protocol 4's rules, because a stranger needed `selfAdmit: true`
+        // to carry their own mint. That switch is gone: `open` with `selfAdmit: false` **was `invite`
+        // with the signature left off**, so a channel that wants a signature from its newcomers now
+        // says `invite` — where the requirement is a proof somebody checks instead of a boolean four
+        // clients each remember to send.
         let before = [entry("did:plc:aaa", Role::Member)];
         let after = [
             entry("did:plc:aaa", Role::Member),
             entry("did:plc:zzz", Role::Member),
         ];
+        let policy = open();
+        assert!(step(
+            &view(1, None, "did:plc:aaa", &before, &policy),
+            &view(2, Some("chan_epoch_1"), "did:plc:zzz", &after, &policy),
+        )
+        .is_ok());
+
+        // ⛔ And a stranger minting something that is not their own arrival is refused whatever the
+        // door says — they have no standing to report anybody else's anything.
+        let with_a_friend = [
+            entry("did:plc:aaa", Role::Member),
+            entry("did:plc:yyy", Role::Member),
+            entry("did:plc:zzz", Role::Member),
+        ];
         assert_eq!(
             step(
                 &view(1, None, "did:plc:aaa", &before, &policy),
-                &view(2, Some("chan_epoch_1"), "did:plc:zzz", &after, &policy),
+                &view(
+                    2,
+                    Some("chan_epoch_1"),
+                    "did:plc:zzz",
+                    &with_a_friend,
+                    &policy
+                ),
             ),
-            Err(Refusal::MinterNotNamed)
+            Err(Refusal::SelfAdmissionIsNotJustThemselves(
+                "did:plc:zzz".into()
+            ))
         );
     }
 

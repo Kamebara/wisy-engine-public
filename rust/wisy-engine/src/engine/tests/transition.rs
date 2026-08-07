@@ -26,7 +26,17 @@ fn a_real_chain_of_two_epochs_is_accepted_and_names_the_newcomer() {
 }
 
 #[test]
-fn a_stranger_mints_a_valid_bundle_that_is_not_this_chains_next_height() {
+fn a_stranger_mints_a_valid_bundle_and_what_stops_them_is_the_door() {
+    // ⚠⚠ **This test asserted a refusal and now asserts the door, and the difference is a real
+    // loosening of the default.** It used to pass because `default_policy()` was `open` **plus
+    // `selfAdmit: false`**, and that pair was `invite` with the signature left off — the absence of a
+    // proof, promoted to a policy value. With the switch gone, `open` means what it says: Mallory
+    // carrying exactly her own arrival is an ordinary portable admission (D31).
+    //
+    // ⛔ **Which is why the default has to move to `invite`, and it is the next commit's job**: the
+    // engine cannot yet carry an admission proof on a bundle, so changing it today would refuse every
+    // admission rather than require a signature for one. ⓘ Nothing is published on protocol 5 and no
+    // binding is released, so this state reaches no channel — see the phase 5.2 plan.
     let mut alice = engine("did:plc:alice", 1);
     let mut mallory = engine("did:plc:mallory", 9);
 
@@ -36,12 +46,25 @@ fn a_stranger_mints_a_valid_bundle_that_is_not_this_chains_next_height() {
     let first = provision_at(&mut alice, 1, None, alone);
     let hers = provision_at(&mut mallory, 2, Some(&first), with_her);
 
-    // Intact, and that is exactly the problem the transition rule exists for.
     verify_epoch_bundle(&hers).unwrap();
+    assert!(verify_epoch_transition(&first, &hers, "did:plc:alice").is_ok());
+
+    // ⛔ And bringing anybody but herself is refused whatever the door says — a stranger has no
+    // standing to report another person's arrival or departure.
+    let mut carol = engine("did:plc:carol", 4);
+    let with_a_friend = vec![
+        member_of(&mut alice, true),
+        member_of(&mut carol, false),
+        member_of(&mut mallory, false),
+    ];
+    // ⓘ The forget is the one-key rule reaching the minter herself: an engine that just minted one
+    // epoch 2 refuses to hold a second, different root under the same name.
+    mallory.forget_epoch(&chan(), "chan_epoch_2").unwrap();
+    let greedy = provision_at(&mut mallory, 2, Some(&first), with_a_friend);
     assert_eq!(
-        verify_epoch_transition(&first, &hers, "did:plc:alice").err(),
+        verify_epoch_transition(&first, &greedy, "did:plc:alice").err(),
         Some(EngineError::Invalid(
-            "it was minted by somebody the previous epoch did not name"
+            "a newcomer's own admission changed something besides admitting them"
         ))
     );
 }

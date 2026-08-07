@@ -214,20 +214,23 @@ pub(super) fn to_policy(p: &EnginePolicy) -> Result<Policy> {
         },
         gate: match &p.gate {
             None => None,
-            // ⚡ The pairing is checked here because the protocol type cannot express a wrong one: an
-            // epoch-code gate has no public key and a question gate is nothing without one.
-            Some(g) => Some(match (g.kind.as_str(), g.public_key.as_deref()) {
-                ("epoch-code", None) => Gate::EpochCode,
-                ("question", Some(key)) => Gate::Question {
-                    public_key: key.to_string(),
+            // ⚡⚡ **There is no pairing left to get wrong, and that is D32.1a in the type system.**
+            // This used to reject `("epoch-code", Some(_))` and `("question", None)`, because one
+            // variant had a public key and the other could not have one — a field half the shapes
+            // could not fill. Both kinds are signing authorities now, so a gate **always** has a
+            // verify key and the only malformed gate left is one naming a kind nobody defined.
+            Some(g) => Some(Gate {
+                kind: match g.kind.as_str() {
+                    "epoch-code" => GateKind::EpochCode,
+                    "question" => GateKind::Question,
+                    _ => return Err(EngineError::Invalid("unknown gate kind")),
                 },
-                _ => return Err(EngineError::Invalid("unknown or malformed gate")),
+                verify_key: g.verify_key.clone(),
             }),
         },
         may_mint: to_authority(&p.may_mint)?,
         may_admit: to_authority(&p.may_admit)?,
         may_change_policy: to_authority(&p.may_change_policy)?,
-        self_admit: p.self_admit,
     })
 }
 
@@ -322,9 +325,13 @@ pub(super) fn to_authority(token: &str) -> Result<Authority> {
     }
 }
 
-/// The rules a new channel is created with, so a caller does not have to spell out seven fields to say
+/// The rules a new channel is created with, so a caller does not have to spell out six fields to say
 /// *the ordinary thing*. ⓘ `mayChangePolicy: creator` is D42.3's default, and the one value here that
 /// is a decision rather than a convenience.
+///
+/// ⚠ `join: open` means **a newcomer shows nothing**, which is the same behaviour this default always
+/// had and now says so in one place instead of two: it used to be `open` *plus* `selfAdmit: false`,
+/// and that pair was `invite` with the signature omitted. A channel wanting a proof asks for `invite`.
 pub fn default_policy() -> EnginePolicy {
     EnginePolicy {
         rules_version: wisy_protocol::policy::RULES_VERSION_FLOOR,
@@ -333,7 +340,6 @@ pub fn default_policy() -> EnginePolicy {
         may_mint: Authority::AnyMember.as_wire().to_string(),
         may_admit: Authority::AnyMember.as_wire().to_string(),
         may_change_policy: Authority::Creator.as_wire().to_string(),
-        self_admit: false,
     }
 }
 

@@ -199,20 +199,25 @@ pub fn device_bundle_signing_transcript(h: &DeviceBundleHeader) -> Vec<u8> {
         .into_bytes()
 }
 
-/// The policy's six fields, in the order D42 lists them.
+/// The policy's fields, in the order D42 lists them.
 ///
 /// ⚡ Each token comes from the type that owns it ([`Join::as_wire`], [`Authority::as_wire`],
-/// [`Gate::kind_as_wire`]) rather than a literal here: a wire token written in two places is a wire
-/// token two people can change one of.
+/// [`crate::policy::GateKind::as_wire`]) rather than a literal here: a wire token written in two
+/// places is a wire token two people can change one of.
+///
+/// ⚡⚡ **The gate's key is signed here, which is what makes a gate checkable at all** (D32.1a). It was
+/// already covered — the old shape wrote a kind and an *optional* public key — and what changed is
+/// that it is no longer optional and no longer an ECDH point: a verifier reads an **Ed25519 verify
+/// key** off the predecessor's signed policy and checks a capability against it. ⓘ `selfAdmit` left
+/// the transcript with the field; it was `invite` with the signature omitted.
 fn policy_transcript(w: Writer, p: &Policy) -> Writer {
     w.u64(p.rules_version as u64)
         .text(p.join.as_wire())
-        .opt_text(p.gate.as_ref().map(|g| g.kind_as_wire()))
-        .opt_text(p.gate.as_ref().and_then(|g| g.public_key()))
+        .opt_text(p.gate.as_ref().map(|g| g.kind.as_wire()))
+        .opt_text(p.gate.as_ref().map(|g| g.verify_key.as_str()))
         .text(p.may_mint.as_wire())
         .text(p.may_admit.as_wire())
         .text(p.may_change_policy.as_wire())
-        .flag(p.self_admit)
 }
 
 /// Sign a protocol-5 epoch-bundle header with the provisioner's Ed25519 key.
@@ -806,7 +811,7 @@ pub fn decrypt_epoch_ref(epoch_key: &[u8; 32], env: &EpochRefEnvelope) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::policy::{Authority, Gate, Join};
+    use crate::policy::{Authority, Gate, GateKind, Join};
 
     fn wrapped(member_byte: u8, kem: Option<Vec<u8>>) -> WrappedEpochKey {
         WrappedEpochKey {
@@ -1114,17 +1119,24 @@ mod tests {
         // *who may edit this*, which would make every other field here signed in name only.
         let mut delegated = base.clone();
         delegated.may_change_policy = Authority::AnyMember;
-        let mut opened = base.clone();
-        opened.self_admit = true;
         let mut gated = base.clone();
-        gated.gate = Some(Gate::EpochCode);
-        let mut keyed = base.clone();
-        keyed.gate = Some(Gate::Question {
-            public_key: "a-gate-key".into(),
+        gated.gate = Some(Gate {
+            kind: GateKind::EpochCode,
+            verify_key: "a-gate-key".into(),
         });
+        let mut keyed = base.clone();
+        keyed.gate = Some(Gate {
+            kind: GateKind::Question,
+            verify_key: "a-gate-key".into(),
+        });
+        // ⚡⚡ **The rotation case, and it is what makes a gate revocable at all** (D32.1a). A gate's
+        // verify key is what every capability is checked against, so a policy carrying a different one
+        // must be different bytes — otherwise rotating a gate would be an act the chain cannot see and
+        // whoever held the old seed would keep admitting people for ever.
         let mut other_key = base.clone();
-        other_key.gate = Some(Gate::Question {
-            public_key: "a-different-gate-key".into(),
+        other_key.gate = Some(Gate {
+            kind: GateKind::Question,
+            verify_key: "a-different-gate-key".into(),
         });
 
         for edited in [
@@ -1133,8 +1145,7 @@ mod tests {
             narrowed,
             narrowed_admit,
             delegated,
-            opened,
-            gated,
+            gated.clone(),
             keyed.clone(),
             other_key,
         ] {
@@ -1145,13 +1156,11 @@ mod tests {
         }
 
         // ⓘ And the two gate kinds are distinguishable from each other, not merely from "no gate":
-        // a `question` gate whose key is stripped must not read as an `epoch-code` gate.
+        // one verify key under two kinds is two policies. ⚠ The kind is advisory to a verifier — it
+        // says how long the secret was meant to live — and it is signed anyway, because *advisory*
+        // describes what this engine does with it and not what a client shows a person.
         let keyed_signature = sign_device_bundle(&signing, &device_bundle(&keyed));
-        let mut stripped = base.clone();
-        stripped.gate = Some(Gate::EpochCode);
-        assert!(
-            verify_device_bundle(&public, &device_bundle(&stripped), &keyed_signature).is_err()
-        );
+        assert!(verify_device_bundle(&public, &device_bundle(&gated), &keyed_signature).is_err());
     }
 
     #[test]

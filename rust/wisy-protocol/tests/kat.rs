@@ -824,3 +824,19 @@ fn a_records_derived_name_is_pinned() {
         derived_id(identity_record_id_domain(), &same)
     );
 }
+
+/// Regenerate `tests/kat/catalog.json` after adding a registry row:
+/// `cargo test -p wisy-protocol --test kat emit_catalog -- --ignored --nocapture`
+///
+/// ⚠ **Not a check — a printer**, and it is `#[ignore]`d so nothing mistakes it for one. What checks
+/// the bytes is `tests/kat/reference.mts`, which shares no code with this engine; regenerating the
+/// pin from the engine and then verifying it against the engine would be the engine agreeing with
+/// itself. ⓘ It lives here rather than in `tools/` so it cannot drift from the type it renders.
+#[test]
+#[ignore]
+fn emit_catalog() {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&wisy_protocol::conformance::catalog()).unwrap()
+    );
+}

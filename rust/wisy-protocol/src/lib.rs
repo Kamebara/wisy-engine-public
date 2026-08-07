@@ -13,6 +13,7 @@
 
 pub mod admission;
 pub mod archive;
+pub mod capability;
 pub mod channel;
 pub mod checkpoint;
 pub mod conformance;

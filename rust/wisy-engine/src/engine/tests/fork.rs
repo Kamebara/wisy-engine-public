@@ -264,10 +264,9 @@ fn a_newcomers_record_off_the_canonical_chain_is_advised_where_to_be_minted_agai
     let mut carol = engine("did:plc:carol", 4);
     let (am, bm) = (member_of(&mut alice, true), member_of(&mut bob, false));
     let cm = member_of(&mut carol, false);
-    let open = EnginePolicy {
-        self_admit: true,
-        ..default_policy()
-    };
+    // ⓘ `default_policy()` is already `join: open`, which is what this test needed `selfAdmit` for:
+    // a newcomer carrying their own mint. The switch is gone and the door says it.
+    let open = default_policy();
     let readings = vec![
         reading_of(&alice, &am),
         reading_of(&bob, &bm),

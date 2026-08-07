@@ -520,6 +520,32 @@ pub const LABELS: &[Label] = &[
         introduced_in: 5,
     },
     Label {
+        name: "admit-cap",
+        head: "wisy|v5|admit-cap",
+        feeds: Feeds::Transcript,
+        purpose: "an admission capability: who may enter one channel, through which door, issued by \
+                  whom, inside which window (crate::capability)",
+        inputs: &[],
+        introduced_in: 5,
+    },
+    Label {
+        name: "capability-id",
+        head: "wisy|v5|capability-id",
+        feeds: Feeds::Transcript,
+        purpose: "derivation of a capability id from the capability's own signed transcript \
+                  (crate::capability)",
+        inputs: &[],
+        introduced_in: 5,
+    },
+    Label {
+        name: "admit-redeem",
+        head: "wisy|v5|admit-redeem",
+        feeds: Feeds::Transcript,
+        purpose: "a joiner spending one capability at exactly one transition (crate::capability)",
+        inputs: &[],
+        introduced_in: 5,
+    },
+    Label {
         name: "epoch-ref-body",
         head: "wisy|v5|epoch-ref-body",
         feeds: Feeds::Transcript,
@@ -940,6 +966,38 @@ pub fn branch_id_domain() -> &'static str {
 /// addresses as an equivocation its author never committed.
 pub fn identity_record_id_domain() -> &'static str {
     domain("identity-record-id")
+}
+
+/// Head of the transcript an admission capability's signature covers.
+///
+/// ⚡ **The door, and never the transition.** A capability names no height and no predecessor, so it
+/// survives a delay, a rotation of the chain and a rebase — which is what makes [[D62.1]]'s portable
+/// admission performable at all. What binds it to one transition is the redemption
+/// ([`admit_redeem_domain`]), signed by the joiner and by nobody else.
+pub fn admit_cap_domain() -> &'static str {
+    domain("admit-cap")
+}
+
+/// Head of the derivation of a capability id from the capability's own signed transcript.
+///
+/// ⚡⚡ **[`branch_id_domain`]'s construction, a fourth time, and here it replaced sixteen random
+/// bytes.** The draft made `capabilityId` a value the issuer picked and called it *the anti-replay
+/// handle* — a name a caller can choose, in the one structure whose entire job is to be a proof, doing
+/// exactly the work [[D64]] took names off records for. ⓘ Two capabilities agreeing on channel,
+/// joiner, mode, issuer, version and window collapse to one id, which is right: they say the same
+/// thing.
+pub fn capability_id_domain() -> &'static str {
+    domain("capability-id")
+}
+
+/// Head of the transcript a redemption's signature covers.
+///
+/// ⚠⚠ **A second head over an overlapping subject, and it must be a second one** — the same reason a
+/// vote and a withdrawal have two. A capability says *this person may enter*; a redemption says *I am
+/// entering here, once*, and names the exact transition. One head for both would let either be
+/// replayed as the other.
+pub fn admit_redeem_domain() -> &'static str {
+    domain("admit-redeem")
 }
 
 /// Head of the plaintext sealed as a public epoch record's channel reference.

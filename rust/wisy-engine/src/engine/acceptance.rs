@@ -419,10 +419,15 @@ pub fn verify_epoch_transition(
     let before = entries_of(previous);
     let after = entries_of(next);
     let (before_policy, after_policy) = (to_policy(&previous.policy)?, to_policy(&next.policy)?);
+    // ⚡⚡ **Derived here from the predecessor in hand, and taken from nobody.** A redemption names the
+    // one transition it may be spent on by the predecessor's branch id, so the value it is compared
+    // against has to be one this verifier computed — see [`crate::branch_id`].
+    let previous_branch_id = branch_id_of(previous)?;
     let delta = transition::verify_epoch_transition(
         &view(previous, &before, &before_policy),
         &view(next, &after, &after_policy),
         creator_did,
+        &previous_branch_id,
     )
     .map_err(refused)?;
     Ok(delta_of(delta))
@@ -458,6 +463,13 @@ pub(super) fn view<'a>(
         member_set_hash: &bundle.member_set_hash,
         previous_member_set_hash: bundle.previous_member_set_hash.as_deref(),
         policy,
+        // ⏳ **Empty until the bundle carries its proofs**, which is the next step of phase 5.2: an
+        // `admissions` field on the record, covered by the header transcript so a minter cannot strip
+        // it. ⚠⚠ Until then this is **fail-closed and never fail-open** — every `gated` and `invite`
+        // admission is refused as `AdmissionProofMissing`, which is strictly tighter than the bypass
+        // it replaces and is the wrong answer only for channels that could not previously enforce the
+        // door at all.
+        admissions: &[],
     }
 }
 

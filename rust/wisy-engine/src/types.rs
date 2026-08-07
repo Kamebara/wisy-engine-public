@@ -165,18 +165,22 @@ pub struct EngineNotWrapped {
     pub identity_seq: u64,
 }
 
-/// A channel's admission gate as it crosses the boundary.
+/// A channel's admission gate as it crosses the boundary: **an authority that signs, holding no key
+/// of the channel's** (D32.1a).
 ///
-/// ⓘ `publicKey` is `None` for an epoch-code gate, which has none — the code is never on the record.
-/// The protocol type is an enum for that reason; this shape mirrors the **wire**, where a kind and an
-/// optional key is what is written, and the conversion refuses a pairing that cannot exist.
+/// ⚡⚡ **`verifyKey` is not optional, and that is the whole change.** The old shape wrote a kind and an
+/// *optional* `publicKey` — `None` for an epoch-code gate, which had none, because passing that gate
+/// meant unwrapping the epoch key itself. ⛔ A gate never holds an epoch key now. It holds an Ed25519
+/// **signing** seed, sealed under the code or answer and stored nowhere on the record, and the verify
+/// key that matches it is what every capability is checked against. ⇒ every gate has one, so the field
+/// half the shapes could not fill is gone and with it the pairing the conversion had to refuse.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EngineGate {
-    /// `epoch-code` or `question`.
+    /// `epoch-code` or `question` — how long the secret was meant to live, and never a verifier rule.
     pub kind: String,
-    /// Base64 SEC1 public key, for a question gate.
-    pub public_key: Option<String>,
+    /// Base64 Ed25519 verify key.
+    pub verify_key: String,
 }
 
 /// The channel's rules as one epoch states them (D42).
@@ -194,9 +198,10 @@ pub struct EnginePolicy {
     /// Who may mint an epoch that adds somebody.
     pub may_admit: String,
     /// Who may rewrite this policy — every field of it, including this one.
+    ///
+    /// ⓘ `selfAdmit` used to follow this field and is gone: it was `invite` with the signature left
+    /// off, and what authorises a newcomer to carry their own mint is now their proof.
     pub may_change_policy: String,
-    /// Whether a newcomer may mint their own admission.
-    pub self_admit: bool,
 }
 
 /// One entry of the deterministic member-set snapshot.

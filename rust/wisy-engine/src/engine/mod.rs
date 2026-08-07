@@ -46,7 +46,7 @@ use wisy_protocol::member_set::{
     compute_member_set, is_canonical, member_set_hash, MemberSetEntry, Role,
 };
 use wisy_protocol::message::{self, open_v2, seal_v2, RatchetPos, SealedMessage};
-use wisy_protocol::policy::{Authority, Gate, Join, Policy};
+use wisy_protocol::policy::{Authority, Gate, GateKind, Join, Policy};
 use wisy_protocol::refs::{self, derive_branch_tag, derive_channel_tag};
 use wisy_protocol::sealing;
 use wisy_protocol::self_index;
