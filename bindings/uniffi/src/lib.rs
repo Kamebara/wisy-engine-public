@@ -284,6 +284,53 @@ impl Engine {
             .transpose()
     }
 
+    /// Sign a withdrawal: disown whatever this identity minted at the slot one record sits in, and
+    /// yield to that record. Returns the signed `EngineForkStatement` (JSON) to publish, and reads it
+    /// into this engine's own evidence.
+    ///
+    /// ⚠⚠ **Irrevocable, and there is no revocation call.** It disowns the *slot* and never a named
+    /// record of this minter's — a minter who published two rivals would otherwise withdraw one and
+    /// keep the other.
+    pub fn withdraw_at(
+        &self,
+        founded_by: String,
+        channel_id: String,
+        yields_to: String,
+    ) -> Result<String, WisyError> {
+        let channel = channel_of(founded_by, channel_id);
+        let statement = self.inner.lock().withdraw_at(&channel, &yields_to)?;
+        dump(&statement)
+    }
+
+    /// Sign a vote carrying one rival at a contested height, as an `EngineForkStatement` (JSON).
+    /// `k = ⌊n/2⌋ + 1` of them move the tip.
+    pub fn vote_for(
+        &self,
+        founded_by: String,
+        channel_id: String,
+        cid: String,
+    ) -> Result<String, WisyError> {
+        let channel = channel_of(founded_by, channel_id);
+        let statement = self.inner.lock().vote_for(&channel, &cid)?;
+        dump(&statement)
+    }
+
+    /// Read somebody's withdrawal into this channel's evidence.
+    ///
+    /// ⚠ Three answers, not two. A statement about a record this engine has not accepted is *not yet*
+    /// — fetch it and hand the same statement in again. A statement whose slot or signer the records
+    /// contradict is invalid and nothing is stored.
+    pub fn accept_withdrawal(&self, statement_json: String) -> Result<(), WisyError> {
+        let statement: engine::EngineForkStatement = parse(&statement_json)?;
+        Ok(self.inner.lock().accept_withdrawal(&statement)?)
+    }
+
+    /// Read somebody's vote into this channel's evidence.
+    pub fn accept_vote(&self, statement_json: String) -> Result<(), WisyError> {
+        let statement: engine::EngineForkStatement = parse(&statement_json)?;
+        Ok(self.inner.lock().accept_vote(&statement)?)
+    }
+
     /// Seal one channel's acceptance state to this identity for reload after a restart, as an
     /// `EngineSealedField` (JSON). Only the same identity can load it back; an altered byte fails
     /// closed. ⚠ Authenticated, never fresh — a host replaying an older checkpoint rewinds only its

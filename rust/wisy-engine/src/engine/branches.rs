@@ -8,17 +8,24 @@
 //! record it has accepted, keyed by the one value in a record nobody chooses, and *which chain this is*
 //! is a function computed over them rather than a fact recorded when they arrived.
 //!
-//! ⚠⚠ **The records outlive the evidence.** Compaction drops the *argument* below a settled height —
-//! withdrawals, votes, the branch shadows — because nothing under a settlement can change an answer.
-//! It does not drop the accepted bundles: epoch keys are cumulative, a member at height 5 still holds
-//! and still reads 4, and a bundle is what [`Engine::take_up`] opens a root out of after a restart.
-//! ⇒ two reductions with two reasons, and only one of them is compaction.
+//! ⚠⚠ **Nothing here is ever dropped, and that is Protocol 5 v1.** An earlier draft compacted the
+//! argument below a settled height away; the ruling removed both, because what compaction dropped was
+//! exactly the evidence that would have shown a reader its settlement was wrong. What keeps the
+//! evidence bounded instead is its **shape** — [`Statements`] holds one row per `(slot, signer)`
+//! however many times that signer signs — and, when even that is full, a refusal that asks for the
+//! channel to be begun again rather than for anything to be forgotten.
+//!
+//! ⚠⚠ **Every mutation here is decide-then-swap.** The answer for the proposed state is computed
+//! whole, and only a complete success replaces anything: a refusal leaves the records, the statements
+//! and the canonicalization exactly as they were, so a caller that fixes the fault and asks again is
+//! not meeting the wreckage of the attempt. ⓘ Which is also why nothing copies the record map — the
+//! candidate is added to the *evidence* the reading is computed from, never to the store.
 
 use super::*;
 
 use wisy_protocol::fork::{
-    canonicalize, compact, BranchRecord, Canonicalization, EvidenceBudget, Floor, ForkEvidence,
-    MintAuthority, Refusal, Vote, Withdrawal,
+    canonicalize, standing_at, BranchRecord, Canonicalization, EvidenceBudget, ForkEvidence, Limit,
+    MintAuthority, Missing, Refusal, Standing, Statements,
 };
 
 /// One accepted record: where it was read, what accepting it established, and what entitled its minter
@@ -34,8 +41,8 @@ pub(super) struct AcceptedBranch {
     pub(super) located: EngineLocatedBundle,
     /// What accepting it established, as the answer is rebuilt from.
     pub(super) last: AcceptedRecord,
-    /// Policy or admission — see [`MintAuthority`], and [[D62.1]] for why the difference is the whole
-    /// of what makes a settled height closed against a newcomer too.
+    /// Policy or admission — see [`MintAuthority`]: the difference is what makes a join **portable**
+    /// and is the whole of [`Canonicalization::rebase`].
     pub(super) authority: MintAuthority,
     /// Who may mint the height above this record: its own signed member set filtered by its own
     /// `mayMint`.
@@ -44,7 +51,7 @@ pub(super) struct AcceptedBranch {
 
 impl AcceptedBranch {
     /// This record as canonicalization sees it — the shadow arithmetic is done on.
-    fn shadow(&self) -> BranchRecord {
+    pub(super) fn shadow(&self) -> BranchRecord {
         BranchRecord {
             cid: self.located.cid.clone(),
             height: self.located.bundle.epoch_number,
@@ -60,8 +67,9 @@ impl AcceptedBranch {
 /// `mayMint` authority.
 ///
 /// ⚡ **It lives on the record below, because that is whose policy governs the next transition** — the
-/// same sentence D42 makes about every other authority in this protocol, and the reason a settlement
-/// rule can ask *who could still mint here* and get an answer nobody at the contested height chose.
+/// same sentence D42 makes about every other authority in this protocol, and the reason
+/// [`wisy_protocol::fork::authorised_at`] can answer *who could mint here* with a fact nobody at the
+/// contested height chose.
 pub(super) fn may_mint_of(bundle: &EngineBundle, creator: &str) -> Result<BTreeSet<String>> {
     let policy = to_policy(&bundle.policy)?;
     Ok(bundle
@@ -78,39 +86,43 @@ pub(super) fn may_mint_of(bundle: &EngineBundle, creator: &str) -> Result<BTreeS
 
 /// Why a whole evidence set was not read, in the engine's words.
 ///
-/// ⚠⚠ **A budget refusal is a [`EngineError::ResourceLimit`] and a malformed one is an `Invalid`**, and
-/// the difference is what a caller does next. The first says *this is more argument than I will read*
-/// — the records are fine and another device with more room reads them. The second says the caller
-/// handed in something self-contradictory.
+/// ⚠⚠ **Three different answers a caller acts on differently.** A transport refusal says *you sent
+/// that many times* — deliver it once. A reinitialization says *this chain has outgrown any reader* —
+/// begin the channel again. A contradiction says the caller handed in something self-contradictory.
 fn refused(r: Refusal) -> EngineError {
     match r {
         Refusal::TooMuchInput => EngineError::ResourceLimit(
             "more fork evidence was handed in at once than this engine will sort",
         ),
-        Refusal::TooManyItems | Refusal::TooLarge | Refusal::TooMuchWork => {
-            EngineError::ResourceLimit(
-                "this channel's fork evidence is more argument than this engine will read",
-            )
+        Refusal::ReinitializationRequired(limit) => {
+            EngineError::ChannelReinitializationRequired(match limit {
+                Limit::Records => "this channel holds as many epoch records as a reader will carry",
+                Limit::Withdrawals => {
+                    "this channel's fork argument holds as many withdrawals as a reader will carry"
+                }
+                Limit::Votes => {
+                    "this channel's fork argument holds as many votes as a reader will carry"
+                }
+                Limit::Bytes | Limit::Work => {
+                    "this channel's fork argument is more than a reader will read"
+                }
+            })
         }
         Refusal::ContradictoryRecord(_) => EngineError::Invalid(
             "two records of this channel claim one content address and do not agree",
         ),
-        Refusal::BelowTheFloor(_) => {
-            EngineError::Invalid("this record sits under a height this channel has already settled")
-        }
     }
 }
 
-/// The answer before anything has been read: no records, nothing settled, nowhere to work.
-fn nothing() -> Canonicalization {
-    Canonicalization {
-        settled_height: 0,
-        settled_cid: None,
-        tip: None,
-        statuses: BTreeMap::new(),
-        branches: Vec::new(),
-        withdrawn: Vec::new(),
-        rebase: Vec::new(),
+/// What a statement named that this engine has not accepted yet.
+fn not_yet(m: Missing) -> EngineError {
+    match m {
+        Missing::Record(_) => EngineError::MissingDependency(
+            "this engine has not accepted the record this statement is about",
+        ),
+        Missing::Parent(_) => EngineError::MissingDependency(
+            "this engine has not accepted the record the slot this statement names was built on",
+        ),
     }
 }
 
@@ -121,12 +133,10 @@ pub(super) struct Branches {
     creator: String,
     /// Every accepted record, by content address. ⚠ Never pruned: see the module note.
     records: BTreeMap<String, AcceptedBranch>,
-    /// Verified withdrawals above the floor.
-    withdrawals: Vec<Withdrawal>,
-    /// Verified votes above the floor.
-    votes: Vec<Vote>,
-    /// The settled record the evidence begins above, once what is under it has been compacted.
-    floor: Option<Floor>,
+    /// What every minter has said about disowning a slot, normalized.
+    withdrawals: Statements,
+    /// What every member has said about which rival to carry, normalized.
+    votes: Statements,
     /// The canonical reading of all of it, recomputed whenever any of it changes.
     canonical: Canonicalization,
 }
@@ -136,10 +146,9 @@ impl Branches {
         Self {
             creator: creator.to_string(),
             records: BTreeMap::new(),
-            withdrawals: Vec::new(),
-            votes: Vec::new(),
-            floor: None,
-            canonical: nothing(),
+            withdrawals: Statements::default(),
+            votes: Statements::default(),
+            canonical: Canonicalization::nothing(),
         }
     }
 
@@ -155,14 +164,12 @@ impl Branches {
     /// by their order in a `Vec` — the same shape as `first-seen`, one layer down and inside the
     /// engine's own storage. ⓘ A duplicate at all is refused, not only a contradicting one: the
     /// export walks a `BTreeMap`, so this engine cannot have written one, and a checkpoint it did not
-    /// write is not one to interpret. The canonicalization takes the identical view of the same fault
-    /// ([`Refusal::ContradictoryRecord`]) and would never have been shown the second copy.
+    /// write is not one to interpret.
     pub(super) fn restore(
         creator: &str,
         records: Vec<AcceptedBranch>,
-        withdrawals: Vec<Withdrawal>,
-        votes: Vec<Vote>,
-        floor: Option<Floor>,
+        withdrawals: Statements,
+        votes: Statements,
     ) -> Result<Self> {
         let mut by_cid: BTreeMap<String, AcceptedBranch> = BTreeMap::new();
         for branch in records {
@@ -177,98 +184,104 @@ impl Branches {
             records: by_cid,
             withdrawals,
             votes,
-            floor,
-            canonical: nothing(),
+            canonical: Canonicalization::nothing(),
         };
-        branches.resettle()?;
+        let canonical = branches.reading(&branches.withdrawals, &branches.votes, None)?;
+        branches.canonical = canonical;
         Ok(branches)
     }
 
-    /// The evidence as [`wisy_protocol::fork`] reads it.
+    /// The answer this engine would hold with these statements and, optionally, one more record.
     ///
-    /// ⓘ Records at or below the floor are left out rather than handed in and refused: the floor is
-    /// this engine's own compaction, so presenting what it deliberately dropped would be asking the
-    /// canonicalization to reject a set the engine built.
-    fn evidence(&self) -> ForkEvidence {
-        let floor_height = self.floor.as_ref().map_or(0, |f| f.height);
-        ForkEvidence {
+    /// ⚡ **Computed from a *proposed* evidence set and never from the store**, which is what makes
+    /// every adoption below atomic without a rollback and without copying the record map.
+    fn reading(
+        &self,
+        withdrawals: &Statements,
+        votes: &Statements,
+        candidate: Option<&BranchRecord>,
+    ) -> Result<Canonicalization> {
+        let mut records: Vec<BranchRecord> =
+            self.records.values().map(AcceptedBranch::shadow).collect();
+        records.extend(candidate.cloned());
+        let evidence = ForkEvidence {
             creator: self.creator.clone(),
-            floor: self.floor.clone(),
-            records: self
-                .records
-                .values()
-                .filter(|b| b.located.bundle.epoch_number > floor_height)
-                .map(AcceptedBranch::shadow)
-                .collect(),
-            withdrawals: self.withdrawals.clone(),
-            votes: self.votes.clone(),
-        }
-    }
-
-    /// What the answer would be with one more record in it. ⓘ Asked **before** anything moves, so an
-    /// acceptance that turns out to be a rebase or a refusal leaves the channel as it found it.
-    pub(super) fn reading_with(&self, candidate: &BranchRecord) -> Result<Canonicalization> {
-        let mut evidence = self.evidence();
-        evidence.records.push(candidate.clone());
+            records,
+            withdrawals: withdrawals.clone(),
+            votes: votes.clone(),
+        };
         canonicalize(&evidence, EvidenceBudget::STANDARD).map_err(refused)
     }
 
-    /// Recompute the answer, drop the argument below whatever it settled, and read the answer **off
-    /// what is kept**.
+    /// What the answer would be with one more record in it. ⓘ Asked **before** anything moves, so an
+    /// acceptance that turns out to be a refusal leaves the channel as it found it.
+    pub(super) fn reading_with(&self, candidate: &BranchRecord) -> Result<Canonicalization> {
+        self.reading(&self.withdrawals, &self.votes, Some(candidate))
+    }
+
+    /// Where one record sits and who was entitled to mint there, read off this engine's own accepted
+    /// records.
     ///
-    /// ⚠⚠ **The second canonicalization is the point, not a tidy-up.** Compaction removes finished
-    /// argument, so an answer computed before it names records and withdrawals that are no longer
-    /// evidence — and a restarted engine, canonicalizing the compacted set, would report a *different*
-    /// answer to the same channel. The reported state has to be a function of the state that is
-    /// actually kept, or a restart changes it. ⓘ It converges after one round: compaction is
-    /// idempotent, so the second answer's floor is the first's.
-    fn resettle(&mut self) -> Result<()> {
-        let evidence = self.evidence();
-        let reading = canonicalize(&evidence, EvidenceBudget::STANDARD).map_err(refused)?;
-        // ⚡ The compaction is asked of the same function every reader uses, so what the engine keeps
-        // is exactly what the protocol says is keepable — rather than a second, engine-local rule
-        // about pruning that could quietly diverge from it.
-        let smaller = compact(&evidence, &reading);
-        self.floor = smaller.floor;
-        self.withdrawals = smaller.withdrawals;
-        self.votes = smaller.votes;
-        self.canonical =
-            canonicalize(&self.evidence(), EvidenceBudget::STANDARD).map_err(refused)?;
+    /// ⚠⚠ **Never off the statement.** A caller stating the height and the parent of a slot could
+    /// yield at a slot that does not exist, or — worse — at the *right* height on the *wrong* parent,
+    /// which is a withdrawal that looks like it ends one contest and ends a different one.
+    pub(super) fn standing(&self, cid: &str) -> Result<Standing> {
+        let evidence = ForkEvidence {
+            creator: self.creator.clone(),
+            records: self.records.values().map(AcceptedBranch::shadow).collect(),
+            ..Default::default()
+        };
+        standing_at(&evidence, cid).map_err(not_yet)
+    }
+
+    /// Put a record in beside the answer that was computed with it.
+    ///
+    /// ⚡⚡ **Infallible, and there is deliberately no `adopt` that does both.** Every caller has other
+    /// fallible work of its own — taking up the root, staging device keys — and a helper that asked
+    /// its own question at the moment of mutation is a helper that guarantees *one* step is atomic
+    /// while the operation around it is not. ⇒ ask [`Branches::reading_with`] first, commit here.
+    pub(super) fn install(&mut self, branch: AcceptedBranch, canonical: Canonicalization) {
+        self.records.insert(branch.located.cid.clone(), branch);
+        self.canonical = canonical;
+    }
+
+    /// Adopt a withdrawal whose signature, standing and slot the engine has already checked.
+    pub(super) fn adopt_withdrawal(&mut self, at: &Standing, by: &str, target: &str) -> Result<()> {
+        let mut proposed = self.withdrawals.clone();
+        proposed.absorb(at.height, at.parent.as_deref(), by, target);
+        let canonical = self.reading(&proposed, &self.votes, None)?;
+        self.withdrawals = proposed;
+        self.canonical = canonical;
         Ok(())
     }
 
-    /// Adopt a verified record and re-derive the answer.
-    ///
-    /// ⚠ The rollback is not decoration. `resettle` cannot refuse a set [`Branches::reading_with`] has
-    /// already read — it is the same evidence — but *cannot* is a claim about two call sites agreeing,
-    /// and a record left in the map beside a stale answer is the one state this type must not have.
-    pub(super) fn adopt(&mut self, branch: AcceptedBranch) -> Result<()> {
-        let cid = branch.located.cid.clone();
-        let displaced = self.records.insert(cid.clone(), branch);
-        if let Err(e) = self.resettle() {
-            match displaced {
-                Some(was) => self.records.insert(cid, was),
-                None => self.records.remove(&cid),
-            };
-            return Err(e);
-        }
+    /// Adopt a vote whose signature, standing and slot the engine has already checked.
+    pub(super) fn adopt_vote(&mut self, at: &Standing, by: &str, target: &str) -> Result<()> {
+        let mut proposed = self.votes.clone();
+        proposed.absorb(at.height, at.parent.as_deref(), by, target);
+        let canonical = self.reading(&self.withdrawals, &proposed, None)?;
+        self.votes = proposed;
+        self.canonical = canonical;
         Ok(())
-    }
-
-    /// Adopt a withdrawal whose signature and standing the engine has already checked.
-    pub(super) fn adopt_withdrawal(&mut self, w: Withdrawal) -> Result<()> {
-        self.withdrawals.push(w);
-        self.resettle()
-    }
-
-    /// Adopt a vote whose signature and standing the engine has already checked.
-    pub(super) fn adopt_vote(&mut self, v: Vote) -> Result<()> {
-        self.votes.push(v);
-        self.resettle()
     }
 
     pub(super) fn canonical(&self) -> &Canonicalization {
         &self.canonical
+    }
+
+    /// Fill the withdrawal rows without asking anything.
+    ///
+    /// ⚡ Test-only, and for [`crate::chains::Chains::force_recv_chains`]'s reason: the canonical
+    /// budget is `4096` normalized rows, and reaching it through this engine's own API means `4096`
+    /// established identities. What the call site has to prove is what happens at the ceiling — that
+    /// the next statement is refused and **nothing moves** — and that is a fact about the ceiling, not
+    /// about how many people it took to get there.
+    #[cfg(test)]
+    pub(super) fn force_withdrawals(&mut self, rows: usize) {
+        for i in 0..rows {
+            self.withdrawals
+                .absorb(2, Some("bafy-forced"), &format!("did:plc:forced{i}"), "x");
+        }
     }
 
     pub(super) fn get(&self, cid: &str) -> Option<&AcceptedBranch> {
@@ -288,29 +301,35 @@ impl Branches {
         self.records.values().cloned().collect()
     }
 
-    pub(super) fn withdrawals(&self) -> &[Withdrawal] {
+    pub(super) fn withdrawals(&self) -> &Statements {
         &self.withdrawals
     }
 
-    pub(super) fn votes(&self) -> &[Vote] {
+    pub(super) fn votes(&self) -> &Statements {
         &self.votes
-    }
-
-    pub(super) fn floor(&self) -> Option<&Floor> {
-        self.floor.as_ref()
     }
 
     /// The record this engine is working on: the highest one reached without an unresolved argument.
     ///
     /// ⚠⚠ **`None` is an ordinary state and not an empty channel.** A contested height with nothing
     /// under it — two rivals at genesis — has no tip, and neither does a channel whose only argument
-    /// is at the bottom. What that costs is *sending*, which is the price §*The price, stated exactly
-    /// where it falls* names: reading continues, because every branch's root is still held.
+    /// is at the bottom. What that costs is *sending*: reading continues, because every branch's root
+    /// is still held.
     pub(super) fn tip(&self) -> Option<&AcceptedBranch> {
         self.canonical
             .tip
             .as_ref()
             .and_then(|cid| self.records.get(cid))
+    }
+
+    /// Where one record would have to be minted again to be on the canonical chain, if this reader
+    /// has anywhere to point at. ⓘ `None` for every ordinary record: see [`Canonicalization::rebase`].
+    pub(super) fn rebase_onto(&self, cid: &str) -> Option<String> {
+        self.canonical
+            .rebase
+            .iter()
+            .find(|r| r.cid == cid)
+            .map(|r| r.onto.clone())
     }
 
     /// The one accepted record carrying an `epochId`, refusing to guess when two do.

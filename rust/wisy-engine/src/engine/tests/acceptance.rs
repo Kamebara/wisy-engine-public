@@ -230,38 +230,46 @@ fn an_epoch_built_on_a_rival_at_the_same_height_is_refused() {
 }
 
 #[test]
-fn a_rival_at_genesis_is_refused_by_the_founders_own_exclusivity() {
-    // ⚡⚡ **The refusal that is left after `first-seen` is gone, and it is a different refusal.** A
-    // second record at height 1 used to be turned away because *this height is already accepted* —
-    // true of whichever arrived first, and therefore not a fact about the channel at all. Now the
-    // height is **settled**: the only party who could mint a genesis is the founder, so *every
-    // authorised minter but the winner's has yielded* holds at height 1 without anybody signing
-    // anything, and the settlement is what closes it. ⓘ Re-presenting the accepted record still
-    // answers with what acceptance answered — an at-least-once delivery is not a fault.
+fn one_genesis_at_two_addresses_is_an_argument_and_not_a_refusal() {
+    // ⚡⚡ **What `first-seen` leaving took with it, stated exactly.** A second record at height 1 used
+    // to be turned away because *this height is already accepted* — true of whichever arrived first,
+    // and therefore not a fact about the channel at all. It was then turned away because genesis was
+    // **settled** for free: the founder is the only authorised minter at height 1 and is also the
+    // winner, so *every authorised minter but the winner's has yielded* held without anybody signing.
+    // Protocol 5 v1 removed settlement, so neither refusal is left.
+    //
+    // ⚠⚠ **And what is left is honest rather than free.** Two live records at height 1 is the founder
+    // equivocating — one bundle offered at two addresses by a repository that chose to — and the
+    // reading says so: the height is an argument, there is no tip, and membership stalls until the
+    // founder withdraws the slot. ⓘ Nothing leaks and nothing is lost: both roots are held, both
+    // branches read. ⇒ the cost of removing an irreversible answer falls here, in the open, instead
+    // of on the two readers who could never agree again.
+    //
+    // ⓘ Re-presenting the accepted record still answers with what acceptance answered — an
+    // at-least-once delivery is not a fault.
     let (_alice, mut bob, bundle, readings) = genesis();
     let accepted = accept(&mut bob, &bundle, readings.clone()).unwrap();
-    assert_eq!(bob.channel_head(&chan()).unwrap().settled_height, 1);
+    assert_eq!(bob.channel_head(&chan()).unwrap().epoch_number, 1);
 
     let again = accept(&mut bob, &bundle, readings.clone()).unwrap();
     assert_eq!(again, accepted);
 
-    assert_eq!(
-        bob.accept_epoch(EngineAcceptParams {
-            next: EngineLocatedBundle {
-                cid: "bafy-the-other-one".into(),
-                ..located(&bundle)
-            },
-            founded_by: "did:plc:alice".into(),
-            resolved: readings,
-        })
-        .err(),
-        Some(EngineError::Invalid(
-            "this record sits under a height this channel has already settled"
-        ))
-    );
+    bob.accept_epoch(EngineAcceptParams {
+        next: EngineLocatedBundle {
+            cid: "bafy-the-other-one".into(),
+            ..located(&bundle)
+        },
+        founded_by: "did:plc:alice".into(),
+        resolved: readings,
+    })
+    .unwrap();
     let head = bob.channel_head(&chan()).unwrap();
-    assert_eq!(head.cid, "bafy-chan_epoch_1");
-    assert!(!head.contested);
+    assert!(head.contested);
+    assert_eq!(head.cid, "", "no tip: the argument is at the bottom");
+    assert_eq!(
+        head.branches,
+        vec!["bafy-chan_epoch_1", "bafy-the-other-one"]
+    );
 }
 
 /// A rival: the same height on the same predecessor, under an epoch id of its own — which is the
@@ -344,7 +352,6 @@ fn two_readers_served_different_rivals_first_reach_the_same_answer() {
     assert_eq!(a.cid, head);
     assert_eq!(b.cid, head);
     assert!(a.contested && b.contested);
-    assert_eq!(a.settled_height, 1);
     assert_eq!(a.branches, b.branches);
     assert_eq!(
         a.branches,
@@ -375,27 +382,17 @@ fn two_readers_served_different_rivals_first_reach_the_same_answer() {
     // signature from a party who is online by definition — the cheap tier, and the common one.
     let yielded = bob.withdraw_at(&chan(), "bafy-chan_epoch_2a").unwrap();
     alice.accept_withdrawal(&yielded).unwrap();
-    // ⓘ `withdrawn` is empty on both sides rather than naming the loser, and that is compaction
-    // rather than forgetting: the withdrawal **settled** height 2, so everything at and below it is
-    // finished argument and is dropped. What `branches` and `withdrawn` report is the **live**
-    // argument above the settled height, which is all a reader can still act on. ⚡ The loser's root
-    // is still held, which is the part that matters for reading its messages.
+    // ⓘ The loser is **named** rather than dropped, and that is Protocol 5 v1: nothing is compacted,
+    // so *dead* and *never seen* do not look alike to a reader — and the statement that killed it is
+    // still held, which is what lets a reader that hears a contradiction later change its mind.
+    // ⚡ The loser's root is still held, which is the part that matters for reading its messages.
     for e in [&alice, &bob] {
         let head = e.channel_head(&chan()).unwrap();
         assert_eq!(head.cid, "bafy-chan_epoch_2a");
         assert!(!head.contested);
-        assert!(head.withdrawn.is_empty());
+        assert_eq!(head.withdrawn, vec!["bafy-chan_epoch_2b"]);
         assert!(e.holds_epoch(&chan(), "chan_epoch_2b").unwrap());
     }
-    // ⚡⚡ And in a two-member channel that one signature **settles** the height, which is [[D62]]
-    // rather than a special case: the authorised set is `{alice, bob}`, the winner's own minter is
-    // not asked to yield to herself, and that leaves bob — who just did. ⇒ no admissible rival can
-    // ever appear at height 2 again, and `settledHeight` is irreversible from here.
-    assert_eq!(alice.channel_head(&chan()).unwrap().settled_height, 2);
-    assert_eq!(
-        alice.channel_head(&chan()).unwrap().settled_cid.as_deref(),
-        Some("bafy-chan_epoch_2a")
-    );
 
     // And the chain climbs again, on the branch both of them now read as canonical.
     let a3 = provision_rival(

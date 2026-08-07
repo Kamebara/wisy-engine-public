@@ -349,7 +349,7 @@ impl Chains {
                     "this channel is holding as many receive chains as it will hold",
                 ));
             }
-            if self.recv.len() + elsewhere.chains >= MAX_RECV_CHAINS_TOTAL {
+            if self.recv.len().saturating_add(elsewhere.chains) >= MAX_RECV_CHAINS_TOTAL {
                 return Err(EngineError::ResourceLimit(
                     "this device is holding as many receive chains as it will hold",
                 ));
@@ -357,12 +357,16 @@ impl Chains {
         }
         let holes = pos.saturating_sub(next) as usize;
         let mine = self.skipped_keys();
-        if mine + holes > MAX_RETAINED_KEYS {
+        if mine.saturating_add(holes) > MAX_RETAINED_KEYS {
             return Err(EngineError::ResourceLimit(
                 "this channel is holding as many retained message keys as it will hold",
             ));
         }
-        if mine + elsewhere.retained + holes > MAX_RETAINED_KEYS_TOTAL {
+        if mine
+            .saturating_add(elsewhere.retained)
+            .saturating_add(holes)
+            > MAX_RETAINED_KEYS_TOTAL
+        {
             return Err(EngineError::ResourceLimit(
                 "this device is holding as many retained message keys as it will hold",
             ));
@@ -507,26 +511,60 @@ impl Chains {
     /// ⓘ Counted `>` rather than `>=`, unlike the allocation path: that one is asked *before* adding
     /// the chain it is about, and this one is asked about chains that already exist. The two agree at
     /// the ceiling, which is the only place agreeing matters.
+    ///
+    /// ⚠⚠ **Every sum here saturates, and that is the one arithmetic choice that matters in a release
+    /// build.** The numbers on the allocation path are bounded before they are added; these are not —
+    /// they come out of a durable blob, and a blob whose counts wrap past `usize::MAX` would produce a
+    /// *small* sum and pass the very comparison it should have failed. Saturating fails closed: an
+    /// impossible total is `usize::MAX`, which is over every ceiling. ⓘ `checked_add` would need a
+    /// fourth answer for a case that has exactly one right one.
+    /// Put `n` receive chains in without asking anything, the way a durable blob does.
+    ///
+    /// ⚡⚡ **Test-only, and it exists because the guard it tests cannot be reached through this
+    /// build's own API.** [`Chains::recv_prepare`] refuses the 2049th chain, so no sequence of calls
+    /// here produces state [`Chains::within_limits`] would refuse — and *unreachable today* is exactly
+    /// the argument that leaves a call site untested until the day a limit is lowered and it is not
+    /// unreachable any more. ⓘ What it simulates is a checkpoint written by a build whose ceiling was
+    /// higher, which is the case the call site is there for.
+    #[cfg(test)]
+    pub(crate) fn force_recv_chains(&mut self, n: usize) {
+        for i in self.recv.len()..n {
+            self.recv.insert(
+                (
+                    "bafy-forced".into(),
+                    format!("did:plc:forced{i}"),
+                    "k".into(),
+                ),
+                Chain::rooted(&[0u8; 32], "bafy-forced", "did:plc:forced", "k"),
+            );
+        }
+    }
+
     pub(crate) fn within_limits(&self, elsewhere: Totals) -> Result<()> {
-        if self.recv_chains() > MAX_RECV_CHAINS {
-            return Err(EngineError::ResourceLimit(
+        for (mine, total, per_channel, per_device, one, all) in [
+            (
+                self.recv_chains(),
+                elsewhere.chains,
+                MAX_RECV_CHAINS,
+                MAX_RECV_CHAINS_TOTAL,
                 "this channel is holding as many receive chains as it will hold",
-            ));
-        }
-        if self.recv_chains() + elsewhere.chains > MAX_RECV_CHAINS_TOTAL {
-            return Err(EngineError::ResourceLimit(
                 "this device is holding as many receive chains as it will hold",
-            ));
-        }
-        if self.skipped_keys() > MAX_RETAINED_KEYS {
-            return Err(EngineError::ResourceLimit(
+            ),
+            (
+                self.skipped_keys(),
+                elsewhere.retained,
+                MAX_RETAINED_KEYS,
+                MAX_RETAINED_KEYS_TOTAL,
                 "this channel is holding as many retained message keys as it will hold",
-            ));
-        }
-        if self.skipped_keys() + elsewhere.retained > MAX_RETAINED_KEYS_TOTAL {
-            return Err(EngineError::ResourceLimit(
                 "this device is holding as many retained message keys as it will hold",
-            ));
+            ),
+        ] {
+            if mine > per_channel {
+                return Err(EngineError::ResourceLimit(one));
+            }
+            if mine.saturating_add(total) > per_device {
+                return Err(EngineError::ResourceLimit(all));
+            }
         }
         Ok(())
     }

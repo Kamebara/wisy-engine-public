@@ -494,13 +494,12 @@ fn forgetting_an_epoch_takes_every_key_derived_from_it() {
     )
     .unwrap();
     let text = String::from_utf8_lossy(&bytes);
-    // ⓘ Twice, and both are the record rather than a chain: format 8 seals the accepted record and
-    // the settled floor separately, and at genesis the floor **is** that record. A chain would be a
-    // third.
+    // ⓘ Once, and it is the accepted record: format 9 dropped the compacted floor that used to carry
+    // a second copy of the same address. A chain would be another.
     assert_eq!(
         text.matches(cid.as_str()).count(),
-        2,
-        "the accepted record and the floor it settled; no chain does"
+        1,
+        "the accepted record and nothing else; no chain names it"
     );
     assert!(!text.contains("\"skipped\""));
 }

@@ -558,3 +558,119 @@ fn self_index_seals_to_the_identity_and_to_nobody_else() {
     assert_eq!(restored.open_self_index(sealed.clone()).unwrap(), uri);
     assert!(bob.open_self_index(sealed).is_err());
 }
+
+// ⚡⚡ **The four fork statements across the bridge, because existing in Rust is not the same as
+// existing for a phone.** A channel whose height is an argument cannot change its membership until
+// somebody withdraws or a quorum carries — so a mobile client with no way to *make* either statement
+// has a stall it cannot end. This walks the whole path in one test: both engines accept two rivals,
+// one minter withdraws through the binding, and the other reads the statement in through it.
+#[test]
+fn a_withdrawal_signed_and_read_through_the_bridge_ends_an_argument() {
+    let alice = Engine::from_identity_seed("did:plc:alice".to_string(), identity_seed(5)).unwrap();
+    let bob = Engine::from_identity_seed("did:plc:bob".to_string(), identity_seed(6)).unwrap();
+    let bobs_mint: EngineDeviceKeyMint =
+        serde_json::from_str(&bob.mint_device_key("phone".to_string(), NOW).unwrap()).unwrap();
+
+    let mut params: EngineProvisionParams = serde_json::from_str(&provision_json(&alice)).unwrap();
+    params.members.push(EngineMember {
+        did: bob.did(),
+        is_operator: false,
+        identity_cid: "bafy-bob".to_string(),
+        identity_seq: 1,
+        device_keys: vec![bobs_mint.key.clone()],
+    });
+    let first: EngineBundle = serde_json::from_str(
+        &alice
+            .provision_epoch(serde_json::to_string(&params).unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    let readings = vec![
+        reading(&alice, "bafy-alice", &params.members[0].device_keys),
+        reading(&bob, "bafy-bob", &params.members[1].device_keys),
+    ];
+    let accept = |bundle: &EngineBundle, rkey: &str, cid: &str| {
+        serde_json::to_string(&EngineAcceptParams {
+            next: EngineLocatedBundle {
+                bundle: bundle.clone(),
+                rkey: rkey.to_string(),
+                cid: cid.to_string(),
+            },
+            founded_by: ALICE.to_string(),
+            resolved: readings.clone(),
+        })
+        .unwrap()
+    };
+    for e in [&alice, &bob] {
+        e.accept_epoch(accept(&first, "3kbundleone", "bafy-ep1"))
+            .unwrap();
+    }
+
+    // Two rivals at height 2 — alice's and bob's, on the genesis they both accepted.
+    let rival = |minter: &Engine, epoch_id: &str| -> EngineBundle {
+        let mut at_two = params.clone();
+        at_two.epoch_id = epoch_id.to_string();
+        at_two.epoch_number = 2;
+        at_two.bundle_rkey = format!("3kbundle{epoch_id}");
+        at_two.previous_epoch_id = Some(first.epoch_id.clone());
+        at_two.previous_member_set_hash = Some(first.member_set_hash.clone());
+        at_two.previous_bundle_cid = Some("bafy-ep1".to_string());
+        serde_json::from_str(
+            &minter
+                .provision_epoch(serde_json::to_string(&at_two).unwrap())
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    let a2 = rival(&alice, "ep2a");
+    let b2 = rival(&bob, "ep2b");
+    for e in [&alice, &bob] {
+        e.accept_epoch(accept(&a2, "3kbundleep2a", "bafy-ep2a"))
+            .unwrap();
+        e.accept_epoch(accept(&b2, "3kbundleep2b", "bafy-ep2b"))
+            .unwrap();
+    }
+    let contested = |e: &Engine| -> EngineChannelHead {
+        serde_json::from_str(
+            &e.channel_head(ALICE.to_string(), "chan".to_string())
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    assert!(contested(&alice).contested);
+
+    // ⇒ Bob signs the withdrawal through the binding, and alice reads it in through the binding.
+    let yielded = bob
+        .withdraw_at(
+            ALICE.to_string(),
+            "chan".to_string(),
+            "bafy-ep2a".to_string(),
+        )
+        .unwrap();
+    alice.accept_withdrawal(yielded.clone()).unwrap();
+    for e in [&alice, &bob] {
+        let head = contested(e);
+        assert!(!head.contested);
+        assert_eq!(head.cid, "bafy-ep2a");
+        assert_eq!(head.withdrawn, vec!["bafy-ep2b".to_string()]);
+    }
+
+    // ⚡ And a vote crosses the same way. ⓘ Nothing is contested any more, so what this proves is the
+    // marshalling and the standing check — alice is in genesis's `mayMint`, so the statement is one
+    // she may make; the arithmetic it feeds has its own tests.
+    let carried = alice
+        .vote_for(
+            ALICE.to_string(),
+            "chan".to_string(),
+            "bafy-ep2a".to_string(),
+        )
+        .unwrap();
+    bob.accept_vote(carried).unwrap();
+    assert_eq!(contested(&bob).cid, "bafy-ep2a");
+
+    // ⚠ A statement about a record this engine never accepted is *not yet*, across the bridge too.
+    let stranger =
+        Engine::from_identity_seed("did:plc:carol".to_string(), identity_seed(9)).unwrap();
+    assert!(stranger.accept_withdrawal(yielded).is_err());
+}

@@ -29,6 +29,30 @@ pub enum EngineError {
     /// was allocated, no key derived, nothing evicted to make room. An eviction would be a choice
     /// about what to forget, and an attacker who can make the engine choose is an attacker choosing.
     ResourceLimit(&'static str),
+    /// This channel's canonical evidence has met a limit, and what it needs is a new cryptographic
+    /// beginning rather than a larger reader.
+    ///
+    /// ⚡⚡ **Its own variant, because it is the one refusal a retry never fixes.** A
+    /// [`EngineError::ResourceLimit`] says *this device is full* — another device reads the same
+    /// records, and forgetting something here makes room. This says the **chain** has grown past what
+    /// any reader will carry: `4096` epoch records, or an exceptionally large fork argument well
+    /// before that. The answer is a continuation of the same channel — same place, new chain, old
+    /// history still readable — which is a thing a person is asked about, not a thing a caller
+    /// retries.
+    ///
+    /// ⚠⚠ **Nothing was changed by the refusal.** The evidence is left exactly as it was, so the
+    /// records already accepted stay readable while the continuation is arranged. ⓘ A delivery that
+    /// merely repeated itself is *not* this — that is a `ResourceLimit`, and the answer is to deliver
+    /// it once.
+    ChannelReinitializationRequired(&'static str),
+    /// The operation named something this engine has not established yet, so it did nothing.
+    ///
+    /// ⚡⚡ **Retryable, and that is the whole distinction from `Invalid`.** A withdrawal about a
+    /// record this device has not fetched is not a wrong withdrawal — it is one that cannot be checked
+    /// *yet*. Answered as malformed, delivery order would decide which honest statements a channel
+    /// ever holds; answered as this, the caller fetches what is named and hands the same statement in
+    /// again, and it is accepted.
+    MissingDependency(&'static str),
     /// The platform could not supply randomness, so nothing was generated, sealed or minted.
     ///
     /// ⚡⚡ **Its own variant rather than a `Crypto` message, because a caller acts on it differently.**
@@ -62,6 +86,10 @@ impl core::fmt::Display for EngineError {
             EngineError::Invalid(m) => write!(f, "invalid input: {m}"),
             EngineError::Crypto(m) => write!(f, "crypto error: {m}"),
             EngineError::ResourceLimit(m) => write!(f, "resource limit: {m}"),
+            EngineError::ChannelReinitializationRequired(m) => {
+                write!(f, "this channel must be started again: {m}")
+            }
+            EngineError::MissingDependency(m) => write!(f, "not established yet: {m}"),
             EngineError::UnsupportedVersion(v) => write!(f, "unsupported protocol version: {v}"),
             EngineError::RandomnessUnavailable => {
                 write!(f, "operating-system randomness is unavailable")

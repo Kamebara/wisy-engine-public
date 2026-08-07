@@ -403,18 +403,31 @@ pub struct EngineAcceptedEpoch {
     /// in accepts every epoch and holds none of them. A wrap that *was* addressed to this device and did
     /// not open is not this — that is an error, and [`EngineRecoveryFault`] is where it surfaces late.
     pub held: bool,
-    /// The record this one must be minted again on, when it is a **valid join that landed on a height
-    /// somebody else has already settled**. `None` in every ordinary acceptance.
+    /// Where this join would have to be minted again to be on the canonical chain. `None` in every
+    /// ordinary acceptance.
     ///
-    /// ⚡⚡ **The third thing a record can be, and it is neither accepted nor refused.** A newcomer is
-    /// outside the parent's `mayMint` set by construction, so no withdrawal at that slot speaks about
-    /// them — their record cannot contest a settled height without dragging `settledHeight` backwards,
-    /// and it cannot be discarded either, because nothing about the join was wrong. ⇒ admission is
-    /// **portable**: the claim is on the channel rather than on a slot, so it is made again on the
-    /// canonical tip ([[D62.1]]). ⓘ Nothing was held and nothing was stored — re-minting is a decision
-    /// somebody takes again, which is why it is a rebase and never a union.
+    /// ⚡⚡ **Advice attached to an ordinary acceptance, and never a third outcome.** The record *was*
+    /// accepted: it is in evidence, its root is held, its messages are readable. A newcomer is outside
+    /// the parent's `mayMint` set by construction, so nothing anybody signs at that slot speaks about
+    /// them, and admission is **portable** — the claim is on the channel rather than on a slot. What
+    /// this says is only *the chain is over here now*.
+    ///
+    /// ⚠⚠ **Revisable.** It is recomputed from the tip, so an argument that resolves the other way
+    /// takes it back, and a tip that moves again changes where it points. ⓘ Nothing is ever re-minted
+    /// automatically — re-minting is a decision somebody takes, which is why it is a rebase and never
+    /// a union.
     #[serde(default)]
     pub rebase_onto: Option<String>,
+}
+
+/// One valid join that is off the canonical chain, and the record to mint it again on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineRebase {
+    /// The admission-minted record that is off the canonical path.
+    pub cid: String,
+    /// The record to mint the same join again on: this reader's tip.
+    pub onto: String,
 }
 
 /// One channel where a device key that has just arrived was addressed by the accepted head, and the
@@ -484,16 +497,6 @@ pub struct EngineChannelHead {
     pub cid: String,
     /// The channel's identity-sequence floor after the head, DID-sorted.
     pub seq_floor: Vec<EngineSeqFloor>,
-    /// The highest height no admissible rival can ever appear at again. `0` when even the first is
-    /// open.
-    ///
-    /// ⚡⚡ **Irreversible, and the only field here that is.** `cid` is expected to retreat — it is
-    /// where this reader is *working*, and epoch keys are cumulative so retreating costs no reader
-    /// anything. This one never moves down, because it moves only when every authorised minter but
-    /// the winner's has signed the height away ([[D62]]).
-    pub settled_height: u64,
-    /// The record settled at that height, if any height is.
-    pub settled_cid: Option<String>,
     /// Whether some height of this chain is an argument nobody has resolved.
     ///
     /// ⚠⚠ **This is the field a client owes the person an explanation from — and the explanation is
@@ -503,14 +506,14 @@ pub struct EngineChannelHead {
     /// revocation — until a withdrawal or a quorum lands. That is the whole of what phase 5.1 costs,
     /// and it falls in exactly one place.
     pub contested: bool,
-    /// Every live record above the settled height, address-sorted.
+    /// Every live record, address-sorted.
     pub branches: Vec<String>,
     /// Every record a withdrawal killed, address-sorted. ⓘ Reported because *dead* and *never seen*
     /// must not look alike to a caller either.
     pub withdrawn: Vec<String>,
-    /// Every admission-minted record that landed on a settled slot it did not win: **valid joins that
-    /// must be minted again on `cid`**.
-    pub rebase: Vec<String>,
+    /// Every live join that is off the canonical chain, and where it would have to be minted again to
+    /// be on it. ⚠ Advice, revised whenever `cid` moves — see [`EngineRebase`].
+    pub rebase: Vec<EngineRebase>,
 }
 
 /// Inputs to provision a new epoch. The provisioner is always the engine's own identity.

@@ -32,9 +32,8 @@ impl Engine {
         let payload = CheckpointPayload {
             channel: channel.clone(),
             records: state.branches.sealed(),
-            withdrawals: state.branches.withdrawals().to_vec(),
-            votes: state.branches.votes().to_vec(),
-            fork_floor: state.branches.floor().cloned(),
+            withdrawals: state.branches.withdrawals().clone(),
+            votes: state.branches.votes().clone(),
             floor: seq_floor(&state.floor),
             // ⓘ Derived rather than tracked: an anchor is only ever established for a member coverage
             // confirmed, and confirming a member is what raises their floor — so the floor's DIDs are
@@ -121,7 +120,6 @@ impl Engine {
             records,
             withdrawals,
             votes,
-            fork_floor,
             floor,
             anchors,
             devices,
@@ -174,8 +172,7 @@ impl Engine {
         // sealed verdict is a second answer to a question the function already answers. A build whose
         // canonicalization was corrected would otherwise come back from a checkpoint still believing
         // the old one — [[I13]] failing across a restart instead of across a network.
-        let branches =
-            Branches::restore(&channel.founded_by, records, withdrawals, votes, fork_floor)?;
+        let branches = Branches::restore(&channel.founded_by, records, withdrawals, votes)?;
         // ⚠ Every branch's root, not the tip's: a losing branch's messages stay readable, and every
         // epoch below the tip is one this device is still expected to be able to open.
         let mut roots = Vec::new();
@@ -185,6 +182,10 @@ impl Engine {
                 roots.push((at.clone(), key));
             }
         }
+        // ⚠⚠ **And the whole set of them is decided before any of it goes in.** Held one at a time
+        // after the state was installed, a checkpoint whose second root met a slot already holding a
+        // different key was refused with the first already taken up and the channel already restored.
+        let staged = self.stage_holds(&channel, roots)?;
         // ⚠⚠ **The chains are counted before they are installed, because arriving whole was a way
         // round every ceiling that guards them.** [`Chains::recv_prepare`] refuses the chain that
         // would cross a limit; a checkpoint put the whole set in at once and was asked nothing. ⓘ
@@ -201,9 +202,7 @@ impl Engine {
         let summary = head_of(&channel, &state);
         self.identities = identities;
         self.channels.insert(channel.clone(), state);
-        for (at, key) in roots {
-            self.hold(&channel, &at.bundle.epoch_id, key, Some(&at))?;
-        }
+        self.install_holds(&channel, staged);
         Ok(summary)
     }
 }

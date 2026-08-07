@@ -346,10 +346,13 @@ pub(super) fn commits_to(
 /// One channel's acceptance state as the boundary reports it.
 ///
 /// ⚡⚡ **A head is now a reading rather than a record**, so what crosses is the whole answer: where
-/// this reader is working, what can no longer be argued about, which branches are live, and which
-/// valid joins have to be minted again somewhere else. A caller given only *the head* could not tell a
-/// settled chain from a contested one, and *contested* is the state where a client owes the person an
-/// explanation of why nothing will send.
+/// this reader is working, which branches are live, which of them a withdrawal killed, and which valid
+/// joins would have to be minted again somewhere else to be on this chain. A caller given only *the
+/// head* could not tell a quiet chain from a contested one, and *contested* is the state where a client
+/// owes the person an explanation of why membership will not change.
+///
+/// ⚠ Everything here is expected to move. Protocol 5 v1 has no irreversible field: the tip retreats
+/// when new evidence arrives, and that costs no reader anything because epoch keys are cumulative.
 pub(super) fn head_of(channel: &EngineChannelIdentity, state: &ChannelState) -> EngineChannelHead {
     let canonical = state.branches.canonical();
     let tip = state.branches.tip();
@@ -361,17 +364,17 @@ pub(super) fn head_of(channel: &EngineChannelIdentity, state: &ChannelState) -> 
         epoch_number: tip.map(|b| b.located.bundle.epoch_number).unwrap_or(0),
         cid: canonical.tip.clone().unwrap_or_default(),
         seq_floor: seq_floor(&state.floor),
-        settled_height: canonical.settled_height,
-        settled_cid: canonical.settled_cid.clone(),
-        // ⓘ Any height, not the top one: an argument anywhere is what stops the chain climbing past
-        // it, and a caller that only knew about the highest would report a stalled channel as healthy.
-        contested: canonical
-            .statuses
-            .values()
-            .any(|s| matches!(s, HeightStatus::Contested(_))),
+        contested: canonical.contested(),
         branches: canonical.branches.clone(),
         withdrawn: canonical.withdrawn.clone(),
-        rebase: canonical.rebase.clone(),
+        rebase: canonical
+            .rebase
+            .iter()
+            .map(|r| EngineRebase {
+                cid: r.cid.clone(),
+                onto: r.onto.clone(),
+            })
+            .collect(),
     }
 }
 

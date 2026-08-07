@@ -375,40 +375,7 @@ impl Engine {
             ));
         }
 
-        // 8 · ⚠⚠ **What the canonicalization says with this record in it — asked before anything
-        // moves.** Three answers, and only one of them is *accepted*: it joins the branch set, or it
-        // is a valid join that landed on a height somebody else has already settled and must be minted
-        // again on the canonical tip ([[D62.1]]), or the whole evidence set is more than this engine
-        // will read.
-        let shadow = BranchRecord {
-            cid: next.cid.clone(),
-            height: bundle.epoch_number,
-            parent: bundle.previous_bundle_cid.clone(),
-            minter: bundle.created_by.clone(),
-            authority,
-            may_mint_next: may_mint_next.clone(),
-        };
-        let reading = match self.channels.get(&channel) {
-            Some(state) => state.branches.reading_with(&shadow)?,
-            None => Branches::new(&founded_by).reading_with(&shadow)?,
-        };
-        if reading.rebase.contains(&next.cid) {
-            // ⚡ Nothing is held and nothing is stored: the record is not part of this chain, and the
-            // caller's answer is *mint the same join again, on the tip this names*. ⓘ Which is the one
-            // place `rebase` is a live outcome rather than an arithmetic category — see [[D62.1]].
-            return Ok(EngineAcceptedEpoch {
-                epoch_id: bundle.epoch_id.clone(),
-                delta,
-                confirmed: seq_floor(verified.confirmed()),
-                unverified: verified.unverified().to_vec(),
-                seq_floor: seq_floor(&floor),
-                first_contact: Vec::new(),
-                held: false,
-                rebase_onto: reading.tip.clone(),
-            });
-        }
-
-        // 9 · Last of the checks, because nothing above it depends on this engine being a member at
+        // 8 · Last of the checks, because nothing above it depends on this engine being a member at
         // all: a reader walking a chain for a channel it is not in accepts every epoch and holds none.
         // ⓘ [`Engine::open_epoch`] reads; it installs nothing.
         let root = self.open_epoch(&founded_by, bundle, &next.rkey)?;
@@ -441,14 +408,37 @@ impl Engine {
         // before the offending one, and written their device keys, for a chain it then declined to
         // advance. A caller cannot undo any of that, and the retry meets the wreckage of the attempt.
         let fresh = self.stage_devices(rows)?;
-        let last = AcceptedRecord {
-            epoch_id: bundle.epoch_id.clone(),
-            delta,
-            confirmed: seq_floor(verified.confirmed()),
-            unverified: verified.unverified().to_vec(),
-            seq_floor: seq_floor(&floor),
-            first_contact,
+        let branch = AcceptedBranch {
+            located: next.clone(),
+            last: AcceptedRecord {
+                epoch_id: bundle.epoch_id.clone(),
+                delta,
+                confirmed: seq_floor(verified.confirmed()),
+                unverified: verified.unverified().to_vec(),
+                seq_floor: seq_floor(&floor),
+                first_contact,
+            },
+            authority,
+            may_mint_next,
         };
+        // ⚠⚠ **The last two fallible answers are asked here, above the line, for that same reason.**
+        // Taking up the root was a step *after* the branch had gone into the store, so an epoch whose
+        // slot was already holding a different key left the channel advanced to a record this engine
+        // could not open. ⇒ both come back as values, and everything below only applies them.
+        //
+        // ⚡⚡ **And there is no longer a third answer here.** A join that landed off the canonical
+        // chain used to be neither accepted nor refused — returned as a rebase, with nothing held and
+        // nothing stored. Protocol 5 v1 removed that, because advice has to be **revisable**: the tip
+        // moves as evidence arrives, and an answer handed to a caller who then discarded the record
+        // could never be taken back. ⇒ the record is accepted like any other, its root is held, its
+        // messages stay readable, and where it would have to be minted again is recomputed from the
+        // tip every time anybody asks.
+        let reading = match self.channels.get(&channel) {
+            Some(state) => state.branches.reading_with(&branch.shadow())?,
+            None => Branches::new(&founded_by).reading_with(&branch.shadow())?,
+        };
+        let staged = self.stage_holds(&channel, root.map(|key| (next.clone(), key)))?;
+
         // ⓘ The chains carry across the height, because they are per **branch** and not per head: a
         // message of epoch `N` can still arrive after `N+1` is accepted, and its chain is the one that
         // knows which of its positions have already been spent.
@@ -461,15 +451,8 @@ impl Engine {
                 chains: Chains::default(),
             });
         state.floor = floor;
-        state.branches.adopt(AcceptedBranch {
-            located: next.clone(),
-            last,
-            authority,
-            may_mint_next,
-        })?;
-        if let Some(key) = root {
-            self.hold(&channel, &bundle.epoch_id, key, Some(&next))?;
-        }
+        state.branches.install(branch, reading);
+        self.install_holds(&channel, staged);
         self.install_devices(fresh);
         self.identities.extend(anchors);
         self.answer(&channel, &next.cid)
@@ -874,7 +857,13 @@ impl Engine {
             seq_floor: last.seq_floor,
             first_contact: last.first_contact,
             held: self.holds_branch(channel, cid),
-            rebase_onto: None,
+            // ⚡ Read off the current canonicalization rather than recorded when the record arrived:
+            // where a join would have to be minted again is a fact about where the chain is **now**,
+            // and the chain moves.
+            rebase_onto: self
+                .channels
+                .get(channel)
+                .and_then(|s| s.branches.rebase_onto(cid)),
         })
     }
 
@@ -904,57 +893,119 @@ impl Engine {
         key: Zeroizing<[u8; EPOCH_KEY_LEN]>,
         at: Option<&EngineLocatedBundle>,
     ) -> Result<()> {
+        let staged = self.stage_hold(channel, epoch_id, key, at, &mut BTreeMap::new())?;
+        self.install_holds(channel, vec![staged]);
+        Ok(())
+    }
+
+    /// Every root a whole set of accepted records would take up, decided against the store **and
+    /// against each other** before any of them goes in.
+    ///
+    /// ⚡⚡ **A set arriving at once was a way round the one refusal that guards this map.** A
+    /// checkpoint restores many roots; asked one at a time against the live store, each was checked
+    /// against a store the previous ones had already changed — and a failure halfway left the earlier
+    /// ones installed for a channel whose state was then never written. ⇒ the decision is taken over
+    /// the whole set, on an overlay, and comes back as a list of steps that cannot fail.
+    pub(super) fn stage_holds(
+        &self,
+        channel: &EngineChannelIdentity,
+        roots: impl IntoIterator<Item = (EngineLocatedBundle, Zeroizing<[u8; EPOCH_KEY_LEN]>)>,
+    ) -> Result<Vec<HoldStep>> {
+        let mut after: BTreeMap<EpochSlot, Option<Zeroizing<[u8; EPOCH_KEY_LEN]>>> =
+            BTreeMap::new();
+        roots
+            .into_iter()
+            .map(|(at, key)| {
+                let epoch_id = at.bundle.epoch_id.clone();
+                self.stage_hold(channel, &epoch_id, key, Some(&at), &mut after)
+            })
+            .collect()
+    }
+
+    /// One root's step, against the store as `after` says it will be by the time this one applies.
+    ///
+    /// ⚠⚠ **The destination is looked at before it is written to, and that ordering is the rule.** A
+    /// promotion that inserted first was an unconditional overwrite of whatever the address already
+    /// held — and the *"an epoch has one key"* check then compared the incoming root against the copy
+    /// the promotion had just put there, so it agreed with itself and passed. The one refusal that
+    /// guards this map was unreachable from the one path that moves an entry across it.
+    fn stage_hold(
+        &self,
+        channel: &EngineChannelIdentity,
+        epoch_id: &str,
+        key: Zeroizing<[u8; EPOCH_KEY_LEN]>,
+        at: Option<&EngineLocatedBundle>,
+        after: &mut BTreeMap<EpochSlot, Option<Zeroizing<[u8; EPOCH_KEY_LEN]>>>,
+    ) -> Result<HoldStep> {
         let branch = at.map(|located| Branch {
             cid: located.cid.clone(),
             tag: branch_tag_of(key.as_slice(), channel, &located.cid),
             senders: admissible_senders(&located.bundle),
             protocol_version: located.bundle.protocol_version,
         });
-        let pending = (channel.clone(), EpochSlot::Pending(epoch_id.to_string()));
+        let pending = EpochSlot::Pending(epoch_id.to_string());
         let slot = match at {
-            Some(located) => (channel.clone(), EpochSlot::Published(located.cid.clone())),
+            Some(located) => EpochSlot::Published(located.cid.clone()),
             None => pending.clone(),
         };
-        // ⚡ The promotion: whatever this minter was holding under the name it chose is now filed
-        // under the address the repository assigned, and the chosen name is gone. ⓘ Only for the
-        // record it was minted as — a *different* record of the same `epochId` is a rival, and its
-        // root is its own.
-        //
-        // ⚠⚠ **The destination is looked at before it is written to, and that ordering is the rule.**
-        // A promotion that inserted first was an unconditional overwrite of whatever the address
-        // already held — and the *"an epoch has one key"* check below then compared the incoming root
-        // against the copy the promotion had just put there, so it agreed with itself and passed. The
-        // one refusal that guards this map was unreachable from the one path that moves an entry
-        // across it. ⇒ nothing is promoted into a taken slot unless the two roots already agree, and
-        // where they do not **both slots are left exactly as they were** for the refusal below to
-        // report.
-        if at.is_some() {
-            if let Some(held) = self.epoch_keys.remove(&pending) {
-                let promotes = bool::from(held.root.as_slice().ct_eq(key.as_slice()))
-                    && self.epoch_keys.get(&slot).is_none_or(|there| {
-                        bool::from(there.root.as_slice().ct_eq(held.root.as_slice()))
-                    });
-                if promotes {
-                    self.epoch_keys.insert(slot.clone(), held);
-                } else {
-                    self.epoch_keys.insert(pending, held);
-                }
-            }
+        let root_at = |after: &BTreeMap<_, Option<Zeroizing<[u8; EPOCH_KEY_LEN]>>>,
+                       s: &EpochSlot| {
+            after.get(s).cloned().unwrap_or_else(|| {
+                self.epoch_keys
+                    .get(&(channel.clone(), s.clone()))
+                    .map(|h| h.root.clone())
+            })
+        };
+
+        // ⚡ The promotion: whatever this minter was holding under the name it chose is filed under
+        // the address the repository assigned, and the chosen name is gone. ⓘ Only for the record it
+        // was minted as — a *different* record of the same `epochId` is a rival, and its root is its
+        // own. ⇒ nothing is promoted into a taken slot unless the two roots already agree.
+        let promotes = at.is_some()
+            && root_at(after, &pending).is_some_and(|there| {
+                bool::from(there.as_slice().ct_eq(key.as_slice()))
+                    && root_at(after, &slot)
+                        .is_none_or(|dest| bool::from(dest.as_slice().ct_eq(there.as_slice())))
+            });
+        if promotes {
+            after.insert(pending.clone(), None);
         }
-        if let Some(existing) = self.epoch_keys.get_mut(&slot) {
-            if !bool::from(existing.root.as_slice().ct_eq(key.as_slice())) {
+        if let Some(there) = root_at(after, &slot) {
+            if !bool::from(there.as_slice().ct_eq(key.as_slice())) {
                 return Err(EngineError::Invalid(
                     "a different key is already held for this epoch",
                 ));
             }
-            if existing.branch.is_none() {
-                existing.branch = branch;
-            }
-            return Ok(());
         }
-        self.epoch_keys
-            .insert(slot, HeldEpoch { root: key, branch });
-        Ok(())
+        after.insert(slot.clone(), Some(key.clone()));
+        Ok(HoldStep {
+            slot,
+            promotes: promotes.then_some(pending),
+            epoch: HeldEpoch { root: key, branch },
+        })
+    }
+
+    /// Apply what [`Engine::stage_holds`] decided. ⓘ Infallible by construction: every question it
+    /// could have answered *no* to was asked while nothing had moved.
+    pub(super) fn install_holds(&mut self, channel: &EngineChannelIdentity, steps: Vec<HoldStep>) {
+        for step in steps {
+            let slot = (channel.clone(), step.slot);
+            if let Some(pending) = step.promotes {
+                if let Some(held) = self.epoch_keys.remove(&(channel.clone(), pending)) {
+                    self.epoch_keys.entry(slot.clone()).or_insert(held);
+                }
+            }
+            match self.epoch_keys.get_mut(&slot) {
+                Some(existing) => {
+                    if existing.branch.is_none() {
+                        existing.branch = step.epoch.branch;
+                    }
+                }
+                None => {
+                    self.epoch_keys.insert(slot, step.epoch);
+                }
+            }
+        }
     }
 
     /// Whether this engine currently holds the key for one channel's epoch.

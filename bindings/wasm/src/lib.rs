@@ -16,9 +16,9 @@ use wasm_bindgen::prelude::*;
 
 use wisy_engine::{
     self as engine, EngineAcceptParams, EngineBundle, EngineChannelIdentity, EngineDeviceList,
-    EngineEncryptedRef, EngineEpochRef, EngineGateEnvelope, EngineIdentityRecord,
-    EnginePassphraseEnvelope, EngineProvisionParams, EngineRotationProof, EngineSealedField,
-    EngineSealedMessage,
+    EngineEncryptedRef, EngineEpochRef, EngineForkStatement, EngineGateEnvelope,
+    EngineIdentityRecord, EnginePassphraseEnvelope, EngineProvisionParams, EngineRotationProof,
+    EngineSealedField, EngineSealedMessage,
 };
 
 fn to_js<T: serde::Serialize>(value: &T) -> Result<JsValue, JsError> {
@@ -208,6 +208,44 @@ impl WasmEngine {
     pub fn channel_head(&self, channel: JsValue) -> Result<JsValue, JsError> {
         let channel: EngineChannelIdentity = from_js(channel)?;
         to_js(&self.inner.channel_head(&channel))
+    }
+
+    /// Sign a withdrawal: disown whatever this identity minted at the slot one record sits in, and
+    /// yield to that record. Returns the signed `EngineForkStatement` to publish, and reads it into
+    /// this engine's own evidence.
+    ///
+    /// ⚠⚠ **Irrevocable, and there is no revocation call.** It disowns the *slot* and never a named
+    /// record of this minter's — a minter who published two rivals would otherwise withdraw one and
+    /// keep the other.
+    #[wasm_bindgen(js_name = withdrawAt)]
+    pub fn withdraw_at(&mut self, channel: JsValue, yields_to: &str) -> Result<JsValue, JsError> {
+        let channel: EngineChannelIdentity = from_js(channel)?;
+        to_js(&self.inner.withdraw_at(&channel, yields_to)?)
+    }
+
+    /// Sign a vote carrying one rival at a contested height. `k = ⌊n/2⌋ + 1` of them move the tip.
+    #[wasm_bindgen(js_name = voteFor)]
+    pub fn vote_for(&mut self, channel: JsValue, cid: &str) -> Result<JsValue, JsError> {
+        let channel: EngineChannelIdentity = from_js(channel)?;
+        to_js(&self.inner.vote_for(&channel, cid)?)
+    }
+
+    /// Read somebody's withdrawal into this channel's evidence.
+    ///
+    /// ⚠ Three answers, not two. A statement about a record this engine has not accepted is *not yet*
+    /// — fetch it and hand the same statement in again. A statement whose slot or signer the records
+    /// contradict is invalid and nothing is stored.
+    #[wasm_bindgen(js_name = acceptWithdrawal)]
+    pub fn accept_withdrawal(&mut self, statement: JsValue) -> Result<(), JsError> {
+        let statement: EngineForkStatement = from_js(statement)?;
+        Ok(self.inner.accept_withdrawal(&statement)?)
+    }
+
+    /// Read somebody's vote into this channel's evidence.
+    #[wasm_bindgen(js_name = acceptVote)]
+    pub fn accept_vote(&mut self, statement: JsValue) -> Result<(), JsError> {
+        let statement: EngineForkStatement = from_js(statement)?;
+        Ok(self.inner.accept_vote(&statement)?)
     }
 
     /// Seal one channel's acceptance state to this identity, for reload after a restart. Only the same

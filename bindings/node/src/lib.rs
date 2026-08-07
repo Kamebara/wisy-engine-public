@@ -241,6 +241,54 @@ impl NodeEngine {
         env.to_js_value(&self.inner.channel_head(&channel))
     }
 
+    /// Sign a withdrawal: disown whatever this identity minted at the slot one record sits in, and
+    /// yield to that record. Returns the signed `EngineForkStatement` to publish, and reads it into
+    /// this engine's own evidence.
+    ///
+    /// ⚠⚠ **Irrevocable, and there is no revocation call.** It disowns the *slot* and never a named
+    /// record of this minter's — a minter who published two rivals would otherwise withdraw one and
+    /// keep the other.
+    #[napi(js_name = "withdrawAt")]
+    pub fn withdraw_at(
+        &mut self,
+        env: Env,
+        channel: JsUnknown,
+        yields_to: String,
+    ) -> Result<JsUnknown> {
+        let channel: engine::EngineChannelIdentity = env.from_js_value(channel)?;
+        let statement = self
+            .inner
+            .withdraw_at(&channel, &yields_to)
+            .map_err(to_napi)?;
+        env.to_js_value(&statement)
+    }
+
+    /// Sign a vote carrying one rival at a contested height. `k = ⌊n/2⌋ + 1` of them move the tip.
+    #[napi(js_name = "voteFor")]
+    pub fn vote_for(&mut self, env: Env, channel: JsUnknown, cid: String) -> Result<JsUnknown> {
+        let channel: engine::EngineChannelIdentity = env.from_js_value(channel)?;
+        let statement = self.inner.vote_for(&channel, &cid).map_err(to_napi)?;
+        env.to_js_value(&statement)
+    }
+
+    /// Read somebody's withdrawal into this channel's evidence.
+    ///
+    /// ⚠ Three answers, not two. A statement about a record this engine has not accepted is *not yet*
+    /// — fetch it and hand the same statement in again. A statement whose slot or signer the records
+    /// contradict is invalid and nothing is stored.
+    #[napi(js_name = "acceptWithdrawal")]
+    pub fn accept_withdrawal(&mut self, env: Env, statement: JsUnknown) -> Result<()> {
+        let statement: engine::EngineForkStatement = env.from_js_value(statement)?;
+        self.inner.accept_withdrawal(&statement).map_err(to_napi)
+    }
+
+    /// Read somebody's vote into this channel's evidence.
+    #[napi(js_name = "acceptVote")]
+    pub fn accept_vote(&mut self, env: Env, statement: JsUnknown) -> Result<()> {
+        let statement: engine::EngineForkStatement = env.from_js_value(statement)?;
+        self.inner.accept_vote(&statement).map_err(to_napi)
+    }
+
     /// Seal one channel's acceptance state to this identity, for reload after a restart. Only the same
     /// identity can load it back; an altered byte fails closed. ⚠ Authenticated, never fresh — a host
     /// that replays an older checkpoint rewinds only its own view.

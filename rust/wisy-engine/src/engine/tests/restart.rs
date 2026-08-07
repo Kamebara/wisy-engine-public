@@ -396,6 +396,52 @@ fn a_checkpoint_carries_retained_message_keys_and_they_still_open_their_messages
 }
 
 #[test]
+fn a_checkpoint_over_a_chain_ceiling_is_refused_whole_and_installs_nothing() {
+    // ⚡⚡ **The ceiling a set arriving *whole* used to walk round.** `recv_prepare` refuses the 2049th
+    // chain; a checkpoint put them all in at once and was asked nothing — so the bound was a property
+    // of *how* the state arrived rather than of the state. ⓘ The seal means a stranger cannot write
+    // this blob, so what the guard actually buys is that a build which **lowers** a ceiling cannot be
+    // walked back over it by its own older checkpoint. That case cannot be built through this build's
+    // API at all, which is why the chains are forced in — see `Chains::force_recv_chains`.
+    let mut alice = engine("did:plc:alice", 1);
+    let mut bob = engine("did:plc:bob", 2);
+    let (am, bm) = (member_of(&mut alice, true), member_of(&mut bob, false));
+    let readings = vec![reading_of(&alice, &am), reading_of(&bob, &bm)];
+    let first = provision(&mut alice, vec![am, bm]);
+    accept(&mut bob, &first, readings).unwrap();
+
+    // The honest checkpoint, kept for the retry below.
+    let honest = bob.export_channel_checkpoint(&chan()).unwrap();
+    bob.channels
+        .get_mut(&chan())
+        .unwrap()
+        .chains
+        .force_recv_chains(crate::chains::MAX_RECV_CHAINS + 1);
+    let overfull = bob.export_channel_checkpoint(&chan()).unwrap();
+
+    let mut restarted = engine("did:plc:bob", 2);
+    assert_eq!(
+        restarted.import_channel_checkpoint(&overfull).err(),
+        Some(EngineError::ResourceLimit(
+            "this channel is holding as many receive chains as it will hold"
+        ))
+    );
+    // ⛔ And **nothing** was installed. A refusal that had already written half the address book, or
+    // taken up a root for a channel it then had no state for, is a refusal in name only.
+    assert!(restarted.channel_head(&chan()).is_none());
+    assert!(restarted.channels.is_empty());
+    assert!(restarted.devices.is_empty());
+    assert!(restarted.identities.is_empty());
+    assert!(restarted.epoch_keys.is_empty());
+
+    // ⇒ And the same engine takes the honest checkpoint immediately afterwards, which is what makes
+    // the refusal a refusal rather than a poisoning.
+    let head = restarted.import_channel_checkpoint(&honest).unwrap();
+    assert_eq!(head.cid, "bafy-chan_epoch_1");
+    assert!(!restarted.identities.is_empty());
+}
+
+#[test]
 fn a_checkpoint_naming_one_address_twice_is_refused_rather_than_resolved() {
     // ⚠⚠ **`first-seen` one layer down, inside this engine's own storage.** The restored records
     // were collected into a map keyed by content address, so two entries under one address were
@@ -413,12 +459,23 @@ fn a_checkpoint_naming_one_address_twice_is_refused_rather_than_resolved() {
     assert_eq!(sealed.len(), 1);
     let twice = vec![sealed[0].clone(), sealed[0].clone()];
     assert_eq!(
-        Branches::restore("did:plc:alice", twice, vec![], vec![], None).err(),
+        Branches::restore(
+            "did:plc:alice",
+            twice,
+            Default::default(),
+            Default::default()
+        )
+        .err(),
         Some(EngineError::Invalid(
             "this checkpoint carries two records of the channel under one content address"
         ))
     );
     // ⇒ And the honest set still restores, so what was refused was the duplication and not the shape.
-    Branches::restore("did:plc:alice", sealed, vec![], vec![], None)
-        .expect("one record under one address");
+    Branches::restore(
+        "did:plc:alice",
+        sealed,
+        Default::default(),
+        Default::default(),
+    )
+    .expect("one record under one address");
 }

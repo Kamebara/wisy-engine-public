@@ -37,7 +37,7 @@ use wisy_protocol::epoch::{
     epoch_key_commitment, generate_epoch_key, unwrap_epoch_key_for_device,
     wrap_epoch_key_for_device, DeviceWrapContext, WrappedEpochKey, EPOCH_KEY_LEN,
 };
-use wisy_protocol::fork::{BranchRecord, Floor, HeightStatus, MintAuthority, Vote, Withdrawal};
+use wisy_protocol::fork::{MintAuthority, Statements};
 use wisy_protocol::identity::{
     fingerprints_from_public, Fingerprints, Identity, CRYPTO_IDENTITY_VERSION, CRYPTO_SUITE,
 };
@@ -64,7 +64,7 @@ use crate::types::{
     EngineDeviceSnapshot, EngineDna, EngineEncryptedRef, EngineEpochRef, EngineFingerprints,
     EngineForkStatement, EngineGateEnvelope, EngineIdentityRecord, EngineLocatedBundle,
     EngineLocatedIdentity, EngineMemberSetEntry, EngineNotWrapped, EnginePassphraseEnvelope,
-    EnginePolicy, EngineProvisionParams, EngineQuestionGate, EngineRecoveryFault,
+    EnginePolicy, EngineProvisionParams, EngineQuestionGate, EngineRebase, EngineRecoveryFault,
     EngineRotationProof, EngineSealedField, EngineSealedMessage, EngineSeqFloor, EngineShadowSeal,
     EngineTransitionDelta, EngineWrappedKey,
 };
@@ -185,6 +185,20 @@ struct HeldEpoch {
     branch: Option<Branch>,
 }
 
+/// One root's effect on the key store, decided before anything moves.
+///
+/// ⓘ A value rather than a mutation, for [`Engine::stage_devices`]'s reason: a set of roots restored
+/// at once has to be checked against each other as well as against the store, and a refusal raised
+/// halfway through installing them is a refusal in name only.
+pub(super) struct HoldStep {
+    /// Where the root ends up.
+    slot: EpochSlot,
+    /// The pending slot it is promoted out of, when its minter is reading its own record back.
+    promotes: Option<EpochSlot>,
+    /// The root, and the record naming it.
+    epoch: HeldEpoch,
+}
+
 /// What one accepted record says about the epoch it carries, beyond the key.
 struct Branch {
     /// The record's content address — the chain coordinate, and the one value in it nobody chooses.
@@ -265,7 +279,7 @@ struct AcceptedRecord {
 /// local blob it wrote itself. They move for different reasons and at different times — a checkpoint
 /// whose layout changed under an unchanged protocol would otherwise be read as the old shape, which is
 /// the failure a version exists to make impossible.
-const CHECKPOINT_FORMAT: u32 = 8;
+const CHECKPOINT_FORMAT: u32 = 9;
 
 /// How many leading bytes of a sealed checkpoint are the format number.
 ///
@@ -290,17 +304,22 @@ struct CheckpointPayload {
     ///
     /// ⚠⚠ **Format 8's change, and it is not *more of the same field*.** A checkpoint that carried one
     /// head came back as an engine that had made a decision it could no longer justify: the rival it
-    /// had seen, the withdrawal that settled the height, and the branch whose root it was still
+    /// had seen, the withdrawal that ended the argument, and the branch whose root it was still
     /// holding were all gone, so a restored session answered *which chain is this* from a stored
     /// verdict instead of from evidence — which is [[I13]] failing across a restart rather than across
     /// a network.
+    ///
+    /// ⓘ Format 9 dropped the compacted floor with the settlement it stood on, and normalized the
+    /// statements. There is **no bridge**: Protocol 5 is unreleased, so an older blob is refused by
+    /// the four leading bytes rather than interpreted.
     records: Vec<AcceptedBranch>,
-    /// The withdrawals and votes this engine has verified, and the settled record they have been
-    /// compacted down to. ⓘ The canonicalization itself is **not** sealed: it is `f(evidence)`, and a
-    /// stored copy is a second answer that a build with a corrected function would keep believing.
-    withdrawals: Vec<Withdrawal>,
-    votes: Vec<Vote>,
-    fork_floor: Option<Floor>,
+    /// The withdrawals and votes this engine has verified, **normalized**: one bounded row per
+    /// `(slot, signer)`, so what a restart has to carry is not a quantity a signer chooses.
+    ///
+    /// ⓘ The canonicalization itself is **not** sealed: it is `f(evidence)`, and a stored copy is a
+    /// second answer that a build with a corrected function would keep believing.
+    withdrawals: Statements,
+    votes: Statements,
     floor: Vec<EngineSeqFloor>,
     /// ⚠⚠ **Restored with the head, and the restart is worthless without it.** A checkpoint that
     /// carried the chain position and forgot whose keys the chain had established would come back
@@ -431,12 +450,16 @@ impl Engine {
     /// let a stranger choose the multiplier. ⓘ Summed at the moment of the question rather than kept
     /// as a running total: a counter maintained alongside the maps is a second answer to *how many*,
     /// and the two only ever disagree in the direction that allows more.
+    ///
+    /// ⚠ Saturating, for the reason [`crate::chains::Chains::within_limits`] gives: these counts come
+    /// out of durable blobs, and a sum that wrapped would be a *small* number handed to a comparison
+    /// that was supposed to refuse it.
     fn chains_elsewhere(&self, channel: &EngineChannelIdentity) -> crate::chains::Totals {
         self.channels.iter().filter(|(id, _)| *id != channel).fold(
             crate::chains::Totals::default(),
             |acc, (_, state)| crate::chains::Totals {
-                chains: acc.chains + state.chains.recv_chains(),
-                retained: acc.retained + state.chains.skipped_keys(),
+                chains: acc.chains.saturating_add(state.chains.recv_chains()),
+                retained: acc.retained.saturating_add(state.chains.skipped_keys()),
             },
         )
     }
