@@ -175,11 +175,7 @@ fn two_channels_at_one_rkey_founded_by_two_people_are_two_channels() {
     );
     assert!(
         bob.accept_epoch(EngineAcceptParams {
-            next: EngineLocatedBundle {
-                bundle: hers,
-                rkey: "3kbundle1".into(),
-                cid: "bafy-hers-1".into(),
-            },
+            next: hers,
             founded_by: "did:plc:mallory".into(),
             resolved: vec![reading_of(&mallory, &mm), reading_of(&bob, &bm)],
         })

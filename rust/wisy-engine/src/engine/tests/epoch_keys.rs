@@ -108,7 +108,7 @@ fn an_answer_is_never_invented_for_a_record_this_engine_does_not_hold() {
     assert_eq!(
         alice.answer(&chan(), "bafy-never-accepted").unwrap_err(),
         EngineError::Invalid(
-            "this engine holds no accepted record at the address it was asked to answer for"
+            "this engine holds no accepted record under the branch id it was asked to answer for"
         )
     );
 }

@@ -7,9 +7,8 @@
 
 use wisy_engine::{
     EngineAcceptParams, EngineAcceptedEpoch, EngineBundle, EngineChannelHead,
-    EngineChannelIdentity, EngineDeviceKey, EngineDeviceKeyMint, EngineFingerprints,
-    EngineLocatedBundle, EngineLocatedIdentity, EngineMember, EngineProvisionParams,
-    EngineRecoveryFault,
+    EngineChannelIdentity, EngineDeviceKey, EngineDeviceKeyMint, EngineFingerprints, EngineMember,
+    EngineProvisionParams, EngineRecoveryFault, EngineResolvedIdentity,
 };
 use wisy_uniffi::{
     derive_channel_ref, verify_epoch_bundle, verify_identity_record, verify_identity_successor,
@@ -273,7 +272,7 @@ fn signed_record(engine: &Engine, seq: u64, keys: &[EngineDeviceKey]) -> String 
         .unwrap()
 }
 
-fn reading(engine: &Engine, cid: &str, keys: &[EngineDeviceKey]) -> EngineLocatedIdentity {
+fn reading(engine: &Engine, keys: &[EngineDeviceKey]) -> EngineResolvedIdentity {
     let devices = serde_json::json!({
         "identitySeq": 1,
         "keys": serde_json::to_value(keys).unwrap(),
@@ -285,9 +284,8 @@ fn reading(engine: &Engine, cid: &str, keys: &[EngineDeviceKey]) -> EngineLocate
             devices.to_string(),
         )
         .unwrap();
-    EngineLocatedIdentity {
+    EngineResolvedIdentity {
         record: serde_json::from_str(&record_json).unwrap(),
-        cid: cid.to_string(),
         chain: Vec::new(),
     }
 }
@@ -320,16 +318,12 @@ fn an_epoch_is_accepted_through_the_bridge_and_refused_when_the_minter_key_is_no
     .unwrap();
 
     let readings = vec![
-        reading(&alice, "bafy-alice", &params.members[0].device_keys),
-        reading(&bob, "bafy-bob", &params.members[1].device_keys),
+        reading(&alice, &params.members[0].device_keys),
+        reading(&bob, &params.members[1].device_keys),
     ];
-    let accept = |resolved: Vec<EngineLocatedIdentity>| {
+    let accept = |resolved: Vec<EngineResolvedIdentity>| {
         serde_json::to_string(&EngineAcceptParams {
-            next: EngineLocatedBundle {
-                bundle: bundle.clone(),
-                rkey: "3kbundleone".to_string(),
-                cid: "bafy-ep1".to_string(),
-            },
+            next: bundle.clone(),
             founded_by: ALICE.to_string(),
             resolved,
         })
@@ -399,11 +393,7 @@ fn an_epoch_is_accepted_through_the_bridge_and_refused_when_the_minter_key_is_no
     let strangers_mint: EngineDeviceKeyMint =
         serde_json::from_str(&stranger.mint_device_key("dev".to_string(), NOW).unwrap()).unwrap();
     let mut lied_about = readings;
-    lied_about[0] = reading(
-        &stranger,
-        "bafy-alice",
-        std::slice::from_ref(&strangers_mint.key),
-    );
+    lied_about[0] = reading(&stranger, std::slice::from_ref(&strangers_mint.key));
     let elsewhere =
         Engine::from_identity_seed("did:plc:bob".to_string(), identity_seed(6)).unwrap();
     assert!(elsewhere.accept_epoch(accept(lied_about)).is_err());
@@ -447,21 +437,13 @@ fn an_epoch_is_accepted_through_the_bridge_and_refused_when_the_minter_key_is_no
             .unwrap(),
     )
     .unwrap();
-    let forged_reading = reading(
-        &forger,
-        "bafy-alice-forged",
-        std::slice::from_ref(&forgers_mint.key),
-    );
+    let forged_reading = reading(&forger, std::slice::from_ref(&forgers_mint.key));
     let refused = serde_json::to_string(&EngineAcceptParams {
-        next: EngineLocatedBundle {
-            bundle: second,
-            rkey: "3kbundletwo".to_string(),
-            cid: "bafy-ep2".to_string(),
-        },
+        next: second,
         founded_by: ALICE.to_string(),
         resolved: vec![
             forged_reading.clone(),
-            reading(&bob, "bafy-bob", &params.members[1].device_keys),
+            reading(&bob, &params.members[1].device_keys),
         ],
     })
     .unwrap();
@@ -513,20 +495,12 @@ fn an_epoch_is_accepted_through_the_bridge_and_refused_when_the_minter_key_is_no
     )
     .unwrap();
     let elsewhere = serde_json::to_string(&EngineAcceptParams {
-        next: EngineLocatedBundle {
-            bundle: hers,
-            rkey: "3kbundlehers".to_string(),
-            cid: "bafy-hers1".to_string(),
-        },
+        next: hers,
         founded_by: "did:plc:mallory".to_string(),
         resolved: vec![
-            reading(
-                &mallory,
-                "bafy-mallory",
-                std::slice::from_ref(&mallorys_mint.key),
-            ),
+            reading(&mallory, std::slice::from_ref(&mallorys_mint.key)),
             forged_reading,
-            reading(&bob, "bafy-bob", &params.members[1].device_keys),
+            reading(&bob, &params.members[1].device_keys),
         ],
     })
     .unwrap();
@@ -621,24 +595,19 @@ fn a_withdrawal_signed_and_read_through_the_bridge_ends_an_argument() {
     )
     .unwrap();
     let readings = vec![
-        reading(&alice, "bafy-alice", &params.members[0].device_keys),
-        reading(&bob, "bafy-bob", &params.members[1].device_keys),
+        reading(&alice, &params.members[0].device_keys),
+        reading(&bob, &params.members[1].device_keys),
     ];
-    let accept = |bundle: &EngineBundle, rkey: &str, cid: &str| {
+    let accept = |bundle: &EngineBundle| {
         serde_json::to_string(&EngineAcceptParams {
-            next: EngineLocatedBundle {
-                bundle: bundle.clone(),
-                rkey: rkey.to_string(),
-                cid: cid.to_string(),
-            },
+            next: bundle.clone(),
             founded_by: ALICE.to_string(),
             resolved: readings.clone(),
         })
         .unwrap()
     };
     for e in [&alice, &bob] {
-        e.accept_epoch(accept(&first, "3kbundleone", "bafy-ep1"))
-            .unwrap();
+        e.accept_epoch(accept(&first)).unwrap();
     }
 
     // Two rivals at height 2 — alice's and bob's, on the genesis they both accepted.
@@ -660,10 +629,8 @@ fn a_withdrawal_signed_and_read_through_the_bridge_ends_an_argument() {
     let a2 = rival(&alice, "ep2a");
     let b2 = rival(&bob, "ep2b");
     for e in [&alice, &bob] {
-        e.accept_epoch(accept(&a2, "3kbundleep2a", "bafy-ep2a"))
-            .unwrap();
-        e.accept_epoch(accept(&b2, "3kbundleep2b", "bafy-ep2b"))
-            .unwrap();
+        e.accept_epoch(accept(&a2)).unwrap();
+        e.accept_epoch(accept(&b2)).unwrap();
     }
     let (a2_id, b2_id) = (
         wisy_uniffi::branch_id(serde_json::to_string(&a2).unwrap()).unwrap(),

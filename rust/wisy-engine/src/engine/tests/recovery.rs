@@ -82,11 +82,7 @@ fn a_gate_of_one_channel_does_not_open_the_same_named_epoch_of_another() {
     let her_readings = vec![reading_of(&mallory, &mm), reading_of(&bob, &bm)];
     accept(&mut bob, &real, mine_readings).unwrap();
     bob.accept_epoch(EngineAcceptParams {
-        next: EngineLocatedBundle {
-            bundle: hers,
-            rkey: "3kbundle1".into(),
-            cid: "bafy-hers-1".into(),
-        },
+        next: hers,
         founded_by: "did:plc:mallory".into(),
         resolved: her_readings,
     })
@@ -136,7 +132,7 @@ fn two_checkpoints_at_one_rkey_do_not_displace_each_other() {
     let her_readings = vec![reading_of(&mallory, &mm), reading_of(&bob, &bm)];
     accept(&mut bob, &real, mine_readings).unwrap();
     bob.accept_epoch(EngineAcceptParams {
-        next: located_at(&hers_bundle, "hers-1"),
+        next: hers_bundle.clone(),
         founded_by: "did:plc:mallory".into(),
         resolved: her_readings,
     })

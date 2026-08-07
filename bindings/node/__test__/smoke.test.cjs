@@ -94,17 +94,6 @@ function resolved(e, m) {
       identitySeq: m.identitySeq,
       keys: m.deviceKeys,
     }),
-    cid: `bafy-`,
-  };
-}
-
-// A bundle as a reader holds it: the record's own address and content address, neither of which a
-// record can state about itself.
-function located(bundle) {
-  return {
-    bundle,
-    rkey: `3kbundle${bundle.epochNumber}`,
-    cid: `bafy-${bundle.epochId}`,
   };
 }
 
@@ -172,7 +161,7 @@ test('a device key loaded from its stored seed opens the wrap', () => {
   // host that drops it is a host where a minter's faulty wrap reads as an ordinary absence.
   assert.deepEqual(next.loadDeviceKey(mint.key.keyId, mint.seed), []);
   const accepted = next.acceptEpoch({
-    next: located(bundle),
+    next: bundle,
     foundedBy: 'did:plc:alice',
     resolved: readings,
   });
@@ -218,16 +207,17 @@ test('a device key loaded from its stored seed opens the wrap', () => {
   // ⛔ Attack test 7 across the bridge, and this assertion used to be a `throws`. The bundle's
   // storage rkey was an input to the wrap's key derivation, so *where a record is filed* decided
   // whether an epoch key opened — a repository that moved a record locked every member out of it.
-  // The wrap is bound to the commitment to the root itself now, and neither address takes part.
+  // The wrap is bound to the commitment to the root itself now, and no address takes part — which is
+  // why this call carries none: the boundary no longer has a field to put one in.
   const other = Engine.fromIdentitySeed("did:plc:bob", identitySeed(12));
   other.loadDeviceKey(mint.key.keyId, mint.seed);
   const elsewhere = other.acceptEpoch({
-    next: { bundle, rkey: "3kwrongrkey", cid: "bafy-somewhere-else" },
+    next: bundle,
     foundedBy: "did:plc:alice",
     resolved: readings,
   });
   assert.equal(elsewhere.held, true);
-  // ⓘ And it is the same record either way: a locator was never its name.
+  // ⓘ And it is the same record either way: where it came from was never its name.
   assert.deepEqual(other.channelHead(CHAN).branches, [branchId(bundle)]);
 
   // ⚡⚡ And the epoch is refused outright when its signing key is not the one the minter's own record
@@ -243,7 +233,7 @@ test('a device key loaded from its stored seed opens the wrap', () => {
   assert.throws(
     () =>
       cold.acceptEpoch({
-        next: located(bundle),
+        next: bundle,
         foundedBy: 'did:plc:alice',
         resolved: [impostorReading, readings[1]],
       }),
@@ -266,7 +256,7 @@ test('a second identity under a DID the chain already anchored is refused', () =
   const first = at(alice, 1, null, [aliceMember, bobMember]);
 
   const accepted = bob.acceptEpoch({
-    next: located(first),
+    next: first,
     foundedBy: 'did:plc:alice',
     resolved: readings,
   });
@@ -283,7 +273,7 @@ test('a second identity under a DID the chain already anchored is refused', () =
   assert.throws(
     () =>
       bob.acceptEpoch({
-        next: located(second),
+        next: second,
         foundedBy: 'did:plc:alice',
         resolved: [forgedReading, readings[1]],
       }),
@@ -309,7 +299,7 @@ test('a second identity under a DID the chain already anchored is refused', () =
   assert.throws(
     () =>
       bob.acceptEpoch({
-        next: located(hers),
+        next: hers,
         foundedBy: 'did:plc:mallory',
         resolved: [resolved(mallory, mm), forgedReading, readings[1]],
       }),

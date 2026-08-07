@@ -238,33 +238,35 @@ pub(super) struct Evidence {
 /// that member's name**, and the device set it publishes is who the next epoch is wrapped for. ⇒ the
 /// anchor, and a rotation is the one way past it — proved, not asserted.
 ///
-/// ⓘ The `cid` stays the caller's statement, exactly as a bundle's is: a record cannot carry its own
-/// hash, and *where it was fetched from* — the fact that makes it **that DID's** record at all — is a
-/// fact about the fetch, which an engine with no network can carry but never establish. That is the
-/// one oath the boundary still administers instead of checking, and the anchor is what bounds it to
-/// **one** moment per DID instead of every epoch for ever.
+/// ⓘ **What the caller still swears to, now that no address crosses this boundary at all.** *Where a
+/// record was fetched from* — the fact that makes it **that DID's** record rather than a well-formed
+/// forgery naming that DID — is a fact about the fetch, which an engine with no network can act on but
+/// never establish. Handing in a CID never proved it and does not now; what the caller is really
+/// asserting is that it read this out of that DID's repository. ⇒ that oath is the one thing the
+/// boundary administers instead of checking, and the anchor is what bounds it to **one** moment per DID
+/// instead of every epoch for ever.
 ///
 /// ⚠⚠ **And nothing here is committed.** Whether the record answered the question this epoch asked is
 /// the coverage rule's verdict, and it has not been reached yet — so what a walk arrives at is handed
 /// back for the caller to credit or drop, never written where the next acceptance will read it.
 pub(super) fn verify_readings(
-    resolved: &[EngineLocatedIdentity],
+    resolved: &[EngineResolvedIdentity],
     created_at: u64,
     identities: &BTreeMap<String, IdentityAnchor>,
 ) -> Result<Evidence> {
     let mut readings = BTreeMap::new();
     let mut established: BTreeMap<String, Established> = BTreeMap::new();
-    for located in resolved {
+    for exhibit in resolved {
         // The links this record must attach to, oldest first.
         //
         // ⚡ **Every one of them now carries an identifier, and it is one this engine derives.** The
         // intermediate records of a rotation used to pass `None` — they had no address anybody had
-        // reported — and only the last one carried the CID the caller said it fetched. So the
+        // reported — and only the last one carried an address the caller said it fetched at. So the
         // equal-sequence rule saw a value chosen by whoever served the bytes, and only sometimes.
-        let mut walk: Vec<&EngineIdentityRecord> = located.chain.iter().collect();
-        walk.push(&located.record);
+        let mut walk: Vec<&EngineIdentityRecord> = exhibit.chain.iter().collect();
+        walk.push(&exhibit.record);
         let mut devices = Vec::new();
-        let (mut anchor, first_contact) = match identities.get(&located.record.did) {
+        let (mut anchor, first_contact) = match identities.get(&exhibit.record.did) {
             Some(known) => (known.clone(), false),
             None => {
                 // ⚠⚠ **First contact, named as its own case because it is one.** There is nothing
@@ -288,7 +290,7 @@ pub(super) fn verify_readings(
             devices.extend(devices_of(next)?);
         }
         established.insert(
-            located.record.did.clone(),
+            exhibit.record.did.clone(),
             Established {
                 anchor,
                 first_contact,
@@ -296,26 +298,26 @@ pub(super) fn verify_readings(
             },
         );
 
-        let packages = to_device_packages(&located.record.device_keys)?;
+        let packages = to_device_packages(&exhibit.record.device_keys)?;
         let live = packages
             .iter()
             .filter(|p| p.is_live_at(created_at))
             .map(|p| p.key_id.clone())
             .collect();
         let signing = to_array::<32>(
-            &located.record.signing_public,
+            &exhibit.record.signing_public,
             "identity signing public must be 32 bytes",
         )?;
         let reading = Reading {
-            did: located.record.did.clone(),
-            record_id: verified_record_id(&located.record)?,
-            seq: located.record.identity_seq,
+            did: exhibit.record.did.clone(),
+            record_id: verified_record_id(&exhibit.record)?,
+            seq: exhibit.record.identity_seq,
             live,
             signing,
             identity_fp,
         };
         if readings
-            .insert(located.record.did.clone(), reading)
+            .insert(exhibit.record.did.clone(), reading)
             .is_some()
         {
             return Err(EngineError::Invalid(

@@ -195,7 +195,8 @@ impl WasmEngine {
     /// from, and where a thing came from is a fact about the fetch, which an engine with no network can
     /// carry but never establish. ⇒ resolve the DID, read the record from that repository, and refuse a
     /// response whose repository is not the one asked for. An index, a cache or a realtime feed is a
-    /// **locator**, never the authority. The `cid` is the same kind of fact, for the same reason.
+    /// **locator**, never the authority. ⓘ There is no address field left to hand over here — since
+    /// D64 nothing is decided from one — so this oath is the whole of what the host still owes.
     #[wasm_bindgen(js_name = acceptEpoch)]
     pub fn accept_epoch(&mut self, params: JsValue) -> Result<JsValue, JsError> {
         let params: EngineAcceptParams = from_js(params)?;
@@ -289,11 +290,11 @@ impl WasmEngine {
         Ok(self.inner.holds_epoch(&channel, &epoch_id)?)
     }
 
-    /// Whether the root of one **accepted record** is held, named by its content address.
+    /// Whether the root of one **accepted record** is held, named by its branch id (`branchId`).
     #[wasm_bindgen(js_name = holdsBranch)]
-    pub fn holds_branch(&self, channel: JsValue, cid: String) -> Result<bool, JsError> {
+    pub fn holds_branch(&self, channel: JsValue, branch_id: String) -> Result<bool, JsError> {
         let channel: EngineChannelIdentity = from_js(channel)?;
-        Ok(self.inner.holds_branch(&channel, &cid))
+        Ok(self.inner.holds_branch(&channel, &branch_id))
     }
 
     /// Drop a single held epoch key and every secret derived from it (zeroized). No-op if not held.
@@ -307,12 +308,12 @@ impl WasmEngine {
         Ok(())
     }
 
-    /// Drop one **accepted record's** root and its chains, named by content address, leaving every
-    /// other branch of the channel as it was.
+    /// Drop one **accepted record's** root and its chains, named by branch id, leaving every other
+    /// branch of the channel as it was.
     #[wasm_bindgen(js_name = forgetBranch)]
-    pub fn forget_branch(&mut self, channel: JsValue, cid: String) -> Result<(), JsError> {
+    pub fn forget_branch(&mut self, channel: JsValue, branch_id: String) -> Result<(), JsError> {
         let channel: EngineChannelIdentity = from_js(channel)?;
-        self.inner.forget_branch(&channel, &cid);
+        self.inner.forget_branch(&channel, &branch_id);
         Ok(())
     }
 
@@ -341,7 +342,7 @@ impl WasmEngine {
     /// channel id beside a ciphertext is the identifier `branchTag` exists to keep off a record.
     ///
     /// ⚠⚠ **No `epochId` argument either, and there must not be one.** The branch a message is sealed
-    /// on is a content address the engine derived from its own canonicalization; a caller naming an
+    /// on is a branch id the engine derived from its own canonicalization; a caller naming an
     /// epoch was a caller choosing the key schedule its own message would be judged under, which is
     /// the input the receive side has refused since the `branchTag` selector landed (D57).
     #[wasm_bindgen(js_name = sealMessage)]
@@ -685,8 +686,8 @@ mod tests {
     use super::*;
     use wasm_bindgen_test::wasm_bindgen_test;
     use wisy_engine::{
-        EngineChannelIdentity, EngineDeviceKeyMint, EngineLocatedBundle, EngineLocatedIdentity,
-        EngineMember, EngineProvisionParams,
+        EngineChannelIdentity, EngineDeviceKeyMint, EngineMember, EngineProvisionParams,
+        EngineResolvedIdentity,
     };
 
     /// The channel these tests are about: Alice's, at rkey `chan`. ⓘ A channel is the pair, so it
@@ -765,9 +766,9 @@ mod tests {
         assert!(alice.holds_epoch(chan(), "chan_epoch_1".into()).unwrap());
 
         // ⚡ A minted epoch is not yet a sendable one, and it crosses as a named refusal: a message is
-        // sealed on the address of the record the epoch was accepted at, and that record does not
-        // exist until it is published and read back (D57). The round trip is in the test below, where
-        // an engine has accepted something.
+        // sealed on the branch id of the record the epoch was accepted at, and that name is a hash of
+        // a signed record which does not exist until the bundle is signed and read back (D57). The
+        // round trip is in the test below, where an engine has accepted something.
         assert!(alice
             .seal_message(chan(), "a-key-id".into(), b"through wasm",)
             .is_err());
@@ -775,7 +776,7 @@ mod tests {
 
     /// This member's identity record as a reader would have fetched it — the record itself crosses,
     /// and the engine derives the signing key, sequence and live keys from what verifies.
-    fn resolved(e: &WasmEngine, m: &EngineMember) -> EngineLocatedIdentity {
+    fn resolved(e: &WasmEngine, m: &EngineMember) -> EngineResolvedIdentity {
         let record = e
             .sign_identity_record(
                 "2026-07-25T00:00:00.000Z".into(),
@@ -787,23 +788,18 @@ mod tests {
                 .unwrap(),
             )
             .unwrap();
-        EngineLocatedIdentity {
+        EngineResolvedIdentity {
             record: serde_wasm_bindgen::from_value(record).unwrap(),
-            cid: format!("bafy-{}", e.did()),
             chain: Vec::new(),
         }
     }
 
     fn accept_params(
         bundle: &EngineBundle,
-        resolved: Vec<EngineLocatedIdentity>,
+        resolved: Vec<EngineResolvedIdentity>,
     ) -> EngineAcceptParams {
         EngineAcceptParams {
-            next: EngineLocatedBundle {
-                bundle: bundle.clone(),
-                rkey: format!("3kbundle{}", bundle.epoch_number),
-                cid: format!("bafy-{}", bundle.epoch_id),
-            },
+            next: bundle.clone(),
             founded_by: "did:plc:alice".into(),
             resolved,
         }

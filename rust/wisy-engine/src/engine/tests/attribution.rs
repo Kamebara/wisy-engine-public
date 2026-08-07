@@ -135,7 +135,7 @@ fn talking_with_records() -> (
     Engine,
     EngineBundle,
     (EngineMember, EngineMember),
-    Vec<EngineLocatedIdentity>,
+    Vec<EngineResolvedIdentity>,
     String,
 ) {
     let mut alice = engine("did:plc:alice", 1);
@@ -473,7 +473,7 @@ fn forgetting_an_epoch_takes_every_key_derived_from_it() {
     // purpose — so the erasure left behind precisely the secrets the root was erased to destroy,
     // and sealed them into every checkpoint written afterwards.
     let (mut alice, mut bob, bundle, _members, _readings, dev) = talking_with_records();
-    let cid = bid(&bundle);
+    let branch_id = bid(&bundle);
     for text in [b"one".as_slice(), b"two".as_slice()] {
         let msg = alice.seal_message(&chan(), &dev, text).unwrap();
         bob.open_message(&chan(), &msg).unwrap();
@@ -481,7 +481,7 @@ fn forgetting_an_epoch_takes_every_key_derived_from_it() {
     assert!(bob.channels[&chan()]
         .chains
         .branches()
-        .contains(cid.as_str()));
+        .contains(branch_id.as_str()));
 
     bob.forget_epoch(&chan(), "chan_epoch_1").unwrap();
     assert!(!bob.holds_epoch(&chan(), "chan_epoch_1").unwrap());
@@ -502,9 +502,9 @@ fn forgetting_an_epoch_takes_every_key_derived_from_it() {
     .unwrap();
     let text = String::from_utf8_lossy(&bytes);
     // ⓘ Once, and it is the accepted record: format 9 dropped the compacted floor that used to carry
-    // a second copy of the same address. A chain would be another.
+    // a second copy of the same name. A chain would be another.
     assert_eq!(
-        text.matches(cid.as_str()).count(),
+        text.matches(branch_id.as_str()).count(),
         1,
         "the accepted record and nothing else; no chain names it"
     );
@@ -594,7 +594,7 @@ fn chains_and_skipped_keys_grow_with_every_admitted_device_and_nothing_caps_them
         };
         members.push(cited(s, m));
     }
-    let readings: Vec<EngineLocatedIdentity> = core::iter::once(reading_of(&alice, &members[0]))
+    let readings: Vec<EngineResolvedIdentity> = core::iter::once(reading_of(&alice, &members[0]))
         .chain(
             sybils
                 .iter()

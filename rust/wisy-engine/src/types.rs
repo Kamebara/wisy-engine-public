@@ -100,7 +100,7 @@ pub struct EngineMember {
     pub did: String,
     /// Whether the member is a channel operator.
     pub is_operator: bool,
-    /// Content address of the identity record the minter resolved for them.
+    /// Record id ([`crate::identity_record_id`]) of the identity record the minter resolved for them.
     pub identity_record_id: String,
     /// That record's `identitySeq`.
     pub identity_seq: u64,
@@ -141,7 +141,7 @@ pub struct EngineWrappedKey {
 pub struct EngineDeviceSnapshot {
     /// The member's DID.
     pub did: String,
-    /// Content address of the identity record the minter read.
+    /// Record id ([`crate::identity_record_id`]) of the identity record the minter read.
     pub identity_record_id: String,
     /// That record's `identitySeq`.
     pub identity_seq: u64,
@@ -159,7 +159,7 @@ pub struct EngineDeviceSnapshot {
 pub struct EngineNotWrapped {
     /// The member's DID.
     pub did: String,
-    /// Content address of the identity record the minter read.
+    /// Record id ([`crate::identity_record_id`]) of the identity record the minter read.
     pub identity_record_id: String,
     /// That record's `identitySeq`.
     pub identity_seq: u64,
@@ -227,30 +227,6 @@ pub struct EngineTransitionDelta {
     pub removed: Vec<String>,
 }
 
-/// An epoch bundle together with where this reader happened to fetch it.
-///
-/// ⚠⚠ **Both addresses are locators and neither decides anything (D64).** They used to be the record's
-/// identity — the rkey was bound into every wrap and the CID was what the next epoch named as its
-/// predecessor — which meant a value *chosen by whoever served the bytes* was the value the chain was
-/// keyed on. One signed bundle offered at two addresses became two records nobody minted, with two
-/// branch tags, two message chains and two rows against the evidence budget.
-///
-/// ⇒ the record's name is now [`crate::engine::branch_id_of`], derived from the bytes its minter
-/// signed. What is left here describes **this fetch**: it is carried for as long as the call lasts,
-/// handed back so a host can say where it looked, and stored nowhere. ⓘ Which is also why the engine
-/// keeps no list of them: a locator per fetch, durably kept, is memory an attacker buys by serving
-/// one record from a thousand places.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct EngineLocatedBundle {
-    /// The bundle as read. ⚡ The only field here anything is decided from.
-    pub bundle: EngineBundle,
-    /// The record key it was read at. A locator.
-    pub rkey: String,
-    /// The content address it was read at. A locator.
-    pub cid: String,
-}
-
 /// One member's identity record, as the reader fetched it.
 ///
 /// ⚡⚡ **Evidence is a record, never a caller's summary of one.** The signing key, the sequence and
@@ -267,23 +243,24 @@ pub struct EngineLocatedBundle {
 /// signature — and where a thing was fetched from is a fact about the fetch, which an engine with no
 /// network can carry but never establish.
 ///
-/// ⚠⚠ **The `cid` is *not* that kind of fact any more, and treating it as one was a real fault
-/// (D64).** The equal-sequence rule compared it, so one signed record served at two addresses read as
-/// **an equivocation its author never committed** — the mirror of what the same mistake did to
-/// bundles, where one signed record at two addresses became two. What identifies a record now is
-/// [`crate::identity_record_id`], derived from the bytes its author signed; the `cid` here is a
-/// locator, exactly as on [`EngineLocatedBundle`].
+/// ⚠⚠ **And a storage address was never that kind of fact, though this type used to carry one as if
+/// it were (D64).** The equal-sequence rule compared it, so one signed record served at two addresses
+/// read as **an equivocation its author never committed** — the mirror of what the same mistake did
+/// to bundles, where one signed record at two addresses became two. What identifies a record is
+/// [`crate::identity_record_id`], derived from the bytes its author signed, and the address it was
+/// fetched at is the host's to keep: nothing in here decides anything from it, so the engine does not
+/// ask for it. ⓘ Which is also why the type is no longer called *located*. A name is what a reader
+/// takes a field for, and a locator inside a security structure gets read as authority sooner or
+/// later.
 ///
 /// ⚡ There is still no *unverifiable* variant, because absence already says it: a member this list
 /// does not mention is one the reader did not resolve, and a "could not look" entry is a claim about
 /// somebody else's server.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct EngineLocatedIdentity {
+pub struct EngineResolvedIdentity {
     /// The identity record as read. Verified by the engine before any fact is taken from it.
     pub record: EngineIdentityRecord,
-    /// The content address it was read at. A locator: see the note above.
-    pub cid: String,
     /// The records between the identity this engine last established for that DID and `record`,
     /// oldest first — the evidence a rotation the reader was away for actually happened.
     ///
@@ -331,19 +308,27 @@ pub struct EngineSeqFloor {
     pub seq: u64,
 }
 
-/// Everything one acceptance decision needs from outside the engine: the epoch, where it was read,
-/// the creator anchor, and what the reader found.
+/// Everything one acceptance decision needs from outside the engine: the epoch, the creator anchor,
+/// and what the reader found.
 ///
 /// ⚡⚡ **No predecessor and no floor, because the engine holds both.** They used to be arguments, and
 /// an argument is a fact the caller manages: a self-made "epoch 1" could stand in for the genesis this
 /// chain actually started from, and an empty `seqFloor` re-passed on every call reset the ratchet to
 /// zero. The predecessor of an epoch is the head this engine last accepted for the channel, and the
 /// floor is what its acceptances raised — neither is anybody's to state.
+///
+/// ⚡⚡ **And no address either, which is the last of D64.** The bundle used to arrive wrapped in the
+/// rkey and CID it was fetched at, because both were once decided from: the rkey went into every
+/// wrap's KDF and the CID was what the next epoch named as its predecessor. Neither is read any more —
+/// a record's name is [`crate::branch_id`], a hash of what its minter signed — so the wrapper was a
+/// pair of fields a caller had to fill in for nothing, in the one structure where an unread field is
+/// most likely to be mistaken for a checked one. ⓘ Where a host found a record stays with the host,
+/// which already knows: it performed the fetch.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EngineAcceptParams {
     /// The epoch being accepted, as read.
-    pub next: EngineLocatedBundle,
+    pub next: EngineBundle,
     /// The DID whose repository this channel's record was read from — its founder, and what
     /// `mayMint`/`mayAdmit: creator` are measured against.
     ///
@@ -358,7 +343,7 @@ pub struct EngineAcceptParams {
     /// The identity records the reader resolved, each as read. A member absent from this was not
     /// resolved; a record here that does not verify refuses the whole acceptance — a corrupt exhibit
     /// is a fault, not an absence.
-    pub resolved: Vec<EngineLocatedIdentity>,
+    pub resolved: Vec<EngineResolvedIdentity>,
 }
 
 /// What accepting one epoch established — and the only value that can have installed its root.
@@ -534,7 +519,7 @@ pub struct EngineChannelHead {
     /// must not look alike to a caller either.
     pub withdrawn: Vec<String>,
     /// Every live join that is off the canonical chain, and where it would have to be minted again to
-    /// be on it. ⚠ Advice, revised whenever `cid` moves — see [`EngineRebase`].
+    /// be on it. ⚠ Advice, revised whenever the tip moves — see [`EngineRebase`].
     pub rebase: Vec<EngineRebase>,
 }
 

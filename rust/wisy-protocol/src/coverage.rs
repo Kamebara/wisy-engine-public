@@ -11,7 +11,7 @@
 //! omission that speaks for itself is indistinguishable from a minter that simply did not look, and
 //! *"I did not see it"* is not a fact anybody can check. ⚠⚠ **There is exactly one reason to be in the
 //! `notWrapped` list and it is not modelled as a field** — a member with no live device key at all.
-//! There is deliberately no `unreachable`: a minter whose fetch failed has no CID to cite, so it
+//! There is deliberately no `unreachable`: a minter whose fetch failed has no record to cite, so it
 //! *cannot build the entry* and stalls instead of writing down a claim about somebody else's server.
 //! That is how *"an unanswered PDS is not a cryptographic fact"* becomes the shape of the record
 //! rather than a rule to remember.
@@ -22,7 +22,7 @@
 //! enforces instead is a **ratchet**: a cited `identitySeq` may never go below what an earlier epoch
 //! already cited, so the floor only rises and it propagates down the chain
 //! ([`raise_seq_floor`]). ⇒ a member starved by a stale snapshot escapes **alone**: publish the
-//! new sequence and mint the next epoch yourself, citing your own current CID. That works because
+//! new sequence and mint the next epoch yourself, citing your own current record. That works because
 //! minting `N+1` never reads the key of `N`, and because being `notWrapped` leaves you unwrapped
 //! rather than removed. ⚡ **The party with the motive is the party with the standing.**
 //!
@@ -31,9 +31,10 @@
 //! the epoch carrying it, so a lie about it is permanent while a lie about anything else costs one
 //! transition. ⇒ the cited sequence is checked against the record it cites, and the floor can only be
 //! raised from a [`VerifiedCoverage`] — a value this module alone can build. Unguarded, a minter cites
-//! a real old CID, writes `u64::MAX` beside it, and every honest snapshot afterwards is stale for ever.
+//! a real old record, writes `u64::MAX` beside it, and every honest snapshot afterwards is stale for
+//! ever.
 //!
-//! **⚠ `unverifiable` is a state, never a refusal.** A reader that cannot resolve a cited CID has not
+//! **⚠ `unverifiable` is a state, never a refusal.** A reader that cannot resolve a cited record has not
 //! found a fault; it has failed to look — and an offline client that refused every epoch would be
 //! useless, so this stays an acceptance. But [`ResolvedIdentity::Unverifiable`] is carried all the way
 //! into the **result**, because *cannot check* becoming *checked* needs no lie to happen: an `Ok(())`
@@ -71,8 +72,8 @@ pub struct DeviceRecipient<'a> {
 pub struct DeviceSnapshot<'a> {
     /// The member this is about.
     pub did: &'a str,
-    /// Content address of the identity record the minter used. ⚠ Authority for *this* transition, and
-    /// never evidence that no newer record exists.
+    /// Record id of the identity record the minter used. ⚠ Authority for *this* transition, and never
+    /// evidence that no newer record exists.
     pub identity_record_id: &'a str,
     /// The `identitySeq` that record carried.
     pub identity_seq: u64,
@@ -80,7 +81,7 @@ pub struct DeviceSnapshot<'a> {
     pub key_ids: &'a [&'a str],
 }
 
-/// A member the minter could not address at all, and the CID that says so.
+/// A member the minter could not address at all, and the record that says so.
 ///
 /// ⚡ No `reason` field — see [`NOT_WRAPPED_REASON`]. The entry can only be built by somebody who
 /// actually read a record, which is the whole of its evidential value.
@@ -88,7 +89,7 @@ pub struct DeviceSnapshot<'a> {
 pub struct NotWrapped<'a> {
     /// The member who received nothing.
     pub did: &'a str,
-    /// Content address of the identity record that had no live key in it.
+    /// Record id of the identity record that had no live key in it.
     pub identity_record_id: &'a str,
     /// The `identitySeq` that record carried.
     pub identity_seq: u64,
@@ -107,7 +108,7 @@ pub struct CoverageView<'a> {
     pub not_wrapped: &'a [NotWrapped<'a>],
 }
 
-/// What a reader found when it went to the cited CID itself.
+/// What a reader found when it went to the cited record itself.
 ///
 /// ⚡ The minter's claim and the reader's finding are **two different things**, and collapsing them is
 /// how a bundle gets to grade its own homework. [`DeviceSnapshot::key_ids`] is what the minter says was
@@ -117,7 +118,7 @@ pub enum ResolvedIdentity<'a> {
     /// The record was fetched, its signature and device set verified, and these are the key ids that
     /// were live at the epoch's own signed instant.
     Seen {
-        /// Content address of the record the reader actually fetched.
+        /// Record id of the record the reader actually fetched.
         ///
         /// ⚠ Carried so the rule can tell **which question was answered**. Reading the member's
         /// *latest* record instead of the cited one is a different question, and citing an older
@@ -135,7 +136,7 @@ pub enum ResolvedIdentity<'a> {
         /// way to supply it is a second thing a caller can get wrong.
         signing_public: &'a [u8; 32],
     },
-    /// The CID could not be resolved. ⚠ **Not a fault and not a pass** — every check that needs this
+    /// The record could not be resolved. ⚠ **Not a fault and not a pass** — every check that needs this
     /// member is skipped, and the caller is told which ones by getting no verdict about them.
     Unverifiable,
 }
@@ -310,7 +311,7 @@ impl VerifiedCoverage {
 
 /// Whether an epoch covered every device it was obliged to, and accounted honestly for the rest.
 ///
-/// `resolved` is what the *reader* found at each cited CID, keyed by DID; a member absent from it is
+/// `resolved` is what the *reader* found for each cited record, keyed by DID; a member absent from it is
 /// treated as [`ResolvedIdentity::Unverifiable`]. `floor` is the highest `identitySeq` the chain has
 /// already cited per member — see [`raise_seq_floor`], and note that an empty floor is correct for the
 /// genesis epoch and wrong for anything else.
@@ -429,7 +430,7 @@ pub fn verify_device_coverage(
     // — but it is *named in the result* rather than skipped in silence.
     let mut confirmed: BTreeMap<String, u64> = BTreeMap::new();
     let mut unverified: Vec<String> = Vec::new();
-    for (did, (cid, seq)) in &claimed {
+    for (did, (cited, seq)) in &claimed {
         let Some(ResolvedIdentity::Seen {
             identity_record_id,
             identity_seq,
@@ -443,7 +444,7 @@ pub fn verify_device_coverage(
         // ⚠ A reader that fetched something other than the cited record answered a different question,
         // and an answer to a different question is not an answer. It is not a refusal either: the
         // minter is entitled to cite an older record, so a disagreement here accuses nobody.
-        if identity_record_id != cid {
+        if identity_record_id != cited {
             unverified.push((*did).to_string());
             continue;
         }
@@ -545,24 +546,24 @@ mod tests {
     const ALICE_PHONE: &str = "alice-phone-key";
     const BOB_PHONE: &str = "bob-phone-key";
     const BOB_LAPTOP: &str = "bob-laptop-key";
-    const CID: &str = "bafy-whatever";
+    const RECORD_ID: &str = "whatever-record-id";
 
     fn snapshot_at<'a>(
         did: &'a str,
-        cid: &'a str,
+        record_id: &'a str,
         seq: u64,
         key_ids: &'a [&'a str],
     ) -> DeviceSnapshot<'a> {
         DeviceSnapshot {
             did,
-            identity_record_id: cid,
+            identity_record_id: record_id,
             identity_seq: seq,
             key_ids,
         }
     }
 
     fn snapshot<'a>(did: &'a str, seq: u64, key_ids: &'a [&'a str]) -> DeviceSnapshot<'a> {
-        snapshot_at(did, CID, seq, key_ids)
+        snapshot_at(did, RECORD_ID, seq, key_ids)
     }
 
     fn recipient<'a>(did: &'a str, key_id: &'a str) -> DeviceRecipient<'a> {
@@ -589,9 +590,9 @@ mod tests {
 
     const SIGNING: [u8; 32] = [9u8; 32];
 
-    fn seen_at<'a>(cid: &'a str, seq: u64, live: &'a [&'a str]) -> ResolvedIdentity<'a> {
+    fn seen_at<'a>(record_id: &'a str, seq: u64, live: &'a [&'a str]) -> ResolvedIdentity<'a> {
         ResolvedIdentity::Seen {
-            identity_record_id: cid,
+            identity_record_id: record_id,
             identity_seq: seq,
             live_key_ids: live,
             signing_public: &SIGNING,
@@ -599,7 +600,7 @@ mod tests {
     }
 
     fn seen<'a>(seq: u64, live: &'a [&'a str]) -> ResolvedIdentity<'a> {
-        seen_at(CID, seq, live)
+        seen_at(RECORD_ID, seq, live)
     }
 
     #[test]
@@ -760,7 +761,7 @@ mod tests {
             snapshots: &snapshots,
             not_wrapped: &[NotWrapped {
                 did: "did:plc:bob",
-                identity_record_id: CID,
+                identity_record_id: RECORD_ID,
                 identity_seq: 7,
             }],
         };

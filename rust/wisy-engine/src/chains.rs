@@ -456,8 +456,8 @@ impl Chains {
     ///
     /// ⓘ Removal *is* the wipe: every key here is a `Zeroizing`, so dropping the entry zeroizes it.
     pub(crate) fn forget_branch(&mut self, branch_id: &str) {
-        self.send.retain(|(cid, _), _| cid != branch_id);
-        self.recv.retain(|(cid, _, _), _| cid != branch_id);
+        self.send.retain(|(branch, _), _| branch != branch_id);
+        self.recv.retain(|(branch, _, _), _| branch != branch_id);
     }
 
     /// Drop every chain of every branch.
@@ -471,8 +471,8 @@ impl Chains {
     pub(crate) fn branches(&self) -> std::collections::BTreeSet<&str> {
         self.send
             .keys()
-            .map(|(cid, _)| cid.as_str())
-            .chain(self.recv.keys().map(|(cid, _, _)| cid.as_str()))
+            .map(|(branch, _)| branch.as_str())
+            .chain(self.recv.keys().map(|(branch, _, _)| branch.as_str()))
             .collect()
     }
 

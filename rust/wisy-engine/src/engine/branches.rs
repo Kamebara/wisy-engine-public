@@ -37,11 +37,11 @@ use wisy_protocol::fork::{
 /// One accepted record: what it is, what accepting it established, and what entitled its minter to
 /// mint at the slot it sits in.
 ///
-/// ⚡⚡ **No locator is kept here, and that is D64's durable half.** This held the whole
-/// [`EngineLocatedBundle`] — the bundle *and* the rkey *and* the CID it happened to be fetched at — so
-/// a value chosen by whoever served the bytes was carried in the engine's trusted state and across
-/// every checkpoint. What is stored now is the bundle and the id derived from it; where a host found
-/// it is the host's to remember, and a host that remembers it wrongly gets a failed fetch.
+/// ⚡⚡ **No storage address is kept here, and that is D64's durable half.** This held the bundle *and*
+/// the rkey *and* the CID it happened to be fetched at, so a value chosen by whoever served the bytes
+/// was carried in the engine's trusted state and across every checkpoint. What is stored now is the
+/// bundle and the id derived from it; where a host found it is the host's to remember, and a host that
+/// remembers it wrongly gets a failed fetch.
 ///
 /// ⓘ `may_mint_next` is computed once, here, rather than read out of the policy on every
 /// canonicalization: it is a pure function of a bundle that has already been verified, and deriving it
@@ -239,13 +239,13 @@ impl Branches {
     /// ⚠⚠ **Never off the statement.** A caller stating the height and the parent of a slot could
     /// yield at a slot that does not exist, or — worse — at the *right* height on the *wrong* parent,
     /// which is a withdrawal that looks like it ends one contest and ends a different one.
-    pub(super) fn standing(&self, cid: &str) -> Result<Standing> {
+    pub(super) fn standing(&self, branch_id: &str) -> Result<Standing> {
         let evidence = ForkEvidence {
             creator: self.creator.clone(),
             records: self.records.values().map(AcceptedBranch::shadow).collect(),
             ..Default::default()
         };
-        standing_at(&evidence, cid).map_err(not_yet)
+        standing_at(&evidence, branch_id).map_err(not_yet)
     }
 
     /// Where a slot sits and who was entitled to mint there, read off the record **below** it.

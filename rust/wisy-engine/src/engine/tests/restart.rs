@@ -104,11 +104,7 @@ fn a_stranger_cannot_take_the_slot_of_an_epoch_in_somebody_elses_channel() {
     let her_readings = vec![reading_of(&mallory, &mm), reading_of(&bob, &bm)];
     assert!(
         bob.accept_epoch(EngineAcceptParams {
-            next: EngineLocatedBundle {
-                bundle: hers,
-                rkey: "3kbundle1".into(),
-                cid: "bafy-hers-1".into(),
-            },
+            next: hers,
             founded_by: "did:plc:mallory".into(),
             resolved: her_readings,
         })
@@ -451,7 +447,7 @@ fn a_checkpoint_over_a_chain_ceiling_is_refused_whole_and_installs_nothing() {
 #[test]
 fn a_checkpoint_naming_one_branch_id_twice_is_refused_rather_than_resolved() {
     // ⚠⚠ **`first-seen` one layer down, inside this engine's own storage.** The restored records
-    // were collected into a map keyed by content address, so two entries under one address were
+    // were collected into a map keyed by the record's name, so two entries under one name were
     // silently last-wins — and *which* of two records a restarted channel believed was decided by
     // their order in a `Vec`. ⓘ Any duplicate is refused, not only a contradicting one: the export
     // walks a `BTreeMap`, so this engine cannot have written one, and a checkpoint it did not write
@@ -484,19 +480,23 @@ fn a_checkpoint_naming_one_branch_id_twice_is_refused_rather_than_resolved() {
         Default::default(),
         Default::default(),
     )
-    .expect("one record under one address");
+    .expect("one record under one branch id");
 }
 
 #[test]
-fn a_checkpoint_carries_no_locator_and_a_restart_names_records_the_same_way() {
-    // ⛔ **Attack test 9.** A locator is a fact about one fetch, so a checkpoint that stored one was
-    // carrying a value chosen by whoever served the bytes **inside this engine's trusted state**, and
-    // handing it to every later session. Worse, it made the state *depend* on where a record had been
-    // read: two sessions of one identity that fetched the same record from two mirrors sealed two
-    // different chains.
+fn a_checkpoint_carries_no_storage_address_and_a_restart_names_records_the_same_way() {
+    // ⛔ **Attack test 9.** A storage address is a fact about one fetch, so a checkpoint that stored
+    // one was carrying a value chosen by whoever served the bytes **inside this engine's trusted
+    // state**, and handing it to every later session. Worse, it made the state *depend* on where a
+    // record had been read: two sessions of one identity that fetched the same record from two mirrors
+    // sealed two different chains.
     //
     // ⇒ nothing about the fetch is sealed. The restored engine names every record by what its minter
     // signed, so a restart from a checkpoint written elsewhere agrees with a live session exactly.
+    //
+    // ⓘ The two readers below now differ in nothing at all, because an address cannot be handed to
+    // `accept_epoch` — which is the same claim arrived at from the other side. What is still worth
+    // asserting is the durable half: no field of that shape survives into the sealed state.
     let mut alice = engine("did:plc:alice", 1);
     let mut bob = engine("did:plc:bob", 2);
     let am = member_of(&mut alice, true);
@@ -515,22 +515,13 @@ fn a_checkpoint_carries_no_locator_and_a_restart_names_records_the_same_way() {
     let first = provision(&mut alice, vec![am, bm]);
 
     // One reader fetches from the author's repository; the other from a mirror that answers with the
-    // same bytes under names of its own.
+    // same bytes under names of its own — a difference that reaches this call in nothing.
     let mut mirrored = engine("did:plc:bob", 2);
     mirrored
         .load_device_key(&mint.key.key_id, &mint.seed)
         .unwrap();
-    for (reader, at) in [
-        (&mut bob, "the-authors-repository"),
-        (&mut mirrored, "a-mirror-with-names-of-its-own"),
-    ] {
-        reader
-            .accept_epoch(EngineAcceptParams {
-                next: located_at(&first, at),
-                founded_by: "did:plc:alice".into(),
-                resolved: readings.clone(),
-            })
-            .unwrap();
+    for reader in [&mut bob, &mut mirrored] {
+        accept(reader, &first, readings.clone()).unwrap();
     }
 
     // ⇒ The two sessions hold the same channel, and each one's checkpoint restores into a session
@@ -547,15 +538,22 @@ fn a_checkpoint_carries_no_locator_and_a_restart_names_records_the_same_way() {
     assert_eq!(head, bob.channel_head(&chan()).unwrap());
     assert_eq!(head.branch_id, bid(&first));
 
-    // ⚠ And the sealed bytes really do not contain either address — asserted over the plaintext the
+    // ⚠ And the sealed state carries no field of that kind at all — asserted over the plaintext the
     // engine hands its own decoder, because a comparison of two ciphertexts proves only that they
-    // agree with each other.
+    // agree with each other. ⓘ `channelId` is the deliberate exception and is not looked for here:
+    // it is a protocol-level channel identifier that happens to be an rkey, not an address anybody
+    // fetched an epoch record at.
     let restored = restarted.channels[&chan()].branches.sealed();
     let json = serde_json::to_string(&restored).unwrap();
-    for locator in ["the-authors-repository", "a-mirror-with-names-of-its-own"] {
+    for field in [
+        "\"cid\"",
+        "\"rkey\"",
+        "\"bundleRkey\"",
+        "\"previousBundleCid\"",
+    ] {
         assert!(
-            !json.contains(locator),
-            "a locator reached the durable state: {locator}"
+            !json.contains(field),
+            "a storage address reached the durable state: {field}"
         );
     }
 }

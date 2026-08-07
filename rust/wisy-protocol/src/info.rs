@@ -667,8 +667,8 @@ pub struct EpochKeyCommitCtx<'a> {
 /// still refused: that is D44's rule about *heights*, and no encoding can supply a missing statement.
 /// But `Some("")` was refused too, and only ever because it rendered identically to `None` under the
 /// old separator form — with [`Kind::OptionalText`] an absent predecessor and an empty one are
-/// different bytes by construction, so the refusal has lost its reason and goes. ⓘ An empty cid is
-/// still a bad id; it is simply not this function's to know.
+/// different bytes by construction, so the refusal has lost its reason and goes. ⓘ An empty branch id
+/// is still a bad id; it is simply not this function's to know.
 pub fn epoch_key_commit_info(ctx: &EpochKeyCommitCtx) -> Result<Vec<u8>> {
     if ctx.previous_branch_id.is_none() && ctx.epoch_number != 1 {
         return Err(CryptoError::InvalidInput);

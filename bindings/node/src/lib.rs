@@ -226,7 +226,8 @@ impl NodeEngine {
     /// from, and where a thing came from is a fact about the fetch, which an engine with no network can
     /// carry but never establish. ⇒ resolve the DID, read the record from that repository, and refuse a
     /// response whose repository is not the one asked for. An index, a cache or a realtime feed is a
-    /// **locator**, never the authority. The `cid` is the same kind of fact, for the same reason.
+    /// **locator**, never the authority. ⓘ There is no address field left to hand over here — since
+    /// D64 nothing is decided from one — so this oath is the whole of what the host still owes.
     #[napi(js_name = "acceptEpoch")]
     pub fn accept_epoch(&mut self, env: Env, params: JsUnknown) -> Result<JsUnknown> {
         let params: engine::EngineAcceptParams = env.from_js_value(params)?;
@@ -335,11 +336,11 @@ impl NodeEngine {
         self.inner.holds_epoch(&channel, &epoch_id).map_err(to_napi)
     }
 
-    /// Whether the root of one **accepted record** is held, named by its content address.
+    /// Whether the root of one **accepted record** is held, named by its branch id (`branchId`).
     #[napi(js_name = "holdsBranch")]
-    pub fn holds_branch(&self, env: Env, channel: JsUnknown, cid: String) -> Result<bool> {
+    pub fn holds_branch(&self, env: Env, channel: JsUnknown, branch_id: String) -> Result<bool> {
         let channel: engine::EngineChannelIdentity = env.from_js_value(channel)?;
-        Ok(self.inner.holds_branch(&channel, &cid))
+        Ok(self.inner.holds_branch(&channel, &branch_id))
     }
 
     /// Drop a single held epoch key and every secret derived from it (zeroized). No-op if not held.
@@ -355,12 +356,12 @@ impl NodeEngine {
         Ok(())
     }
 
-    /// Drop one **accepted record's** root and its chains, named by content address, leaving every
-    /// other branch of the channel as it was.
+    /// Drop one **accepted record's** root and its chains, named by branch id, leaving every other
+    /// branch of the channel as it was.
     #[napi(js_name = "forgetBranch")]
-    pub fn forget_branch(&mut self, env: Env, channel: JsUnknown, cid: String) -> Result<()> {
+    pub fn forget_branch(&mut self, env: Env, channel: JsUnknown, branch_id: String) -> Result<()> {
         let channel: engine::EngineChannelIdentity = env.from_js_value(channel)?;
-        self.inner.forget_branch(&channel, &cid);
+        self.inner.forget_branch(&channel, &branch_id);
         Ok(())
     }
 
@@ -387,7 +388,7 @@ impl NodeEngine {
     /// channel id beside a ciphertext is the identifier `branchTag` exists to keep off a record.
     ///
     /// ⚠⚠ **No `epochId` argument either, and there must not be one.** The branch a message is sealed
-    /// on is a content address the engine derived from its own canonicalization; a caller naming an
+    /// on is a branch id the engine derived from its own canonicalization; a caller naming an
     /// epoch was a caller choosing the key schedule its own message would be judged under, which is
     /// the input the receive side has refused since the `branchTag` selector landed (D57).
     #[napi(js_name = "sealMessage")]

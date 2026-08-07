@@ -262,7 +262,8 @@ impl Engine {
     /// from, and where a thing came from is a fact about the fetch, which an engine with no network can
     /// carry but never establish. ⇒ resolve the DID, read the record from that repository, and refuse a
     /// response whose repository is not the one asked for. An index, a cache or a realtime feed is a
-    /// **locator**, never the authority. The `cid` is the same kind of fact, for the same reason.
+    /// **locator**, never the authority. ⓘ There is no address field left to hand over here — since
+    /// D64 nothing is decided from one — so this oath is the whole of what the host still owes.
     pub fn accept_epoch(&self, params_json: String) -> Result<String, WisyError> {
         let params: engine::EngineAcceptParams = parse(&params_json)?;
         let accepted = self.inner.lock().accept_epoch(params)?;
@@ -312,10 +313,10 @@ impl Engine {
         &self,
         founded_by: String,
         channel_id: String,
-        cid: String,
+        branch_id: String,
     ) -> Result<String, WisyError> {
         let channel = channel_of(founded_by, channel_id);
-        let statement = self.inner.lock().vote_for(&channel, &cid)?;
+        let statement = self.inner.lock().vote_for(&channel, &branch_id)?;
         dump(&statement)
     }
 
@@ -376,10 +377,10 @@ impl Engine {
         Ok(self.inner.lock().holds_epoch(&channel, &epoch_id)?)
     }
 
-    /// Whether the root of one **accepted record** is held, named by its content address.
-    pub fn holds_branch(&self, founded_by: String, channel_id: String, cid: String) -> bool {
+    /// Whether the root of one **accepted record** is held, named by its branch id.
+    pub fn holds_branch(&self, founded_by: String, channel_id: String, branch_id: String) -> bool {
         let channel = channel_of(founded_by, channel_id);
-        self.inner.lock().holds_branch(&channel, &cid)
+        self.inner.lock().holds_branch(&channel, &branch_id)
     }
 
     /// Drop a single held epoch key and every secret derived from it (zeroized). No-op if not held.
@@ -397,11 +398,11 @@ impl Engine {
         Ok(())
     }
 
-    /// Drop one **accepted record's** root and its chains, named by content address, leaving every
-    /// other branch of the channel as it was.
-    pub fn forget_branch(&self, founded_by: String, channel_id: String, cid: String) {
+    /// Drop one **accepted record's** root and its chains, named by branch id, leaving every other
+    /// branch of the channel as it was.
+    pub fn forget_branch(&self, founded_by: String, channel_id: String, branch_id: String) {
         let channel = channel_of(founded_by, channel_id);
-        self.inner.lock().forget_branch(&channel, &cid);
+        self.inner.lock().forget_branch(&channel, &branch_id);
     }
 
     /// Drop every held epoch key (each zeroized).
@@ -426,7 +427,7 @@ impl Engine {
     /// channel id beside a ciphertext is the identifier `branch_tag` exists to keep off a record.
     ///
     /// ⚠⚠ **No `epoch_id` argument either, and there must not be one.** The branch a message is
-    /// sealed on is a content address the engine derived from its own canonicalization; a caller
+    /// sealed on is a branch id the engine derived from its own canonicalization; a caller
     /// naming an epoch was a caller choosing the key schedule its own message would be judged under,
     /// which is the input the receive side has refused since the `branch_tag` selector landed (D57).
     pub fn seal_message(

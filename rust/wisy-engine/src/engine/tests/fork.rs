@@ -41,7 +41,7 @@ fn forked() -> (
     Engine,
     EngineBundle,
     Vec<EngineMember>,
-    Vec<EngineLocatedIdentity>,
+    Vec<EngineResolvedIdentity>,
 ) {
     let mut alice = engine("did:plc:alice", 1);
     let mut bob = engine("did:plc:bob", 2);
@@ -55,12 +55,12 @@ fn forked() -> (
 }
 
 #[test]
-fn a_minter_holds_its_own_root_before_the_record_has_an_address_and_the_slot_is_promoted() {
+fn a_minter_holds_its_own_root_before_the_record_has_a_name_and_the_slot_is_promoted() {
     // ⚡⚡ **The knot phase 5.1 had to untie, asserted.** A minter draws the epoch key on its own
-    // machine, and the record's content address is assigned by the repository that stores it — so
-    // between the mint and the read-back there is nothing to key the root on except the `epochId` its
-    // own minter chose. That is not a name the protocol trusts, so it is not a name the engine keeps:
-    // the first acceptance supplying an address **promotes** the slot.
+    // machine, and a record's name is a hash of what its minter *signed* — so between drawing the key
+    // and signing the bundle there is nothing to key the root on except the `epochId` the same minter
+    // chose. That is not a name the protocol trusts, so it is not a name the engine keeps: the first
+    // acceptance of the signed record **promotes** the slot.
     let mut alice = engine("did:plc:alice", 1);
     let am = member_of(&mut alice, true);
     let readings = vec![reading_of(&alice, &am)];
@@ -75,7 +75,7 @@ fn a_minter_holds_its_own_root_before_the_record_has_an_address_and_the_slot_is_
 
     accept(&mut alice, &bundle, readings).unwrap();
 
-    // ⇒ Promoted: the chosen name is gone and the root is filed under the address nobody chose.
+    // ⇒ Promoted: the chosen name is gone and the root is filed under the derived one.
     assert!(!alice
         .epoch_keys
         .contains_key(&(chan(), EpochSlot::Pending("chan_epoch_1".into()))));
@@ -90,7 +90,7 @@ fn two_rivals_sharing_one_epoch_id_are_two_roots_and_not_a_collision() {
     // ⚠⚠ **The rule that was refusing an honest rival.** An `epochId` is a string its minter chooses,
     // so two members forking a height can pick the same one — and under a `(channel, epochId)` slot
     // the second root was refused by *an epoch has one key*, a rule shipped on purpose doing the
-    // opposite of what it was for. ⇒ the slot is the record's content address, so the two land in two
+    // opposite of what it was for. ⇒ the slot is the record's own derived name, so the two land in two
     // places and both are readable.
     let (mut alice, mut bob, first, members, readings) = forked();
     let head = bid(&first);
@@ -116,16 +116,11 @@ fn two_rivals_sharing_one_epoch_id_are_two_roots_and_not_a_collision() {
     assert_eq!(a2.epoch_id, b2.epoch_id);
 
     let (a_id, b_id) = (bid(&a2), bid(&b2));
-    for at in [located_at(&a2, "two-a"), located_at(&b2, "two-b")] {
-        bob.accept_epoch(EngineAcceptParams {
-            next: at,
-            founded_by: "did:plc:alice".into(),
-            resolved: readings.clone(),
-        })
-        .unwrap();
+    for rival in [&a2, &b2] {
+        accept(&mut bob, rival, readings.clone()).unwrap();
     }
 
-    // ⇒ Both roots up, under two addresses, and neither refused the other.
+    // ⇒ Both roots up, under two names, and neither refused the other.
     assert!(bob.holds_branch(&chan(), &a_id));
     assert!(bob.holds_branch(&chan(), &b_id));
     // ⚠⚠ And *which epoch is `chan_epoch_2`* is a question with no answer — **reported, not
@@ -335,7 +330,7 @@ fn a_newcomers_record_off_the_canonical_chain_is_advised_where_to_be_minted_agai
     );
     let answer = alice
         .accept_epoch(EngineAcceptParams {
-            next: located_at(&joined, "carol-joined"),
+            next: joined.clone(),
             founded_by: "did:plc:alice".into(),
             resolved: readings,
         })
@@ -533,7 +528,7 @@ fn arguing() -> (
     EngineBundle,
     EngineBundle,
     EngineBundle,
-    Vec<EngineLocatedIdentity>,
+    Vec<EngineResolvedIdentity>,
 ) {
     let (mut alice, mut bob, first, members, readings) = forked();
     let a2 = rival(

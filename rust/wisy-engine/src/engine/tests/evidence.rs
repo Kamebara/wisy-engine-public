@@ -76,8 +76,9 @@ fn the_one_oath_left_to_the_caller_is_where_a_record_came_from() {
     let bundle = provision(&mut impostor, vec![am, bm]);
 
     // Every in-engine rule passes: the chain, the coverage, and the minter join — against the
-    // impostor's own self-consistent record. The reading's cid is the caller's oath, and here the
-    // caller has sworn falsely.
+    // impostor's own self-consistent record. *This came from that DID's repository* is the caller's
+    // oath — the one thing an engine with no network cannot check — and here the caller has sworn
+    // falsely.
     assert!(accept(&mut bob, &bundle, readings).unwrap().held);
 }
 
@@ -131,7 +132,7 @@ pub(super) fn rotate(
     next: &mut Engine,
     seq: u64,
     at: &str,
-) -> (EngineMember, EngineLocatedIdentity) {
+) -> (EngineMember, EngineResolvedIdentity) {
     let mut member = EngineMember {
         identity_record_id: String::new(),
         identity_seq: seq,
@@ -152,9 +153,8 @@ pub(super) fn rotate(
     member.identity_record_id = verified_record_id(&record).unwrap();
     (
         member,
-        EngineLocatedIdentity {
+        EngineResolvedIdentity {
             record,
-            cid: format!("bafy-alice-{seq}"),
             chain: Vec::new(),
         },
     )
@@ -228,7 +228,7 @@ fn a_rotation_the_reader_was_away_for_needs_the_records_in_between() {
     );
 
     // With the record in between, every link is checked and the walk arrives.
-    let with_chain = EngineLocatedIdentity {
+    let with_chain = EngineResolvedIdentity {
         chain: vec![second_identity.record],
         ..third_identity
     };
@@ -358,11 +358,7 @@ fn an_identity_this_engine_anchored_holds_in_every_channel() {
         .unwrap();
     assert_eq!(
         bob.accept_epoch(EngineAcceptParams {
-            next: EngineLocatedBundle {
-                bundle: hers,
-                rkey: "3kbundle1".into(),
-                cid: "bafy-hers-1".into(),
-            },
+            next: hers,
             founded_by: "did:plc:mallory".into(),
             resolved: vec![reading_of(&mallory, &mm), forged_reading, bobs],
         })
@@ -373,19 +369,15 @@ fn an_identity_this_engine_anchored_holds_in_every_channel() {
     );
 }
 
-/// A genesis in a channel somebody else founded, as a reader would have located it.
+/// A genesis in a channel somebody else founded.
 fn accept_elsewhere(
     reader: &mut Engine,
     founder: &str,
     bundle: &EngineBundle,
-    resolved: Vec<EngineLocatedIdentity>,
+    resolved: Vec<EngineResolvedIdentity>,
 ) -> Result<EngineAcceptedEpoch> {
     reader.accept_epoch(EngineAcceptParams {
-        next: EngineLocatedBundle {
-            bundle: bundle.clone(),
-            rkey: "3kbundle1".into(),
-            cid: format!("bafy-{}-1", bundle.epoch_id),
-        },
+        next: bundle.clone(),
         founded_by: founder.into(),
         resolved,
     })
@@ -536,7 +528,7 @@ fn a_retired_signing_key_no_longer_advances_a_chain_the_rotation_never_reached()
     );
     let refused = bob
         .accept_epoch(EngineAcceptParams {
-            next: located_at(&stolen, "hers-2"),
+            next: stolen,
             founded_by: "did:plc:mallory".into(),
             resolved: vec![reading_of(&mallory, &mm), reading_of(&alice, &am), bobs],
         })
@@ -754,14 +746,16 @@ fn the_minters_key_is_read_off_the_record_this_epoch_cites() {
 }
 
 #[test]
-fn one_identity_record_served_from_two_places_is_one_record() {
+fn one_identity_record_resolved_twice_is_one_record() {
     // ⛔ **Attack test 5, and the mirror of what the same fault did to bundles.** The equal-sequence
     // rule compared the *address* a record was fetched at, so one signed identity record served twice
     // read as **an equivocation its author never committed** — an accusation manufactured by whoever
     // stored the bytes, against somebody who signed once.
     //
     // ⇒ where the bundle path over-accepted (one record became two), this path over-refused. One
-    // cause: the value being compared was chosen by the party serving it.
+    // cause: the value being compared was chosen by the party serving it. ⓘ And the address is now
+    // off the boundary altogether, so the mirror below is byte-identical to the original — which is
+    // the point: a second copy of one signed record has nothing left to differ in.
     let mut alice = engine("did:plc:alice", 1);
     let mut bob = engine("did:plc:bob", 2);
     let (am, bm) = (member_of(&mut alice, true), member_of(&mut bob, false));
@@ -770,13 +764,8 @@ fn one_identity_record_served_from_two_places_is_one_record() {
     let alices = reading_of(&alice, &am);
     accept(&mut bob, &first, vec![alices.clone(), bobs.clone()]).unwrap();
 
-    // The same record, byte for byte, from somewhere else entirely.
-    let elsewhere = EngineLocatedIdentity {
-        cid: "bafy-a-mirror-of-alices-repository".into(),
-        ..alices
-    };
     let second = provision_at(&mut alice, 2, Some(&first), vec![am, bm]);
-    let accepted = accept(&mut bob, &second, vec![elsewhere, bobs]).unwrap();
+    let accepted = accept(&mut bob, &second, vec![alices, bobs]).unwrap();
 
     // ⇒ Nothing is refused, and — the half that matters — alice is still **confirmed**, so the
     // devices this epoch wrapped for her are credited rather than left unattributable.

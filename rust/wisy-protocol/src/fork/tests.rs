@@ -406,12 +406,12 @@ fn every_admission_gate_rebases_the_same_way_because_the_gate_is_not_an_input() 
     // **this minter's authority is portable** — so a rule that read the gate kind would answer
     // differently for two joins that are the same shape.
     let mut e = split();
-    for (cid, did) in [
+    for (branch_id, did) in [
         ("n-open", "did:open"),
         ("n-gated", "did:gated"),
         ("n-invite", "did:invited"),
     ] {
-        e.records.push(admitted(cid, 2, Some("g"), did));
+        e.records.push(admitted(branch_id, 2, Some("g"), did));
     }
     votes(&mut e, &[("bob", "y"), ("carol", "y")]);
     let forward = read(&e);
@@ -628,9 +628,9 @@ fn signed_spam_is_not_a_cpu_multiplier() {
 }
 
 #[test]
-fn one_address_with_two_contents_is_refused_rather_than_chosen_between() {
-    // ⚠ A cid is a **content** address, so this is the caller contradicting itself and not a fork.
-    // Taking either would be taking by arrival.
+fn one_branch_id_with_two_contents_is_refused_rather_than_chosen_between() {
+    // ⚠ A branch id is a hash of the record's own signed bytes, so two different records under one id
+    // is the caller contradicting itself and not a fork. Taking either would be taking by arrival.
     let mut forged = split();
     let mut impostor = record("x", 2, Some("g"), "mallory");
     impostor.may_mint_next = members(&["mallory"]);

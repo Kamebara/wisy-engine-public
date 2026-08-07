@@ -12,9 +12,10 @@
 //! only thing that disagreed. ⇒ the coordinate is revocation-scoped: rotating a device key starts a
 //! chain rather than continuing one.
 //!
-//! ⚠⚠ **The first coordinate is the record's content address, not the `epochId` it used to be** (D57).
-//! An epoch id is a string its minter chooses, so it cannot separate two of that minter's own records;
-//! an address cannot be chosen by anybody. ⇒ two rivals at one height are two chains by construction.
+//! ⚠⚠ **The first coordinate is the record's branch id, not the `epochId` it used to be** (D57). An
+//! epoch id is a string its minter chooses, so it cannot separate two of that minter's own records; a
+//! branch id is a hash of the whole signed record, so two records that differ anywhere at all differ
+//! here. ⇒ two rivals at one height are two chains by construction.
 //!
 //! ⚠⚠ **And the positions are the engine's, in both directions** ([`wisy_engine`'s `chains` module]).
 //! The send counter is engine state because a counter that restarts writes two messages at one
@@ -95,11 +96,12 @@ fn hkdf32(ikm: &[u8], info: &[u8]) -> Zeroizing<[u8; KEY_LEN]> {
 
 /// `chainKey[0]` for a `(branch, sender, key)` chain, from the raw 32-byte epoch root key.
 ///
-/// ⚠⚠ **The branch is the content address of the record the epoch was accepted at, never its
-/// `epochId`** (D57). An `epochId` is a string its minter chooses, so it cannot tell two of that
-/// minter's own records apart; a content address cannot be chosen by anybody. ⇒ two rivals at one
-/// height derive different chains by construction, and the coordinate `(branch, sender, key, pos)`
-/// is globally unique rather than unique-per-honest-channel.
+/// ⚠⚠ **The branch is the branch id of the record the epoch was accepted at, never its `epochId`**
+/// (D57). An `epochId` is a string its minter chooses, so it cannot tell two of that minter's own
+/// records apart; a branch id is derived from the record's whole signed transcript, so a minter
+/// cannot make two records share one. ⇒ two rivals at one height derive different chains by
+/// construction, and the coordinate `(branch, sender, key, pos)` is globally unique rather than
+/// unique-per-honest-channel.
 pub fn derive_chain_root(
     raw_epoch_key: &[u8],
     branch_id: &str,
@@ -146,7 +148,7 @@ pub fn message_key_at(
 
 /// Coordinates identifying a v2 message on its per-(sender, key) chain.
 pub struct RatchetPos<'a> {
-    /// Content address of the record the epoch was accepted at (D57).
+    /// Branch id of the record the epoch was accepted at (D57).
     pub branch_id: &'a str,
     /// Sender DID.
     pub sender_did: &'a str,
@@ -309,9 +311,9 @@ mod tests {
 
     #[test]
     fn two_rivals_at_one_height_derive_different_chains() {
-        // ⚡⚡ D57's whole point, at the level it is true: the branch is a content address, so two
-        // records a minter could name identically cannot share a chain. Under `epochId` — a string its
-        // minter chooses — these two were one chain and one key schedule.
+        // ⚡⚡ D57's whole point, at the level it is true: the branch is a hash of the whole signed
+        // record, so two records a minter could name identically cannot share a chain. Under
+        // `epochId` — a string its minter chooses — these two were one chain and one key schedule.
         let root = [4u8; KEY_LEN];
         assert_ne!(
             *derive_chain_root(&root, "bafy-left", "did:a", "dev"),

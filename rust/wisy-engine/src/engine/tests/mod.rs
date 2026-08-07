@@ -5,7 +5,7 @@
 //! copies only ever drift in the direction that makes a test pass.
 
 use super::*;
-use crate::types::{EngineLocatedBundle, EngineMember};
+use crate::types::EngineMember;
 use wisy_crypto::sign::Ed25519KeyPair;
 use zeroize::Zeroize;
 
@@ -123,23 +123,6 @@ fn provision_naming(
         .unwrap()
 }
 
-/// A bundle as a reader holds it: the bundle, and where this reader happened to fetch it.
-///
-/// ⚡⚡ **Neither address decides anything since D64**, so this helper takes one — every test that
-/// wants a *second* place the same record was served from passes a different string and expects the
-/// same branch. What names the record is derived from the bundle.
-fn located_at(bundle: &EngineBundle, where_from: &str) -> EngineLocatedBundle {
-    EngineLocatedBundle {
-        bundle: bundle.clone(),
-        rkey: format!("3k{where_from}"),
-        cid: format!("bafy-{where_from}"),
-    }
-}
-
-fn located(bundle: &EngineBundle) -> EngineLocatedBundle {
-    located_at(bundle, &bundle.epoch_id)
-}
-
 /// A bundle's branch id — what every test that used to write a `"bafy-…"` literal now asks for.
 fn bid(bundle: &EngineBundle) -> String {
     branch_id_of(bundle).unwrap()
@@ -168,13 +151,13 @@ fn cited(e: &Engine, m: EngineMember) -> EngineMember {
 }
 
 /// This member's identity record as a reader would have fetched it: signed by the member's own
-/// engine, listing the same device keys the minter read, at the CID the snapshot cites.
+/// engine, listing the same device keys the minter read.
 ///
 /// ⓘ The record replaces what used to be a five-field summary — the engine now derives the
 /// signing key, the sequence and the live key ids from the record itself, so a test (like a
 /// caller) can no longer just assert them.
-fn reading_of(e: &Engine, m: &EngineMember) -> EngineLocatedIdentity {
-    EngineLocatedIdentity {
+fn reading_of(e: &Engine, m: &EngineMember) -> EngineResolvedIdentity {
+    EngineResolvedIdentity {
         record: e.sign_identity_record(
             "2026-07-25T00:00:00.000Z",
             None,
@@ -183,9 +166,6 @@ fn reading_of(e: &Engine, m: &EngineMember) -> EngineLocatedIdentity {
                 keys: m.device_keys.clone(),
             },
         ),
-        // ⓘ A locator, and nothing compares it any more (D64). It is still handed in because a reader
-        // that fetched a record knows where it fetched it, and the shape says so.
-        cid: format!("bafy-{}", e.did()),
         chain: Vec::new(),
     }
 }
@@ -193,10 +173,10 @@ fn reading_of(e: &Engine, m: &EngineMember) -> EngineLocatedIdentity {
 fn accept(
     reader: &mut Engine,
     next: &EngineBundle,
-    resolved: Vec<EngineLocatedIdentity>,
+    resolved: Vec<EngineResolvedIdentity>,
 ) -> Result<EngineAcceptedEpoch> {
     reader.accept_epoch(EngineAcceptParams {
-        next: located(next),
+        next: next.clone(),
         founded_by: "did:plc:alice".into(),
         resolved,
     })
@@ -235,15 +215,16 @@ fn re_signed(sender: &Engine, mut msg: EngineSealedMessage) -> EngineSealedMessa
 
 /// Put a minter in a position to send: accept the record their own epoch was published at.
 ///
-/// ⚡ **Not ceremony — the branch a message is sealed on is that record's address**, and an
-/// address is assigned by the repository that stored it. A minter able to seal beforehand would
-/// be sealing under a name they chose, which is the one input D57 refuses.
-fn sending(minter: &mut Engine, bundle: &EngineBundle, readings: &[EngineLocatedIdentity]) {
+/// ⚡ **Not ceremony — the branch a message is sealed on is that record's own name**, and a name is a
+/// hash of a *signed* record. Before the signature there is nothing to hash, so a minter able to seal
+/// beforehand would be sealing under the `epochId` it chose itself, which is the one input D57
+/// refuses.
+fn sending(minter: &mut Engine, bundle: &EngineBundle, readings: &[EngineResolvedIdentity]) {
     accept(minter, bundle, readings.to_vec()).unwrap();
 }
 
 /// The ordinary two-member genesis, with everything a reader would have resolved about it.
-fn genesis() -> (Engine, Engine, EngineBundle, Vec<EngineLocatedIdentity>) {
+fn genesis() -> (Engine, Engine, EngineBundle, Vec<EngineResolvedIdentity>) {
     let mut alice = engine("did:plc:alice", 1);
     let mut bob = engine("did:plc:bob", 2);
     let (am, bm) = (member_of(&mut alice, true), member_of(&mut bob, false));

@@ -346,18 +346,22 @@ pub fn fork_vote_transcript(slot: &ForkSlot, branch_id: &str) -> Vec<u8> {
 }
 
 /// Sign a vote with the voting member's identity key.
-pub fn sign_fork_vote(signing: &Ed25519KeyPair, slot: &ForkSlot, cid: &str) -> [u8; 64] {
-    signing.sign(&fork_vote_transcript(slot, cid))
+pub fn sign_fork_vote(signing: &Ed25519KeyPair, slot: &ForkSlot, branch_id: &str) -> [u8; 64] {
+    signing.sign(&fork_vote_transcript(slot, branch_id))
 }
 
 /// Verify a vote against the signing key of the member it names.
 pub fn verify_fork_vote(
     signing_public: &[u8; 32],
     slot: &ForkSlot,
-    cid: &str,
+    branch_id: &str,
     signature: &[u8; 64],
 ) -> Result<()> {
-    verify(signing_public, &fork_vote_transcript(slot, cid), signature)
+    verify(
+        signing_public,
+        &fork_vote_transcript(slot, branch_id),
+        signature,
+    )
 }
 
 // --- signed identity record -------------------------------------------------

@@ -129,9 +129,11 @@ impl Engine {
         };
         let signature = wire::sign_device_bundle(self.identity.signing(), &header).to_vec();
 
-        // ⓘ Held without a branch: the record does not exist yet, so it has no address, and an address
-        // this engine invented for it would be the one input D57 refuses. The minter can send once
-        // they have accepted their own published record — see [`HeldEpoch::branch`].
+        // ⓘ Held without a branch: a branch id is a hash of a *signed* record, and the signature is
+        // made on the line below — so at this instant the epoch genuinely has no name, and the only
+        // one available would be the `epochId` its own minter chose, which is the input D57 refuses.
+        // The minter can send once they have accepted their own published record — see
+        // [`HeldEpoch::branch`].
         self.hold(&params.channel, &params.epoch_id, epoch_key, None)?;
 
         Ok(EngineBundle {
@@ -172,9 +174,9 @@ impl Engine {
     ///
     /// 1. **Where this epoch stands is the engine's own state, never the caller's account of it.** A
     ///    genesis is accepted only where no chain exists yet, anchored to `creator_did`; every later
-    ///    epoch must be built on the head this engine last accepted — the height after it, naming the
-    ///    CID *it* was read at. ⓘ Re-presenting the accepted head answers with what acceptance
-    ///    answered (an at-least-once delivery is not a fault); a rival at or below the head is refused.
+    ///    epoch must name a record this engine has already accepted as the one it was built on. ⓘ
+    ///    Re-presenting an accepted record answers with what acceptance answered — an at-least-once
+    ///    delivery is not a fault.
     /// 2. The bundle is intact and self-consistent, and the chain rule accepts it: the right height, a
     ///    minter the previous signed set names, roles nobody restated
     ///    ([`verify_epoch_transition`] / [`verify_epoch_genesis`]).
@@ -201,11 +203,11 @@ impl Engine {
     /// retried.
     pub fn accept_epoch(&mut self, params: EngineAcceptParams) -> Result<EngineAcceptedEpoch> {
         let EngineAcceptParams {
-            next,
+            next: bundle,
             founded_by,
             resolved,
         } = params;
-        let bundle = &next.bundle;
+        let bundle = &bundle;
         // ⚡⚡ Which channel this is, and it is not the rkey. The same rkey in another repository is
         // another channel (D10) — before this pair was the key, an honest second channel that happened
         // to reuse an id was refused as *the creator is not the one this chain was anchored to*, and
@@ -241,8 +243,9 @@ impl Engine {
 
         // 2 · ⚡⚡ **Where this epoch stands is judged against the record it names, never against
         // *the* head.** A rival at a contested height agrees with its twin on every field either can
-        // state; what tells them apart is which record each was built on, and that is a content
-        // address nobody chooses. ⇒ a second record at an accepted height is no longer refused as
+        // state; what tells them apart is which record each was built on — and a record is named by
+        // the hash of what its own minter signed, which nobody at this height can steer. ⇒ a second
+        // record at an accepted height is no longer refused as
         // *this height is already accepted* — it joins the set, and [`wisy_protocol::fork`] says what
         // the two come to. That refusal was `first-seen`, and it is what phase 5.1 exists to delete.
         let (delta, parent) = match bundle.previous_branch_id.as_deref() {
@@ -475,10 +478,12 @@ impl Engine {
 
     /// Open the wraps this device is addressed by, if this epoch addressed any.
     ///
-    /// ⚡ The whole wrap context comes out of the bundle and the rkey it was read at, so there is no
-    /// second copy of it for a caller to get wrong. The device keys are chosen the same way: the engine
-    /// works through the wraps addressed to key ids it holds, rather than being told which of its own to
-    /// try.
+    /// ⚡ The whole wrap context comes out of the bundle's own signed fields, so there is no second copy
+    /// of it for a caller to get wrong — and, since D64, nothing in it is a value a host chose: it was
+    /// the storage rkey until the epoch's own commitment replaced it, which binds strictly more (the
+    /// channel, the height, the predecessor branch and the member set are all inside it). The device
+    /// keys are chosen the same way: the engine works through the wraps addressed to key ids it holds,
+    /// rather than being told which of its own to try.
     ///
     /// ⚠⚠ **Every one of them, and not the first that opens.** A device rotating its key holds two at
     /// once and is addressed twice, which is the entire point of the overlap — so a stop-at-the-first
@@ -592,7 +597,7 @@ impl Engine {
     ///
     /// ⚡⚡ **Because `held` is a fact about a key store and acceptance is a fact about a chain, and a
     /// checkpoint carries only the second.** A restored session has the whole accepted head — the
-    /// bundle, its rkey, its wraps — and no keys at all; the wrap addressed to this device is sitting
+    /// bundle, its name, its wraps — and no keys at all; the wrap addressed to this device is sitting
     /// inside the state it just loaded. So there is nothing for a caller to supply and no new operation
     /// to call: the two events that can change the answer are *a device key arrived*
     /// ([`Engine::load_device_key`]) and *acceptance state arrived*
@@ -621,15 +626,15 @@ impl Engine {
         // ⚡ One record's fault does not stop the sweep, and it is still reported: the roots of the
         // other branches are owed to this call regardless of which one is broken.
         let mut fault = None;
-        for cid in &records {
-            if let Err(e) = self.take_up_record(channel, cid) {
+        for branch_id in &records {
+            if let Err(e) = self.take_up_record(channel, branch_id) {
                 fault.get_or_insert(e);
             }
         }
         if let Some(e) = fault {
             return Err(e);
         }
-        Ok(tip.is_some_and(|cid| self.holds_branch(channel, &cid)))
+        Ok(tip.is_some_and(|branch_id| self.holds_branch(channel, &branch_id)))
     }
 
     /// Take up the root of one accepted record.
@@ -658,9 +663,9 @@ impl Engine {
     /// its minter chooses, so two rivals can carry one — and every question asked by that name has to
     /// answer *which of two* before it can answer anything. This one is asked by branch id, so
     /// there is no such question: a record is held or it is not.
-    pub fn holds_branch(&self, channel: &EngineChannelIdentity, cid: &str) -> bool {
+    pub fn holds_branch(&self, channel: &EngineChannelIdentity, branch_id: &str) -> bool {
         self.epoch_keys
-            .contains_key(&(channel.clone(), EpochSlot::Published(cid.to_string())))
+            .contains_key(&(channel.clone(), EpochSlot::Published(branch_id.to_string())))
     }
 
     /// Drop the root of **one accepted record** and every secret derived from it, leaving every other
@@ -673,11 +678,11 @@ impl Engine {
     /// theirs ([`Chains::forget_branch`]).
     ///
     /// ⓘ A no-op for a record this engine holds no root for, which is what every non-member sees.
-    pub fn forget_branch(&mut self, channel: &EngineChannelIdentity, cid: &str) {
+    pub fn forget_branch(&mut self, channel: &EngineChannelIdentity, branch_id: &str) {
         self.epoch_keys
-            .remove(&(channel.clone(), EpochSlot::Published(cid.to_string())));
+            .remove(&(channel.clone(), EpochSlot::Published(branch_id.to_string())));
         if let Some(state) = self.channels.get_mut(channel) {
-            state.chains.forget_branch(cid);
+            state.chains.forget_branch(branch_id);
         }
     }
 
@@ -750,13 +755,13 @@ impl Engine {
     fn enrich(
         &mut self,
         channel: &EngineChannelIdentity,
-        cid: &str,
-        resolved: &[EngineLocatedIdentity],
+        branch_id: &str,
+        resolved: &[EngineResolvedIdentity],
     ) -> Result<EngineAcceptedEpoch> {
         let state = self.channels.get(channel).ok_or(EngineError::Invalid(
             "no acceptance state is held for this channel",
         ))?;
-        let branch = state.branches.get(cid).ok_or(EngineError::Invalid(
+        let branch = state.branches.get(branch_id).ok_or(EngineError::Invalid(
             "this record is not one this engine has accepted for that channel",
         ))?;
         let bundle = branch.bundle.clone();
@@ -827,15 +832,15 @@ impl Engine {
 
         let state = self.channels.get_mut(channel).expect("looked up above");
         state.floor = floor;
-        if let Some(branch) = state.branches.get_mut(cid) {
+        if let Some(branch) = state.branches.get_mut(branch_id) {
             branch.last = last;
         }
-        self.answer(channel, cid)
+        self.answer(channel, branch_id)
     }
 
     /// One acceptance's result with `held` read off the key store rather than off what was recorded.
     ///
-    /// ⚡ Keyed on the record's own address rather than on its `epochId`: two rivals can share an
+    /// ⚡ Keyed on the record's own branch id rather than on its `epochId`: two rivals can share an
     /// `epochId`, so *is this one held* has to name the record and not the epoch's own account of
     /// itself (D57).
     ///
@@ -848,15 +853,15 @@ impl Engine {
     pub(super) fn answer(
         &self,
         channel: &EngineChannelIdentity,
-        cid: &str,
+        branch_id: &str,
     ) -> Result<EngineAcceptedEpoch> {
         let last = self
             .channels
             .get(channel)
-            .and_then(|s| s.branches.get(cid))
+            .and_then(|s| s.branches.get(branch_id))
             .map(|b| b.last.clone())
             .ok_or(EngineError::Invalid(
-                "this engine holds no accepted record at the address it was asked to answer for",
+                "this engine holds no accepted record under the branch id it was asked to answer for",
             ))?;
         Ok(EngineAcceptedEpoch {
             epoch_id: last.epoch_id,
@@ -865,14 +870,14 @@ impl Engine {
             unverified: last.unverified,
             seq_floor: last.seq_floor,
             first_contact: last.first_contact,
-            held: self.holds_branch(channel, cid),
+            held: self.holds_branch(channel, branch_id),
             // ⚡ Read off the current canonicalization rather than recorded when the record arrived:
             // where a join would have to be minted again is a fact about where the chain is **now**,
             // and the chain moves.
             rebase_onto: self
                 .channels
                 .get(channel)
-                .and_then(|s| s.branches.rebase_onto(cid)),
+                .and_then(|s| s.branches.rebase_onto(branch_id)),
         })
     }
 
@@ -889,9 +894,10 @@ impl Engine {
     /// [`EpochSlot`] for why the slot has two shapes.
     ///
     /// ⚡⚡ **`at` is where the promotion happens, and it is the knot phase 5.1 had to untie.** A
-    /// minter holds a root *before* its record has an address, so it goes in under `Pending(epochId)`;
-    /// the first acceptance that supplies an address **moves** it to `Published(cid)`, which is how a
-    /// minter becomes able to send into its own epoch. ⇒ two rivals at one height land in two slots
+    /// minter holds a root *before* the record exists to be named, so it goes in under
+    /// `Pending(epochId)`; the first acceptance of that record **moves** it to `Published(branchId)`,
+    /// which is how a minter becomes able to send into its own epoch. ⇒ two rivals at one height land
+    /// in two slots
     /// even where their minters chose the same `epochId`, and the rule *an epoch has one key* stops
     /// refusing the second of them — which is what it was doing before, having been shipped on purpose
     /// for a different reason.
@@ -972,8 +978,8 @@ impl Engine {
             })
         };
 
-        // ⚡ The promotion: whatever this minter was holding under the name it chose is filed under
-        // the address the repository assigned, and the chosen name is gone. ⓘ Only for the record it
+        // ⚡ The promotion: whatever this minter was holding under the name it chose is refiled under
+        // the name its own signed bytes give, and the chosen name is gone. ⓘ Only for the record it
         // was minted as — a *different* record of the same `epochId` is a rival, and its root is its
         // own. ⇒ nothing is promoted into a taken slot unless the two roots already agree.
         let promotes = at.is_some()

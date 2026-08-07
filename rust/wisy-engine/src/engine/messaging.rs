@@ -87,7 +87,7 @@ impl Engine {
         // fill it. ⇒ everything that can fail happens before anything is spent.
         let mut iv = [0u8; NONCE_LEN];
         wisy_crypto::random::fill(&mut iv)?;
-        let (root, tag, cid, version) = (
+        let (root, tag, branch_id, version) = (
             held.root.clone(),
             branch.tag.clone(),
             branch.branch_id.clone(),
@@ -100,9 +100,9 @@ impl Engine {
                 "no acceptance state is held for this channel",
             ))?
             .chains;
-        let (pos, key) = chains.send_at(root.as_slice(), &cid, &self.did, key_id)?;
+        let (pos, key) = chains.send_at(root.as_slice(), &branch_id, &self.did, key_id)?;
         let coord = RatchetPos {
-            branch_id: &cid,
+            branch_id: &branch_id,
             sender_did: &self.did,
             key_id,
             pos,
@@ -260,9 +260,13 @@ pub(super) fn signed_view(msg: &EngineSealedMessage, protocol_version: u16) -> S
 
 /// The selector one held root answers at one record.
 ///
-/// ⚠ **One function rather than the expression written twice**, because the test that proves the CID
-/// belongs in here derives the tag too — and a helper repeating the derivation would have gone on
-/// passing with the rule removed from the engine.
-pub(super) fn branch_tag_of(key: &[u8], channel: &EngineChannelIdentity, cid: &str) -> String {
-    derive_branch_tag(key, &channel_of(channel), cid)
+/// ⚠ **One function rather than the expression written twice**, because the test that proves the
+/// branch id belongs in here derives the tag too — and a helper repeating the derivation would have
+/// gone on passing with the rule removed from the engine.
+pub(super) fn branch_tag_of(
+    key: &[u8],
+    channel: &EngineChannelIdentity,
+    branch_id: &str,
+) -> String {
+    derive_branch_tag(key, &channel_of(channel), branch_id)
 }

@@ -62,9 +62,9 @@ use crate::types::{
     EngineAcceptParams, EngineAcceptedEpoch, EngineBundle, EngineChannelHead,
     EngineChannelIdentity, EngineDeviceKey, EngineDeviceKeyMint, EngineDeviceList,
     EngineDeviceSnapshot, EngineDna, EngineEncryptedRef, EngineEpochRef, EngineFingerprints,
-    EngineForkStatement, EngineGateEnvelope, EngineIdentityRecord, EngineLocatedIdentity,
-    EngineMemberSetEntry, EngineNotWrapped, EnginePassphraseEnvelope, EnginePolicy,
-    EngineProvisionParams, EngineQuestionGate, EngineRebase, EngineRecoveryFault,
+    EngineForkStatement, EngineGateEnvelope, EngineIdentityRecord, EngineMemberSetEntry,
+    EngineNotWrapped, EnginePassphraseEnvelope, EnginePolicy, EngineProvisionParams,
+    EngineQuestionGate, EngineRebase, EngineRecoveryFault, EngineResolvedIdentity,
     EngineRotationProof, EngineSealedField, EngineSealedMessage, EngineSeqFloor, EngineShadowSeal,
     EngineTransitionDelta, EngineWrappedKey,
 };
@@ -212,8 +212,8 @@ struct Branch {
     /// the tags of the roots this engine **holds** — a hostile host that mislabels a message finds no
     /// match, and one that invents a label finds no match either.
     ///
-    /// ⚠⚠ **And it is derived over the CID, because possession of the root does not distinguish the
-    /// record it arrived in.** A minter draws its own epoch key and can reuse one across two records;
+    /// ⚠⚠ **And it is derived over the branch id, because possession of the root does not distinguish
+    /// the record it arrived in.** A minter draws its own epoch key and can reuse one across two records;
     /// under `HKDF(root, channel)` both answered one tag, and an engine holding both then selected a
     /// key schedule by whichever entry it happened to reach first — which is not even deterministic.
     tag: String,
