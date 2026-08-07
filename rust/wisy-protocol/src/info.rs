@@ -980,6 +980,11 @@ pub fn identity_record_id_domain() -> &'static str {
 /// out of their record, ends every invitation outstanding under it. ⇒ they are reissued, which is the
 /// price of the alternatives — *verify under the current key* has the same effect by accident, and
 /// *accept any key ever held* lets a stolen retired key issue new ones for ever.
+///
+/// ⛔ **A rotation, and nothing wider.** The field naming the key was drafted as a record id, which
+/// moves whenever the issuer adds or revokes a *device* — so *survives everything but a rotation*
+/// would have been false in the ordinary case of somebody buying a phone. It is the signing key's
+/// fingerprint, and that is the value whose change is the rotation.
 pub fn admit_cap_domain() -> &'static str {
     domain("admit-cap")
 }
@@ -992,8 +997,9 @@ pub fn admit_cap_domain() -> &'static str {
 /// exactly the work [[D64]] took names off records for. ⓘ Two capabilities agreeing on channel,
 /// joiner, mode, issuer, **the issuer key that signed it**, version and window collapse to one id,
 /// which is right: they say the same thing. ⚡ And the issuer's key is in that list, so one member
-/// under two identity records issues two capabilities — without it, the field distinguishing a live
-/// key from a retired one would be invisible to the name a redemption spends.
+/// under two **signing keys** issues two capabilities — without it, the field distinguishing a live key
+/// from a retired one would be invisible to the name a redemption spends. ⓘ Under two identity
+/// *records* they issue one, which is also right: a device added is not an authority changed.
 pub fn capability_id_domain() -> &'static str {
     domain("capability-id")
 }

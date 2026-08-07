@@ -423,11 +423,18 @@ pub fn verify_epoch_transition(
     // one transition it may be spent on by the predecessor's branch id, so the value it is compared
     // against has to be one this verifier computed — see [`crate::branch_id`].
     let previous_branch_id = branch_id_of(previous)?;
+    // ⏳ **Empty, and fail-closed by it.** An invite's issuer is checked against the signing-key
+    // fingerprint their *current resolved* identity publishes, which is a reader's finding rather than
+    // anything in either record — so it arrives with the same commit that puts `admissions` on the
+    // bundle. Until then no proof reaches this call at all, and an unresolved issuer is a refusal
+    // rather than a skip, so an empty map can only ever refuse.
+    let resolved_issuers = BTreeMap::new();
     let delta = transition::verify_epoch_transition(
         &view(previous, &before, &before_policy),
         &view(next, &after, &after_policy),
         creator_did,
         &previous_branch_id,
+        &resolved_issuers,
     )
     .map_err(refused)?;
     Ok(delta_of(delta))

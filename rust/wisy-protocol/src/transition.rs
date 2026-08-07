@@ -237,6 +237,27 @@ pub enum Refusal {
     AdmissionNamesSomebodyElse(String),
     /// The capability names an issuer the predecessor's policy does not authorise.
     AdmissionIssuerNotAuthorised(String),
+    /// The capability names a signing key the issuer's identity no longer publishes.
+    ///
+    /// ⚡⚡ **A rotation ends an authority; nothing else does.** The named fingerprint is the signing
+    /// key's own, so an issuer who adds or revokes a *device* keeps every invitation they have
+    /// outstanding — a record id would have ended them all, which is an authority question answered
+    /// with an inventory fact. ⓘ And this covers both directions of the same fault: a capability
+    /// written **before** a rotation is no longer redeemable, and one written **after** it with the
+    /// retired key never was. This layer cannot tell them apart and does not need to.
+    AdmissionIssuerKeyIsNotCurrent {
+        /// The DID being admitted by it.
+        did: String,
+        /// The signing-key fingerprint the capability names.
+        named: String,
+    },
+    /// The reader resolved no current identity for the capability's issuer.
+    ///
+    /// ⚠⚠ **Refused, and this is where [`crate::coverage::ResolvedIdentity::Unverifiable`]'s doctrine
+    /// stops applying.** There an unresolvable record means *checks about this member are skipped* —
+    /// coverage is an audit of completeness, and a missing answer is honestly a missing answer. Here
+    /// the question is an **authorisation**, so skipping it admits somebody on a key nobody looked at.
+    AdmissionIssuerIdentityUnresolved(String),
     /// An admission proof is about a different channel than the one it is being redeemed in.
     ///
     /// ⚡⚡ **A channel's identity is both halves** (D10), and the founder half is the one an attacker
@@ -367,6 +388,14 @@ impl core::fmt::Display for Refusal {
                 f,
                 "{did}'s proof names an issuer this channel's rules do not authorise"
             ),
+            Refusal::AdmissionIssuerKeyIsNotCurrent { did, named } => write!(
+                f,
+                "{did}'s proof was signed under key {named}, which its issuer no longer publishes"
+            ),
+            Refusal::AdmissionIssuerIdentityUnresolved(did) => write!(
+                f,
+                "the issuer of {did}'s proof has no identity this reader could resolve"
+            ),
             Refusal::AdmissionForADifferentChannel(did) => write!(
                 f,
                 "{did}'s proof is about a different channel than the one it was redeemed in"
@@ -403,11 +432,18 @@ impl core::fmt::Display for Refusal {
 /// and naming it by the predecessor's derived branch id ([`crate::wire::branch_id`]) means the
 /// comparison is against something nobody else had a hand in — where an address would have been the
 /// caller's account of where it looked (D64.1).
+///
+/// `issuer_identity_fps` is what the **reader** found: for each DID it resolved, the fingerprint of the
+/// signing key that member's current, verified, non-retired identity record publishes. ⚡⚡ **It is a
+/// separate argument because it is a separate kind of fact** — everything else here comes off two
+/// signed records, and this comes off a fetch nothing in the records can influence. ⓘ An issuer absent
+/// from it is refused rather than skipped; see [`Refusal::AdmissionIssuerIdentityUnresolved`].
 pub fn verify_epoch_transition(
     previous: &EpochView,
     next: &EpochView,
     creator_did: &str,
     previous_branch_id: &str,
+    issuer_identity_fps: &BTreeMap<&str, &str>,
 ) -> Result<TransitionDelta, Refusal> {
     if previous.channel_id != next.channel_id {
         return Err(Refusal::NotThisChannel);
@@ -580,6 +616,7 @@ pub fn verify_epoch_transition(
         &added,
         creator_did,
         &before,
+        issuer_identity_fps,
     )?;
 
     // `BTreeMap` iterates in key order, so both lists are already DID-sorted and two clients that
@@ -590,13 +627,17 @@ pub fn verify_epoch_transition(
 /// Every newcomer shows a proof the predecessor's own signed rules authorise — D32.1a's half of the
 /// transition, and the half `join` never had.
 ///
-/// ⚠⚠ **Signatures are deliberately not verified here.** This function has no key store and cannot get
-/// one honestly: the gate's verify key comes off the predecessor's signed policy, but an inviter's and
-/// a joiner's come off identity records a *reader* resolved. ⇒ this establishes that a proof exists,
-/// says what it must say, names the key that must have signed it, and is spent on **this** transition; [`crate::capability::verify_capability`]
-/// and [`crate::capability::verify_redemption`] establish that the right parties made the bytes. ⓘ The
-/// same three-way split `verify_device_bundle` / `verify_minter_key` / [`verify_epoch_transition`]
-/// already uses — all of them, or none of them means anything.
+/// ⚠⚠ **Signatures are deliberately not verified here.** This establishes that a proof exists, says
+/// what it must say, names a key the issuer still publishes, and is spent on **this** transition;
+/// [`crate::capability::verify_capability`] and [`crate::capability::verify_redemption`] establish that
+/// the right parties made the bytes. ⓘ The same three-way split `verify_device_bundle` /
+/// `verify_minter_key` / [`verify_epoch_transition`] already uses — all of them, or none of them means
+/// anything.
+///
+/// ⚡ For an invite that is **four obligations, and this function owns the first three**: the issuer is
+/// in the predecessor's signed set; the predecessor's `mayAdmit` permits them; the fingerprint the
+/// capability names is the one their current resolved identity publishes. The fourth — the signature,
+/// under that same key — is the caller's, and every one of them is needed.
 fn check_admissions(
     policy: &Policy,
     next: &EpochView,
@@ -604,6 +645,7 @@ fn check_admissions(
     added: &[String],
     creator_did: &str,
     before: &BTreeMap<String, Role>,
+    issuer_identity_fps: &BTreeMap<&str, &str>,
 ) -> Result<(), Refusal> {
     // ⛔ Checked before anybody is admitted **and before anybody is not**, because a door with no lock
     // reads as locked for exactly as long as nobody tries it. An epoch carrying this policy is refused
@@ -754,26 +796,38 @@ fn check_admissions(
                 // states it and the predecessor's signature covers it, so naming a record to look it
                 // up in would be a second, weaker statement of the same thing. ⚠ Required empty rather
                 // than ignored — a field a verifier skips for one mode is a field a forger fills.
-                if cap.issuer != gate_fp || !cap.issuer_identity_record_id.is_empty() {
+                if cap.issuer != gate_fp || !cap.issuer_identity_fp.is_empty() {
                     return Err(Refusal::AdmissionIssuerNotAuthorised(did.clone()));
                 }
             }
-            // ⚡⚡ **An invite names a member, and a member is not a key.** Two things are checked here
-            // and the reader checks the third: that the issuer was **in the predecessor's set** and
-            // that the predecessor's `mayAdmit` permits them — the same authority the *minter* is held
-            // to, because otherwise an invite is a way of admitting somebody that routes around the
-            // grant on admitting somebody. And the capability must say **which of the issuer's keys**
-            // signed it, so a verifier is never left choosing between *the current key* (a rotation
-            // kills every invitation outstanding) and *any key ever held* (a stolen retired key writes
-            // fresh invitations for ever).
+            // ⚡⚡ **An invite names a member, and a member is not a key.** Three things are checked
+            // here and the caller checks the fourth. First that the issuer was **in the predecessor's
+            // set** and that the predecessor's `mayAdmit` permits them — the same authority the
+            // *minter* is held to, because otherwise an invite is a way of admitting somebody that
+            // routes around the grant on admitting somebody.
             AdmitMode::Invite => {
                 let role = before
                     .get(cap.issuer)
                     .ok_or_else(|| Refusal::AdmissionIssuerNotAuthorised(did.clone()))?;
                 if !policy.may_admit.permits(cap.issuer, *role, creator_did)
-                    || cap.issuer_identity_record_id.is_empty()
+                    || cap.issuer_identity_fp.is_empty()
                 {
                     return Err(Refusal::AdmissionIssuerNotAuthorised(did.clone()));
+                }
+                // ⚡⚡ **And then which of that member's keys**, so a verifier is never left choosing
+                // between *the current key* — a rotation kills every invitation outstanding — and *any
+                // key the DID ever held*, where a stolen retired one writes fresh invitations for ever.
+                // ⓘ A **signing-key** fingerprint, not a record id: a device added or revoked mints a
+                // new identity record under an unchanged key, and an invitation that died of that would
+                // be answering an authority question with an inventory fact.
+                let current = issuer_identity_fps
+                    .get(cap.issuer)
+                    .ok_or_else(|| Refusal::AdmissionIssuerIdentityUnresolved(did.clone()))?;
+                if cap.issuer_identity_fp != *current {
+                    return Err(Refusal::AdmissionIssuerKeyIsNotCurrent {
+                        did: did.clone(),
+                        named: cap.issuer_identity_fp.to_string(),
+                    });
                 }
             }
         }
@@ -923,7 +977,7 @@ mod tests {
 
     /// A transition under protocol 4's rules — the shape almost every test here wants.
     fn step(previous: &EpochView, next: &EpochView) -> Result<TransitionDelta, Refusal> {
-        verify_epoch_transition(previous, next, CREATOR, PARENT)
+        verify_epoch_transition(previous, next, CREATOR, PARENT, &resolved())
     }
 
     #[test]
@@ -1456,6 +1510,14 @@ mod tests {
     /// every test in this module is about the **documents**, and a real signature would be decoration.
     const UNREAD: [u8; 64] = [0u8; 64];
 
+    /// The fingerprint of the signing key Bob's identity currently publishes.
+    const BOBS_KEY: &str = "fp-of-bobs-signing-key";
+
+    /// What the reader resolved: Bob's current key, and nobody else's.
+    fn resolved() -> BTreeMap<&'static str, &'static str> {
+        BTreeMap::from([("did:plc:bbb", BOBS_KEY)])
+    }
+
     /// An invite capability naming its channel by **both halves**.
     fn invite_cap(founded_by: &'static str, joiner: &'static str) -> AdmitCapability<'static> {
         AdmitCapability {
@@ -1465,7 +1527,7 @@ mod tests {
             joiner_did: joiner,
             mode: AdmitMode::Invite,
             issuer: "did:plc:bbb",
-            issuer_identity_record_id: "bobs-identity-record",
+            issuer_identity_fp: BOBS_KEY,
             rules_version: RULES_VERSION_FLOOR,
             not_before: 0,
             not_after: u64::MAX,
@@ -1487,8 +1549,20 @@ mod tests {
     }
 
     /// The predecessor, the successor and the transition an admission test runs against: the creator
-    /// alone, then the creator plus `did:plc:zzz`, minted by Bob who holds `mayAdmit`.
+    /// and Bob, then the two of them plus `did:plc:zzz`, minted by Bob who holds `mayAdmit`.
     fn admitting(policy: &Policy, admissions: &[Admission]) -> Result<TransitionDelta, Refusal> {
+        admitting_as("did:plc:bbb", policy, admissions, &resolved())
+    }
+
+    /// The same transition minted by somebody named, and judged against a stated set of resolved
+    /// issuer keys. ⓘ Both are parameters because the two questions *may this minter admit* and *may
+    /// this issuer invite* have to be separable, or a test of the second keeps failing on the first.
+    fn admitting_as(
+        minter: &str,
+        policy: &Policy,
+        admissions: &[Admission],
+        issuer_identity_fps: &BTreeMap<&str, &str>,
+    ) -> Result<TransitionDelta, Refusal> {
         let before = [
             entry(CREATOR, Role::Operator),
             entry("did:plc:bbb", Role::Member),
@@ -1498,13 +1572,14 @@ mod tests {
             entry("did:plc:bbb", Role::Member),
             entry("did:plc:zzz", Role::Member),
         ];
-        let mut next = view(2, Some("chan_epoch_1"), "did:plc:bbb", &after, policy);
+        let mut next = view(2, Some("chan_epoch_1"), minter, &after, policy);
         next.admissions = admissions;
         verify_epoch_transition(
             &view(1, None, CREATOR, &before, policy),
             &next,
             CREATOR,
             PARENT,
+            issuer_identity_fps,
         )
     }
 
@@ -1555,6 +1630,7 @@ mod tests {
                 &next,
                 "did:plc:mallory",
                 PARENT,
+                &resolved(),
             ),
             Err(Refusal::AdmissionForADifferentChannel("did:plc:zzz".into()))
         );
@@ -1592,6 +1668,7 @@ mod tests {
             &next,
             "did:plc:alice",
             PARENT,
+            &resolved(),
         )
         .is_ok());
     }
@@ -1621,43 +1698,9 @@ mod tests {
         )
         .is_ok());
 
-        // ⛔ An issuer the predecessor's set does not name at all, and an issuer it names whom
-        // `mayAdmit` does not permit. ⚡ The second is the one that matters: without it an invite is a
-        // way of admitting somebody that routes around the grant on admitting somebody.
-        let mut only_the_creator_admits = invite.clone();
-        only_the_creator_admits.may_admit = Authority::Creator;
-        for (policy, issuer) in [
-            (&invite, "did:plc:nobody"),
-            (&only_the_creator_admits, "did:plc:bbb"),
-        ] {
-            let cap = AdmitCapability {
-                issuer,
-                ..bobs_invite()
-            };
-            let cap_id = capability_id(&cap);
-            let redemption = spend_at_two(&cap, &cap_id);
-            let outcome = admitting(
-                policy,
-                &[Admission {
-                    capability: cap,
-                    capability_signature: &UNREAD,
-                    redemption,
-                    redemption_signature: &UNREAD,
-                }],
-            );
-            // ⓘ Under the narrowed policy Bob cannot mint an admission at all, so `mayAdmit` refuses
-            // him as the *minter* first — which is the rule working twice rather than once.
-            assert!(matches!(
-                outcome,
-                Err(Refusal::AdmissionIssuerNotAuthorised(_))
-                    | Err(Refusal::NotPermittedToAdmit(_))
-            ));
-        }
-
-        // ⛔ And an invite that will not say which key signed it — the shape that leaves the choice to
-        // the verifier, which is the whole point of the field.
+        // ⛔ An issuer the predecessor's set does not name at all.
         let cap = AdmitCapability {
-            issuer_identity_record_id: "",
+            issuer: "did:plc:nobody",
             ..bobs_invite()
         };
         let cap_id = capability_id(&cap);
@@ -1673,6 +1716,158 @@ mod tests {
                 }]
             ),
             Err(Refusal::AdmissionIssuerNotAuthorised("did:plc:zzz".into()))
+        );
+
+        // ⛔ And an issuer the set **does** name whom `mayAdmit` does not permit — the case that
+        // matters, because without it an invite is a way of admitting somebody that routes around the
+        // grant on admitting somebody.
+        //
+        // ⚠⚠ **Minted by the creator, and that is the whole design of this case.** Under `mayAdmit:
+        // creator` Bob cannot mint an admission either, so a version of this test that let him mint was
+        // answered by `NotPermittedToAdmit` before the issuer was ever read — and an `A | B` assertion
+        // over the two would still pass with the issuer check deleted outright. ⇒ the minter is
+        // authorised and the issuer is not, so exactly one rule can speak.
+        let mut only_the_creator_admits = invite.clone();
+        only_the_creator_admits.may_admit = Authority::Creator;
+        let cap = bobs_invite();
+        let cap_id = capability_id(&cap);
+        let redemption = spend_at_two(&cap, &cap_id);
+        assert_eq!(
+            admitting_as(
+                CREATOR,
+                &only_the_creator_admits,
+                &[Admission {
+                    capability: cap,
+                    capability_signature: &UNREAD,
+                    redemption,
+                    redemption_signature: &UNREAD,
+                }],
+                &resolved(),
+            ),
+            Err(Refusal::AdmissionIssuerNotAuthorised("did:plc:zzz".into()))
+        );
+
+        // ⛔ And an invite that will not say which key signed it — the shape that leaves the choice to
+        // the verifier, which is the whole point of the field.
+        let cap = AdmitCapability {
+            issuer_identity_fp: "",
+            ..bobs_invite()
+        };
+        let cap_id = capability_id(&cap);
+        let redemption = spend_at_two(&cap, &cap_id);
+        assert_eq!(
+            admitting(
+                &invite,
+                &[Admission {
+                    capability: cap,
+                    capability_signature: &UNREAD,
+                    redemption,
+                    redemption_signature: &UNREAD,
+                }]
+            ),
+            Err(Refusal::AdmissionIssuerNotAuthorised("did:plc:zzz".into()))
+        );
+    }
+
+    /// The invite, its redemption and the transition they are spent on, judged against `resolved`.
+    fn spend(
+        cap: AdmitCapability,
+        policy: &Policy,
+        resolved: &BTreeMap<&str, &str>,
+    ) -> Result<TransitionDelta, Refusal> {
+        let cap_id = capability_id(&cap);
+        let redemption = spend_at_two(&cap, &cap_id);
+        admitting_as(
+            "did:plc:bbb",
+            policy,
+            &[Admission {
+                capability: cap,
+                capability_signature: &UNREAD,
+                redemption,
+                redemption_signature: &UNREAD,
+            }],
+            resolved,
+        )
+    }
+
+    #[test]
+    fn adding_a_device_leaves_an_outstanding_invitation_alone() {
+        // ⚡⚡ **The over-binding this field was corrected for.** The first draft named the issuer's key
+        // by their `identityRecordId`, which is a hash of the whole identity record — device list and
+        // `identitySeq` included. An issuer who adds a phone therefore publishes a **new record id
+        // under an unchanged signing key**, and every invitation they had outstanding would have
+        // stopped verifying: an authority question answered with an inventory fact, and the exact
+        // opposite of the rule written one commit earlier.
+        //
+        // ⓘ That the record id really does move on a device change is asserted where the two values
+        // exist side by side — `capability::tests::adding_a_device_does_not_touch_an_outstanding_
+        // invitation`. What this one asserts is the consequence: nothing here can see the change at
+        // all, because the fingerprint is over the key.
+        let mut invite = open();
+        invite.join = Join::Invite;
+        assert!(spend(bobs_invite(), &invite, &resolved()).is_ok());
+    }
+
+    #[test]
+    fn an_identity_rotation_ends_an_outstanding_invitation() {
+        // ⛔ **Attack test · the retired key, from both directions.** A capability naming a key the
+        // issuer no longer publishes is refused whether it was written **before** the rotation and left
+        // outstanding, or written **after** it by whoever kept the retired key — and this layer cannot
+        // tell those apart, which is right: *when* a dead key signed something is a fact nothing here
+        // can establish, and neither document is redeemable either way.
+        //
+        // ⚡ The cost is stated rather than hidden: outstanding invitations are **reissued** after a
+        // rotation. The alternative is accepting any key the DID ever held, which is a stolen retired
+        // key writing fresh invitations for as long as a window stays open.
+        let mut invite = open();
+        invite.join = Join::Invite;
+        let rotated = BTreeMap::from([("did:plc:bbb", "fp-of-bobs-new-signing-key")]);
+
+        // Written before the rotation, under the key that was current then.
+        assert_eq!(
+            spend(bobs_invite(), &invite, &rotated),
+            Err(Refusal::AdmissionIssuerKeyIsNotCurrent {
+                did: "did:plc:zzz".into(),
+                named: BOBS_KEY.into(),
+            })
+        );
+
+        // ⚡ The positive control, and it is the same bytes: under the key Bob actually publishes, this
+        // capability is a proof. What refuses it above is the rotation and nothing else.
+        assert!(spend(bobs_invite(), &invite, &resolved()).is_ok());
+
+        // ⛔ And a capability minted *after* the rotation with the retired key — the forgery the
+        // "any key ever held" reading would have accepted for ever.
+        assert_eq!(
+            spend(
+                AdmitCapability {
+                    issuer_identity_fp: "fp-of-a-key-bob-retired-years-ago",
+                    ..bobs_invite()
+                },
+                &invite,
+                &resolved()
+            ),
+            Err(Refusal::AdmissionIssuerKeyIsNotCurrent {
+                did: "did:plc:zzz".into(),
+                named: "fp-of-a-key-bob-retired-years-ago".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn an_issuer_whose_identity_the_reader_never_resolved_is_refused_rather_than_skipped() {
+        // ⚠⚠ **Where `ResolvedIdentity::Unverifiable`'s doctrine stops.** In coverage an unresolvable
+        // record means the checks about that member are skipped, and honestly so: that rule audits
+        // **completeness**, and a missing answer is a missing answer. This one is an **authorisation**,
+        // so skipping it admits somebody on a key nobody ever looked at — the fail-open every other
+        // rule in this module is written to avoid.
+        let mut invite = open();
+        invite.join = Join::Invite;
+        assert_eq!(
+            spend(bobs_invite(), &invite, &BTreeMap::new()),
+            Err(Refusal::AdmissionIssuerIdentityUnresolved(
+                "did:plc:zzz".into()
+            ))
         );
     }
 

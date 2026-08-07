@@ -22,7 +22,14 @@
 //!   gate capability dies when the gate key is rotated out of the policy, and an invite capability dies
 //!   when the issuer's identity key is rotated or their `mayAdmit` is taken away. ⇒ *outstanding
 //!   invitations are reissued after a rotation*, which is the honest cost of the alternative being
-//!   worse — see [`AdmitCapability::issuer_identity_record_id`].
+//!   worse — see [`AdmitCapability::issuer_identity_fp`].
+//!
+//!   ⛔ **And it must survive everything else, which the first attempt at that sentence did not
+//!   allow.** The field naming the issuer's key was an `issuerIdentityRecordId`, and a record id is a
+//!   hash of a whole identity record — device list, `identitySeq` and all. A member who adds a phone
+//!   or revokes a laptop publishes a *new record id with the same signing key*, so binding to it would
+//!   have cancelled every outstanding invitation on a hardware change: a rule about **authority**
+//!   answered with a fact about **inventory**. ⇒ the field is the signing key's own fingerprint.
 //! - A [`Redemption`] says *I am entering at exactly this transition*. It is signed by the **joiner's
 //!   own** identity key and binds one predecessor, one height and the exact resulting membership.
 //!
@@ -102,25 +109,33 @@ pub struct AdmitCapability<'a> {
     pub mode: AdmitMode,
     /// The gate key's fingerprint, or the issuing member's DID.
     pub issuer: &'a str,
-    /// **Which key of the issuer's** signed it, by the identity record's derived id — empty for
-    /// [`AdmitMode::Gate`], where the issuer *is* a key and has no identity record.
+    /// **Which key of the issuer's** signed it: the Base64 SHA-256 of that Ed25519 signing public key
+    /// — [`crate::identity::Fingerprints::signing`] — and empty for [`AdmitMode::Gate`], where the
+    /// issuer *is* a key and publishes no identity record at all.
     ///
     /// ⚠⚠ **A DID does not name a key, and an invite signed by "the issuer" is a document with two
     /// wrong readings.** Verify under the issuer's *current* key and a rotation kills every invitation
     /// outstanding — including ones the issuer is still standing behind. Accept **any** key the DID
     /// ever held and a stolen retired key writes fresh invitations and backdates them into a window
     /// that has not closed, for ever. ⇒ the capability says which key, so neither reading is available:
-    /// the signature is checked against **exactly** the identity record this names, as the predecessor
-    /// pinned it.
+    /// it is checked against the key the issuer's **current, verified, non-retired** identity record
+    /// publishes, and against no other.
+    ///
+    /// ⛔ **A fingerprint, and the first draft of this field was a record id.** They are not two
+    /// spellings of one thing: [`crate::wire::identity_record_id`] hashes the record's whole signed
+    /// transcript, `device_keys` and `identity_seq` included, so *adding a phone* mints a new record id
+    /// while the signing key is untouched. Binding an invitation to that would revoke every outstanding
+    /// one on a hardware change — **over-binding**, and precisely the rule one paragraph up says must
+    /// not happen. ⇒ this names the key, which is the thing whose change is the rotation.
     ///
     /// ⚡ A retired historical key still reads old messages — that is what forward secrecy's key
     /// retention is for — and it authorises **no new admission**. The two are different questions and
     /// this is where they stop sharing an answer.
     ///
-    /// ⓘ Like `identityRecordId` everywhere else (D64.3), this **names** a record and does not find
-    /// one: locating it is the host's, through an unsigned hint that decides nothing, and the engine
-    /// recomputes the id from the record it is handed.
-    pub issuer_identity_record_id: &'a str,
+    /// ⓘ And it needs no locator, which retires [[D64.3]]'s hint for this one path: a fingerprint says
+    /// *which authority*, and the issuer's current verified record supplies the key. Nothing has to be
+    /// found by the name.
+    pub issuer_identity_fp: &'a str,
     /// The admission arithmetic this was issued under.
     ///
     /// ⚡ Compared against the **predecessor's** `rulesVersion`, so a capability issued under one
@@ -145,7 +160,7 @@ pub fn capability_signing_transcript(c: &AdmitCapability) -> Vec<u8> {
         .text(c.joiner_did)
         .text(c.mode.as_wire())
         .text(c.issuer)
-        .text(c.issuer_identity_record_id)
+        .text(c.issuer_identity_fp)
         .u64(c.rules_version as u64)
         .u64(c.not_before)
         .u64(c.not_after)
@@ -249,6 +264,7 @@ pub fn verify_redemption(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wire::{DeviceListEntry, IdentityHeader};
     use wisy_crypto::error::CryptoError;
 
     /// ⓘ Fixed seeds rather than fresh keys: these tests are about which bytes a signature covers, and
@@ -265,7 +281,7 @@ mod tests {
             joiner_did: joiner,
             mode: AdmitMode::Gate,
             issuer: "gate-fp",
-            issuer_identity_record_id: "",
+            issuer_identity_fp: "",
             rules_version: 1,
             not_before: 1_000,
             not_after: 2_000,
@@ -306,20 +322,74 @@ mod tests {
             assert_ne!(capability_id(&a), capability_id(&different));
         }
 
-        // ⚡⚡ **Which key signed it is part of what it says.** One issuer under two identity records is
-        // two capabilities — without that, a name that exists precisely to distinguish a live key from
-        // a retired one would be invisible to the id, and a redemption naming one could be answered
-        // with the other.
-        let invite = |record: &'static str| AdmitCapability {
+        // ⚡⚡ **Which key signed it is part of what it says.** One issuer under two signing keys is two
+        // capabilities — without that, a field that exists precisely to distinguish a live key from a
+        // retired one would be invisible to the id, and a redemption naming one could be answered with
+        // the other.
+        assert_ne!(
+            capability_id(&invite("fp-of-key-1")),
+            capability_id(&invite("fp-of-key-2"))
+        );
+    }
+
+    fn invite(fp: &str) -> AdmitCapability<'_> {
+        AdmitCapability {
             mode: AdmitMode::Invite,
             issuer: "did:plc:bbb",
-            issuer_identity_record_id: record,
+            issuer_identity_fp: fp,
             ..cap("did:plc:zzz", "chan")
-        };
-        assert_ne!(
-            capability_id(&invite("identity-record-1")),
-            capability_id(&invite("identity-record-2"))
+        }
+    }
+
+    #[test]
+    fn adding_a_device_does_not_touch_an_outstanding_invitation() {
+        // ⛔ **The over-binding, shown as the thing it would have broken.** The first draft of this
+        // field was an `issuerIdentityRecordId`, and a record id is a hash of the record's whole signed
+        // transcript — device list and `identitySeq` included. So an issuer who adds a phone publishes
+        // a **new record id under the same signing key**, and every invitation they had outstanding
+        // would have stopped verifying: an authority question answered with an inventory fact.
+        let signing = key(11);
+        let ecdh = [4u8; 65];
+        let fps = crate::identity::fingerprints_from_public(
+            "did:plc:bbb",
+            &ecdh,
+            &signing.public_bytes(),
         );
+
+        let record = |seq: u64, devices: &[DeviceListEntry]| {
+            crate::wire::identity_record_id(&IdentityHeader {
+                did: "did:plc:bbb",
+                handle: None,
+                version: 2,
+                suite: "wisy-identity-v2",
+                ecdh_public: &ecdh,
+                signing_public: &signing.public_bytes(),
+                fingerprints: &fps,
+                created_at: "2026-08-07T00:00:00Z",
+                rotated_at: None,
+                rotation: None,
+                identity_seq: seq,
+                device_keys: devices,
+            })
+        };
+        let device = |key_id| DeviceListEntry {
+            key_id,
+            revoked_at: None,
+        };
+
+        // ⚡ The premise, asserted rather than assumed: the record id **does** move on a device change.
+        assert_ne!(
+            record(1, &[device("key-laptop")]),
+            record(2, &[device("key-laptop"), device("key-phone")]),
+            "a device change mints a new identity record id"
+        );
+
+        // ⇒ and the fingerprint does not, so the capability is the same capability: same id, and the
+        // signature made before the phone existed still verifies after it.
+        let c = invite(&fps.signing);
+        let sig = sign_capability(&signing, &c);
+        assert_eq!(capability_id(&c), capability_id(&invite(&fps.signing)));
+        verify_capability(&signing.public_bytes(), &c, &sig).unwrap();
     }
 
     #[test]
