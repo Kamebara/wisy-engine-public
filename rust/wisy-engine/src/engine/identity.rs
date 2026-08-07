@@ -127,7 +127,7 @@ impl Engine {
                     epoch_id: self.channels[&channel]
                         .branches
                         .tip()
-                        .map(|b| b.located.bundle.epoch_id.clone())
+                        .map(|b| b.bundle.epoch_id.clone())
                         .unwrap_or_default(),
                     channel,
                     reason: reason.to_string(),
@@ -297,6 +297,25 @@ impl Engine {
 /// the verified fingerprints. This is pure cryptography — deciding whether the DID or the previous
 /// identity is TRUSTED (via a Shadow Seal or a prior contact) is a separate, out-of-band decision.
 pub fn verify_identity_record(record: &EngineIdentityRecord) -> Result<EngineFingerprints> {
+    Ok(verified(record)?.0)
+}
+
+/// The record id of an identity record: a domain-separated hash of the transcript its author signed.
+///
+/// ⚡⚡ **There is deliberately no way to compute one without verifying (D64).** An id read off an
+/// unverified record would be a name for something nobody signed — which is precisely the fault this
+/// value exists to remove one collection along, where a *storage address* named a bundle. ⓘ Both
+/// answers come out of one body, so the id can never be derived over bytes a check did not see.
+///
+/// ⓘ Public because a minter has to **cite** it: what an epoch says it read about a member is this
+/// value, and coverage compares it against what each reader derives for itself. The bundle's
+/// counterpart needs no call of its own — a chain's predecessor is
+/// [`crate::EngineChannelHead::branch_id`], which this engine computed when it accepted the record.
+pub fn verified_record_id(record: &EngineIdentityRecord) -> Result<String> {
+    Ok(verified(record)?.1)
+}
+
+fn verified(record: &EngineIdentityRecord) -> Result<(EngineFingerprints, String)> {
     // ⚠⚠ **Version and suite are checked, not merely hashed.** The fingerprint is computed with the
     // constants this build knows, so a record naming a different version still produces a fingerprint
     // that matches its keys — the two fields would be a *signed* claim nobody ever reads. A record
@@ -363,6 +382,7 @@ pub fn verify_identity_record(record: &EngineIdentityRecord) -> Result<EngineFin
         device_keys: &listed,
     };
     wire::verify_identity(&signing, &header, &signature)?;
+    let record_id = wire::identity_record_id(&header);
 
     // ⚡ The record signature says *this is my device list*. It does not say the packages in it are
     // well-formed, and a caller that stopped here would be trusting a signed list of anything. Each
@@ -391,7 +411,7 @@ pub fn verify_identity_record(record: &EngineIdentityRecord) -> Result<EngineFin
         verify(&prev_pub, &payload, &proof)?;
     }
 
-    Ok(record.fingerprints.clone())
+    Ok((record.fingerprints.clone(), record_id))
 }
 
 /// One identity a DID has been: the public values a succession is judged against, and where this
@@ -409,25 +429,29 @@ pub(super) struct IdentityLink {
     #[serde(with = "serde_bytes")]
     pub(super) signing_public: Vec<u8>,
     pub(super) identity_seq: u64,
-    /// Where the record carrying this sequence was read.
+    /// The record id of the record carrying this sequence.
     ///
-    /// ⚠ `None` is *this reader never said*, which is what an intermediate record of a rotation chain
-    /// is: a rotation is proved by signatures, and a link in it is evidence rather than an address. A
-    /// walk always ends at the record the caller located, so what is kept is always an address.
-    pub(super) cid: Option<String>,
+    /// ⚡⚡ **It held the address the caller said it fetched this at, and D64 removed both halves of
+    /// that.** The address was chosen by whoever served the bytes, so the equal-sequence rule below
+    /// refused one signed record offered at two addresses as **an equivocation its author never
+    /// committed** — the mirror of what the same mistake did to bundles, where one signed record at
+    /// two addresses became two records. And it was an `Option` because an intermediate link of a
+    /// rotation chain had no address anybody had reported; a record id is **derived**, so every record
+    /// has one and the option had nothing left to represent.
+    pub(super) record_id: String,
 }
 
 impl IdentityLink {
     fn of(
         record: &EngineIdentityRecord,
         fingerprints: &EngineFingerprints,
-        cid: Option<&str>,
+        record_id: &str,
     ) -> Self {
         Self {
             identity_fp: fingerprints.identity.clone(),
             signing_public: record.signing_public.clone(),
             identity_seq: record.identity_seq,
-            cid: cid.map(str::to_string),
+            record_id: record_id.to_string(),
         }
     }
 }
@@ -479,11 +503,11 @@ impl IdentityAnchor {
     pub(super) fn adopt(
         record: &EngineIdentityRecord,
         fingerprints: &EngineFingerprints,
-        cid: Option<&str>,
+        record_id: &str,
     ) -> Self {
         Self {
             did: record.did.clone(),
-            head: IdentityLink::of(record, fingerprints, cid),
+            head: IdentityLink::of(record, fingerprints, record_id),
             retired: Vec::new(),
         }
     }
@@ -530,7 +554,7 @@ impl IdentityAnchor {
         &mut self,
         next: &EngineIdentityRecord,
         next_fp: &EngineFingerprints,
-        next_cid: Option<&str>,
+        next_id: &str,
     ) -> Result<()> {
         if next.did != self.did {
             return Err(EngineError::Invalid(
@@ -545,18 +569,19 @@ impl IdentityAnchor {
                 // by their own author, and the floor cannot see it: the floor bars a *lower* sequence,
                 // and this is the same one. Readers served one each then wrap to different device sets
                 // and agree on every check they can run.
-                Ordering::Equal => match (next_cid, self.head.cid.as_deref()) {
-                    (Some(next_cid), Some(known)) if next_cid != known => {
+                // ⚡ One comparison, where there were four cases. Every record has a derived id, so
+                // *this reader never said* is not a state any more — and the comparison is now about
+                // what the author signed rather than about where somebody served it.
+                Ordering::Equal => {
+                    if next_id != self.head.record_id {
                         return Err(EngineError::Invalid(
                             "this is a second identity record at a sequence this identity already used",
-                        ))
+                        ));
                     }
-                    (Some(next_cid), None) => self.head.cid = Some(next_cid.to_string()),
-                    _ => {}
-                },
+                }
                 Ordering::Greater => {
                     self.head.identity_seq = next.identity_seq;
-                    self.head.cid = next_cid.map(str::to_string);
+                    self.head.record_id = next_id.to_string();
                 }
                 // ⚠ An earlier revision of the identity that is already established. Admissible on
                 // purpose: an epoch is entitled to cite an older record (D43), and refusing it here
@@ -596,7 +621,7 @@ impl IdentityAnchor {
             ));
         }
         self.retired.push(self.head.identity_fp.clone());
-        self.head = IdentityLink::of(next, next_fp, next_cid);
+        self.head = IdentityLink::of(next, next_fp, next_id);
         Ok(())
     }
 
@@ -621,14 +646,11 @@ impl IdentityAnchor {
                 Ordering::Greater => self.head = other.head,
                 Ordering::Less => {}
                 Ordering::Equal => {
-                    if let (Some(a), Some(b)) = (&self.head.cid, &other.head.cid) {
-                        if a != b {
-                            return Err(EngineError::Invalid(
-                                "this is a second identity record at a sequence this identity already used",
-                            ));
-                        }
+                    if self.head.record_id != other.head.record_id {
+                        return Err(EngineError::Invalid(
+                            "this is a second identity record at a sequence this identity already used",
+                        ));
                     }
-                    self.head.cid = self.head.cid.take().or(other.head.cid);
                 }
             },
         }
@@ -665,6 +687,10 @@ pub fn verify_identity_successor(
             "a successor identity must not be the identity it continues",
         ));
     }
-    IdentityAnchor::adopt(previous, &previous_fp, None).admit(next, &next_fp, None)?;
+    IdentityAnchor::adopt(previous, &previous_fp, &verified_record_id(previous)?).admit(
+        next,
+        &next_fp,
+        &verified_record_id(next)?,
+    )?;
     Ok(next_fp)
 }

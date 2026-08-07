@@ -8,6 +8,12 @@
 //! record it has accepted, keyed by the one value in a record nobody chooses, and *which chain this is*
 //! is a function computed over them rather than a fact recorded when they arrived.
 //!
+//! ⚠⚠ **And *nobody chooses* only became true with D64.** The key was the record's **storage address**
+//! until then — a value chosen by whoever served the bytes — so one signed bundle offered at two
+//! addresses sat here as two rivals nobody minted, with two branch tags, two message chains and two
+//! rows against the evidence budget behind them. It is a **branch id** now: a hash of the bytes the
+//! minter signed, computed by this engine, and no call anywhere accepts one from a caller.
+//!
 //! ⚠⚠ **Nothing here is ever dropped, and that is Protocol 5 v1.** An earlier draft compacted the
 //! argument below a settled height away; the ruling removed both, because what compaction dropped was
 //! exactly the evidence that would have shown a reader its settlement was wrong. What keeps the
@@ -24,12 +30,18 @@
 use super::*;
 
 use wisy_protocol::fork::{
-    canonicalize, standing_at, BranchRecord, Canonicalization, EvidenceBudget, ForkEvidence, Limit,
-    MintAuthority, Missing, Refusal, Standing, Statements,
+    authorised_at, canonicalize, standing_at, BranchRecord, Canonicalization, EvidenceBudget,
+    ForkEvidence, Limit, MintAuthority, Missing, Refusal, Renunciations, Standing, Statements,
 };
 
-/// One accepted record: where it was read, what accepting it established, and what entitled its minter
-/// to mint at the slot it sits in.
+/// One accepted record: what it is, what accepting it established, and what entitled its minter to
+/// mint at the slot it sits in.
+///
+/// ⚡⚡ **No locator is kept here, and that is D64's durable half.** This held the whole
+/// [`EngineLocatedBundle`] — the bundle *and* the rkey *and* the CID it happened to be fetched at — so
+/// a value chosen by whoever served the bytes was carried in the engine's trusted state and across
+/// every checkpoint. What is stored now is the bundle and the id derived from it; where a host found
+/// it is the host's to remember, and a host that remembers it wrongly gets a failed fetch.
 ///
 /// ⓘ `may_mint_next` is computed once, here, rather than read out of the policy on every
 /// canonicalization: it is a pure function of a bundle that has already been verified, and deriving it
@@ -37,8 +49,10 @@ use wisy_protocol::fork::{
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct AcceptedBranch {
-    /// The bundle and the address it was read at.
-    pub(super) located: EngineLocatedBundle,
+    /// The record's branch id, as this engine computed it from the bundle below.
+    pub(super) branch_id: String,
+    /// The bundle as accepted.
+    pub(super) bundle: EngineBundle,
     /// What accepting it established, as the answer is rebuilt from.
     pub(super) last: AcceptedRecord,
     /// Policy or admission — see [`MintAuthority`]: the difference is what makes a join **portable**
@@ -53,10 +67,10 @@ impl AcceptedBranch {
     /// This record as canonicalization sees it — the shadow arithmetic is done on.
     pub(super) fn shadow(&self) -> BranchRecord {
         BranchRecord {
-            cid: self.located.cid.clone(),
-            height: self.located.bundle.epoch_number,
-            parent: self.located.bundle.previous_bundle_cid.clone(),
-            minter: self.located.bundle.created_by.clone(),
+            branch_id: self.branch_id.clone(),
+            height: self.bundle.epoch_number,
+            parent: self.bundle.previous_branch_id.clone(),
+            minter: self.bundle.created_by.clone(),
             authority: self.authority,
             may_mint_next: self.may_mint_next.clone(),
         }
@@ -108,9 +122,9 @@ fn refused(r: Refusal) -> EngineError {
                 }
             })
         }
-        Refusal::ContradictoryRecord(_) => EngineError::Invalid(
-            "two records of this channel claim one content address and do not agree",
-        ),
+        Refusal::ContradictoryRecord(_) => {
+            EngineError::Invalid("two records of this channel claim one branch id and do not agree")
+        }
     }
 }
 
@@ -131,10 +145,10 @@ pub(super) struct Branches {
     /// The founder — the authorised minter at height 1, and a fact about which repository the channel
     /// record was read from rather than a field anybody signs (D6/D10).
     creator: String,
-    /// Every accepted record, by content address. ⚠ Never pruned: see the module note.
+    /// Every accepted record, by branch id. ⚠ Never pruned: see the module note.
     records: BTreeMap<String, AcceptedBranch>,
-    /// What every minter has said about disowning a slot, normalized.
-    withdrawals: Statements,
+    /// Which minters have disowned which slot. ⓘ A set since D63: a renunciation names no target.
+    withdrawals: Renunciations,
     /// What every member has said about which rival to carry, normalized.
     votes: Statements,
     /// The canonical reading of all of it, recomputed whenever any of it changes.
@@ -146,7 +160,7 @@ impl Branches {
         Self {
             creator: creator.to_string(),
             records: BTreeMap::new(),
-            withdrawals: Statements::default(),
+            withdrawals: Renunciations::default(),
             votes: Statements::default(),
             canonical: Canonicalization::nothing(),
         }
@@ -168,20 +182,20 @@ impl Branches {
     pub(super) fn restore(
         creator: &str,
         records: Vec<AcceptedBranch>,
-        withdrawals: Statements,
+        withdrawals: Renunciations,
         votes: Statements,
     ) -> Result<Self> {
-        let mut by_cid: BTreeMap<String, AcceptedBranch> = BTreeMap::new();
+        let mut by_id: BTreeMap<String, AcceptedBranch> = BTreeMap::new();
         for branch in records {
-            if by_cid.insert(branch.located.cid.clone(), branch).is_some() {
+            if by_id.insert(branch.branch_id.clone(), branch).is_some() {
                 return Err(EngineError::Invalid(
-                    "this checkpoint carries two records of the channel under one content address",
+                    "this checkpoint carries two records of the channel under one branch id",
                 ));
             }
         }
         let mut branches = Self {
             creator: creator.to_string(),
-            records: by_cid,
+            records: by_id,
             withdrawals,
             votes,
             canonical: Canonicalization::nothing(),
@@ -197,7 +211,7 @@ impl Branches {
     /// every adoption below atomic without a rollback and without copying the record map.
     fn reading(
         &self,
-        withdrawals: &Statements,
+        withdrawals: &Renunciations,
         votes: &Statements,
         candidate: Option<&BranchRecord>,
     ) -> Result<Canonicalization> {
@@ -234,6 +248,37 @@ impl Branches {
         standing_at(&evidence, cid).map_err(not_yet)
     }
 
+    /// Where a slot sits and who was entitled to mint there, read off the record **below** it.
+    ///
+    /// ⚡⚡ **Arithmetic on the parent, and that is D63's quiet improvement.** A withdrawal used to
+    /// locate its slot by naming a *third* record — the one its signer yielded to — so the check was
+    /// *does the slot you claim match the record you picked*, and a minter could not yield at all
+    /// until they had fetched a rival they may only have heard about. The slot is signed directly now:
+    /// the parent fixes both the height (`parent.height + 1`) and the authority, and nothing a caller
+    /// names besides the parent takes part.
+    ///
+    /// ⓘ Three answers, as everywhere else in this path: a parent not yet accepted is retryable, a
+    /// height the parent does not lead to is wrong, and standing is a set the caller never states.
+    pub(super) fn standing_of_slot(&self, height: u64, parent: Option<&str>) -> Result<Standing> {
+        let below = match parent {
+            None => None,
+            Some(p) => Some(self.records.get(p).ok_or(EngineError::MissingDependency(
+                "this engine has not accepted the record the slot this statement names was built on",
+            ))?),
+        };
+        let expected = below.map_or(1, |b| b.bundle.epoch_number + 1);
+        if height != expected {
+            return Err(EngineError::Invalid(
+                "this statement names a height the record it says the slot sits on does not lead to",
+            ));
+        }
+        Ok(Standing {
+            height,
+            parent: parent.map(str::to_string),
+            authorised: authorised_at(&self.creator, below.map(AcceptedBranch::shadow).as_ref()),
+        })
+    }
+
     /// Put a record in beside the answer that was computed with it.
     ///
     /// ⚡⚡ **Infallible, and there is deliberately no `adopt` that does both.** Every caller has other
@@ -241,14 +286,14 @@ impl Branches {
     /// its own question at the moment of mutation is a helper that guarantees *one* step is atomic
     /// while the operation around it is not. ⇒ ask [`Branches::reading_with`] first, commit here.
     pub(super) fn install(&mut self, branch: AcceptedBranch, canonical: Canonicalization) {
-        self.records.insert(branch.located.cid.clone(), branch);
+        self.records.insert(branch.branch_id.clone(), branch);
         self.canonical = canonical;
     }
 
     /// Adopt a withdrawal whose signature, standing and slot the engine has already checked.
-    pub(super) fn adopt_withdrawal(&mut self, at: &Standing, by: &str, target: &str) -> Result<()> {
+    pub(super) fn adopt_withdrawal(&mut self, at: &Standing, by: &str) -> Result<()> {
         let mut proposed = self.withdrawals.clone();
-        proposed.absorb(at.height, at.parent.as_deref(), by, target);
+        proposed.absorb(at.height, at.parent.as_deref(), by);
         let canonical = self.reading(&proposed, &self.votes, None)?;
         self.withdrawals = proposed;
         self.canonical = canonical;
@@ -280,28 +325,28 @@ impl Branches {
     pub(super) fn force_withdrawals(&mut self, rows: usize) {
         for i in 0..rows {
             self.withdrawals
-                .absorb(2, Some("bafy-forced"), &format!("did:plc:forced{i}"), "x");
+                .absorb(2, Some("bafy-forced"), &format!("did:plc:forced{i}"));
         }
     }
 
-    pub(super) fn get(&self, cid: &str) -> Option<&AcceptedBranch> {
-        self.records.get(cid)
+    pub(super) fn get(&self, branch_id: &str) -> Option<&AcceptedBranch> {
+        self.records.get(branch_id)
     }
 
-    pub(super) fn get_mut(&mut self, cid: &str) -> Option<&mut AcceptedBranch> {
-        self.records.get_mut(cid)
+    pub(super) fn get_mut(&mut self, branch_id: &str) -> Option<&mut AcceptedBranch> {
+        self.records.get_mut(branch_id)
     }
 
     pub(super) fn all(&self) -> impl Iterator<Item = &AcceptedBranch> {
         self.records.values()
     }
 
-    /// Every accepted record, for the checkpoint. ⓘ Sorted by address, because a `BTreeMap` is.
+    /// Every accepted record, for the checkpoint. ⓘ Sorted by branch id, because a `BTreeMap` is.
     pub(super) fn sealed(&self) -> Vec<AcceptedBranch> {
         self.records.values().cloned().collect()
     }
 
-    pub(super) fn withdrawals(&self) -> &Statements {
+    pub(super) fn withdrawals(&self) -> &Renunciations {
         &self.withdrawals
     }
 
@@ -319,23 +364,23 @@ impl Branches {
         self.canonical
             .tip
             .as_ref()
-            .and_then(|cid| self.records.get(cid))
+            .and_then(|id| self.records.get(id))
     }
 
     /// Where one record would have to be minted again to be on the canonical chain, if this reader
     /// has anywhere to point at. ⓘ `None` for every ordinary record: see [`Canonicalization::rebase`].
-    pub(super) fn rebase_onto(&self, cid: &str) -> Option<String> {
+    pub(super) fn rebase_onto(&self, branch_id: &str) -> Option<String> {
         self.canonical
             .rebase
             .iter()
-            .find(|r| r.cid == cid)
+            .find(|r| r.branch_id == branch_id)
             .map(|r| r.onto.clone())
     }
 
     /// The one accepted record carrying an `epochId`, refusing to guess when two do.
     ///
     /// ⚠⚠ **An `epochId` is a string its minter chooses, so two rivals can share one** — which is
-    /// exactly why the chain is keyed on content addresses everywhere else. A gate envelope names an
+    /// exactly why the chain is keyed on branch ids everywhere else. A gate envelope names an
     /// `epochId` and nothing else, so this is where that ambiguity has to be answered, and the only
     /// safe answer to *which of two* is to say so rather than to pick.
     /// ⓘ `Ok(None)` is *no accepted record carries it* — which is the ordinary answer for an epoch a
@@ -344,7 +389,7 @@ impl Branches {
         let mut found = self
             .records
             .values()
-            .filter(|b| b.located.bundle.epoch_id == epoch_id);
+            .filter(|b| b.bundle.epoch_id == epoch_id);
         let Some(first) = found.next() else {
             return Ok(None);
         };

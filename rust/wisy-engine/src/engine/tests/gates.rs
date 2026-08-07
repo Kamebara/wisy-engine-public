@@ -120,11 +120,11 @@ fn a_forged_gate_key_cannot_bar_the_real_one() {
         .provision_epoch(EngineProvisionParams {
             channel: founded("did:plc:mallory", "hers"),
             epoch_id: "hers_epoch_1".into(),
-            bundle_rkey: RKEY.into(),
+
             epoch_number: 1,
             previous_epoch_id: None,
             previous_member_set_hash: None,
-            previous_bundle_cid: None,
+            previous_branch_id: None,
             created_at: NOW,
             policy: default_policy(),
             members: vec![hers],

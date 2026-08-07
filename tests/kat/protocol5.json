@@ -118,7 +118,7 @@
   "ratchetChain": [
     {
       "rawEpochKeyHex": "0808080808080808080808080808080808080808080808080808080808080808",
-      "branchCid": "ep-1",
+      "branchId": "ep-1",
       "senderDid": "did:plc:bob",
       "keyId": "dev1",
       "chainKeysHex": [
@@ -129,7 +129,7 @@
     },
     {
       "rawEpochKeyHex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
-      "branchCid": "ge.shadowcaster.epoch/abc",
+      "branchId": "ge.shadowcaster.epoch/abc",
       "senderDid": "did:plc:alice",
       "keyId": "dev-2",
       "chainKeysHex": [
@@ -142,7 +142,7 @@
   "ratchetSeal": [
     {
       "rawEpochKeyHex": "0808080808080808080808080808080808080808080808080808080808080808",
-      "branchCid": "ep-1",
+      "branchId": "ep-1",
       "senderDid": "did:plc:bob",
       "keyId": "dev1",
       "pos": 0,
@@ -152,7 +152,7 @@
     },
     {
       "rawEpochKeyHex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
-      "branchCid": "ge.shadowcaster.epoch/abc",
+      "branchId": "ge.shadowcaster.epoch/abc",
       "senderDid": "did:plc:alice",
       "keyId": "dev-2",
       "pos": 5,
@@ -191,7 +191,7 @@
       "height": 4,
       "parent": "bafy-parent",
       "target": "bafy-y",
-      "withdrawalHex": "17000000776973797c76357c666f726b2d7769746864726177616c0d0000006469643a706c633a616c696365040000006368616e0400000000000000010b000000626166792d706172656e7406000000626166792d79",
+      "withdrawalHex": "17000000776973797c76357c666f726b2d7769746864726177616c0d0000006469643a706c633a616c696365040000006368616e0400000000000000010b000000626166792d706172656e74",
       "voteHex": "11000000776973797c76357c666f726b2d766f74650d0000006469643a706c633a616c696365040000006368616e0400000000000000010b000000626166792d706172656e7406000000626166792d79"
     },
     {
@@ -201,8 +201,28 @@
       "height": 1,
       "parent": null,
       "target": "bafy-g",
-      "withdrawalHex": "17000000776973797c76357c666f726b2d7769746864726177616c0d0000006469643a706c633a616c696365040000006368616e01000000000000000006000000626166792d67",
+      "withdrawalHex": "17000000776973797c76357c666f726b2d7769746864726177616c0d0000006469643a706c633a616c696365040000006368616e010000000000000000",
       "voteHex": "11000000776973797c76357c666f726b2d766f74650d0000006469643a706c633a616c696365040000006368616e01000000000000000006000000626166792d67"
+    }
+  ],
+  "derivedIds": [
+    {
+      "note": "an epoch bundle's signed transcript",
+      "kind": "branch",
+      "transcriptHex": "0500000068656c6c6f",
+      "id": "++MU9pn22+N4lvhlmKJhvtjZKPiBk/mhqEphjY/6/+Q="
+    },
+    {
+      "note": "the empty transcript, so the framing itself is pinned",
+      "kind": "branch",
+      "transcriptHex": "",
+      "id": "XkmBgMN3bIVt6gwymVckKE1y/bmmO9em26R0onighYY="
+    },
+    {
+      "note": "an identity record's signed transcript, under its own head",
+      "kind": "identityRecord",
+      "transcriptHex": "0500000068656c6c6f",
+      "id": "u6Xv91FEBUYKJqOZwdm/MlRBkMHTpcP3stEvQdhpl4U="
     }
   ],
   "deviceSignature": [

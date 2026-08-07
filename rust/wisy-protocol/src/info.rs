@@ -70,7 +70,7 @@ use wisy_crypto::error::{CryptoError, Result};
 
 /// What one segment of a label carries. This is the part of the registry a fifth binding is written
 /// from: the name alone does not say whether `epochNumber` is a decimal string or eight bytes, or
-/// whether `previousBundleCid` may be absent.
+/// whether `previousBranchId` may be absent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     /// Free-form text — a DID, an rkey, a channel id, a Base64 hash. Framed as `len ‖ utf8`.
@@ -210,8 +210,8 @@ pub const LABELS: &[Label] = &[
         feeds: Feeds::Hkdf,
         purpose: "epoch-key wrap addressed to a device key",
         inputs: &[
-            text("bundleRkey"),
-            num("epochNumber"),
+            text("epochKeyCommitment"),
+            text("epochId"),
             text("keyId"),
             text("createdBy"),
         ],
@@ -226,7 +226,7 @@ pub const LABELS: &[Label] = &[
             text("foundedBy"),
             text("channelId"),
             num("epochNumber"),
-            opt_text("previousBundleCid"),
+            opt_text("previousBranchId"),
             text("memberSetHash"),
         ],
         introduced_in: 5,
@@ -252,7 +252,7 @@ pub const LABELS: &[Label] = &[
         head: "wisy|v5|branch-tag",
         feeds: Feeds::Hkdf,
         purpose: "per-branch opaque pseudonym a message is filed and selected under (members only)",
-        inputs: &[text("foundedBy"), text("channelId"), text("branchCid")],
+        inputs: &[text("foundedBy"), text("channelId"), text("branchId")],
         introduced_in: 5,
     },
     Label {
@@ -390,7 +390,7 @@ pub const LABELS: &[Label] = &[
         head: "wisy|v5|msg-chain",
         feeds: Feeds::Hkdf,
         purpose: "chainKey[0] of one (branch, sender, key) message ratchet, from the epoch root",
-        inputs: &[text("branchCid"), text("senderDid"), text("keyId")],
+        inputs: &[text("branchId"), text("senderDid"), text("keyId")],
         introduced_in: 5,
     },
     Label {
@@ -503,6 +503,23 @@ pub const LABELS: &[Label] = &[
         introduced_in: 5,
     },
     Label {
+        name: "branch-id",
+        head: "wisy|v5|branch-id",
+        feeds: Feeds::Transcript,
+        purpose: "derivation of a branch id from an epoch bundle's own signed transcript (crate::wire)",
+        inputs: &[],
+        introduced_in: 5,
+    },
+    Label {
+        name: "identity-record-id",
+        head: "wisy|v5|identity-record-id",
+        feeds: Feeds::Transcript,
+        purpose:
+            "derivation of a record id from an identity record's own signed transcript (crate::wire)",
+        inputs: &[],
+        introduced_in: 5,
+    },
+    Label {
         name: "epoch-ref-body",
         head: "wisy|v5|epoch-ref-body",
         feeds: Feeds::Transcript,
@@ -571,10 +588,21 @@ fn domain(name: &'static str) -> &'static str {
 
 /// Context passed to [`epoch_wrap_info_v5`] — the wrap is addressed to a **device key**, not a person.
 pub struct EpochWrapCtxV5<'a> {
-    /// Opaque, unique record rkey of the signed bundle.
-    pub bundle_rkey: &'a str,
-    /// Monotonic epoch number.
-    pub epoch_number: u64,
+    /// Base64 commitment to the epoch root this wrap carries.
+    ///
+    /// ⚡⚡ **This replaced the bundle's storage rkey, and the reason is D64's whole sentence.** A
+    /// record's address is chosen by whoever serves it, so a storage name inside a key derivation is a
+    /// derivation an outsider has a hand in. The commitment is a fact about the *root* — and one that
+    /// already binds the channel, the height, the predecessor and the member set
+    /// ([`epoch_key_commit_info`]), so this context inherits all four without listing any of them.
+    ///
+    /// ⚠⚠ **And it is the value that breaks the circle.** `branchId` would have been the obvious
+    /// substitute and cannot be: the wraps feed `deviceWrapsDigest`, which is inside the transcript a
+    /// branch id hashes. The order here has no cycle in it —
+    /// `root → commitment → wraps → digest → signed transcript → branchId`.
+    pub epoch_key_commitment: &'a str,
+    /// The epoch's own identifier, which the bundle signs.
+    pub epoch_id: &'a str,
     /// The addressed device key id.
     pub key_id: &'a str,
     /// DID of the provisioner who produced the wrap.
@@ -595,8 +623,8 @@ pub struct EpochWrapCtxV5<'a> {
 /// optionality that v3 and v4 encode was a property of the old identity recipient, never of the wrap.
 pub fn epoch_wrap_info_v5(ctx: &EpochWrapCtxV5) -> Vec<u8> {
     label("epoch-wrap-v5").render(&[
-        Seg::Text(ctx.bundle_rkey),
-        Seg::Num(ctx.epoch_number),
+        Seg::Text(ctx.epoch_key_commitment),
+        Seg::Text(ctx.epoch_id),
         Seg::Text(ctx.key_id),
         Seg::Text(ctx.created_by),
     ])
@@ -611,12 +639,17 @@ pub struct EpochKeyCommitCtx<'a> {
     /// Monotonic epoch number. `1` is the genesis epoch, and the only height that may cite no
     /// predecessor bundle.
     pub epoch_number: u64,
-    /// Content address of the bundle this epoch follows; `None` **only** at genesis.
+    /// Branch id of the bundle this epoch follows; `None` **only** at genesis.
     ///
     /// ⚠⚠ **This is what closes the contested height.** Without it two rival records at height `N`
     /// commit over identical inputs, and *"a number is not an identifier"* would defeat the very check
     /// that was added to enforce it.
-    pub previous_bundle_cid: Option<&'a str>,
+    ///
+    /// ⚡ It was the predecessor's *content address* until D64. The reason it could not stay is that a
+    /// commitment is a value two readers must agree on, and an address is a value whoever served the
+    /// bytes chose — so the same signed predecessor offered twice produced two commitments over one
+    /// history.
+    pub previous_branch_id: Option<&'a str>,
     /// The epoch's own signed member-set hash.
     pub member_set_hash: &'a str,
 }
@@ -635,17 +668,16 @@ pub struct EpochKeyCommitCtx<'a> {
 /// But `Some("")` was refused too, and only ever because it rendered identically to `None` under the
 /// old separator form — with [`Kind::OptionalText`] an absent predecessor and an empty one are
 /// different bytes by construction, so the refusal has lost its reason and goes. ⓘ An empty cid is
-/// still a bad cid; it is simply not this function's to know, the same way the engine carries
-/// `previousBundleCid` everywhere else without being able to check it.
+/// still a bad id; it is simply not this function's to know.
 pub fn epoch_key_commit_info(ctx: &EpochKeyCommitCtx) -> Result<Vec<u8>> {
-    if ctx.previous_bundle_cid.is_none() && ctx.epoch_number != 1 {
+    if ctx.previous_branch_id.is_none() && ctx.epoch_number != 1 {
         return Err(CryptoError::InvalidInput);
     }
     Ok(label("epoch-key-commit").render(&[
         Seg::Text(ctx.channel.founded_by),
         Seg::Text(ctx.channel.channel_id),
         Seg::Num(ctx.epoch_number),
-        Seg::OptText(ctx.previous_bundle_cid),
+        Seg::OptText(ctx.previous_branch_id),
         Seg::Text(ctx.member_set_hash),
     ]))
 }
@@ -677,9 +709,9 @@ pub fn channel_tag_info(channel: &ChannelIdentity) -> Vec<u8> {
 /// questions and both are needed: an epoch record is filed under the channel tag because *a record
 /// cannot name its own address*, and a message is filed under the branch tag because by then the
 /// address exists and is the only thing that separates two records one root was used for.
-pub fn branch_tag_info(channel: &ChannelIdentity, branch_cid: &str) -> Vec<u8> {
+pub fn branch_tag_info(channel: &ChannelIdentity, branch_id: &str) -> Vec<u8> {
     let [a, b] = channel_segs(channel);
-    label("branch-tag").render(&[a, b, Seg::Text(branch_cid)])
+    label("branch-tag").render(&[a, b, Seg::Text(branch_id)])
 }
 
 /// Per-channel opaque reference ("channelRef").
@@ -806,9 +838,9 @@ pub fn archive_wrap_info() -> Vec<u8> {
 }
 
 /// `chainKey[0]` label for one `(branch, sender, key)` message ratchet.
-pub fn message_chain_info(branch_cid: &str, sender_did: &str, key_id: &str) -> Vec<u8> {
+pub fn message_chain_info(branch_id: &str, sender_did: &str, key_id: &str) -> Vec<u8> {
     label("msg-chain").render(&[
-        Seg::Text(branch_cid),
+        Seg::Text(branch_id),
         Seg::Text(sender_did),
         Seg::Text(key_id),
     ])
@@ -876,10 +908,10 @@ pub fn fork_withdrawal_domain() -> &'static str {
 
 /// Head of the transcript a fork vote's signature covers.
 ///
-/// ⚠ **A second head over the same three coordinates, and it must be a second one.** A withdrawal
-/// says *I give this height up*; a vote says *carry this one*. Under one head a vote for `x` and a
-/// withdrawal yielding to `x` would be the same bytes, so either signature would serve as the other —
-/// and they mean opposite things about the signer's own record.
+/// ⚠ **A second head over the same coordinates, and it must be a second one.** A withdrawal says *I
+/// give this height up*; a vote says *carry this one*, and names which. ⓘ Since [[D63]] took the
+/// target off a withdrawal the two transcripts differ in length as well, but the separation must not
+/// rest on that: a shape is a fact about today's fields, and a head is a statement about meaning.
 pub fn fork_vote_domain() -> &'static str {
     domain("fork-vote")
 }
@@ -887,6 +919,26 @@ pub fn fork_vote_domain() -> &'static str {
 /// Head of the derivation of a key id from a package's own signed contents.
 pub fn device_key_id_domain() -> &'static str {
     domain("device-key-id")
+}
+
+/// Head of the derivation of a branch id from an epoch bundle's own signed transcript.
+///
+/// ⚡⚡ **This is what makes a record's name a fact about the record.** A chain keyed on a *storage*
+/// address is keyed on a value whoever served the bytes chose — so one signed bundle offered at two
+/// addresses became two records nobody minted, and the reader could not tell by looking. A branch id
+/// is derived from the bytes the minter signed, so it cannot be chosen, cannot be duplicated without
+/// duplicating the signature's subject, and any party can recompute it (D64).
+pub fn branch_id_domain() -> &'static str {
+    domain("branch-id")
+}
+
+/// Head of the derivation of a record id from an identity record's own signed transcript.
+///
+/// ⚡ The same construction as [`branch_id_domain`], one collection along, and it closes the mirror
+/// fault: an equal-sequence comparison on a *storage* address refused one signed record served at two
+/// addresses as an equivocation its author never committed.
+pub fn identity_record_id_domain() -> &'static str {
+    domain("identity-record-id")
 }
 
 /// Head of the plaintext sealed as a public epoch record's channel reference.
@@ -1098,14 +1150,14 @@ mod tests {
         let genesis = epoch_key_commit_info(&EpochKeyCommitCtx {
             channel: CHAN,
             epoch_number: 1,
-            previous_bundle_cid: None,
+            previous_branch_id: None,
             member_set_hash: "msh",
         })
         .unwrap();
         let empty = epoch_key_commit_info(&EpochKeyCommitCtx {
             channel: CHAN,
             epoch_number: 1,
-            previous_bundle_cid: Some(""),
+            previous_branch_id: Some(""),
             member_set_hash: "msh",
         })
         .unwrap();
@@ -1130,7 +1182,7 @@ mod tests {
         assert!(epoch_key_commit_info(&EpochKeyCommitCtx {
             channel: CHAN,
             epoch_number: 2,
-            previous_bundle_cid: None,
+            previous_branch_id: None,
             member_set_hash: "msh",
         })
         .is_err());
@@ -1144,15 +1196,15 @@ mod tests {
         // derive under.
         assert_eq!(
             epoch_wrap_info_v5(&EpochWrapCtxV5 {
-                bundle_rkey: "3kabc",
-                epoch_number: 5,
+                epoch_key_commitment: "commit-of-the-root",
+                epoch_id: "chan_epoch_5",
                 key_id: "bob-laptop-key",
                 created_by: "did:plc:alice",
             }),
             cat(&[
                 f("wisy|v5|epoch-wrap"),
-                f("3kabc"),
-                5u64.to_le_bytes().to_vec(),
+                f("commit-of-the-root"),
+                f("chan_epoch_5"),
                 f("bob-laptop-key"),
                 f("did:plc:alice"),
             ])
@@ -1263,16 +1315,19 @@ mod tests {
     #[test]
     #[should_panic(expected = "epochNumber is U64")]
     fn a_segment_of_the_wrong_kind_is_a_fault() {
-        label("epoch-wrap-v5").render(&[
-            Seg::Text("3kabc"),
-            Seg::Text("5"),
-            Seg::Text("key"),
+        // ⓘ Read off `epoch-key-commit` since D64 emptied the wrap label of numbers: its context is
+        // four texts now, because the commitment it takes carries the height it used to state.
+        label("epoch-key-commit").render(&[
             Seg::Text("did:plc:alice"),
+            Seg::Text("chan"),
+            Seg::Text("5"),
+            Seg::OptText(Some("bafy-four")),
+            Seg::Text("hash"),
         ]);
     }
 
     #[test]
-    #[should_panic(expected = "previousBundleCid is OptionalText")]
+    #[should_panic(expected = "previousBranchId is OptionalText")]
     fn an_optional_segment_given_as_plain_text_is_a_fault() {
         // ⓘ The kind that replaced the enum as the interesting one. `Text("x")` and `OptText(Some("x"))`
         // are different bytes by one tag byte, so passing the first where the second belongs would be a

@@ -88,7 +88,7 @@ pub struct EngineShadowSeal {
 
 /// A member of the epoch about to be minted, **as the minter read them**.
 ///
-/// ⚡⚡ **Every field but the first two is evidence rather than opinion.** `identityCid` is the record
+/// ⚡⚡ **Every field but the first two is evidence rather than opinion.** `identityRecordId` is the record
 /// the minter actually resolved and `deviceKeys` is what that record listed — which is why a member the
 /// minter could not resolve simply cannot be expressed here. That is D35's rule in the shape of a type:
 /// there is no `unreachable` reason on `notWrapped` and there must not be, so a minter with no CID to
@@ -101,7 +101,7 @@ pub struct EngineMember {
     /// Whether the member is a channel operator.
     pub is_operator: bool,
     /// Content address of the identity record the minter resolved for them.
-    pub identity_cid: String,
+    pub identity_record_id: String,
     /// That record's `identitySeq`.
     pub identity_seq: u64,
     /// The device key packages that record listed.
@@ -142,7 +142,7 @@ pub struct EngineDeviceSnapshot {
     /// The member's DID.
     pub did: String,
     /// Content address of the identity record the minter read.
-    pub identity_cid: String,
+    pub identity_record_id: String,
     /// That record's `identitySeq`.
     pub identity_seq: u64,
     /// The key ids the minter treated as live, and therefore wrapped for.
@@ -160,7 +160,7 @@ pub struct EngineNotWrapped {
     /// The member's DID.
     pub did: String,
     /// Content address of the identity record the minter read.
-    pub identity_cid: String,
+    pub identity_record_id: String,
     /// That record's `identitySeq`.
     pub identity_seq: u64,
 }
@@ -227,21 +227,27 @@ pub struct EngineTransitionDelta {
     pub removed: Vec<String>,
 }
 
-/// An epoch bundle together with the two things a record cannot state about itself.
+/// An epoch bundle together with where this reader happened to fetch it.
 ///
-/// ⚡⚡ **A record cannot carry its own address or its own hash**, and both are load-bearing: the rkey
-/// is bound into every wrap, and the CID is what the epoch after it names as its predecessor. So they
-/// arrive from the reader that fetched the record, in one value — the two facts come from one fetch,
-/// and splitting them into two arguments is an invitation to pair the rkey of one record with the CID
-/// of another.
+/// ⚠⚠ **Both addresses are locators and neither decides anything (D64).** They used to be the record's
+/// identity — the rkey was bound into every wrap and the CID was what the next epoch named as its
+/// predecessor — which meant a value *chosen by whoever served the bytes* was the value the chain was
+/// keyed on. One signed bundle offered at two addresses became two records nobody minted, with two
+/// branch tags, two message chains and two rows against the evidence budget.
+///
+/// ⇒ the record's name is now [`crate::engine::branch_id_of`], derived from the bytes its minter
+/// signed. What is left here describes **this fetch**: it is carried for as long as the call lasts,
+/// handed back so a host can say where it looked, and stored nowhere. ⓘ Which is also why the engine
+/// keeps no list of them: a locator per fetch, durably kept, is memory an attacker buys by serving
+/// one record from a thousand places.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EngineLocatedBundle {
-    /// The bundle as read.
+    /// The bundle as read. ⚡ The only field here anything is decided from.
     pub bundle: EngineBundle,
-    /// The record key it was read at.
+    /// The record key it was read at. A locator.
     pub rkey: String,
-    /// The content address it was read at.
+    /// The content address it was read at. A locator.
     pub cid: String,
 }
 
@@ -259,8 +265,14 @@ pub struct EngineLocatedBundle {
 /// by the key the record itself publishes — so a stranger can sign a well-formed record naming any
 /// DID. What makes it *the* DID's record is where it was fetched from, because a repository is the
 /// signature — and where a thing was fetched from is a fact about the fetch, which an engine with no
-/// network can carry but never establish. The `cid` is the same kind of fact, for the same reason a
-/// bundle's is ([`EngineLocatedBundle`]).
+/// network can carry but never establish.
+///
+/// ⚠⚠ **The `cid` is *not* that kind of fact any more, and treating it as one was a real fault
+/// (D64).** The equal-sequence rule compared it, so one signed record served at two addresses read as
+/// **an equivocation its author never committed** — the mirror of what the same mistake did to
+/// bundles, where one signed record at two addresses became two. What identifies a record now is
+/// [`crate::identity_record_id`], derived from the bytes its author signed; the `cid` here is a
+/// locator, exactly as on [`EngineLocatedBundle`].
 ///
 /// ⚡ There is still no *unverifiable* variant, because absence already says it: a member this list
 /// does not mention is one the reader did not resolve, and a "could not look" entry is a claim about
@@ -270,7 +282,7 @@ pub struct EngineLocatedBundle {
 pub struct EngineLocatedIdentity {
     /// The identity record as read. Verified by the engine before any fact is taken from it.
     pub record: EngineIdentityRecord,
-    /// The content address it was read at.
+    /// The content address it was read at. A locator: see the note above.
     pub cid: String,
     /// The records between the identity this engine last established for that DID and `record`,
     /// oldest first — the evidence a rotation the reader was away for actually happened.
@@ -425,7 +437,7 @@ pub struct EngineAcceptedEpoch {
 #[serde(rename_all = "camelCase")]
 pub struct EngineRebase {
     /// The admission-minted record that is off the canonical path.
-    pub cid: String,
+    pub branch_id: String,
     /// The record to mint the same join again on: this reader's tip.
     pub onto: String,
 }
@@ -466,10 +478,17 @@ pub struct EngineForkStatement {
     pub channel: EngineChannelIdentity,
     /// The contested height.
     pub height: u64,
-    /// The address of the record the rivals at that height were built on. `None` only at genesis.
+    /// The branch id of the record the rivals at that height were built on. `None` only at genesis.
     pub parent: Option<String>,
-    /// The record being yielded to, or voted for.
-    pub target: String,
+    /// The branch id being voted for — and `None` on a withdrawal, which names nothing.
+    ///
+    /// ⚡⚡ **The asymmetry is D63 and it is checked rather than tolerated.** *Which one to carry* is
+    /// the entire content of a vote; *whom I prefer* was never the content of a renunciation, and it
+    /// had no reader that decided anything once settlement was gone. ⇒ a withdrawal carrying a target,
+    /// or a vote missing one, is refused here rather than read past — an optional field nobody checks
+    /// is an optional field somebody eventually writes a meaning into.
+    #[serde(default)]
+    pub target: Option<String>,
     /// Whose statement it is.
     pub by: String,
     /// The identity signing key it was made with, 32 bytes.
@@ -492,9 +511,12 @@ pub struct EngineChannelHead {
     pub epoch_id: String,
     /// The accepted head's height.
     pub epoch_number: u64,
-    /// The content address the head was read at — what the next epoch must name as its predecessor.
-    /// Empty when the chain is contested at its lowest open height and has no canonical record.
-    pub cid: String,
+    /// The head's branch id — what the next epoch must name as its predecessor. Empty when the chain
+    /// is contested at its lowest open height and has no canonical record.
+    ///
+    /// ⚡ Since D64 this is derived from the head's own signed bytes rather than being the address it
+    /// was fetched at, so two readers holding one chain name its head identically however they got it.
+    pub branch_id: String,
     /// The channel's identity-sequence floor after the head, DID-sorted.
     pub seq_floor: Vec<EngineSeqFloor>,
     /// Whether some height of this chain is an argument nobody has resolved.
@@ -528,23 +550,17 @@ pub struct EngineProvisionParams {
     pub channel: EngineChannelIdentity,
     /// Epoch identifier.
     pub epoch_id: String,
-    /// The record key this bundle will be written at.
-    ///
-    /// ⚠ Bound into every wrap, so it has to be chosen before the epoch is minted rather than after the
-    /// record lands. That is the ordinary AT Protocol shape — a client picks its own rkey — and it is
-    /// what lets the wrap context be opaque instead of naming the channel.
-    pub bundle_rkey: String,
     /// Monotonic epoch number.
     pub epoch_number: u64,
     /// Previous epoch's identifier, or `None` for the genesis epoch.
     pub previous_epoch_id: Option<String>,
     /// The predecessor's member-set hash, or `None` at genesis.
     pub previous_member_set_hash: Option<String>,
-    /// Content address of the predecessor bundle, or `None` at genesis.
+    /// Branch id of the predecessor bundle, or `None` at genesis.
     ///
     /// ⚠⚠ Bound into the epoch-key commitment, which is what closes a contested height: two rivals at
     /// height `N` otherwise commit over identical inputs.
-    pub previous_bundle_cid: Option<String>,
+    pub previous_branch_id: Option<String>,
     /// Creation timestamp (milliseconds since the Unix epoch). ⚠ Also the instant device liveness is
     /// judged at, which is why it is signed.
     pub created_at: u64,
@@ -577,8 +593,8 @@ pub struct EngineBundle {
     pub member_set_hash: String,
     /// The predecessor's member-set hash, or `None` at genesis.
     pub previous_member_set_hash: Option<String>,
-    /// Content address of the predecessor bundle, or `None` at genesis.
-    pub previous_bundle_cid: Option<String>,
+    /// Branch id of the predecessor bundle, or `None` at genesis.
+    pub previous_branch_id: Option<String>,
     /// Base64 commitment to this epoch's root key.
     pub epoch_key_commitment: String,
     /// The channel's rules as this epoch states them.

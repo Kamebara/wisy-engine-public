@@ -105,7 +105,7 @@ pub const DEVICE_SEED_LEN: usize = wisy_crypto::hybrid::SEED_LEN;
 ///
 /// ⚡ **A package may leave the list once it is past `not_after`.** From then on it can never be a
 /// recipient again and its `revoked_at` can never change any answer, so keeping it says nothing.
-/// ⓘ That is safe *only* because D43 pins each epoch to the `identityCid` its minter read: a wrap
+/// ⓘ That is safe *only* because D43 pins each epoch to the `identityRecordId` its minter read: a wrap
 /// verified years later is checked against the snapshot of the day, never against today's list. The
 /// append-only rule is about revocation being a positive statement while it can still matter — not
 /// about a list that grows for ever.

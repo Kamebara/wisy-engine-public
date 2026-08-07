@@ -40,11 +40,11 @@ pub fn derive_channel_tag(epoch_key: &[u8], channel: &ChannelIdentity) -> String
 ///
 /// ⓘ It does not replace the channel tag, because an epoch record cannot be filed under a pseudonym
 /// containing its own address. ⇒ two selectors, each used where the address it needs exists.
-pub fn derive_branch_tag(epoch_key: &[u8], channel: &ChannelIdentity, branch_cid: &str) -> String {
+pub fn derive_branch_tag(epoch_key: &[u8], channel: &ChannelIdentity, branch_id: &str) -> String {
     let bits = hkdf_sha256(
         epoch_key,
         &[],
-        &branch_tag_info(channel, branch_cid),
+        &branch_tag_info(channel, branch_id),
         REF_LEN,
     );
     b64url(&bits)

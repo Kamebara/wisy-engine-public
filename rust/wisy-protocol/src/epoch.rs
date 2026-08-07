@@ -56,12 +56,24 @@ pub struct WrappedEpochKey {
     pub kem_ciphertext: Option<Vec<u8>>,
 }
 
-/// The context that binds a wrap to its bundle, its epoch, its **device key**, and its minter.
+/// The context that binds a wrap to its epoch root, its epoch, its **device key**, and its minter.
+///
+/// ⚡⚡ **No storage name reaches this derivation any more (D64).** It took the bundle's record rkey
+/// until protocol 5 v1 — a name chosen by whoever writes the record, inside the key that opens the
+/// epoch. What stands in its place is the **commitment to the root itself**, which already binds the
+/// channel, the height, the predecessor branch and the member set
+/// ([`crate::info::epoch_key_commit_info`]), so this context inherits four bindings without listing
+/// one of them.
+///
+/// ⚠⚠ **The obvious substitute was `branchId` and it is impossible.** These wraps feed
+/// `deviceWrapsDigest`, which is a field of the transcript a branch id hashes ⇒ the id cannot exist
+/// until the wraps do. The order this uses has no cycle in it:
+/// `root → commitment → wraps → digest → signed transcript → branchId`.
 pub struct DeviceWrapContext<'a> {
-    /// Opaque record rkey of the signed bundle this wrap belongs to.
-    pub bundle_rkey: &'a str,
-    /// Monotonic epoch number.
-    pub epoch_number: u64,
+    /// Base64 commitment to the epoch root being wrapped.
+    pub epoch_key_commitment: &'a str,
+    /// The epoch's own identifier, as the bundle signs it.
+    pub epoch_id: &'a str,
     /// The addressed device key id.
     pub key_id: &'a str,
     /// DID of the provisioner producing the wrap.
@@ -70,8 +82,8 @@ pub struct DeviceWrapContext<'a> {
 
 fn device_wrap_info(ctx: &DeviceWrapContext) -> Vec<u8> {
     epoch_wrap_info_v5(&EpochWrapCtxV5 {
-        bundle_rkey: ctx.bundle_rkey,
-        epoch_number: ctx.epoch_number,
+        epoch_key_commitment: ctx.epoch_key_commitment,
+        epoch_id: ctx.epoch_id,
         key_id: ctx.key_id,
         created_by: ctx.created_by,
     })
@@ -169,8 +181,8 @@ mod tests {
 
     fn device_ctx<'a>(key_id: &'a str) -> DeviceWrapContext<'a> {
         DeviceWrapContext {
-            bundle_rkey: "3kabcdefghij",
-            epoch_number: 4,
+            epoch_key_commitment: "commit-of-the-root",
+            epoch_id: "chan_epoch_4",
             key_id,
             created_by: "did:plc:alice",
         }
@@ -245,6 +257,13 @@ mod tests {
     fn the_whole_wrap_context_is_bound() {
         // ⓘ The key id has its own test above; this covers the other three, one at a time, so a
         // failure names which binding was lost rather than only that one was.
+        //
+        // ⚡⚡ **And the four are the whole context since D64** — commitment, epoch id, key id,
+        // minter. The bundle's storage rkey used to be in here, which meant *where a record is filed*
+        // decided whether an epoch key opened: a repository that moved a record locked every member
+        // out of it. What replaced it binds more, not less — the commitment is a fact about the root
+        // itself and already carries the channel, the height, the predecessor branch and the member
+        // set, so removing the storage name cost the wrap none of its bindings.
         let device = DeviceKeyPair::from_seed(&[16u8; 32]).unwrap();
         let key = generate_epoch_key().unwrap();
         let wrapped = wrap_to(&device, &key, "phone-key");
@@ -252,11 +271,11 @@ mod tests {
 
         for wrong in [
             DeviceWrapContext {
-                bundle_rkey: "3kanotherrkey",
+                epoch_key_commitment: "commit-of-another-root",
                 ..device_ctx("phone-key")
             },
             DeviceWrapContext {
-                epoch_number: 5,
+                epoch_id: "chan_epoch_5",
                 ..device_ctx("phone-key")
             },
             DeviceWrapContext {
@@ -275,7 +294,7 @@ mod tests {
         EpochKeyCommitCtx {
             channel: crate::channel::ChannelIdentity::new("did:plc:alice", "chan"),
             epoch_number: number,
-            previous_bundle_cid: previous,
+            previous_branch_id: previous,
             member_set_hash: "hash-of-the-members",
         }
     }

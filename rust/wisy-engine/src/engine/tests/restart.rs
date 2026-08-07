@@ -19,7 +19,7 @@ fn acceptance_state_survives_a_restart_through_a_sealed_checkpoint() {
     let mut next_session = engine("did:plc:bob", 2);
     let head = next_session.import_channel_checkpoint(&sealed).unwrap();
     assert_eq!(head.epoch_number, 2);
-    assert_eq!(head.cid, "bafy-chan_epoch_2");
+    assert_eq!(head.branch_id, bid(&second));
     assert_eq!(head.channel, chan());
 
     let third = provision_at(&mut alice, 3, Some(&second), vec![am, bm]);
@@ -91,11 +91,11 @@ fn a_stranger_cannot_take_the_slot_of_an_epoch_in_somebody_elses_channel() {
         .provision_epoch(EngineProvisionParams {
             channel: founded("did:plc:mallory", "hers"),
             epoch_id: "chan_epoch_1".into(), // ⚠ Bob's real channel's epoch id, chosen freely.
-            bundle_rkey: "3kbundle1".into(),
+
             epoch_number: 1,
             previous_epoch_id: None,
             previous_member_set_hash: None,
-            previous_bundle_cid: None,
+            previous_branch_id: None,
             created_at: NOW,
             policy: default_policy(),
             members: vec![mm.clone(), bm.clone()],
@@ -151,11 +151,11 @@ fn minting_a_second_channel_is_not_blocked_by_an_epoch_id_already_in_use() {
         .provision_epoch(EngineProvisionParams {
             channel: founded("did:plc:alice", "other"),
             epoch_id: "chan_epoch_1".into(),
-            bundle_rkey: "3kbundle1".into(),
+
             epoch_number: 1,
             previous_epoch_id: None,
             previous_member_set_hash: None,
-            previous_bundle_cid: None,
+            previous_branch_id: None,
             created_at: NOW,
             policy: default_policy(),
             members: vec![am, bm],
@@ -181,13 +181,16 @@ fn a_member_with_no_live_device_key_is_stated_rather_than_skipped() {
 
     let members = vec![
         member_of(&mut alice, true),
-        EngineMember {
-            did: bob.did().to_string(),
-            is_operator: false,
-            identity_cid: "bafy-bob".into(),
-            identity_seq: 1,
-            device_keys: vec![stale.key.clone()],
-        },
+        cited(
+            &bob,
+            EngineMember {
+                did: bob.did().to_string(),
+                is_operator: false,
+                identity_record_id: String::new(),
+                identity_seq: 1,
+                device_keys: vec![stale.key.clone()],
+            },
+        ),
     ];
     let bundle = provision(&mut alice, members);
 
@@ -196,10 +199,7 @@ fn a_member_with_no_live_device_key_is_stated_rather_than_skipped() {
     assert_eq!(bundle.not_wrapped[0].did, "did:plc:bob");
     assert_eq!(bundle.member_set.len(), 2);
     verify_epoch_bundle(&bundle).unwrap();
-    assert!(bob
-        .open_epoch("did:plc:alice", &bundle, "3kbundle1")
-        .unwrap()
-        .is_none());
+    assert!(bob.open_epoch("did:plc:alice", &bundle).unwrap().is_none());
 }
 
 #[test]
@@ -212,11 +212,11 @@ fn an_epoch_its_minter_is_not_a_member_of_is_refused() {
             .provision_epoch(EngineProvisionParams {
                 channel: chan(),
                 epoch_id: "chan_epoch_1".into(),
-                bundle_rkey: RKEY.into(),
+
                 epoch_number: 1,
                 previous_epoch_id: None,
                 previous_member_set_hash: None,
-                previous_bundle_cid: None,
+                previous_branch_id: None,
                 created_at: NOW,
                 policy: default_policy(),
                 members,
@@ -237,13 +237,16 @@ fn a_device_key_reloaded_from_its_stored_seed_opens_the_same_wrap() {
     let mint = bob.mint_device_key("phone", NOW).unwrap();
     let members = vec![
         member_of(&mut alice, true),
-        EngineMember {
-            did: bob.did().to_string(),
-            is_operator: false,
-            identity_cid: "bafy-bob".into(),
-            identity_seq: 1,
-            device_keys: vec![mint.key.clone()],
-        },
+        cited(
+            &bob,
+            EngineMember {
+                did: bob.did().to_string(),
+                is_operator: false,
+                identity_record_id: String::new(),
+                identity_seq: 1,
+                device_keys: vec![mint.key.clone()],
+            },
+        ),
     ];
     let bundle = provision(&mut alice, members);
 
@@ -252,16 +255,14 @@ fn a_device_key_reloaded_from_its_stored_seed_opens_the_same_wrap() {
     next_session
         .load_device_key(&mint.key.key_id, &mint.seed)
         .unwrap();
-    let key = next_session
-        .open_epoch("did:plc:alice", &bundle, "3kbundle1")
-        .unwrap();
+    let key = next_session.open_epoch("did:plc:alice", &bundle).unwrap();
     assert!(key.is_some());
 
     // And forgetting the device key is what makes the epoch unreachable again.
     next_session.forget_device_key(&mint.key.key_id);
     let third = engine("did:plc:bob", 2);
     assert!(third
-        .open_epoch("did:plc:alice", &bundle, "3kbundle1")
+        .open_epoch("did:plc:alice", &bundle)
         .unwrap()
         .is_none());
 }
@@ -275,13 +276,16 @@ fn a_checkpoint_import_that_fails_late_installs_nothing() {
     let mut bob = engine("did:plc:bob", 2);
     let mint = bob.mint_device_key("phone", NOW).unwrap();
     let am = member_of(&mut alice, true);
-    let bm = EngineMember {
-        did: bob.did().to_string(),
-        is_operator: false,
-        identity_cid: "bafy-bob".into(),
-        identity_seq: 1,
-        device_keys: vec![mint.key.clone()],
-    };
+    let bm = cited(
+        &bob,
+        EngineMember {
+            did: bob.did().to_string(),
+            is_operator: false,
+            identity_record_id: String::new(),
+            identity_seq: 1,
+            device_keys: vec![mint.key.clone()],
+        },
+    );
     let readings = vec![reading_of(&alice, &am), reading_of(&bob, &bm)];
     let bundle = provision(&mut alice, vec![am, bm]);
     accept(&mut bob, &bundle, readings).unwrap();
@@ -331,13 +335,16 @@ fn a_checkpoint_carries_retained_message_keys_and_they_still_open_their_messages
     // (D48.2), and this test is about what the restart carries through the codec.
     let am = member_of(&mut alice, true);
     let mint = bob.mint_device_key("dev", NOW).unwrap();
-    let bm = EngineMember {
-        did: bob.did().to_string(),
-        is_operator: false,
-        identity_cid: format!("bafy-{}", bob.did()),
-        identity_seq: 1,
-        device_keys: vec![mint.key.clone()],
-    };
+    let bm = cited(
+        &bob,
+        EngineMember {
+            did: bob.did().to_string(),
+            is_operator: false,
+            identity_record_id: String::new(),
+            identity_seq: 1,
+            device_keys: vec![mint.key.clone()],
+        },
+    );
     let readings = vec![reading_of(&alice, &am), reading_of(&bob, &bm)];
     let bundle = provision(&mut alice, vec![am, bm]);
     accept(&mut bob, &bundle, readings.clone()).unwrap();
@@ -437,12 +444,12 @@ fn a_checkpoint_over_a_chain_ceiling_is_refused_whole_and_installs_nothing() {
     // ⇒ And the same engine takes the honest checkpoint immediately afterwards, which is what makes
     // the refusal a refusal rather than a poisoning.
     let head = restarted.import_channel_checkpoint(&honest).unwrap();
-    assert_eq!(head.cid, "bafy-chan_epoch_1");
+    assert_eq!(head.branch_id, bid(&first));
     assert!(!restarted.identities.is_empty());
 }
 
 #[test]
-fn a_checkpoint_naming_one_address_twice_is_refused_rather_than_resolved() {
+fn a_checkpoint_naming_one_branch_id_twice_is_refused_rather_than_resolved() {
     // ⚠⚠ **`first-seen` one layer down, inside this engine's own storage.** The restored records
     // were collected into a map keyed by content address, so two entries under one address were
     // silently last-wins — and *which* of two records a restarted channel believed was decided by
@@ -467,7 +474,7 @@ fn a_checkpoint_naming_one_address_twice_is_refused_rather_than_resolved() {
         )
         .err(),
         Some(EngineError::Invalid(
-            "this checkpoint carries two records of the channel under one content address"
+            "this checkpoint carries two records of the channel under one branch id"
         ))
     );
     // ⇒ And the honest set still restores, so what was refused was the duplication and not the shape.
@@ -478,4 +485,77 @@ fn a_checkpoint_naming_one_address_twice_is_refused_rather_than_resolved() {
         Default::default(),
     )
     .expect("one record under one address");
+}
+
+#[test]
+fn a_checkpoint_carries_no_locator_and_a_restart_names_records_the_same_way() {
+    // ⛔ **Attack test 9.** A locator is a fact about one fetch, so a checkpoint that stored one was
+    // carrying a value chosen by whoever served the bytes **inside this engine's trusted state**, and
+    // handing it to every later session. Worse, it made the state *depend* on where a record had been
+    // read: two sessions of one identity that fetched the same record from two mirrors sealed two
+    // different chains.
+    //
+    // ⇒ nothing about the fetch is sealed. The restored engine names every record by what its minter
+    // signed, so a restart from a checkpoint written elsewhere agrees with a live session exactly.
+    let mut alice = engine("did:plc:alice", 1);
+    let mut bob = engine("did:plc:bob", 2);
+    let am = member_of(&mut alice, true);
+    let mint = bob.mint_device_key("dev", NOW).unwrap();
+    let bm = cited(
+        &bob,
+        EngineMember {
+            did: bob.did().to_string(),
+            is_operator: false,
+            identity_record_id: String::new(),
+            identity_seq: 1,
+            device_keys: vec![mint.key.clone()],
+        },
+    );
+    let readings = vec![reading_of(&alice, &am), reading_of(&bob, &bm)];
+    let first = provision(&mut alice, vec![am, bm]);
+
+    // One reader fetches from the author's repository; the other from a mirror that answers with the
+    // same bytes under names of its own.
+    let mut mirrored = engine("did:plc:bob", 2);
+    mirrored
+        .load_device_key(&mint.key.key_id, &mint.seed)
+        .unwrap();
+    for (reader, at) in [
+        (&mut bob, "the-authors-repository"),
+        (&mut mirrored, "a-mirror-with-names-of-its-own"),
+    ] {
+        reader
+            .accept_epoch(EngineAcceptParams {
+                next: located_at(&first, at),
+                founded_by: "did:plc:alice".into(),
+                resolved: readings.clone(),
+            })
+            .unwrap();
+    }
+
+    // ⇒ The two sessions hold the same channel, and each one's checkpoint restores into a session
+    // that had never heard of the mirror. ⓘ Compared through what they restore *to* rather than as
+    // blobs: a seal carries a fresh nonce, so two ciphertexts differ for reasons that mean nothing.
+    assert_eq!(
+        bob.channel_head(&chan()).unwrap(),
+        mirrored.channel_head(&chan()).unwrap(),
+        "where a record was fetched is not part of what a reader knows"
+    );
+    let theirs = mirrored.export_channel_checkpoint(&chan()).unwrap();
+    let mut restarted = engine("did:plc:bob", 2);
+    let head = restarted.import_channel_checkpoint(&theirs).unwrap();
+    assert_eq!(head, bob.channel_head(&chan()).unwrap());
+    assert_eq!(head.branch_id, bid(&first));
+
+    // ⚠ And the sealed bytes really do not contain either address — asserted over the plaintext the
+    // engine hands its own decoder, because a comparison of two ciphertexts proves only that they
+    // agree with each other.
+    let restored = restarted.channels[&chan()].branches.sealed();
+    let json = serde_json::to_string(&restored).unwrap();
+    for locator in ["the-authors-repository", "a-mirror-with-names-of-its-own"] {
+        assert!(
+            !json.contains(locator),
+            "a locator reached the durable state: {locator}"
+        );
+    }
 }

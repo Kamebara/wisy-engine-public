@@ -37,7 +37,7 @@ use wisy_protocol::epoch::{
     epoch_key_commitment, generate_epoch_key, unwrap_epoch_key_for_device,
     wrap_epoch_key_for_device, DeviceWrapContext, WrappedEpochKey, EPOCH_KEY_LEN,
 };
-use wisy_protocol::fork::{MintAuthority, Statements};
+use wisy_protocol::fork::{MintAuthority, Renunciations, Statements};
 use wisy_protocol::identity::{
     fingerprints_from_public, Fingerprints, Identity, CRYPTO_IDENTITY_VERSION, CRYPTO_SUITE,
 };
@@ -62,9 +62,9 @@ use crate::types::{
     EngineAcceptParams, EngineAcceptedEpoch, EngineBundle, EngineChannelHead,
     EngineChannelIdentity, EngineDeviceKey, EngineDeviceKeyMint, EngineDeviceList,
     EngineDeviceSnapshot, EngineDna, EngineEncryptedRef, EngineEpochRef, EngineFingerprints,
-    EngineForkStatement, EngineGateEnvelope, EngineIdentityRecord, EngineLocatedBundle,
-    EngineLocatedIdentity, EngineMemberSetEntry, EngineNotWrapped, EnginePassphraseEnvelope,
-    EnginePolicy, EngineProvisionParams, EngineQuestionGate, EngineRebase, EngineRecoveryFault,
+    EngineForkStatement, EngineGateEnvelope, EngineIdentityRecord, EngineLocatedIdentity,
+    EngineMemberSetEntry, EngineNotWrapped, EnginePassphraseEnvelope, EnginePolicy,
+    EngineProvisionParams, EngineQuestionGate, EngineRebase, EngineRecoveryFault,
     EngineRotationProof, EngineSealedField, EngineSealedMessage, EngineSeqFloor, EngineShadowSeal,
     EngineTransitionDelta, EngineWrappedKey,
 };
@@ -162,14 +162,14 @@ enum EpochSlot {
     /// Minted here and not yet read back: no record exists, so no address does. ⓘ Unique among this
     /// device's own un-published mints, which is all it has to be.
     Pending(String),
-    /// Accepted at a record: its content address.
+    /// Accepted at a record: its branch id.
     Published(String),
 }
 
 /// A held epoch root, and the record it was accepted at if it has been.
 ///
 /// ⚡⚡ **The two travel together because the second is what names the first on the wire.** A message is
-/// sealed under a chain hung off `(branchCid, sender, device)`, and the branch is the content address
+/// sealed under a chain hung off `(branchId, sender, device)`, and the branch is the derived name
 /// of the record this epoch was accepted at — never its `epochId`, which is a string its minter chose
 /// (D57). ⇒ the same lookup that finds the key finds the coordinate it is used at, and there is no
 /// second copy of either for a caller to be wrong about.
@@ -201,8 +201,9 @@ pub(super) struct HoldStep {
 
 /// What one accepted record says about the epoch it carries, beyond the key.
 struct Branch {
-    /// The record's content address — the chain coordinate, and the one value in it nobody chooses.
-    cid: String,
+    /// The record's branch id — the chain coordinate, and since D64 genuinely the one value in it
+    /// nobody chooses: it is a hash of the bytes the minter signed, not the address it was served at.
+    branch_id: String,
     /// `branchTag` for this root **at this record**, derived once and compared against, never trusted
     /// from a message.
     ///
@@ -279,7 +280,7 @@ struct AcceptedRecord {
 /// local blob it wrote itself. They move for different reasons and at different times — a checkpoint
 /// whose layout changed under an unchanged protocol would otherwise be read as the old shape, which is
 /// the failure a version exists to make impossible.
-const CHECKPOINT_FORMAT: u32 = 9;
+const CHECKPOINT_FORMAT: u32 = 10;
 
 /// How many leading bytes of a sealed checkpoint are the format number.
 ///
@@ -310,15 +311,17 @@ struct CheckpointPayload {
     /// a network.
     ///
     /// ⓘ Format 9 dropped the compacted floor with the settlement it stood on, and normalized the
-    /// statements. There is **no bridge**: Protocol 5 is unreleased, so an older blob is refused by
-    /// the four leading bytes rather than interpreted.
+    /// statements; format 10 keys every record on its **branch id** and stores no locator at all, so a
+    /// value chosen by whoever served the bytes is no longer carried in this engine's trusted state
+    /// (D64). There is **no bridge**: Protocol 5 is unreleased, so an older blob is refused by the four
+    /// leading bytes rather than interpreted.
     records: Vec<AcceptedBranch>,
     /// The withdrawals and votes this engine has verified, **normalized**: one bounded row per
     /// `(slot, signer)`, so what a restart has to carry is not a quantity a signer chooses.
     ///
     /// ⓘ The canonicalization itself is **not** sealed: it is `f(evidence)`, and a stored copy is a
     /// second answer that a build with a corrected function would keep believing.
-    withdrawals: Statements,
+    withdrawals: Renunciations,
     votes: Statements,
     floor: Vec<EngineSeqFloor>,
     /// ⚠⚠ **Restored with the head, and the restart is worthless without it.** A checkpoint that
@@ -398,7 +401,7 @@ impl Engine {
     fn slot_of(&self, channel: &EngineChannelIdentity, epoch_id: &str) -> Result<EpochSlot> {
         if let Some(state) = self.channels.get(channel) {
             if let Some(branch) = state.branches.by_epoch_id(epoch_id)? {
-                return Ok(EpochSlot::Published(branch.located.cid.clone()));
+                return Ok(EpochSlot::Published(branch.branch_id.clone()));
             }
         }
         Ok(EpochSlot::Pending(epoch_id.to_string()))
@@ -437,7 +440,7 @@ impl Engine {
             .get_mut(&(channel.clone(), to))
             .expect("the epoch to re-root is held");
         if let Some(branch) = held.branch.as_mut() {
-            branch.tag = branch_tag_of(root.as_slice(), channel, &branch.cid);
+            branch.tag = branch_tag_of(root.as_slice(), channel, &branch.branch_id);
         }
         held.root = root;
     }
@@ -483,6 +486,7 @@ impl Engine {
 use acceptance::*;
 use branches::{may_mint_of, AcceptedBranch, Branches};
 use convert::*;
+pub use identity::verified_record_id;
 use identity::{devices_of, IdentityAnchor};
 use messaging::{admissible_senders, branch_tag_of};
 use naming::channel_of;
@@ -510,7 +514,7 @@ mod session;
 mod tests;
 
 pub use acceptance::{verify_epoch_bundle, verify_epoch_genesis, verify_epoch_transition};
-pub use convert::default_policy;
+pub use convert::{branch_id, default_policy};
 pub use dna_code::{create_dna, decode_dna, encode_dna};
 pub use gates::create_question_gate;
 pub use identity::{verify_identity_record, verify_identity_successor};

@@ -30,10 +30,10 @@ use crate::epoch::WrappedEpochKey;
 use crate::framing::{transcript, Reader, Writer};
 use crate::identity::Fingerprints;
 use crate::info::{
-    archive_body_domain, archive_entry_domain, device_claims_domain, device_key_domain,
-    device_key_id_domain, device_wraps_domain, epoch_bundle_domain, epoch_ref_body_domain,
-    epoch_ref_key_info, fork_vote_domain, fork_withdrawal_domain, identity_domain,
-    identity_rotation_domain,
+    archive_body_domain, archive_entry_domain, branch_id_domain, device_claims_domain,
+    device_key_domain, device_key_id_domain, device_wraps_domain, epoch_bundle_domain,
+    epoch_ref_body_domain, epoch_ref_key_info, fork_vote_domain, fork_withdrawal_domain,
+    identity_domain, identity_record_id_domain, identity_rotation_domain,
 };
 use crate::policy::Policy;
 use wisy_crypto::aead::{self, NONCE_LEN};
@@ -100,7 +100,7 @@ pub fn device_claims_digest(snapshots: &[DeviceSnapshot], not_wrapped: &[NotWrap
     for s in seen {
         let mut ids: Vec<&str> = s.key_ids.to_vec();
         ids.sort_unstable();
-        w = w.text(s.did).text(s.identity_cid).u64(s.identity_seq);
+        w = w.text(s.did).text(s.identity_record_id).u64(s.identity_seq);
         w = w.u64(ids.len() as u64);
         for id in ids {
             w = w.text(id);
@@ -110,7 +110,7 @@ pub fn device_claims_digest(snapshots: &[DeviceSnapshot], not_wrapped: &[NotWrap
     for n in missed {
         w = w
             .text(n.did)
-            .text(n.identity_cid)
+            .text(n.identity_record_id)
             .u64(n.identity_seq)
             .text(NOT_WRAPPED_REASON);
     }
@@ -156,13 +156,15 @@ pub struct DeviceBundleHeader<'a> {
     /// height. This one names which of two rivals at that height the successor was built on, and it
     /// is the half of the pair a verifier can check offline against a predecessor already in hand.
     pub previous_member_set_hash: Option<&'a str>,
-    /// Content address of the predecessor bundle, or `None` for the genesis epoch.
+    /// [`branch_id`] of the predecessor bundle, or `None` for the genesis epoch.
     ///
-    /// ⚠ The engine **carries** this and cannot check it: computing a record's CID is the host's, and
-    /// this crate has no IPLD. A caller that fetched the predecessor at a known CID must compare. What
-    /// the engine does do is bind it — into the signature here, and into
-    /// [`crate::epoch::epoch_key_commitment`], where a wrong one produces a commitment nothing opens.
-    pub previous_bundle_cid: Option<&'a str>,
+    /// ⚡⚡ **It was the predecessor's content address until D64, and the engine could not check it.**
+    /// Computing a record's CID is the host's and this crate has no IPLD, so *whether that address is
+    /// really where the parent lives* was a claim the engine carried and adopted. A branch id is a
+    /// claim it can settle: it recomputes the id of whatever record it is handed and compares, so the
+    /// only thing that can satisfy this field is the parent's own signed bytes. ⇒ a host that serves
+    /// the wrong record cannot substitute a branch; it can only fail to supply the one named.
+    pub previous_branch_id: Option<&'a str>,
     /// Base64 commitment to this epoch's root key (see [`crate::epoch::epoch_key_commitment`]).
     pub epoch_key_commitment: &'a str,
     /// The channel's rules as this epoch states them (D42).
@@ -189,7 +191,7 @@ pub fn device_bundle_signing_transcript(h: &DeviceBundleHeader) -> Vec<u8> {
         .u64(h.created_at)
         .text(h.member_set_hash)
         .opt_text(h.previous_member_set_hash)
-        .opt_text(h.previous_bundle_cid)
+        .opt_text(h.previous_branch_id)
         .text(h.epoch_key_commitment);
     policy_transcript(w, h.policy)
         .text(h.device_wraps_digest)
@@ -216,6 +218,37 @@ fn policy_transcript(w: Writer, p: &Policy) -> Writer {
 /// Sign a protocol-5 epoch-bundle header with the provisioner's Ed25519 key.
 pub fn sign_device_bundle(signing: &Ed25519KeyPair, header: &DeviceBundleHeader) -> [u8; 64] {
     signing.sign(&device_bundle_signing_transcript(header))
+}
+
+/// The branch id of an epoch bundle: a domain-separated hash of its own signed transcript.
+///
+/// ⚡⚡ **Derived, so a record's name is a fact about the record.** A chain keyed on a *storage* address
+/// is keyed on a value chosen by whoever served the bytes — one signed bundle offered at two addresses
+/// became two records nobody minted, a contested height with no minter behind it, and two of
+/// everything downstream: two branch tags, two message chains, two rows against the evidence budget.
+/// A branch id cannot be chosen and cannot be duplicated without duplicating what the signature is
+/// over, and any party can recompute it from public bytes (D64).
+///
+/// ⓘ Two different signatures over one transcript therefore collapse to one branch, which is correct:
+/// they say the same thing. What stays an argument is two *different* signed bundles at one height —
+/// including a founder's two genesis bundles, which is a real equivocation and not an addressing one.
+pub fn branch_id(h: &DeviceBundleHeader) -> String {
+    derived_id(branch_id_domain(), &device_bundle_signing_transcript(h))
+}
+
+/// A record's derived name: a domain-separated hash of the transcript its author signed, written as a
+/// **single length-prefixed field**.
+///
+/// ⚡⚡ **One construction, used three times** — [`device_key_id`], [`branch_id`],
+/// [`identity_record_id`] — and it is stated here rather than repeated at each site. A second listing
+/// of the record's fields would be a second place two implementations can disagree, and these bytes
+/// already have exactly one canonical form.
+///
+/// ⓘ Public because it is what a fifth binding implements and what the reference oracle checks. It
+/// cannot manufacture a name for something unsigned: the caller must already hold a transcript, and
+/// producing one that anybody accepts means holding the key that signs it.
+pub fn derived_id(domain: &str, signed_transcript: &[u8]) -> String {
+    sha256_b64(&transcript(domain).field(signed_transcript).into_bytes())
 }
 
 /// Verify a protocol-5 epoch-bundle signature against the claimed signing public key.
@@ -254,29 +287,39 @@ pub struct ForkSlot<'a> {
     pub parent: Option<&'a str>,
 }
 
-fn fork_transcript(head: &str, slot: &ForkSlot, target: &str) -> Vec<u8> {
+fn slot_transcript(head: &str, slot: &ForkSlot) -> Writer {
     transcript(head)
         .text(slot.founded_by)
         .text(slot.channel_id)
         .u64(slot.height)
         .opt_text(slot.parent)
-        .text(target)
-        .into_bytes()
 }
 
-/// The bytes a minter signs to disown their records at one slot and yield to `yields_to`.
+/// The bytes a minter signs to disown whatever they minted at one slot.
+///
+/// ⚡⚡ **Targetless, since D63, and that is a statement about what a withdrawal *is*.** It named the
+/// record its signer yielded to for as long as settlement existed to read that name; with settlement
+/// gone the target had no reader that decided anything — `For(x)` and `Equivocated` killed exactly the
+/// same records — while still being a preference the protocol ignores, carried inside a signature,
+/// which every future implementer would have read as a rule.
+///
+/// ⚡ **And taking it out made the slot check stronger rather than weaker.** The engine used the target
+/// as a *locator*, deriving the slot from the record it named; now the slot is signed directly and
+/// checked as arithmetic on the parent, which depends on no third record a caller chose. ⓘ It also
+/// means a minter can yield to end an argument they have only heard about, rather than having to fetch
+/// the rival first.
 ///
 /// ⚠⚠ **A withdrawal is irrevocable and there is no revocation transcript**, because a rule that can
 /// be taken back is a rule a reader must ask *when* about — and *when* is exactly what no reader
 /// agrees on. ⓘ It disowns the slot rather than a named record of the signer's, so a minter who
 /// published two rivals cannot withdraw one and keep the other.
-pub fn withdrawal_transcript(slot: &ForkSlot, yields_to: &str) -> Vec<u8> {
-    fork_transcript(fork_withdrawal_domain(), slot, yields_to)
+pub fn withdrawal_transcript(slot: &ForkSlot) -> Vec<u8> {
+    slot_transcript(fork_withdrawal_domain(), slot).into_bytes()
 }
 
 /// Sign a withdrawal with the withdrawing member's identity key.
-pub fn sign_withdrawal(signing: &Ed25519KeyPair, slot: &ForkSlot, yields_to: &str) -> [u8; 64] {
-    signing.sign(&withdrawal_transcript(slot, yields_to))
+pub fn sign_withdrawal(signing: &Ed25519KeyPair, slot: &ForkSlot) -> [u8; 64] {
+    signing.sign(&withdrawal_transcript(slot))
 }
 
 /// Verify a withdrawal against the signing key of the member it names.
@@ -287,19 +330,19 @@ pub fn sign_withdrawal(signing: &Ed25519KeyPair, slot: &ForkSlot, yields_to: &st
 pub fn verify_withdrawal(
     signing_public: &[u8; 32],
     slot: &ForkSlot,
-    yields_to: &str,
     signature: &[u8; 64],
 ) -> Result<()> {
-    verify(
-        signing_public,
-        &withdrawal_transcript(slot, yields_to),
-        signature,
-    )
+    verify(signing_public, &withdrawal_transcript(slot), signature)
 }
 
 /// The bytes an authorised member signs to carry one rival at a contested height.
-pub fn fork_vote_transcript(slot: &ForkSlot, cid: &str) -> Vec<u8> {
-    fork_transcript(fork_vote_domain(), slot, cid)
+///
+/// ⓘ Still targetful, and that is not an inconsistency with the withdrawal above: *which one to carry*
+/// is the entire content of a vote, where *whom I prefer* was never the content of a renunciation.
+pub fn fork_vote_transcript(slot: &ForkSlot, branch_id: &str) -> Vec<u8> {
+    slot_transcript(fork_vote_domain(), slot)
+        .text(branch_id)
+        .into_bytes()
 }
 
 /// Sign a vote with the voting member's identity key.
@@ -414,6 +457,20 @@ pub fn identity_signing_transcript(h: &IdentityHeader) -> Vec<u8> {
     w.into_bytes()
 }
 
+/// The record id of an identity record: a domain-separated hash of its own signed transcript.
+///
+/// ⚡⚡ **The mirror of [`branch_id`], and it fixes the opposite symptom from the same cause.** The
+/// equal-sequence rule compared the record's *storage address*, so one signed record served at two
+/// addresses read as **an equivocation its author never committed** — where the bundle path read one
+/// signed record at two addresses as **two records**. One over-refused, one over-accepted, both
+/// because the value being compared was chosen by whoever served the bytes.
+///
+/// ⓘ What must still refuse, and does: two genuinely different signed records at one `identity_seq`
+/// have two record ids, which is a contradiction by their own author.
+pub fn identity_record_id(h: &IdentityHeader) -> String {
+    derived_id(identity_record_id_domain(), &identity_signing_transcript(h))
+}
+
 /// Sign an identity record with its own Ed25519 key.
 pub fn sign_identity(signing: &Ed25519KeyPair, header: &IdentityHeader) -> [u8; 64] {
     signing.sign(&identity_signing_transcript(header))
@@ -513,9 +570,7 @@ pub fn device_key_signing_transcript(h: &DeviceKeyHeader) -> Vec<u8> {
 /// to this key id"* would then be a check about a name instead of about a key. Deriving it means a
 /// package cannot be rewritten while keeping its id, and any party can recompute it from public bytes.
 pub fn device_key_id(h: &DeviceKeyHeader) -> String {
-    let mut w = transcript(device_key_id_domain());
-    w = w.field(&device_key_signing_transcript(h));
-    sha256_b64(&w.into_bytes())
+    derived_id(device_key_id_domain(), &device_key_signing_transcript(h))
 }
 
 /// Sign a device key package with the **identity's** Ed25519 key.
@@ -894,7 +949,7 @@ mod tests {
         let keys = ["bob-phone-key"];
         let snapshots = [DeviceSnapshot {
             did: "did:plc:bob",
-            identity_cid: "bafy-bob",
+            identity_record_id: "bafy-bob",
             identity_seq: 7,
             key_ids: &keys,
         }];
@@ -902,14 +957,14 @@ mod tests {
 
         let missed = [NotWrapped {
             did: "did:plc:carol",
-            identity_cid: "bafy-carol",
+            identity_record_id: "bafy-carol",
             identity_seq: 2,
         }];
         assert_ne!(covered, device_claims_digest(&snapshots, &missed));
 
         // And the same claim about a different record is a different claim.
         let elsewhere = [NotWrapped {
-            identity_cid: "bafy-carol-older",
+            identity_record_id: "bafy-carol-older",
             ..missed[0]
         }];
         assert_ne!(
@@ -925,13 +980,13 @@ mod tests {
         let one = [
             DeviceSnapshot {
                 did: "did:plc:bob",
-                identity_cid: "bafy-bob",
+                identity_record_id: "bafy-bob",
                 identity_seq: 7,
                 key_ids: &bob_keys,
             },
             DeviceSnapshot {
                 did: "did:plc:alice",
-                identity_cid: "bafy-alice",
+                identity_record_id: "bafy-alice",
                 identity_seq: 3,
                 key_ids: &[],
             },
@@ -939,13 +994,13 @@ mod tests {
         let other = [
             DeviceSnapshot {
                 did: "did:plc:alice",
-                identity_cid: "bafy-alice",
+                identity_record_id: "bafy-alice",
                 identity_seq: 3,
                 key_ids: &[],
             },
             DeviceSnapshot {
                 did: "did:plc:bob",
-                identity_cid: "bafy-bob",
+                identity_record_id: "bafy-bob",
                 identity_seq: 7,
                 key_ids: &bob_keys_other,
             },
@@ -967,7 +1022,7 @@ mod tests {
             created_at: 1_721_800_000_000,
             member_set_hash: "member-hash",
             previous_member_set_hash: Some("member-hash-of-3"),
-            previous_bundle_cid: Some("bafy-three"),
+            previous_branch_id: Some("bafy-three"),
             epoch_key_commitment: "commit-to-the-root",
             policy,
             device_wraps_digest: "wrap-digest",
@@ -1009,13 +1064,13 @@ mod tests {
         assert!(verify_device_bundle(&public, &forked, &signature).is_err());
 
         let mut elsewhere = device_bundle(&policy);
-        elsewhere.previous_bundle_cid = Some("bafy-the-other-three");
+        elsewhere.previous_branch_id = Some("bafy-the-other-three");
         assert!(verify_device_bundle(&public, &elsewhere, &signature).is_err());
 
         // ⚡ And "states none" is a different statement from "states this one" — the transcript tags
         // an absent optional, so a genesis claim cannot be forged out of a non-genesis signature.
         let mut genesis_claim = device_bundle(&policy);
-        genesis_claim.previous_bundle_cid = None;
+        genesis_claim.previous_branch_id = None;
         assert!(verify_device_bundle(&public, &genesis_claim, &signature).is_err());
 
         let mut relabelled_root = device_bundle(&policy);

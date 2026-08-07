@@ -3,7 +3,7 @@
 //! One shape, decryptable by any holder of the epoch root key (so forward secrecy on join is
 //! unchanged — no root, no read): each message uses a unique key from an HKDF chain hung off the
 //! epoch root, and the epoch key never encrypts a message directly. Chains are deterministic by
-//! `(branchCid, senderDid, keyId, pos)`, so any member holding the root can derive any position, and
+//! `(branchId, senderDid, keyId, pos)`, so any member holding the root can derive any position, and
 //! the wire coordinates are bound as AAD to prevent mix-and-match splicing.
 //!
 //! ⚠⚠ **The third coordinate is a device *key* id and was called `deviceId` until it was read closely.**
@@ -29,10 +29,10 @@
 //! Ported from `messageRatchet.ts` + `encryptMessage`/`decryptMessage` in the reference client:
 //!
 //! ```text
-//! chainKey0     = HKDF(rawEpochKey, msg-chain(branchCid, senderDid, keyId))
+//! chainKey0     = HKDF(rawEpochKey, msg-chain(branchId, senderDid, keyId))
 //! msgKey[i]     = HKDF(chainKey[i], msg-key)    -> AES-256-GCM key
 //! chainKey[i+1] = HKDF(chainKey[i], msg-next)
-//! AAD           = transcript(msg-aad) ‖ branchCid ‖ senderDid ‖ keyId ‖ pos
+//! AAD           = transcript(msg-aad) ‖ branchId ‖ senderDid ‖ keyId ‖ pos
 //! ```
 //!
 //! ⚠ All four strings are registry rows ([`crate::info`]), not text written here, and since protocol 5
@@ -77,9 +77,9 @@ pub const MAX_CHAIN_POSITION: u64 = 100_000;
 pub const MAX_FORWARD_GAP: u64 = 1024;
 
 /// AAD binding the wire coordinates to a ciphertext (splice protection).
-pub fn ratchet_aad(branch_cid: &str, sender_did: &str, key_id: &str, pos: u64) -> Vec<u8> {
+pub fn ratchet_aad(branch_id: &str, sender_did: &str, key_id: &str, pos: u64) -> Vec<u8> {
     transcript(message_aad_domain())
-        .text(branch_cid)
+        .text(branch_id)
         .text(sender_did)
         .text(key_id)
         .u64(pos)
@@ -102,11 +102,11 @@ fn hkdf32(ikm: &[u8], info: &[u8]) -> Zeroizing<[u8; KEY_LEN]> {
 /// is globally unique rather than unique-per-honest-channel.
 pub fn derive_chain_root(
     raw_epoch_key: &[u8],
-    branch_cid: &str,
+    branch_id: &str,
     sender_did: &str,
     key_id: &str,
 ) -> Zeroizing<[u8; KEY_LEN]> {
-    let info = message_chain_info(branch_cid, sender_did, key_id);
+    let info = message_chain_info(branch_id, sender_did, key_id);
     hkdf32(raw_epoch_key, &info)
 }
 
@@ -129,7 +129,7 @@ pub fn message_key_from_chain(chain_key: &[u8; KEY_LEN]) -> Zeroizing<[u8; KEY_L
 /// state what position `n`'s key **is**, independently of any state.
 pub fn message_key_at(
     raw_epoch_key: &[u8],
-    branch_cid: &str,
+    branch_id: &str,
     sender_did: &str,
     key_id: &str,
     pos: u64,
@@ -137,7 +137,7 @@ pub fn message_key_at(
     if pos > MAX_CHAIN_POSITION {
         return Err(CryptoError::InvalidInput);
     }
-    let mut chain_key = derive_chain_root(raw_epoch_key, branch_cid, sender_did, key_id);
+    let mut chain_key = derive_chain_root(raw_epoch_key, branch_id, sender_did, key_id);
     for _ in 0..pos {
         chain_key = advance_chain_key(&chain_key);
     }
@@ -147,7 +147,7 @@ pub fn message_key_at(
 /// Coordinates identifying a v2 message on its per-(sender, key) chain.
 pub struct RatchetPos<'a> {
     /// Content address of the record the epoch was accepted at (D57).
-    pub branch_cid: &'a str,
+    pub branch_id: &'a str,
     /// Sender DID.
     pub sender_did: &'a str,
     /// The sending device **key id** — the hash of the published package, not the stable `deviceId`.
@@ -168,7 +168,7 @@ pub fn seal_v2(
     nonce: &[u8; NONCE_LEN],
     plaintext: &[u8],
 ) -> Vec<u8> {
-    let aad = ratchet_aad(coord.branch_cid, coord.sender_did, coord.key_id, coord.pos);
+    let aad = ratchet_aad(coord.branch_id, coord.sender_did, coord.key_id, coord.pos);
     aead::seal(message_key, nonce, plaintext, &aad)
 }
 
@@ -244,7 +244,7 @@ pub fn open_v2(
     nonce: &[u8; NONCE_LEN],
     ciphertext: &[u8],
 ) -> Result<Vec<u8>> {
-    let aad = ratchet_aad(coord.branch_cid, coord.sender_did, coord.key_id, coord.pos);
+    let aad = ratchet_aad(coord.branch_id, coord.sender_did, coord.key_id, coord.pos);
     aead::open(message_key, nonce, ciphertext, &aad)
 }
 
@@ -289,13 +289,13 @@ mod tests {
         let root = [8u8; KEY_LEN];
         let nonce = [2u8; NONCE_LEN];
         let coord = RatchetPos {
-            branch_cid: "bafy-one",
+            branch_id: "bafy-one",
             sender_did: "did:bob",
             key_id: "dev1",
             pos: 5,
         };
         let key =
-            message_key_at(&root, coord.branch_cid, coord.sender_did, coord.key_id, 5).unwrap();
+            message_key_at(&root, coord.branch_id, coord.sender_did, coord.key_id, 5).unwrap();
         let ct = seal_v2(&key, &coord, &nonce, b"secret");
         assert_eq!(open_v2(&key, &coord, &nonce, &ct).unwrap(), b"secret");
 

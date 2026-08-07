@@ -41,17 +41,16 @@ fn provision_json(engine: &Engine) -> String {
             channel_id: "chan".to_string(),
         },
         epoch_id: "ep1".to_string(),
-        bundle_rkey: "3kbundleone".to_string(),
         epoch_number: 1,
         previous_epoch_id: None,
         previous_member_set_hash: None,
-        previous_bundle_cid: None,
+        previous_branch_id: None,
         created_at: NOW,
         policy: serde_json::from_str(&wisy_uniffi::default_policy().unwrap()).unwrap(),
         members: vec![EngineMember {
             did: engine.did(),
             is_operator: true,
-            identity_cid: "bafy-alice".to_string(),
+            identity_record_id: record_id(engine, 1, std::slice::from_ref(&mint.key)),
             identity_seq: 1,
             device_keys: vec![mint.key.clone()],
         }],
@@ -242,6 +241,38 @@ fn non_member_cannot_open_foreign_epoch() {
 
 /// This identity's record as a reader would have fetched it — the record itself crosses the bridge,
 /// and the engine derives every acceptance fact from what verifies.
+/// The record id a minter cites for one member — derived from the record that member would sign, and
+/// never from where anybody fetched it (D64).
+/// The branch id of this channel's accepted head — what the next epoch names as its predecessor.
+fn head_of(engine: &Engine) -> String {
+    let head: EngineChannelHead = serde_json::from_str(
+        &engine
+            .channel_head(ALICE.to_string(), "chan".to_string())
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    head.branch_id
+}
+
+fn record_id(engine: &Engine, seq: u64, keys: &[EngineDeviceKey]) -> String {
+    wisy_uniffi::identity_record_id(signed_record(engine, seq, keys)).unwrap()
+}
+
+fn signed_record(engine: &Engine, seq: u64, keys: &[EngineDeviceKey]) -> String {
+    let devices = serde_json::json!({
+        "identitySeq": seq,
+        "keys": serde_json::to_value(keys).unwrap(),
+    });
+    engine
+        .sign_identity_record(
+            "2026-07-25T00:00:00.000Z".to_string(),
+            None,
+            devices.to_string(),
+        )
+        .unwrap()
+}
+
 fn reading(engine: &Engine, cid: &str, keys: &[EngineDeviceKey]) -> EngineLocatedIdentity {
     let devices = serde_json::json!({
         "identitySeq": 1,
@@ -277,7 +308,7 @@ fn an_epoch_is_accepted_through_the_bridge_and_refused_when_the_minter_key_is_no
     params.members.push(EngineMember {
         did: bob.did(),
         is_operator: false,
-        identity_cid: "bafy-bob".to_string(),
+        identity_record_id: record_id(&bob, 1, std::slice::from_ref(&bobs_mint.key)),
         identity_seq: 1,
         device_keys: vec![bobs_mint.key.clone()],
     });
@@ -356,7 +387,7 @@ fn an_epoch_is_accepted_through_the_bridge_and_refused_when_the_minter_key_is_no
         serde_json::from_str(&restarted.import_channel_checkpoint(sealed.clone()).unwrap())
             .unwrap();
     assert_eq!(head.epoch_number, 1);
-    assert_eq!(head.cid, "bafy-ep1");
+    assert_eq!(head.branch_id, head_of(&bob));
     let mallory =
         Engine::from_identity_seed("did:plc:mallory".to_string(), identity_seed(9)).unwrap();
     assert!(mallory.import_channel_checkpoint(sealed).is_err());
@@ -395,17 +426,18 @@ fn an_epoch_is_accepted_through_the_bridge_and_refused_when_the_minter_key_is_no
     let forged = EngineMember {
         did: forger.did(),
         is_operator: true,
-        identity_cid: "bafy-alice-forged".to_string(),
+        identity_record_id: record_id(&forger, 2, std::slice::from_ref(&forgers_mint.key)),
         identity_seq: 2,
         device_keys: vec![forgers_mint.key.clone()],
     };
     let second_params = EngineProvisionParams {
         epoch_id: "ep2".to_string(),
-        bundle_rkey: "3kbundletwo".to_string(),
         epoch_number: 2,
         previous_epoch_id: Some(bundle.epoch_id.clone()),
         previous_member_set_hash: Some(bundle.member_set_hash.clone()),
-        previous_bundle_cid: Some("bafy-ep1".to_string()),
+        previous_branch_id: Some(
+            wisy_uniffi::branch_id(serde_json::to_string(&bundle).unwrap()).unwrap(),
+        ),
         members: vec![forged, params.members[1].clone()],
         ..params.clone()
     };
@@ -447,23 +479,26 @@ fn an_epoch_is_accepted_through_the_bridge_and_refused_when_the_minter_key_is_no
             channel_id: "hers".to_string(),
         },
         epoch_id: "hers1".to_string(),
-        bundle_rkey: "3kbundlehers".to_string(),
         epoch_number: 1,
         previous_epoch_id: None,
         previous_member_set_hash: None,
-        previous_bundle_cid: None,
+        previous_branch_id: None,
         members: vec![
             EngineMember {
                 did: mallory.did(),
                 is_operator: true,
-                identity_cid: "bafy-mallory".to_string(),
+                identity_record_id: record_id(
+                    &mallory,
+                    1,
+                    std::slice::from_ref(&mallorys_mint.key),
+                ),
                 identity_seq: 1,
                 device_keys: vec![mallorys_mint.key.clone()],
             },
             EngineMember {
                 did: forger.did(),
                 is_operator: false,
-                identity_cid: "bafy-alice-forged".to_string(),
+                identity_record_id: record_id(&forger, 2, std::slice::from_ref(&forgers_mint.key)),
                 identity_seq: 2,
                 device_keys: vec![forgers_mint.key.clone()],
             },
@@ -575,7 +610,7 @@ fn a_withdrawal_signed_and_read_through_the_bridge_ends_an_argument() {
     params.members.push(EngineMember {
         did: bob.did(),
         is_operator: false,
-        identity_cid: "bafy-bob".to_string(),
+        identity_record_id: record_id(&bob, 1, std::slice::from_ref(&bobs_mint.key)),
         identity_seq: 1,
         device_keys: vec![bobs_mint.key.clone()],
     });
@@ -611,10 +646,9 @@ fn a_withdrawal_signed_and_read_through_the_bridge_ends_an_argument() {
         let mut at_two = params.clone();
         at_two.epoch_id = epoch_id.to_string();
         at_two.epoch_number = 2;
-        at_two.bundle_rkey = format!("3kbundle{epoch_id}");
         at_two.previous_epoch_id = Some(first.epoch_id.clone());
         at_two.previous_member_set_hash = Some(first.member_set_hash.clone());
-        at_two.previous_bundle_cid = Some("bafy-ep1".to_string());
+        at_two.previous_branch_id = Some(head_of(&alice));
         serde_json::from_str(
             &minter
                 .provision_epoch(serde_json::to_string(&at_two).unwrap())
@@ -622,6 +656,7 @@ fn a_withdrawal_signed_and_read_through_the_bridge_ends_an_argument() {
         )
         .unwrap()
     };
+    let genesis_id = head_of(&alice);
     let a2 = rival(&alice, "ep2a");
     let b2 = rival(&bob, "ep2b");
     for e in [&alice, &bob] {
@@ -630,6 +665,10 @@ fn a_withdrawal_signed_and_read_through_the_bridge_ends_an_argument() {
         e.accept_epoch(accept(&b2, "3kbundleep2b", "bafy-ep2b"))
             .unwrap();
     }
+    let (a2_id, b2_id) = (
+        wisy_uniffi::branch_id(serde_json::to_string(&a2).unwrap()).unwrap(),
+        wisy_uniffi::branch_id(serde_json::to_string(&b2).unwrap()).unwrap(),
+    );
     let contested = |e: &Engine| -> EngineChannelHead {
         serde_json::from_str(
             &e.channel_head(ALICE.to_string(), "chan".to_string())
@@ -645,29 +684,26 @@ fn a_withdrawal_signed_and_read_through_the_bridge_ends_an_argument() {
         .withdraw_at(
             ALICE.to_string(),
             "chan".to_string(),
-            "bafy-ep2a".to_string(),
+            2,
+            Some(genesis_id.clone()),
         )
         .unwrap();
     alice.accept_withdrawal(yielded.clone()).unwrap();
     for e in [&alice, &bob] {
         let head = contested(e);
         assert!(!head.contested);
-        assert_eq!(head.cid, "bafy-ep2a");
-        assert_eq!(head.withdrawn, vec!["bafy-ep2b".to_string()]);
+        assert_eq!(head.branch_id, a2_id);
+        assert_eq!(head.withdrawn, vec![b2_id.clone()]);
     }
 
     // ⚡ And a vote crosses the same way. ⓘ Nothing is contested any more, so what this proves is the
     // marshalling and the standing check — alice is in genesis's `mayMint`, so the statement is one
     // she may make; the arithmetic it feeds has its own tests.
     let carried = alice
-        .vote_for(
-            ALICE.to_string(),
-            "chan".to_string(),
-            "bafy-ep2a".to_string(),
-        )
+        .vote_for(ALICE.to_string(), "chan".to_string(), a2_id.clone())
         .unwrap();
     bob.accept_vote(carried).unwrap();
-    assert_eq!(contested(&bob).cid, "bafy-ep2a");
+    assert_eq!(contested(&bob).branch_id, a2_id);
 
     // ⚠ A statement about a record this engine never accepted is *not yet*, across the bridge too.
     let stranger =

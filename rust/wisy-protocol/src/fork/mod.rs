@@ -31,15 +31,17 @@
 //!
 //! ## What the evidence is
 //!
-//! - **Records** — every accepted epoch, keyed by its own content address, naming the address of the
+//! - **Records** — every accepted epoch, keyed by its **branch id**, naming the branch id of the
 //!   record it was built on. ⚠ Never by `epochId`: that is a string its minter chooses, so two rivals
-//!   can share one.
+//!   can share one. ⚠⚠ And never by a *storage address* either, which is the same fault one layer out:
+//!   an address is chosen by whoever serves the bytes, so one signed record offered twice arrived here
+//!   as two rivals nobody minted. A branch id is a hash of what the minter signed (D64).
 //! - **Withdrawals** — a signed statement by a minter that they disown whatever they minted at one
-//!   slot. **Irrevocable.** ⓘ Its `yieldsTo` is signed, is what an equivocation is measured on, and is
-//!   what a client shows a person — but with settlement gone it decides nothing on its own: what a
-//!   withdrawal does is kill its signer's own records at that slot.
+//!   slot. **Irrevocable**, and **targetless** since D63: what a withdrawal does is kill its signer's
+//!   own records at that slot, so the record it once named was a preference this module never read.
 //! - **Votes** — a signed statement by a member of the parent's authorised set that one rival is the
-//!   one to carry. ⓘ `k` of them move the tip.
+//!   one to carry. ⓘ `k` of them move the tip. ⓘ Still targetful, because *which one* is the entire
+//!   content of a vote.
 //!
 //! Both kinds are stored [normalized][statements]: one bounded row per `(slot, signer, kind)`, so how
 //! much a channel has to remember is not a quantity a signer chooses.
@@ -78,7 +80,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod statements;
 
-pub use statements::{Say, SlotKey, Statement, Statements};
+pub use statements::{Renunciation, Renunciations, Say, SlotKey, Statement, Statements};
 
 /// What entitled a record's minter to mint at the slot it sits in.
 ///
@@ -110,11 +112,13 @@ pub enum MintAuthority {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BranchRecord {
-    /// The record's content address — the one value in it nobody chooses.
-    pub cid: String,
+    /// The record's branch id — ⚡ **now genuinely the one value in it nobody chooses.** It was the
+    /// storage address until D64, which read as the same sentence and was not: an address is chosen
+    /// by whoever serves the bytes.
+    pub branch_id: String,
     /// Its height in the chain.
     pub height: u64,
-    /// The address of the record it was built on. `None` at genesis and nowhere else.
+    /// The branch id of the record it was built on. `None` at genesis and nowhere else.
     pub parent: Option<String>,
     /// The DID that minted it.
     pub minter: String,
@@ -126,10 +130,15 @@ pub struct BranchRecord {
     pub may_mint_next: BTreeSet<String>,
 }
 
-/// A minter disowning what they minted at one slot, in favour of one record.
+/// A minter disowning whatever they minted at one slot.
 ///
-/// ⚠⚠ **It disowns a *slot*, not a cid.** A minter who published two rivals at one height would
+/// ⚠⚠ **It disowns a *slot*, not a record.** A minter who published two rivals at one height would
 /// otherwise withdraw one and keep the other.
+///
+/// ⚡⚡ **And it names nothing else (D63).** It carried the record its signer yielded to for as long as
+/// settlement existed to read that name; with settlement gone, `For(x)` and `Equivocated` killed
+/// exactly the same records, so the target was a preference the protocol ignores riding inside a
+/// signature — which every later implementer would have read as a rule.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Withdrawal {
@@ -138,8 +147,6 @@ pub struct Withdrawal {
     /// The parent whose successors are being signed away — a minter yields at one fork point, not in
     /// general.
     pub parent: Option<String>,
-    /// The record this minter yields to.
-    pub yields_to: String,
     /// Whose withdrawal it is. ⓘ The engine has already checked the signature against this DID.
     pub by: String,
 }
@@ -153,7 +160,7 @@ pub struct Vote {
     /// The fork point the rivals share.
     pub parent: Option<String>,
     /// The record voted for.
-    pub cid: String,
+    pub branch_id: String,
     /// Whose vote it is. ⓘ Signature already checked by the engine, membership checked here.
     pub by: String,
 }
@@ -169,8 +176,9 @@ pub struct ForkEvidence {
     pub creator: String,
     /// Every accepted record, in any order.
     pub records: Vec<BranchRecord>,
-    /// What every minter has said about disowning a slot.
-    pub withdrawals: Statements,
+    /// Which minters have disowned which slot. ⓘ A set since D63: a renunciation has no target, so
+    /// there is nothing for two of them to disagree about.
+    pub withdrawals: Renunciations,
     /// What every member has said about which rival to carry.
     pub votes: Statements,
 }
@@ -195,7 +203,7 @@ impl HeightStatus {
     /// The record this status would have the reader build on, if it names one.
     pub fn chosen(&self) -> Option<&str> {
         match self {
-            Self::Uncontested(cid) | Self::Carried(cid, _) => Some(cid),
+            Self::Uncontested(branch_id) | Self::Carried(branch_id, _) => Some(branch_id),
             Self::Contested(_) => None,
         }
     }
@@ -218,7 +226,7 @@ impl HeightStatus {
 #[serde(rename_all = "camelCase")]
 pub struct Rebase {
     /// The admission-minted record that is off the canonical path.
-    pub cid: String,
+    pub branch_id: String,
     /// The record to mint the same join again on: this reader's tip.
     pub onto: String,
 }
@@ -357,7 +365,7 @@ pub enum Refusal {
     /// bytes and work are five ways to reach one situation, and a caller that had to branch on which
     /// of them it was would eventually treat one of them as recoverable when it is not.
     ReinitializationRequired(Limit),
-    /// Two records claim one content address and disagree. ⚠ A cid is a **content** address, so this
+    /// Two records claim one branch id and disagree. ⚠ A branch id is a hash of what was signed, so this
     /// is the caller contradicting itself rather than a fork, and picking either one would be picking
     /// by arrival.
     ContradictoryRecord(String),
@@ -417,16 +425,16 @@ pub fn standing_at(evidence: &ForkEvidence, target: &str) -> Result<Standing, Mi
     let record = evidence
         .records
         .iter()
-        .find(|r| r.cid == target)
+        .find(|r| r.branch_id == target)
         .ok_or_else(|| Missing::Record(target.to_string()))?;
     let parent = match record.parent.as_deref() {
         None => None,
-        Some(cid) => Some(
+        Some(branch_id) => Some(
             evidence
                 .records
                 .iter()
-                .find(|r| r.cid == cid)
-                .ok_or_else(|| Missing::Parent(cid.to_string()))?,
+                .find(|r| r.branch_id == branch_id)
+                .ok_or_else(|| Missing::Parent(branch_id.to_string()))?,
         ),
     };
     Ok(Standing {
@@ -446,9 +454,9 @@ type Slot<'a> = (u64, Option<&'a str>);
 /// denial of service with a valid signature on it. ⇒ each kind is indexed exactly once, in sorted
 /// containers, and every question afterwards is a lookup.
 struct Index<'a> {
-    /// Every record by its content address, with duplicates already proven identical.
-    by_cid: BTreeMap<&'a str, &'a BranchRecord>,
-    /// The records at each slot, keyed by cid so the order is the cid order.
+    /// Every record by its branch id, with duplicates already proven identical.
+    by_id: BTreeMap<&'a str, &'a BranchRecord>,
+    /// The records at each slot, keyed by branch_id so the order is the branch_id order.
     by_slot: BTreeMap<Slot<'a>, BTreeMap<&'a str, &'a BranchRecord>>,
 }
 
@@ -481,29 +489,30 @@ impl<'a> Index<'a> {
             return Err(Refusal::ReinitializationRequired(Limit::Work));
         }
 
-        // 1 · ⚠⚠ **Contradictions before anything else, and every one of them looked at.** A cid is a
-        // content address, so two different records under one is the caller contradicting itself.
+        // 1 · ⚠⚠ **Contradictions before anything else, and every one of them looked at.** A branch_id is a
+        // hash of what its minter signed, so two different records under one is the caller
+        // contradicting itself.
         // Returning at the *first* one found would name whichever the list reached first — an
         // arrival-ordered refusal, which is the same fault as an arrival-ordered answer. ⇒ collect,
         // then name the smallest.
-        let mut by_cid: BTreeMap<&str, &BranchRecord> = BTreeMap::new();
+        let mut by_id: BTreeMap<&str, &BranchRecord> = BTreeMap::new();
         let mut contradictory: BTreeSet<&str> = BTreeSet::new();
         for record in &evidence.records {
-            if let Some(seen) = by_cid.insert(record.cid.as_str(), record) {
+            if let Some(seen) = by_id.insert(record.branch_id.as_str(), record) {
                 if seen != record {
-                    contradictory.insert(record.cid.as_str());
+                    contradictory.insert(record.branch_id.as_str());
                 }
             }
         }
-        if let Some(cid) = contradictory.first() {
-            return Err(Refusal::ContradictoryRecord((*cid).to_string()));
+        if let Some(branch_id) = contradictory.first() {
+            return Err(Refusal::ContradictoryRecord((*branch_id).to_string()));
         }
 
         // 2 · ⚡⚡ **And now the canonical counts, over the set rather than over the delivery.** Every
         // number here is a property of the deduplicated, normalized evidence, so two readers given the
         // same evidence — one of them ten times over — refuse or answer identically.
         for (count, cap, limit) in [
-            (by_cid.len(), budget.max_records, Limit::Records),
+            (by_id.len(), budget.max_records, Limit::Records),
             (
                 evidence.withdrawals.len(),
                 budget.max_withdrawals,
@@ -516,10 +525,10 @@ impl<'a> Index<'a> {
             }
         }
         let bytes = evidence.creator.len()
-            + by_cid
+            + by_id
                 .values()
                 .map(|r| {
-                    r.cid.len()
+                    r.branch_id.len()
                         + r.minter.len()
                         + r.parent.as_ref().map_or(0, String::len)
                         + r.may_mint_next.iter().map(String::len).sum::<usize>()
@@ -532,14 +541,14 @@ impl<'a> Index<'a> {
         }
 
         let mut by_slot: BTreeMap<Slot, BTreeMap<&str, &BranchRecord>> = BTreeMap::new();
-        for (cid, record) in &by_cid {
+        for (branch_id, record) in &by_id {
             by_slot
                 .entry((record.height, record.parent.as_deref()))
                 .or_default()
-                .insert(cid, record);
+                .insert(branch_id, record);
         }
 
-        Ok(Self { by_cid, by_slot })
+        Ok(Self { by_id, by_slot })
     }
 }
 
@@ -548,7 +557,7 @@ impl<'a> Index<'a> {
 fn raw_bytes(evidence: &ForkEvidence) -> usize {
     let mut bytes = evidence.creator.len() + evidence.withdrawals.bytes() + evidence.votes.bytes();
     for r in &evidence.records {
-        bytes += r.cid.len()
+        bytes += r.branch_id.len()
             + r.minter.len()
             + r.parent.as_ref().map_or(0, String::len)
             + r.may_mint_next.iter().map(String::len).sum::<usize>();
@@ -566,23 +575,19 @@ pub fn canonicalize(
     evidence: &ForkEvidence,
     budget: EvidenceBudget,
 ) -> Result<Canonicalization, Refusal> {
-    let Index { by_cid, by_slot } = Index::build(evidence, budget)?;
+    let Index { by_id, by_slot } = Index::build(evidence, budget)?;
 
-    // A record is dead if its own minter signed away the slot it sits in. ⓘ Slot, not cid — see
-    // [`Withdrawal`]. ⚠ A minter who contradicted themselves about the slot has still disowned it:
-    // [`Say::Equivocated`] is an entry, and what a withdrawal *does* is renounce.
+    // A record is dead if its own minter signed away the slot it sits in. ⓘ Slot, not branch id — see
+    // [`Withdrawal`]. ⚡ One membership question, and D63 is why it is only that: a renunciation says
+    // one thing, so *has this minter renounced here* is the whole of what a withdrawal contributes.
     let mut dead: BTreeSet<&str> = BTreeSet::new();
-    for record in by_cid.values() {
-        if evidence
-            .withdrawals
-            .say(
-                record.height,
-                record.parent.as_deref(),
-                record.minter.as_str(),
-            )
-            .is_some()
-        {
-            dead.insert(record.cid.as_str());
+    for record in by_id.values() {
+        if evidence.withdrawals.renounced(
+            record.height,
+            record.parent.as_deref(),
+            record.minter.as_str(),
+        ) {
+            dead.insert(record.branch_id.as_str());
         }
     }
 
@@ -595,13 +600,13 @@ pub fn canonicalize(
 
     loop {
         // ⚡ The slot's own records, looked up rather than filtered out of the whole set. Already
-        // sorted by cid, because the index is keyed on it.
+        // sorted by branch_id, because the index is keyed on it.
         let live: Vec<&BranchRecord> = by_slot
             .get(&(height, parent))
             .map(|slot| {
                 slot.values()
                     .copied()
-                    .filter(|r| !dead.contains(r.cid.as_str()))
+                    .filter(|r| !dead.contains(r.branch_id.as_str()))
                     .collect()
             })
             .unwrap_or_default();
@@ -614,13 +619,13 @@ pub fn canonicalize(
         statuses.insert(height, status);
 
         let Some(chosen) = chosen else { break };
-        let Some(record) = by_cid.get(chosen.as_str()) else {
+        let Some(record) = by_id.get(chosen.as_str()) else {
             break;
         };
         path.push(chosen.clone());
         tip = Some(chosen);
         authorised.clone_from(&record.may_mint_next);
-        parent = Some(record.cid.as_str());
+        parent = Some(record.branch_id.as_str());
         height += 1;
     }
 
@@ -633,27 +638,27 @@ pub fn canonicalize(
     // party to, still open: minting the same join again on the same parent would add a third rival
     // rather than resolve anything. ⇒ no advice yet, and it appears the moment the tip moves past it.
     let on_path: BTreeSet<&str> = path.iter().map(String::as_str).collect();
-    let mut rebase: Vec<Rebase> = by_cid
+    let mut rebase: Vec<Rebase> = by_id
         .values()
         .filter(|r| {
             r.authority == MintAuthority::Admission
-                && !dead.contains(r.cid.as_str())
-                && !on_path.contains(r.cid.as_str())
+                && !dead.contains(r.branch_id.as_str())
+                && !on_path.contains(r.branch_id.as_str())
         })
         .filter_map(|r| {
             let onto = tip.as_deref()?;
             (Some(onto) != r.parent.as_deref()).then(|| Rebase {
-                cid: r.cid.clone(),
+                branch_id: r.branch_id.clone(),
                 onto: onto.to_string(),
             })
         })
         .collect();
-    rebase.sort_by(|a, b| a.cid.cmp(&b.cid));
+    rebase.sort_by(|a, b| a.branch_id.cmp(&b.branch_id));
 
-    let branches: Vec<String> = by_cid
+    let branches: Vec<String> = by_id
         .values()
-        .filter(|r| !dead.contains(r.cid.as_str()))
-        .map(|r| r.cid.clone())
+        .filter(|r| !dead.contains(r.branch_id.as_str()))
+        .map(|r| r.branch_id.clone())
         .collect();
     let withdrawn: Vec<String> = dead.iter().map(|c| (*c).to_string()).collect();
 
@@ -675,9 +680,9 @@ fn decide(
     height: u64,
     votes: &Statements,
 ) -> HeightStatus {
-    let cids: Vec<String> = live.iter().map(|r| r.cid.clone()).collect();
+    let ids: Vec<String> = live.iter().map(|r| r.branch_id.clone()).collect();
     if live.len() == 1 {
-        return HeightStatus::Uncontested(cids[0].clone());
+        return HeightStatus::Uncontested(ids[0].clone());
     }
 
     // A quorum carries one rival — unless two of them carry different ones, in which case the height
@@ -690,7 +695,7 @@ fn decide(
     // quorum formed. [`Say::Equivocated`] is that DID having said nothing.
     let k = quorum_of(authorised.len());
     if authorised.is_empty() {
-        return HeightStatus::Contested(cids);
+        return HeightStatus::Contested(ids);
     }
     let mut tally: BTreeMap<&str, usize> = BTreeMap::new();
     if let Some(at) = votes.at(height, parent) {
@@ -698,19 +703,19 @@ fn decide(
             if !authorised.contains(by) {
                 continue;
             }
-            if let Some(cid) = say.target() {
-                *tally.entry(cid).or_default() += 1;
+            if let Some(branch_id) = say.target() {
+                *tally.entry(branch_id).or_default() += 1;
             }
         }
     }
-    let carried: Vec<&str> = cids
+    let carried: Vec<&str> = ids
         .iter()
         .map(String::as_str)
-        .filter(|cid| tally.get(cid).is_some_and(|n| *n >= k))
+        .filter(|branch_id| tally.get(branch_id).is_some_and(|n| *n >= k))
         .collect();
     match carried.as_slice() {
-        [one] => HeightStatus::Carried((*one).to_string(), cids),
-        _ => HeightStatus::Contested(cids),
+        [one] => HeightStatus::Carried((*one).to_string(), ids),
+        _ => HeightStatus::Contested(ids),
     }
 }
 

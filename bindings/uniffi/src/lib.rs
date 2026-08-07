@@ -295,10 +295,14 @@ impl Engine {
         &self,
         founded_by: String,
         channel_id: String,
-        yields_to: String,
+        height: u64,
+        parent: Option<String>,
     ) -> Result<String, WisyError> {
         let channel = channel_of(founded_by, channel_id);
-        let statement = self.inner.lock().withdraw_at(&channel, &yields_to)?;
+        let statement = self
+            .inner
+            .lock()
+            .withdraw_at(&channel, height, parent.as_deref())?;
         dump(&statement)
     }
 
@@ -635,6 +639,29 @@ pub fn verify_identity_record(record_json: String) -> Result<String, WisyError> 
     let record: engine::EngineIdentityRecord = parse(&record_json)?;
     let fingerprints = engine::verify_identity_record(&record)?;
     dump(&fingerprints)
+}
+
+/// The record id of a verified identity record — what a minter cites about a member, and what every
+/// reader derives for itself when it checks that citation (D64).
+///
+/// ⚠⚠ **It is a name for what the author signed, and never the address the record was fetched at.**
+/// An address is chosen by whoever serves the bytes, so comparing one made two honest readers of the
+/// same record disagree — and, on the epoch side, made one signed record at two addresses read as two.
+#[uniffi::export]
+pub fn identity_record_id(record_json: String) -> Result<String, WisyError> {
+    let record: engine::EngineIdentityRecord = parse(&record_json)?;
+    Ok(engine::verified_record_id(&record)?)
+}
+
+/// The branch id of one epoch bundle — the name every call that speaks *about* a record takes: which
+/// rival to vote for, whether a root is held, which branch to forget (D64).
+///
+/// ⚡ Computed here from a bundle the caller already holds, so two callers with one signed record get
+/// one answer. ⓘ A chain's *predecessor* needs no call: it is `channelHead().branchId`.
+#[uniffi::export]
+pub fn branch_id(bundle_json: String) -> Result<String, WisyError> {
+    let bundle: engine::EngineBundle = parse(&bundle_json)?;
+    Ok(engine::branch_id(&bundle)?)
 }
 
 /// Verify that `next_json` is the identity `previous_json` handed over to. Both are

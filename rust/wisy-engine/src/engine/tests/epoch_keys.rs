@@ -64,26 +64,28 @@ fn a_promotion_never_overwrites_a_destination_it_has_not_compared() {
     let mut alice = engine("did:plc:alice", 1);
     let members = vec![member_of(&mut alice, true)];
     let first = provision(&mut alice, members);
-    let at = located(&first);
+    let at = branch_id_of(&first).unwrap();
     // ⓘ A channel of its own, so this is about the two slots and nothing else.
     let ch = founded("did:plc:zed", "z");
     let published = Zeroizing::new([1u8; EPOCH_KEY_LEN]);
     let pending = Zeroizing::new([2u8; EPOCH_KEY_LEN]);
 
-    alice.hold(&ch, "E", published.clone(), Some(&at)).unwrap();
+    alice
+        .hold(&ch, "E", published.clone(), Some((&at, &first)))
+        .unwrap();
     alice.hold(&ch, "E", pending.clone(), None).unwrap();
 
     // The promotion now wants to move `pending` onto an address already holding a different root.
     assert_eq!(
         alice
-            .hold(&ch, "E", pending.clone(), Some(&at))
+            .hold(&ch, "E", pending.clone(), Some((&at, &first)))
             .unwrap_err(),
         EngineError::Invalid("a different key is already held for this epoch"),
         "the refusal is reachable, which is what it was not"
     );
     // ⇒ And **both** slots are exactly as they were: a refusal that had already moved a key is the
     // shape this engine has paid for once already.
-    let at_published = alice.epoch_keys[&(ch.clone(), EpochSlot::Published(at.cid.clone()))]
+    let at_published = alice.epoch_keys[&(ch.clone(), EpochSlot::Published(at.clone()))]
         .root
         .clone();
     let at_pending = alice.epoch_keys[&(ch.clone(), EpochSlot::Pending("E".into()))]

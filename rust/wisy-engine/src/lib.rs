@@ -21,9 +21,9 @@ mod error;
 pub mod types;
 
 pub use engine::{
-    create_dna, create_question_gate, decode_dna, default_policy, derive_channel_ref,
-    derive_invitee_ref, encode_dna, open_channel_field, seal_channel_field, verify_epoch_bundle,
-    verify_epoch_genesis, verify_epoch_transition, verify_identity_record,
+    branch_id, create_dna, create_question_gate, decode_dna, default_policy, derive_channel_ref,
+    derive_invitee_ref, encode_dna, open_channel_field, seal_channel_field, verified_record_id,
+    verify_epoch_bundle, verify_epoch_genesis, verify_epoch_transition, verify_identity_record,
     verify_identity_successor, Engine,
 };
 pub use error::{EngineError, Result};

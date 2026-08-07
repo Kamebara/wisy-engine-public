@@ -218,16 +218,25 @@ impl WasmEngine {
     /// record of this minter's — a minter who published two rivals would otherwise withdraw one and
     /// keep the other.
     #[wasm_bindgen(js_name = withdrawAt)]
-    pub fn withdraw_at(&mut self, channel: JsValue, yields_to: &str) -> Result<JsValue, JsError> {
+    pub fn withdraw_at(
+        &mut self,
+        channel: JsValue,
+        height: u64,
+        parent: Option<String>,
+    ) -> Result<JsValue, JsError> {
         let channel: EngineChannelIdentity = from_js(channel)?;
-        to_js(&self.inner.withdraw_at(&channel, yields_to)?)
+        to_js(
+            &self
+                .inner
+                .withdraw_at(&channel, height, parent.as_deref())?,
+        )
     }
 
     /// Sign a vote carrying one rival at a contested height. `k = ⌊n/2⌋ + 1` of them move the tip.
     #[wasm_bindgen(js_name = voteFor)]
-    pub fn vote_for(&mut self, channel: JsValue, cid: &str) -> Result<JsValue, JsError> {
+    pub fn vote_for(&mut self, channel: JsValue, branch_id: &str) -> Result<JsValue, JsError> {
         let channel: EngineChannelIdentity = from_js(channel)?;
-        to_js(&self.inner.vote_for(&channel, cid)?)
+        to_js(&self.inner.vote_for(&channel, branch_id)?)
     }
 
     /// Read somebody's withdrawal into this channel's evidence.
@@ -518,6 +527,30 @@ pub fn verify_identity_record(record: JsValue) -> Result<JsValue, JsError> {
     to_js(&engine::verify_identity_record(&record)?)
 }
 
+/// The record id of a verified identity record — what a minter cites about a member, and what every
+/// reader derives for itself when it checks that citation (D64).
+///
+/// ⚠⚠ **It is a name for what the author signed, and never the address the record was fetched at.**
+/// An address is chosen by whoever serves the bytes, so comparing one made two honest readers of the
+/// same record disagree — and, on the epoch side, made one signed record at two addresses read as two.
+/// ⓘ There is no way to get one without verifying: an id over bytes nobody checked would name nothing.
+#[wasm_bindgen(js_name = identityRecordId)]
+pub fn identity_record_id(record: JsValue) -> Result<String, JsError> {
+    let record: EngineIdentityRecord = from_js(record)?;
+    Ok(engine::verified_record_id(&record)?)
+}
+
+/// The branch id of one epoch bundle — the name every call that speaks *about* a record takes: which
+/// rival to vote for, whether a root is held, which branch to forget (D64).
+///
+/// ⚡ Computed here from a bundle the caller already holds, so two callers with one signed record get
+/// one answer. ⓘ A chain's *predecessor* needs no call: it is `channelHead().branchId`.
+#[wasm_bindgen(js_name = branchId)]
+pub fn branch_id(bundle: JsValue) -> Result<String, JsError> {
+    let bundle: engine::EngineBundle = from_js(bundle)?;
+    Ok(engine::branch_id(&bundle)?)
+}
+
 /// Verify that `next` is the identity `previous` handed over to. Returns `next`'s fingerprints; throws
 /// if either record is invalid, they are not one account, or the previous identity's own key did not
 /// attest to exactly this succession.
@@ -676,12 +709,24 @@ mod tests {
     fn member(e: &mut WasmEngine, operator: bool) -> EngineMember {
         let minted = e.mint_device_key("dev".into(), NOW).unwrap();
         let mint: EngineDeviceKeyMint = serde_wasm_bindgen::from_value(minted).unwrap();
+        cited(
+            e,
+            EngineMember {
+                did: e.did(),
+                is_operator: operator,
+                identity_record_id: String::new(),
+                identity_seq: 1,
+                device_keys: vec![mint.key.clone()],
+            },
+        )
+    }
+
+    /// A member whose cited record id is the one derived from the record they would publish (D64).
+    fn cited(e: &WasmEngine, m: EngineMember) -> EngineMember {
+        let id = identity_record_id(to_js(&resolved(e, &m).record).unwrap()).unwrap();
         EngineMember {
-            did: e.did(),
-            is_operator: operator,
-            identity_cid: format!("bafy-{}", e.did()),
-            identity_seq: 1,
-            device_keys: vec![mint.key.clone()],
+            identity_record_id: id,
+            ..m
         }
     }
 
@@ -696,11 +741,10 @@ mod tests {
                 channel_id: "chan".into(),
             },
             epoch_id: format!("chan_epoch_{number}"),
-            bundle_rkey: format!("3kbundle{number}"),
             epoch_number: number,
             previous_epoch_id: previous.map(|p| p.epoch_id.clone()),
             previous_member_set_hash: previous.map(|p| p.member_set_hash.clone()),
-            previous_bundle_cid: previous.map(|p| format!("bafy-{}", p.epoch_id)),
+            previous_branch_id: previous.map(|p| engine::branch_id(p).unwrap()),
             created_at: NOW as u64,
             policy: engine::default_policy(),
             members,
@@ -745,7 +789,7 @@ mod tests {
             .unwrap();
         EngineLocatedIdentity {
             record: serde_wasm_bindgen::from_value(record).unwrap(),
-            cid: m.identity_cid.clone(),
+            cid: format!("bafy-{}", e.did()),
             chain: Vec::new(),
         }
     }
@@ -782,10 +826,11 @@ mod tests {
         let bob_member = EngineMember {
             did: bob.did(),
             is_operator: false,
-            identity_cid: "bafy-bob".into(),
+            identity_record_id: String::new(),
             identity_seq: 1,
             device_keys: vec![mint.key.clone()],
         };
+        let bob_member = cited(&bob, bob_member);
         let readings = vec![resolved(&alice, &alice_member), resolved(&bob, &bob_member)];
         let bundle = alice
             .provision_epoch(
@@ -866,7 +911,7 @@ mod tests {
             serde_wasm_bindgen::from_value(restarted.import_channel_checkpoint(sealed).unwrap())
                 .unwrap();
         assert_eq!(head.epoch_number, 1);
-        assert_eq!(head.cid, "bafy-chan_epoch_1");
+        assert_eq!(head.branch_id, engine::branch_id(&bundle).unwrap());
     }
 
     // ⚡⚡ The identity a chain established, through the browser boundary. A record proves things about
@@ -904,11 +949,14 @@ mod tests {
 
         let mut forger =
             WasmEngine::from_identity_seed("did:plc:alice".into(), &identity_seed(23)).unwrap();
-        let forged = EngineMember {
-            identity_cid: "bafy-alice-forged".into(),
-            identity_seq: 2,
-            ..member(&mut forger, true)
-        };
+        let base = member(&mut forger, true);
+        let forged = cited(
+            &forger,
+            EngineMember {
+                identity_seq: 2,
+                ..base
+            },
+        );
         let forged_reading = resolved(&forger, &forged);
         let second: EngineBundle = serde_wasm_bindgen::from_value(
             forger
@@ -938,11 +986,14 @@ mod tests {
         let mut mallory =
             WasmEngine::from_identity_seed("did:plc:mallory".into(), &identity_seed(24)).unwrap();
         let mm = member(&mut mallory, true);
-        let forged = EngineMember {
-            identity_cid: "bafy-alice-forged".into(),
-            identity_seq: 2,
-            ..member(&mut forger, true)
-        };
+        let base = member(&mut forger, true);
+        let forged = cited(
+            &forger,
+            EngineMember {
+                identity_seq: 2,
+                ..base
+            },
+        );
         let hers: EngineBundle = serde_wasm_bindgen::from_value(
             mallory
                 .provision_epoch(

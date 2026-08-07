@@ -43,7 +43,7 @@ impl Engine {
         names_its_predecessor(
             params.epoch_number,
             params.previous_member_set_hash.as_deref(),
-            params.previous_bundle_cid.as_deref(),
+            params.previous_branch_id.as_deref(),
         )?;
         let policy = to_policy(&params.policy)?;
         let epoch_key = generate_epoch_key()?;
@@ -64,7 +64,7 @@ impl Engine {
             &EpochKeyCommitCtx {
                 channel: channel_of(&params.channel),
                 epoch_number: params.epoch_number,
-                previous_bundle_cid: params.previous_bundle_cid.as_deref(),
+                previous_branch_id: params.previous_branch_id.as_deref(),
                 member_set_hash: &member_set_hash,
             },
         )?);
@@ -82,7 +82,7 @@ impl Engine {
             if live.is_empty() {
                 not_wrapped.push(EngineNotWrapped {
                     did: m.did.clone(),
-                    identity_cid: m.identity_cid.clone(),
+                    identity_record_id: m.identity_record_id.clone(),
                     identity_seq: m.identity_seq,
                 });
                 continue;
@@ -93,8 +93,8 @@ impl Engine {
                     &p.ecdh_public,
                     &p.mlkem_public,
                     &DeviceWrapContext {
-                        bundle_rkey: &params.bundle_rkey,
-                        epoch_number: params.epoch_number,
+                        epoch_key_commitment: &commitment,
+                        epoch_id: &params.epoch_id,
                         key_id: &p.key_id,
                         created_by: &created_by,
                     },
@@ -103,7 +103,7 @@ impl Engine {
             }
             snapshot.push(EngineDeviceSnapshot {
                 did: m.did.clone(),
-                identity_cid: m.identity_cid.clone(),
+                identity_record_id: m.identity_record_id.clone(),
                 identity_seq: m.identity_seq,
                 key_ids: live.iter().map(|p| p.key_id.clone()).collect(),
             });
@@ -121,7 +121,7 @@ impl Engine {
             created_at: params.created_at,
             member_set_hash: &member_set_hash,
             previous_member_set_hash: params.previous_member_set_hash.as_deref(),
-            previous_bundle_cid: params.previous_bundle_cid.as_deref(),
+            previous_branch_id: params.previous_branch_id.as_deref(),
             epoch_key_commitment: &commitment,
             policy: &policy,
             device_wraps_digest: &device_wraps_digest,
@@ -144,7 +144,7 @@ impl Engine {
             member_set: member_set.into_iter().map(member_set_entry).collect(),
             member_set_hash,
             previous_member_set_hash: params.previous_member_set_hash,
-            previous_bundle_cid: params.previous_bundle_cid,
+            previous_branch_id: params.previous_branch_id,
             epoch_key_commitment: commitment,
             policy: params.policy,
             device_wraps: wraps,
@@ -215,6 +215,12 @@ impl Engine {
             channel_id: bundle.channel_id.clone(),
         };
 
+        // ⚡⚡ **The record's name, computed here and taken from nobody (D64).** Every lookup, every
+        // slot, every tag and every row of evidence below keys on this — and it is a hash of the bytes
+        // the minter signed, so the same signed record fetched from two places is one record, and two
+        // different signed records can never share a name.
+        let branch_id = branch_id_of(bundle)?;
+
         // 1 · A record this engine has already accepted. ⚡ Re-presenting it re-derives access rather
         // than replaying it: a fresh session that loaded a checkpoint has the acceptance and none of
         // the keys, and `held` is a fact about this key store at this moment. ⓘ A fault taking the
@@ -223,14 +229,14 @@ impl Engine {
         if self
             .channels
             .get(&channel)
-            .is_some_and(|s| s.branches.get(&next.cid).is_some())
+            .is_some_and(|s| s.branches.get(&branch_id).is_some())
         {
-            self.take_up_record(&channel, &next.cid)?;
+            self.take_up_record(&channel, &branch_id)?;
             // ⚡⚡ **And the evidence beside it is read, which it used to not be.** Returning here on
             // the strength of *I have seen this record* threw away every identity record the caller
             // had just fetched — so a member unresolvable at acceptance stayed unattributable for the
             // life of the epoch. See [`Engine::enrich`].
-            return self.enrich(&channel, &next.cid, &resolved);
+            return self.enrich(&channel, &branch_id, &resolved);
         }
 
         // 2 · ⚡⚡ **Where this epoch stands is judged against the record it names, never against
@@ -239,7 +245,7 @@ impl Engine {
         // address nobody chooses. ⇒ a second record at an accepted height is no longer refused as
         // *this height is already accepted* — it joins the set, and [`wisy_protocol::fork`] says what
         // the two come to. That refusal was `first-seen`, and it is what phase 5.1 exists to delete.
-        let (delta, parent) = match bundle.previous_bundle_cid.as_deref() {
+        let (delta, parent) = match bundle.previous_branch_id.as_deref() {
             None => {
                 if bundle.epoch_number != 1 {
                     return Err(EngineError::Invalid(
@@ -249,13 +255,18 @@ impl Engine {
                 verify_epoch_genesis(bundle, &founded_by)?;
                 (EngineTransitionDelta::default(), None)
             }
-            Some(parent_cid) => {
+            Some(parent_id) => {
                 let previous = self
                     .channels
                     .get(&channel)
-                    .and_then(|s| s.branches.get(parent_cid))
-                    .map(|b| b.located.bundle.clone())
-                    .ok_or(EngineError::Invalid(
+                    .and_then(|s| s.branches.get(parent_id))
+                    .map(|b| b.bundle.clone())
+                    // ⚡⚡ **Retryable, and D64 is what changed it.** While a predecessor was named by
+                    // its *storage address*, a name this reader had never seen might be a name that
+                    // does not exist — so `Invalid` was the honest answer. A branch id is a claim
+                    // about content: the record it names either has not arrived here yet or cannot
+                    // be produced at all, and the caller's move in both cases is to go and fetch it.
+                    .ok_or(EngineError::MissingDependency(
                         "it names a predecessor this engine has not accepted",
                     ))?;
                 // ⓘ The founder is the policy authority `mayMint: creator` reads. They are the same
@@ -320,7 +331,7 @@ impl Engine {
                 (
                     r.did.as_str(),
                     ResolvedIdentity::Seen {
-                        identity_cid: &r.cid,
+                        identity_record_id: &r.record_id,
                         identity_seq: r.seq,
                         live_key_ids: keys,
                         signing_public: &r.signing,
@@ -362,7 +373,7 @@ impl Engine {
         // ⓘ Judged against the anchor as it stood **before** this call, so an acceptance that carries
         // the rotation chain itself is not refused by the rotation it is delivering.
         let advances = self.channels.get(&channel).map_or(parent.is_none(), |s| {
-            s.branches.canonical().tip.as_deref() == bundle.previous_bundle_cid.as_deref()
+            s.branches.canonical().tip.as_deref() == bundle.previous_branch_id.as_deref()
         });
         if advances
             && self
@@ -378,7 +389,7 @@ impl Engine {
         // 8 · Last of the checks, because nothing above it depends on this engine being a member at
         // all: a reader walking a chain for a channel it is not in accepts every epoch and holds none.
         // ⓘ [`Engine::open_epoch`] reads; it installs nothing.
-        let root = self.open_epoch(&founded_by, bundle, &next.rkey)?;
+        let root = self.open_epoch(&founded_by, bundle)?;
 
         coverage::raise_seq_floor(&mut floor, &verified);
         // ⚡⚡ **Only what coverage confirmed is established.** A record resolved at some other address
@@ -409,7 +420,8 @@ impl Engine {
         // advance. A caller cannot undo any of that, and the retry meets the wreckage of the attempt.
         let fresh = self.stage_devices(rows)?;
         let branch = AcceptedBranch {
-            located: next.clone(),
+            branch_id: branch_id.clone(),
+            bundle: bundle.clone(),
             last: AcceptedRecord {
                 epoch_id: bundle.epoch_id.clone(),
                 delta,
@@ -437,7 +449,10 @@ impl Engine {
             Some(state) => state.branches.reading_with(&branch.shadow())?,
             None => Branches::new(&founded_by).reading_with(&branch.shadow())?,
         };
-        let staged = self.stage_holds(&channel, root.map(|key| (next.clone(), key)))?;
+        let staged = self.stage_holds(
+            &channel,
+            root.map(|key| ((branch_id.clone(), bundle.clone()), key)),
+        )?;
 
         // ⓘ The chains carry across the height, because they are per **branch** and not per head: a
         // message of epoch `N` can still arrive after `N+1` is accepted, and its chain is the one that
@@ -455,7 +470,7 @@ impl Engine {
         self.install_holds(&channel, staged);
         self.install_devices(fresh);
         self.identities.extend(anchors);
-        self.answer(&channel, &next.cid)
+        self.answer(&channel, &branch_id)
     }
 
     /// Open the wraps this device is addressed by, if this epoch addressed any.
@@ -485,7 +500,6 @@ impl Engine {
         &self,
         founded_by: &str,
         bundle: &EngineBundle,
-        bundle_rkey: &str,
     ) -> Result<Option<Zeroizing<[u8; EPOCH_KEY_LEN]>>> {
         let mut root: Option<Zeroizing<[u8; EPOCH_KEY_LEN]>> = None;
         for mine in bundle
@@ -499,8 +513,8 @@ impl Engine {
                 pair,
                 &wrapped,
                 &DeviceWrapContext {
-                    bundle_rkey,
-                    epoch_number: bundle.epoch_number,
+                    epoch_key_commitment: &bundle.epoch_key_commitment,
+                    epoch_id: &bundle.epoch_id,
                     key_id: &mine.key_id,
                     created_by: &bundle.created_by,
                 },
@@ -558,14 +572,13 @@ impl Engine {
             .ok_or(EngineError::Invalid(
                 "this epoch is not one this engine has accepted a record for, so nothing can vouch for the key",
             ))?
-            .located
             .clone();
         if !commits_to(&channel.founded_by, &at.bundle, &key)? {
             return Err(EngineError::Invalid(
                 "a redeemed gate key does not commit to this epoch",
             ));
         }
-        self.hold(channel, epoch_id, key, Some(&at))
+        self.hold(channel, epoch_id, key, Some((&at.branch_id, &at.bundle)))
     }
 
     /// Take up the roots of **every** record this engine has accepted for one channel, if this
@@ -603,11 +616,7 @@ impl Engine {
         let Some(state) = self.channels.get(channel) else {
             return Ok(false);
         };
-        let records: Vec<String> = state
-            .branches
-            .all()
-            .map(|b| b.located.cid.clone())
-            .collect();
+        let records: Vec<String> = state.branches.all().map(|b| b.branch_id.clone()).collect();
         let tip = state.branches.canonical().tip.clone();
         // ⚡ One record's fault does not stop the sweep, and it is still reported: the roots of the
         // other branches are owed to this call regardless of which one is broken.
@@ -627,18 +636,18 @@ impl Engine {
     pub(super) fn take_up_record(
         &mut self,
         channel: &EngineChannelIdentity,
-        cid: &str,
+        branch_id: &str,
     ) -> Result<()> {
-        let Some(at) = self
+        let Some((branch_id, bundle)) = self
             .channels
             .get(channel)
-            .and_then(|s| s.branches.get(cid))
-            .map(|b| b.located.clone())
+            .and_then(|s| s.branches.get(branch_id))
+            .map(|b| (b.branch_id.clone(), b.bundle.clone()))
         else {
             return Ok(());
         };
-        if let Some(key) = self.open_epoch(&channel.founded_by, &at.bundle, &at.rkey)? {
-            self.hold(channel, &at.bundle.epoch_id, key, Some(&at))?;
+        if let Some(key) = self.open_epoch(&channel.founded_by, &bundle)? {
+            self.hold(channel, &bundle.epoch_id, key, Some((&branch_id, &bundle)))?;
         }
         Ok(())
     }
@@ -647,7 +656,7 @@ impl Engine {
     ///
     /// ⚡⚡ **The form with no ambiguity in it, and the reason it is public.** An `epochId` is a string
     /// its minter chooses, so two rivals can carry one — and every question asked by that name has to
-    /// answer *which of two* before it can answer anything. This one is asked by content address, so
+    /// answer *which of two* before it can answer anything. This one is asked by branch id, so
     /// there is no such question: a record is held or it is not.
     pub fn holds_branch(&self, channel: &EngineChannelIdentity, cid: &str) -> bool {
         self.epoch_keys
@@ -750,7 +759,7 @@ impl Engine {
         let branch = state.branches.get(cid).ok_or(EngineError::Invalid(
             "this record is not one this engine has accepted for that channel",
         ))?;
-        let bundle = branch.located.bundle.clone();
+        let bundle = branch.bundle.clone();
         let mut floor = state.floor.clone();
         let mut last = branch.last.clone();
 
@@ -769,7 +778,7 @@ impl Engine {
                 (
                     r.did.as_str(),
                     ResolvedIdentity::Seen {
-                        identity_cid: &r.cid,
+                        identity_record_id: &r.record_id,
                         identity_seq: r.seq,
                         live_key_ids: keys,
                         signing_public: &r.signing,
@@ -891,7 +900,7 @@ impl Engine {
         channel: &EngineChannelIdentity,
         epoch_id: &str,
         key: Zeroizing<[u8; EPOCH_KEY_LEN]>,
-        at: Option<&EngineLocatedBundle>,
+        at: Option<(&str, &EngineBundle)>,
     ) -> Result<()> {
         let staged = self.stage_hold(channel, epoch_id, key, at, &mut BTreeMap::new())?;
         self.install_holds(channel, vec![staged]);
@@ -909,15 +918,21 @@ impl Engine {
     pub(super) fn stage_holds(
         &self,
         channel: &EngineChannelIdentity,
-        roots: impl IntoIterator<Item = (EngineLocatedBundle, Zeroizing<[u8; EPOCH_KEY_LEN]>)>,
+        roots: impl IntoIterator<Item = ((String, EngineBundle), Zeroizing<[u8; EPOCH_KEY_LEN]>)>,
     ) -> Result<Vec<HoldStep>> {
         let mut after: BTreeMap<EpochSlot, Option<Zeroizing<[u8; EPOCH_KEY_LEN]>>> =
             BTreeMap::new();
         roots
             .into_iter()
-            .map(|(at, key)| {
-                let epoch_id = at.bundle.epoch_id.clone();
-                self.stage_hold(channel, &epoch_id, key, Some(&at), &mut after)
+            .map(|((branch_id, bundle), key)| {
+                let epoch_id = bundle.epoch_id.clone();
+                self.stage_hold(
+                    channel,
+                    &epoch_id,
+                    key,
+                    Some((&branch_id, &bundle)),
+                    &mut after,
+                )
             })
             .collect()
     }
@@ -934,18 +949,18 @@ impl Engine {
         channel: &EngineChannelIdentity,
         epoch_id: &str,
         key: Zeroizing<[u8; EPOCH_KEY_LEN]>,
-        at: Option<&EngineLocatedBundle>,
+        at: Option<(&str, &EngineBundle)>,
         after: &mut BTreeMap<EpochSlot, Option<Zeroizing<[u8; EPOCH_KEY_LEN]>>>,
     ) -> Result<HoldStep> {
-        let branch = at.map(|located| Branch {
-            cid: located.cid.clone(),
-            tag: branch_tag_of(key.as_slice(), channel, &located.cid),
-            senders: admissible_senders(&located.bundle),
-            protocol_version: located.bundle.protocol_version,
+        let branch = at.map(|(branch_id, bundle)| Branch {
+            branch_id: branch_id.to_string(),
+            tag: branch_tag_of(key.as_slice(), channel, branch_id),
+            senders: admissible_senders(bundle),
+            protocol_version: bundle.protocol_version,
         });
         let pending = EpochSlot::Pending(epoch_id.to_string());
         let slot = match at {
-            Some(located) => EpochSlot::Published(located.cid.clone()),
+            Some((branch_id, _)) => EpochSlot::Published(branch_id.to_string()),
             None => pending.clone(),
         };
         let root_at = |after: &BTreeMap<_, Option<Zeroizing<[u8; EPOCH_KEY_LEN]>>>,
@@ -1048,9 +1063,9 @@ impl Engine {
             .epoch_keys
             .remove(&(channel.clone(), slot))
             .and_then(|held| held.branch)
-            .map(|b| b.cid);
-        if let (Some(cid), Some(state)) = (branch, self.channels.get_mut(channel)) {
-            state.chains.forget_branch(&cid);
+            .map(|b| b.branch_id);
+        if let (Some(branch_id), Some(state)) = (branch, self.channels.get_mut(channel)) {
+            state.chains.forget_branch(&branch_id);
         }
         Ok(())
     }

@@ -100,7 +100,7 @@ fn an_epoch_above_genesis_that_names_no_predecessor_is_refused() {
             ..second.clone()
         },
         EngineBundle {
-            previous_bundle_cid: None,
+            previous_branch_id: None,
             ..second.clone()
         },
     ] {
@@ -115,7 +115,7 @@ fn an_epoch_above_genesis_that_names_no_predecessor_is_refused() {
     // And the converse: genesis has nothing to name, so naming something is a different lie.
     assert_eq!(
         verify_epoch_bundle(&EngineBundle {
-            previous_bundle_cid: Some("bafy-out-of-nowhere".into()),
+            previous_branch_id: Some("bafy-out-of-nowhere".into()),
             ..first
         })
         .err(),
@@ -205,7 +205,7 @@ pub(super) fn reseal(mut bundle: EngineBundle) -> EngineBundle {
         created_at: bundle.created_at,
         member_set_hash: &bundle.member_set_hash,
         previous_member_set_hash: bundle.previous_member_set_hash.as_deref(),
-        previous_bundle_cid: bundle.previous_bundle_cid.as_deref(),
+        previous_branch_id: bundle.previous_branch_id.as_deref(),
         epoch_key_commitment: &bundle.epoch_key_commitment,
         policy: &policy,
         device_wraps_digest: &bundle.device_wraps_digest,
@@ -265,7 +265,7 @@ fn an_epoch_claiming_something_about_a_stranger_is_refused() {
     let mut base = signed_bundle();
     base.device_snapshot.push(EngineDeviceSnapshot {
         did: "did:plc:mallory".into(),
-        identity_cid: "bafy-mallory".into(),
+        identity_record_id: "bafy-mallory".into(),
         identity_seq: 1,
         key_ids: vec!["mallory-phone".into()],
     });
@@ -297,7 +297,7 @@ fn a_member_claimed_about_in_both_lists_is_refused() {
     let mut base = signed_bundle();
     base.not_wrapped.push(EngineNotWrapped {
         did: "did:plc:bob".into(),
-        identity_cid: "bafy-did:plc:bob".into(),
+        identity_record_id: "bafy-did:plc:bob".into(),
         identity_seq: 1,
     });
 

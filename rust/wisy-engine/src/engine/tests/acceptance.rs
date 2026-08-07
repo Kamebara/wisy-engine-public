@@ -25,7 +25,7 @@ fn full_provision_unwrap_and_message_roundtrip() {
     assert!(alice.holds_epoch(&chan(), "chan_epoch_1").unwrap());
     let head = bob.channel_head(&chan()).unwrap();
     assert_eq!(head.epoch_number, 1);
-    assert_eq!(head.cid, "bafy-chan_epoch_1");
+    assert_eq!(head.branch_id, bid(&bundle));
     assert_eq!(head.channel, chan());
 
     // ⚡ Alice accepts her own published record before she can send into it. The branch a message
@@ -73,27 +73,28 @@ fn a_non_member_accepts_the_epoch_and_holds_nothing() {
 }
 
 #[test]
-fn a_wrap_read_from_the_wrong_record_does_not_open() {
-    // ⚠ The rkey is not in the bundle — a record cannot state its own address — so it comes from
-    // the reader that fetched it, and a wrong one fails closed.
+fn a_wrap_opens_wherever_the_record_was_served_from() {
+    // ⛔ **Attack test 7, and this test used to assert the opposite.** The bundle's storage rkey was
+    // an input to the wrap's key derivation, so *where a record is filed* decided whether an epoch
+    // key opened — a storage name inside a KDF, which is D64's whole objection one layer down. A
+    // repository that moved a record, or a client that re-published it, locked every member out of an
+    // epoch nobody had touched.
+    //
+    // ⇒ the wrap is bound to the **commitment to the root itself**, which already binds the channel,
+    // the height, the predecessor branch and the member set. Neither address takes part.
     let (_alice, mut bob, bundle, readings) = genesis();
 
-    assert_eq!(
-        bob.accept_epoch(EngineAcceptParams {
-            next: EngineLocatedBundle {
-                rkey: "3ksomeotherrkey".into(),
-                ..located(&bundle)
-            },
+    let accepted = bob
+        .accept_epoch(EngineAcceptParams {
+            next: located_at(&bundle, "some-other-place"),
             founded_by: "did:plc:alice".into(),
             resolved: readings.clone(),
         })
-        .err(),
-        Some(EngineError::Crypto("decryption failed"))
-    );
-    // ⓘ And a refused acceptance advanced nothing: no key, no state, and the honest retry works.
-    assert!(!bob.holds_epoch(&chan(), "chan_epoch_1").unwrap());
-    assert!(bob.channel_head(&chan()).is_none());
-    assert!(accept(&mut bob, &bundle, readings).unwrap().held);
+        .unwrap();
+    assert!(accepted.held, "the root opened from a different address");
+    assert!(bob.holds_epoch(&chan(), "chan_epoch_1").unwrap());
+    // ⓘ And it is the same record either way — the locator was never its name.
+    assert_eq!(accept(&mut bob, &bundle, readings).unwrap(), accepted);
 }
 
 #[test]
@@ -106,10 +107,10 @@ fn a_root_that_does_not_commit_to_this_epoch_is_refused_after_it_decrypts() {
     // checks and every rule before it would refuse this bundle first. That ordering is right — the
     // cheap checks come first — and it is exactly why this one needs its own test.
     let (_alice, bob, mut bundle, _readings) = genesis();
-    bundle.previous_bundle_cid = Some("bafy-a-different-predecessor".into());
+    bundle.previous_branch_id = Some("bafy-a-different-predecessor".into());
 
     assert_eq!(
-        bob.open_epoch("did:plc:alice", &bundle, "3kbundle1").err(),
+        bob.open_epoch("did:plc:alice", &bundle).err(),
         Some(EngineError::Invalid(
             "the unwrapped root does not commit to this epoch"
         ))
@@ -128,14 +129,14 @@ fn a_second_and_different_root_never_replaces_one_already_held() {
     // record, one root**, and a second answer for the same address is a fault.
     let (_alice, mut bob, real, readings) = genesis();
     assert!(accept(&mut bob, &real, readings).unwrap().held);
-    let at = located(&real);
+    let at = branch_id_of(&real).unwrap();
 
     assert_eq!(
         bob.hold(
             &chan(),
             "chan_epoch_1",
             generate_epoch_key().unwrap(),
-            Some(&at)
+            Some((&at, &real))
         )
         .err(),
         Some(EngineError::Invalid(
@@ -143,11 +144,9 @@ fn a_second_and_different_root_never_replaces_one_already_held() {
         ))
     );
     // ⓘ And re-holding what is already held is a no-op, so re-walking a chain is not a fault.
-    let same = bob
-        .open_epoch("did:plc:alice", &real, "3kbundle1")
-        .unwrap()
+    let same = bob.open_epoch("did:plc:alice", &real).unwrap().unwrap();
+    bob.hold(&chan(), "chan_epoch_1", same, Some((&at, &real)))
         .unwrap();
-    bob.hold(&chan(), "chan_epoch_1", same, Some(&at)).unwrap();
     assert!(bob.holds_epoch(&chan(), "chan_epoch_1").unwrap());
 }
 
@@ -216,7 +215,7 @@ fn an_epoch_built_on_a_rival_at_the_same_height_is_refused() {
     // naming one it does not is a gap in the walk rather than a rival being turned away.
     assert_eq!(
         accept(&mut bob, &on_the_rival, readings.clone()).err(),
-        Some(EngineError::Invalid(
+        Some(EngineError::MissingDependency(
             "it names a predecessor this engine has not accepted"
         ))
     );
@@ -230,23 +229,19 @@ fn an_epoch_built_on_a_rival_at_the_same_height_is_refused() {
 }
 
 #[test]
-fn one_genesis_at_two_addresses_is_an_argument_and_not_a_refusal() {
-    // ⚡⚡ **What `first-seen` leaving took with it, stated exactly.** A second record at height 1 used
-    // to be turned away because *this height is already accepted* — true of whichever arrived first,
-    // and therefore not a fact about the channel at all. It was then turned away because genesis was
-    // **settled** for free: the founder is the only authorised minter at height 1 and is also the
-    // winner, so *every authorised minter but the winner's has yielded* held without anybody signing.
-    // Protocol 5 v1 removed settlement, so neither refusal is left.
+fn one_signed_record_served_from_two_places_is_one_branch() {
+    // ⛔ **Attack test 1, and the fault it closes was live in Protocol 5 v1.** A record's identity was
+    // the *storage address* the caller said it fetched at — a value the repository chooses. So one
+    // correctly signed genesis, served twice under two addresses, arrived as **two records nobody
+    // minted**: a contested height with no equivocator behind it, two branch tags, two message
+    // chains, two rows against the evidence budget, and membership stalled until the founder signed a
+    // renunciation for something they never did.
     //
-    // ⚠⚠ **And what is left is honest rather than free.** Two live records at height 1 is the founder
-    // equivocating — one bundle offered at two addresses by a repository that chose to — and the
-    // reading says so: the height is an argument, there is no tip, and membership stalls until the
-    // founder withdraws the slot. ⓘ Nothing leaks and nothing is lost: both roots are held, both
-    // branches read. ⇒ the cost of removing an irreversible answer falls here, in the open, instead
-    // of on the two readers who could never agree again.
+    // ⇒ D64: the name is derived from the bytes the minter signed. The second delivery is the first
+    // record, arriving again.
     //
-    // ⓘ Re-presenting the accepted record still answers with what acceptance answered — an
-    // at-least-once delivery is not a fault.
+    // ⓘ Which also makes at-least-once delivery ordinary rather than dangerous: re-presenting an
+    // accepted record answers with what acceptance answered, from any address at all.
     let (_alice, mut bob, bundle, readings) = genesis();
     let accepted = accept(&mut bob, &bundle, readings.clone()).unwrap();
     assert_eq!(bob.channel_head(&chan()).unwrap().epoch_number, 1);
@@ -254,22 +249,25 @@ fn one_genesis_at_two_addresses_is_an_argument_and_not_a_refusal() {
     let again = accept(&mut bob, &bundle, readings.clone()).unwrap();
     assert_eq!(again, accepted);
 
-    bob.accept_epoch(EngineAcceptParams {
-        next: EngineLocatedBundle {
-            cid: "bafy-the-other-one".into(),
-            ..located(&bundle)
-        },
-        founded_by: "did:plc:alice".into(),
-        resolved: readings,
-    })
-    .unwrap();
+    // The same bundle, from a different repository, at a different rkey and a different CID.
+    let elsewhere = bob
+        .accept_epoch(EngineAcceptParams {
+            next: located_at(&bundle, "somewhere-else"),
+            founded_by: "did:plc:alice".into(),
+            resolved: readings,
+        })
+        .unwrap();
+    assert_eq!(elsewhere, accepted, "a locator is not an identity");
+
     let head = bob.channel_head(&chan()).unwrap();
-    assert!(head.contested);
-    assert_eq!(head.cid, "", "no tip: the argument is at the bottom");
-    assert_eq!(
-        head.branches,
-        vec!["bafy-chan_epoch_1", "bafy-the-other-one"]
-    );
+    assert!(!head.contested, "nobody equivocated, so nobody is accused");
+    assert_eq!(head.branch_id, bid(&bundle));
+    assert_eq!(head.branches, vec![bid(&bundle)]);
+    // ⚡⚡ **And the budget was charged once**, which is the resource half of the same fault: *how much
+    // you may cost me* stops being a question the party serving the bytes answers.
+    assert_eq!(bob.channels[&chan()].branches.sealed().len(), 1);
+    // ⓘ One root, one branch tag, one chain namespace.
+    assert_eq!(bob.epoch_keys.len(), 1);
 }
 
 /// A rival: the same height on the same predecessor, under an epoch id of its own — which is the
@@ -286,11 +284,11 @@ fn provision_rival(
         .provision_epoch(EngineProvisionParams {
             channel: chan(),
             epoch_id: epoch_id.into(),
-            bundle_rkey: format!("3kbundle{number}"),
+
             epoch_number: number,
             previous_epoch_id: Some(previous.epoch_id.clone()),
             previous_member_set_hash: Some(previous.member_set_hash.clone()),
-            previous_bundle_cid: Some(previous_cid.into()),
+            previous_branch_id: Some(previous_cid.into()),
             created_at: NOW,
             policy: default_policy(),
             members,
@@ -315,7 +313,7 @@ fn two_readers_served_different_rivals_first_reach_the_same_answer() {
     let readings = vec![reading_of(&alice, &am), reading_of(&bob, &bm)];
     let members = vec![am, bm];
     let first = provision(&mut alice, members.clone());
-    let head = "bafy-chan_epoch_1";
+    let head = bid(&first);
     accept(&mut alice, &first, readings.clone()).unwrap();
     accept(&mut bob, &first, readings.clone()).unwrap();
 
@@ -325,13 +323,13 @@ fn two_readers_served_different_rivals_first_reach_the_same_answer() {
         "chan_epoch_2a",
         2,
         &first,
-        head,
+        &head,
         members.clone(),
     );
-    let b2 = provision_rival(&mut bob, "chan_epoch_2b", 2, &first, head, members.clone());
+    let b2 = provision_rival(&mut bob, "chan_epoch_2b", 2, &first, &head, members.clone());
     // ⓘ Nothing inside the records tells them apart: every field the chain rule reads agrees.
     assert_eq!(a2.epoch_number, b2.epoch_number);
-    assert_eq!(a2.previous_bundle_cid, b2.previous_bundle_cid);
+    assert_eq!(a2.previous_branch_id, b2.previous_branch_id);
     assert_eq!(a2.member_set_hash, b2.member_set_hash);
 
     // Each reader is served one of them first, and each is right to take it.
@@ -349,18 +347,15 @@ fn two_readers_served_different_rivals_first_reach_the_same_answer() {
         alice.channel_head(&chan()).unwrap(),
         bob.channel_head(&chan()).unwrap(),
     );
-    assert_eq!(a.cid, head);
-    assert_eq!(b.cid, head);
+    assert_eq!(a.branch_id, head);
+    assert_eq!(b.branch_id, head);
     assert!(a.contested && b.contested);
     assert_eq!(a.branches, b.branches);
-    assert_eq!(
-        a.branches,
-        vec![
-            "bafy-chan_epoch_1",
-            "bafy-chan_epoch_2a",
-            "bafy-chan_epoch_2b"
-        ]
-    );
+    assert_eq!(a.branches, {
+        let mut ids = vec![bid(&first), bid(&a2), bid(&b2)];
+        ids.sort();
+        ids
+    });
 
     // ⚡ Both rivals' roots are up on both sides — **holding a key is not a decision**, and it is
     // what keeps the losing branch's messages readable once the argument is over.
@@ -380,7 +375,9 @@ fn two_readers_served_different_rivals_first_reach_the_same_answer() {
 
     // ⇒ Bob withdraws, yielding to Alice's record, and both readers move on together. ⓘ One
     // signature from a party who is online by definition — the cheap tier, and the common one.
-    let yielded = bob.withdraw_at(&chan(), "bafy-chan_epoch_2a").unwrap();
+    let yielded = bob
+        .withdraw_at(&chan(), 2, Some(&branch_id_of(&first).unwrap()))
+        .unwrap();
     alice.accept_withdrawal(&yielded).unwrap();
     // ⓘ The loser is **named** rather than dropped, and that is Protocol 5 v1: nothing is compacted,
     // so *dead* and *never seen* do not look alike to a reader — and the statement that killed it is
@@ -388,28 +385,21 @@ fn two_readers_served_different_rivals_first_reach_the_same_answer() {
     // ⚡ The loser's root is still held, which is the part that matters for reading its messages.
     for e in [&alice, &bob] {
         let head = e.channel_head(&chan()).unwrap();
-        assert_eq!(head.cid, "bafy-chan_epoch_2a");
+        assert_eq!(head.branch_id, bid(&a2));
         assert!(!head.contested);
-        assert_eq!(head.withdrawn, vec!["bafy-chan_epoch_2b"]);
+        assert_eq!(head.withdrawn, vec![bid(&b2)]);
         assert!(e.holds_epoch(&chan(), "chan_epoch_2b").unwrap());
     }
 
     // And the chain climbs again, on the branch both of them now read as canonical.
-    let a3 = provision_rival(
-        &mut alice,
-        "chan_epoch_3",
-        3,
-        &a2,
-        "bafy-chan_epoch_2a",
-        members,
-    );
+    let a3 = provision_rival(&mut alice, "chan_epoch_3", 3, &a2, &bid(&a2), members);
     accept(&mut alice, &a3, readings.clone()).unwrap();
     accept(&mut bob, &a3, readings).unwrap();
     assert_eq!(
-        alice.channel_head(&chan()).unwrap().cid,
-        bob.channel_head(&chan()).unwrap().cid
+        alice.channel_head(&chan()).unwrap().branch_id,
+        bob.channel_head(&chan()).unwrap().branch_id
     );
-    assert_eq!(bob.channel_head(&chan()).unwrap().cid, "bafy-chan_epoch_3");
+    assert_eq!(bob.channel_head(&chan()).unwrap().branch_id, bid(&a3));
 }
 
 #[test]
@@ -426,7 +416,7 @@ fn the_chain_position_is_the_engines_state_and_not_the_callers_account() {
 
     assert_eq!(
         accept(&mut bob, &second, readings.clone()).err(),
-        Some(EngineError::Invalid(
+        Some(EngineError::MissingDependency(
             "it names a predecessor this engine has not accepted"
         ))
     );
@@ -436,7 +426,7 @@ fn the_chain_position_is_the_engines_state_and_not_the_callers_account() {
     let fourth = provision_at(&mut alice, 4, Some(&second), vec![am, bm]);
     assert_eq!(
         accept(&mut bob, &fourth, readings.clone()).err(),
-        Some(EngineError::Invalid(
+        Some(EngineError::MissingDependency(
             "it names a predecessor this engine has not accepted"
         ))
     );
@@ -465,7 +455,7 @@ fn the_founder_anchor_is_the_channels_name_and_not_a_field_to_re_state() {
             resolved: readings,
         })
         .err(),
-        Some(EngineError::Invalid(
+        Some(EngineError::MissingDependency(
             "it names a predecessor this engine has not accepted"
         ))
     );
@@ -483,10 +473,11 @@ fn the_sequence_ratchet_is_the_engines_and_no_argument_can_reset_it() {
     let mut alice = engine("did:plc:alice", 1);
     let mut bob = engine("did:plc:bob", 2);
     let am = member_of(&mut alice, true);
-    let fresh = EngineMember {
+    let at_three = EngineMember {
         identity_seq: 3,
         ..member_of(&mut bob, false)
     };
+    let fresh = cited(&bob, at_three);
     let readings = vec![reading_of(&alice, &am), reading_of(&bob, &fresh)];
     let first = provision(&mut alice, vec![am.clone(), fresh.clone()]);
     let accepted = accept(&mut bob, &first, readings.clone()).unwrap();
@@ -593,4 +584,92 @@ fn the_same_acceptance_succeeds_once_the_fault_is_removed() {
     assert!(accepted.held);
     assert_eq!(bob.channel_head(&chan()).unwrap().epoch_number, 1);
     assert_eq!(accepted.first_contact, vec!["did:plc:alice", "did:plc:bob"]);
+}
+
+#[test]
+fn one_record_served_from_a_thousand_places_is_charged_once() {
+    // ⛔ **Attack test 2 — the resource half of D64, and the half that had no attacker behind it.**
+    // With a record's identity taken from the address it arrived at, a repository could hand one
+    // signed bundle back under as many addresses as it cared to invent, and each one became a
+    // separate accepted record: its own row against the 4096-record ceiling, its own branch tag, its
+    // own message-chain namespace, its own entry in every checkpoint written afterwards.
+    //
+    // ⚡⚡ That is *how much you may cost me* answered by whoever serves the bytes — the sentence
+    // [[D62.2]] exists to make false, arriving one layer below where D62.2 was looking.
+    let (_alice, mut bob, bundle, readings) = genesis();
+    for i in 0..64 {
+        bob.accept_epoch(EngineAcceptParams {
+            next: located_at(&bundle, &format!("place-{i}")),
+            founded_by: "did:plc:alice".into(),
+            resolved: readings.clone(),
+        })
+        .unwrap();
+    }
+
+    assert_eq!(bob.channels[&chan()].branches.sealed().len(), 1);
+    assert_eq!(bob.epoch_keys.len(), 1);
+    assert_eq!(
+        bob.channel_head(&chan()).unwrap().branches,
+        vec![bid(&bundle)]
+    );
+}
+
+#[test]
+fn a_predecessor_is_the_record_whose_own_bytes_name_it_and_no_locator_answers_for_it() {
+    // ⛔ **Attack test 4.** A child names its parent by branch id, so *satisfying* that name means
+    // handing over a record whose recomputed id matches. A host that serves the wrong record under
+    // the right-looking address cannot substitute a parent: it can only fail to supply the one named.
+    //
+    // ⚡ And the refusal for a parent that has not arrived is **`MissingDependency`** — retryable,
+    // because a record this reader has not fetched is not a record that is wrong. It was `Invalid`
+    // while the name was an address, which was right then and wrong now.
+    let mut alice = engine("did:plc:alice", 1);
+    let mut bob = engine("did:plc:bob", 2);
+    let (am, bm) = (member_of(&mut alice, true), member_of(&mut bob, false));
+    let readings = vec![reading_of(&alice, &am), reading_of(&bob, &bm)];
+    let members = vec![am, bm];
+    let first = provision(&mut alice, members.clone());
+    let head = bid(&first);
+    // A rival genesis of the same channel: a real, correctly signed record, and not the one the
+    // child below was built on.
+    alice.forget_epoch(&chan(), "chan_epoch_1").unwrap();
+    let decoy = provision_naming(&mut alice, chan(), 1, None, None, members.clone());
+    assert_ne!(bid(&decoy), head);
+
+    let second = provision_naming(&mut alice, chan(), 2, Some(&first), Some(head), members);
+
+    // ⇒ Bob is served the decoy at every address the real genesis could have been at — and the child
+    // is still waiting for a parent, because none of it produced the id the child names.
+    for at in ["bafy-chan_epoch_1", "3kbundle1", "the-right-looking-place"] {
+        bob.accept_epoch(EngineAcceptParams {
+            next: located_at(&decoy, at),
+            founded_by: "did:plc:alice".into(),
+            resolved: readings.clone(),
+        })
+        .unwrap();
+    }
+    assert_eq!(
+        accept(&mut bob, &second, readings.clone()).err(),
+        Some(EngineError::MissingDependency(
+            "it names a predecessor this engine has not accepted"
+        ))
+    );
+
+    // ⓘ And the honest record settles the dependency, from any address at all.
+    bob.accept_epoch(EngineAcceptParams {
+        next: located_at(&first, "wherever"),
+        founded_by: "did:plc:alice".into(),
+        resolved: readings.clone(),
+    })
+    .unwrap();
+    accept(&mut bob, &second, readings).unwrap();
+
+    // ⚡⚡ **And what is left is a real accusation rather than an invented one.** Two *different*
+    // signed genesis records is alice equivocating — she signed both — so height 1 is an argument and
+    // the chain has no tip until she renounces the slot. That is the outcome D64 leaves standing, and
+    // it is the one the evidence supports: what it removed was the argument nobody had made.
+    let head = bob.channel_head(&chan()).unwrap();
+    assert!(head.contested);
+    assert_eq!(head.branch_id, "");
+    assert!(head.branches.contains(&bid(&second)));
 }

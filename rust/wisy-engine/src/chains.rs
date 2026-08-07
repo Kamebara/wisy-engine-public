@@ -108,10 +108,10 @@ struct Chain {
 }
 
 impl Chain {
-    fn rooted(root: &[u8], branch_cid: &str, sender_did: &str, key_id: &str) -> Self {
+    fn rooted(root: &[u8], branch_id: &str, sender_did: &str, key_id: &str) -> Self {
         Self {
             next: 0,
-            key: derive_chain_root(root, branch_cid, sender_did, key_id),
+            key: derive_chain_root(root, branch_id, sender_did, key_id),
             skipped: BTreeMap::new(),
         }
     }
@@ -119,15 +119,15 @@ impl Chain {
 
 /// Every chain of one channel, both directions, keyed by the branch they belong to.
 ///
-/// ⚠⚠ **The branch is a content address and never the epoch id.** An `epochId` is a string its minter
+/// ⚠⚠ **The branch is a branch id and never the epoch id.** An `epochId` is a string its minter
 /// chooses, so two rivals at one height can share it; the record's own address cannot be chosen by
 /// anybody and is what the message key and the AAD are derived over (D57).
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", from = "ChainsWire", into = "ChainsWire")]
 pub(crate) struct Chains {
-    /// This device's own outgoing chains, by `(branchCid, keyId)`.
+    /// This device's own outgoing chains, by `(branchId, keyId)`.
     send: BTreeMap<(String, String), Chain>,
-    /// Incoming chains, by `(branchCid, senderDid, keyId)`.
+    /// Incoming chains, by `(branchId, senderDid, keyId)`.
     recv: BTreeMap<(String, String, String), Chain>,
     /// How many HKDF invocations the chains here have cost, ever.
     ///
@@ -172,7 +172,7 @@ enum Plan {
 /// [`Chains`] as it is written into a checkpoint.
 ///
 /// ⚠⚠ **A list of named fields rather than a map, because the map's key is a tuple and a tuple has no
-/// canonical string form.** Rendering `(branchCid, senderDid, keyId)` as one key means choosing a
+/// canonical string form.** Rendering `(branchId, senderDid, keyId)` as one key means choosing a
 /// separator, and a separator inside a value is the ambiguity [`wisy_protocol::framing`] removed from
 /// the whole protocol once already. ⇒ nothing here is joined.
 #[derive(Clone, Serialize, Deserialize)]
@@ -186,7 +186,7 @@ struct ChainsWire {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SendEntry {
-    branch_cid: String,
+    branch_id: String,
     key_id: String,
     chain: Chain,
 }
@@ -194,7 +194,7 @@ struct SendEntry {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RecvEntry {
-    branch_cid: String,
+    branch_id: String,
     sender_did: String,
     key_id: String,
     chain: Chain,
@@ -206,8 +206,8 @@ impl From<Chains> for ChainsWire {
             send: c
                 .send
                 .into_iter()
-                .map(|((branch_cid, key_id), chain)| SendEntry {
-                    branch_cid,
+                .map(|((branch_id, key_id), chain)| SendEntry {
+                    branch_id,
                     key_id,
                     chain,
                 })
@@ -215,8 +215,8 @@ impl From<Chains> for ChainsWire {
             recv: c
                 .recv
                 .into_iter()
-                .map(|((branch_cid, sender_did, key_id), chain)| RecvEntry {
-                    branch_cid,
+                .map(|((branch_id, sender_did, key_id), chain)| RecvEntry {
+                    branch_id,
                     sender_did,
                     key_id,
                     chain,
@@ -233,12 +233,12 @@ impl From<ChainsWire> for Chains {
             send: w
                 .send
                 .into_iter()
-                .map(|e| ((e.branch_cid, e.key_id), e.chain))
+                .map(|e| ((e.branch_id, e.key_id), e.chain))
                 .collect(),
             recv: w
                 .recv
                 .into_iter()
-                .map(|e| ((e.branch_cid, e.sender_did, e.key_id), e.chain))
+                .map(|e| ((e.branch_id, e.sender_did, e.key_id), e.chain))
                 .collect(),
             derivations: w.derivations,
         }
@@ -258,14 +258,14 @@ impl Chains {
     pub(crate) fn send_at(
         &mut self,
         root: &[u8],
-        branch_cid: &str,
+        branch_id: &str,
         sender_did: &str,
         key_id: &str,
     ) -> Result<(u64, Key)> {
         let chain = self
             .send
-            .entry((branch_cid.to_string(), key_id.to_string()))
-            .or_insert_with(|| Chain::rooted(root, branch_cid, sender_did, key_id));
+            .entry((branch_id.to_string(), key_id.to_string()))
+            .or_insert_with(|| Chain::rooted(root, branch_id, sender_did, key_id));
         let pos = chain.next;
         if pos > wisy_protocol::message::MAX_CHAIN_POSITION {
             return Err(EngineError::Invalid(
@@ -306,7 +306,7 @@ impl Chains {
     pub(crate) fn recv_prepare(
         &mut self,
         root: &[u8],
-        branch_cid: &str,
+        branch_id: &str,
         sender_did: &str,
         key_id: &str,
         pos: u64,
@@ -318,7 +318,7 @@ impl Chains {
             ));
         }
         let slot = (
-            branch_cid.to_string(),
+            branch_id.to_string(),
             sender_did.to_string(),
             key_id.to_string(),
         );
@@ -387,7 +387,7 @@ impl Chains {
         }
         let mut chain_key = match self.recv.get(&slot) {
             Some(chain) => chain.key.clone(),
-            None => Chain::rooted(root, branch_cid, sender_did, key_id).key,
+            None => Chain::rooted(root, branch_id, sender_did, key_id).key,
         };
         let mut holes = Vec::new();
         for hole in next..pos {
@@ -455,9 +455,9 @@ impl Chains {
     /// checkpoint written afterwards, so the erasure did not survive one restore.
     ///
     /// ⓘ Removal *is* the wipe: every key here is a `Zeroizing`, so dropping the entry zeroizes it.
-    pub(crate) fn forget_branch(&mut self, branch_cid: &str) {
-        self.send.retain(|(cid, _), _| cid != branch_cid);
-        self.recv.retain(|(cid, _, _), _| cid != branch_cid);
+    pub(crate) fn forget_branch(&mut self, branch_id: &str) {
+        self.send.retain(|(cid, _), _| cid != branch_id);
+        self.recv.retain(|(cid, _, _), _| cid != branch_id);
     }
 
     /// Drop every chain of every branch.

@@ -12,9 +12,9 @@ fn read(evidence: &ForkEvidence) -> Canonicalization {
     canonicalize(evidence, EvidenceBudget::STANDARD).expect("within the standard budget")
 }
 
-fn record(cid: &str, height: u64, parent: Option<&str>, minter: &str) -> BranchRecord {
+fn record(branch_id: &str, height: u64, parent: Option<&str>, minter: &str) -> BranchRecord {
     BranchRecord {
-        cid: cid.into(),
+        branch_id: branch_id.into(),
         height,
         parent: parent.map(str::to_string),
         minter: minter.into(),
@@ -24,10 +24,10 @@ fn record(cid: &str, height: u64, parent: Option<&str>, minter: &str) -> BranchR
 }
 
 /// A newcomer's record: minted by a DID the parent's policy does not name, on an admission proof.
-fn admitted(cid: &str, height: u64, parent: Option<&str>, minter: &str) -> BranchRecord {
+fn admitted(branch_id: &str, height: u64, parent: Option<&str>, minter: &str) -> BranchRecord {
     BranchRecord {
         authority: MintAuthority::Admission,
-        ..record(cid, height, parent, minter)
+        ..record(branch_id, height, parent, minter)
     }
 }
 
@@ -45,17 +45,17 @@ fn split() -> ForkEvidence {
     }
 }
 
-/// Fold withdrawals at the height-2 slot into an evidence set.
-fn yields(evidence: &mut ForkEvidence, said: &[(&str, &str)]) {
-    for (by, to) in said {
-        evidence.withdrawals.absorb(2, Some("g"), by, to);
+/// Fold renunciations of the height-2 slot into an evidence set.
+fn yields(evidence: &mut ForkEvidence, said: &[&str]) {
+    for by in said {
+        evidence.withdrawals.absorb(2, Some("g"), by);
     }
 }
 
 /// Fold votes at the height-2 slot into an evidence set.
 fn votes(evidence: &mut ForkEvidence, said: &[(&str, &str)]) {
-    for (by, cid) in said {
-        evidence.votes.absorb(2, Some("g"), by, cid);
+    for (by, branch_id) in said {
+        evidence.votes.absorb(2, Some("g"), by, branch_id);
     }
 }
 
@@ -86,9 +86,9 @@ fn the_same_evidence_in_any_order_is_the_same_answer() {
     assert_eq!(read(&forward), read(&backward));
 
     let mut one = split();
-    yields(&mut one, &[("alice", "y"), ("carol", "y")]);
+    yields(&mut one, &["alice", "carol"]);
     let mut other = split();
-    yields(&mut other, &[("carol", "y"), ("alice", "y")]);
+    yields(&mut other, &["carol", "alice"]);
     let mut shuffled = other.clone();
     shuffled.records.reverse();
     assert_eq!(read(&one), read(&shuffled));
@@ -100,7 +100,7 @@ fn a_withdrawal_kills_its_signers_own_records_at_the_slot_and_closes_nothing() {
     // live record — but the height is *not* closed. Carol has minted nothing and signed nothing, and
     // may still put a rival here tomorrow. There is no status that says otherwise any more.
     let mut one = split();
-    yields(&mut one, &[("alice", "y")]);
+    yields(&mut one, &["alice"]);
     let c = read(&one);
     assert_eq!(c.statuses[&2], HeightStatus::Uncontested("y".into()));
     assert_eq!(c.tip.as_deref(), Some("y"));
@@ -124,7 +124,7 @@ fn a_minter_who_withdrew_the_slot_cannot_mint_a_live_rival_at_it() {
     // ⚡ A withdrawal is about the **slot**, so it reaches records its signer had not written yet.
     // That is what stops a minter yielding one record and keeping another.
     let mut e = split();
-    yields(&mut e, &[("alice", "y")]);
+    yields(&mut e, &["alice"]);
     e.records.push(record("x2", 2, Some("g"), "alice"));
     let c = read(&e);
     assert_eq!(c.withdrawn, vec!["x", "x2"]);
@@ -177,7 +177,7 @@ fn two_minters_yielding_to_each_other_leave_nothing_alive() {
     // ⚠ The channel dying of politeness, and it is an ordinary outcome rather than a special rule:
     // each withdrawal kills its own signer's records, and there is nothing left at the height.
     let mut circular = split();
-    yields(&mut circular, &[("alice", "y"), ("bob", "x")]);
+    yields(&mut circular, &["alice", "bob"]);
     let c = read(&circular);
     assert_eq!(c.tip.as_deref(), Some("g"));
     assert_eq!(c.branches, vec!["g"]);
@@ -219,28 +219,29 @@ fn an_uncontested_chain_walks_to_its_end() {
 // --- the three counterexamples that decided Protocol 5 v1 ----------------------------------------
 
 #[test]
-fn an_equivocating_yielder_leaves_two_readers_converging_on_one_answer() {
-    // ⛔ **Counterexample 1, now a regression test.** Carol yields to `x` for one reader and to `y`
-    // for another. Under the settled/compacted model each reader closed the height irreversibly and
-    // then threw away the statements that would have shown it the contradiction — two readers on two
-    // chains, permanently, holding the same verified evidence.
+fn a_yielder_cannot_equivocate_and_two_readers_converge_on_one_answer() {
+    // ⛔ **Counterexample 1, and D63 finished what Protocol 5 v1 started.** Carol used to be able to
+    // yield to `x` for one reader and to `y` for another; under settlement each reader closed the
+    // height irreversibly and compacted away the statements that would have shown the contradiction.
+    // Removing settlement made the two readers converge. Removing the *target* means the statement
+    // carol equivocated with **cannot be written**: a renunciation says one thing, so two of hers are
+    // one bit, twice.
     //
-    // ⇒ With nothing irreversible and nothing dropped, the partial answers are ordinary partial
-    // answers and the complete one is the same for everybody.
+    // ⇒ What is left is an ordinary partial-evidence story with no state to get stuck in.
     let mut one = split();
-    yields(&mut one, &[("bob", "x"), ("carol", "x")]);
+    yields(&mut one, &["bob", "carol"]);
     let mut two = split();
-    yields(&mut two, &[("alice", "y"), ("carol", "y")]);
-    // Each reader's own partial evidence: the rival whose minter withdrew is dead, and the other
-    // stands. Nothing here is final.
+    yields(&mut two, &["alice", "carol"]);
+    // Each reader's own partial evidence: the rival whose minter renounced is dead, the other stands,
+    // and carol's renunciation kills nothing because carol minted nothing here.
     assert_eq!(read(&one).tip.as_deref(), Some("x"));
     assert_eq!(read(&two).tip.as_deref(), Some("y"));
 
     // ⚡ And the rest of the evidence arrives, in either order, at either reader.
     let mut one_late = one.clone();
-    yields(&mut one_late, &[("alice", "y"), ("carol", "y")]);
+    yields(&mut one_late, &["alice", "carol"]);
     let mut two_late = two.clone();
-    yields(&mut two_late, &[("bob", "x"), ("carol", "x")]);
+    yields(&mut two_late, &["bob", "carol"]);
     let one_final = read(&one_late);
     let two_final = read(&two_late);
 
@@ -249,14 +250,12 @@ fn an_equivocating_yielder_leaves_two_readers_converging_on_one_answer() {
         "two readers holding the same verified evidence answer the same thing"
     );
     // ⇒ Which is the answer the evidence supports: each rival is dead of its own minter's
-    // withdrawal, carol counts for nobody, and the chain stands on genesis.
+    // renunciation, and the chain stands on genesis.
     assert_eq!(one_final.tip.as_deref(), Some("g"));
     assert_eq!(one_final.withdrawn, vec!["x", "y"]);
-    assert_eq!(
-        one_late.withdrawals.say(2, Some("g"), "carol"),
-        Some(&Say::Equivocated),
-        "and carol's contradiction is still held rather than compacted away"
-    );
+    // ⚡⚡ And the shape of the store is the argument: carol signing all day is one row and one bit.
+    assert_eq!(one_late.withdrawals.len(), 3);
+    assert!(one_late.withdrawals.renounced(2, Some("g"), "carol"));
 }
 
 #[test]
@@ -270,7 +269,7 @@ fn a_winning_minter_publishing_a_second_record_is_read_and_not_refused() {
     // tip retreats to genesis. ⚠ Both of bob's records stay live: nothing here punishes a minter for
     // equivocating, it simply declines to pick between them.
     let mut e = split();
-    yields(&mut e, &[("alice", "y"), ("carol", "y")]);
+    yields(&mut e, &["alice", "carol"]);
     assert_eq!(read(&e).tip.as_deref(), Some("y"));
 
     e.records.push(record("y2", 2, Some("g"), "bob"));
@@ -284,7 +283,7 @@ fn a_winning_minter_publishing_a_second_record_is_read_and_not_refused() {
 
     // ⇒ And it is not a one-way door either: bob withdrawing the slot kills both of his at once and
     // leaves nothing alive at the height.
-    yields(&mut e, &[("bob", "y")]);
+    yields(&mut e, &["bob"]);
     let resolved = read(&e);
     assert_eq!(resolved.withdrawn, vec!["x", "y", "y2"]);
     assert_eq!(resolved.tip.as_deref(), Some("g"));
@@ -334,7 +333,7 @@ fn one_voter_carrying_both_rivals_is_counted_in_neither_quorum() {
 #[test]
 fn a_join_on_the_canonical_path_is_not_a_rebase() {
     let mut e = split();
-    yields(&mut e, &[("alice", "y")]);
+    yields(&mut e, &["alice"]);
     e.records.push(admitted("n", 3, Some("y"), "newcomer"));
     let c = read(&e);
     assert_eq!(c.tip.as_deref(), Some("n"));
@@ -352,7 +351,7 @@ fn a_join_the_tip_has_moved_past_is_advised_to_be_minted_again_on_the_tip() {
     // because re-minting there would only add a fourth rival.
     assert!(read(&e).rebase.is_empty());
 
-    yields(&mut e, &[("alice", "y")]);
+    yields(&mut e, &["alice"]);
     let c = read(&e);
     assert_eq!(
         c.statuses[&2],
@@ -373,7 +372,7 @@ fn a_join_the_tip_has_moved_past_is_advised_to_be_minted_again_on_the_tip() {
     assert_eq!(
         c.rebase,
         vec![Rebase {
-            cid: "n".into(),
+            branch_id: "n".into(),
             onto: "y".into()
         }]
     );
@@ -417,7 +416,11 @@ fn every_admission_gate_rebases_the_same_way_because_the_gate_is_not_an_input() 
     votes(&mut e, &[("bob", "y"), ("carol", "y")]);
     let forward = read(&e);
     assert_eq!(
-        forward.rebase.iter().map(|r| &r.cid).collect::<Vec<_>>(),
+        forward
+            .rebase
+            .iter()
+            .map(|r| &r.branch_id)
+            .collect::<Vec<_>>(),
         vec!["n-gated", "n-invite", "n-open"]
     );
     assert!(forward.rebase.iter().all(|r| r.onto == "y"));
@@ -431,7 +434,7 @@ fn every_admission_gate_rebases_the_same_way_because_the_gate_is_not_an_input() 
 fn a_withdrawn_join_is_dead_rather_than_rebased() {
     let mut e = split();
     e.records.push(admitted("n", 2, Some("g"), "newcomer"));
-    yields(&mut e, &[("newcomer", "y"), ("alice", "y")]);
+    yields(&mut e, &["newcomer", "alice"]);
     let c = read(&e);
     assert!(c.withdrawn.contains(&"n".to_string()));
     assert!(c.rebase.is_empty());
@@ -478,8 +481,7 @@ fn every_canonical_limit_asks_for_the_same_thing() {
     let statements = |n: usize| {
         let mut e = split();
         for i in 0..n {
-            e.withdrawals
-                .absorb(2, Some("g"), &format!("did:spam{i}"), "y");
+            e.withdrawals.absorb(2, Some("g"), &format!("did:spam{i}"));
             e.votes.absorb(2, Some("g"), &format!("did:spam{i}"), "y");
         }
         e
@@ -612,7 +614,7 @@ fn signed_spam_is_not_a_cpu_multiplier() {
     let mut spam = split();
     for i in 0..4000 {
         let did = format!("did:spam{i}");
-        spam.withdrawals.absorb(2, Some("g"), &did, "y");
+        spam.withdrawals.absorb(2, Some("g"), &did);
         spam.votes.absorb(2, Some("g"), &did, "x");
     }
     // ⓘ And none of it counts for anything: not one of those DIDs is in the authorised set, and none

@@ -5,7 +5,7 @@
 //! copies only ever drift in the direction that makes a test pass.
 
 use super::*;
-use crate::types::EngineMember;
+use crate::types::{EngineLocatedBundle, EngineMember};
 use wisy_crypto::sign::Ed25519KeyPair;
 use zeroize::Zeroize;
 
@@ -41,7 +41,6 @@ fn devices(identity_seq: u64, keys: Vec<EngineDeviceKey>) -> EngineDeviceList {
 }
 
 const NOW: u64 = 1_721_800_000_000;
-const RKEY: &str = "3kbundlerkeyone";
 
 /// The channel these tests are about: Alice's, at rkey `chan`.
 fn chan() -> EngineChannelIdentity {
@@ -61,13 +60,18 @@ fn founded(founder: &str, id: &str) -> EngineChannelIdentity {
 /// wrap addressed to it, and a test that had to hand the seed back would be testing the host.
 fn member_of(e: &mut Engine, operator: bool) -> EngineMember {
     let mint = e.mint_device_key("dev", NOW).unwrap();
-    EngineMember {
+    let mut m = EngineMember {
         did: e.did().to_string(),
         is_operator: operator,
-        identity_cid: format!("bafy-{}", e.did()),
+        // ⚡ Filled in below from the record itself. D64 made a member's identity reference a value
+        // derived from what they signed, so a test can no longer invent a plausible-looking string:
+        // the minter's claim and the reader's derivation have to be the same function of one record.
+        identity_record_id: String::new(),
         identity_seq: 1,
         device_keys: vec![mint.key.clone()],
-    }
+    };
+    m.identity_record_id = verified_record_id(&reading_of(e, &m).record).unwrap();
+    m
 }
 
 fn provision(alice: &mut Engine, members: Vec<EngineMember>) -> EngineBundle {
@@ -88,7 +92,7 @@ fn provision_at(
         chan(),
         number,
         previous,
-        previous.map(|p| format!("bafy-{}", p.epoch_id)),
+        previous.map(|p| branch_id_of(p).unwrap()),
         members,
     )
 }
@@ -101,18 +105,17 @@ fn provision_naming(
     channel: EngineChannelIdentity,
     number: u64,
     previous: Option<&EngineBundle>,
-    previous_cid: Option<String>,
+    previous_branch_id: Option<String>,
     members: Vec<EngineMember>,
 ) -> EngineBundle {
     minter
         .provision_epoch(EngineProvisionParams {
             channel,
             epoch_id: format!("chan_epoch_{number}"),
-            bundle_rkey: format!("3kbundle{number}"),
             epoch_number: number,
             previous_epoch_id: previous.map(|p| p.epoch_id.clone()),
             previous_member_set_hash: previous.map(|p| p.member_set_hash.clone()),
-            previous_bundle_cid: previous_cid,
+            previous_branch_id,
             created_at: NOW,
             policy: default_policy(),
             members,
@@ -120,15 +123,47 @@ fn provision_naming(
         .unwrap()
 }
 
-/// A bundle as a reader holds it: the record's own address and content address.
+/// A bundle as a reader holds it: the bundle, and where this reader happened to fetch it.
 ///
-/// ⓘ The CID follows `provision_at`'s convention, so the epoch after it names the same string a
-/// reader would have fetched it at. That agreement *is* the predecessor rule.
-fn located(bundle: &EngineBundle) -> EngineLocatedBundle {
+/// ⚡⚡ **Neither address decides anything since D64**, so this helper takes one — every test that
+/// wants a *second* place the same record was served from passes a different string and expects the
+/// same branch. What names the record is derived from the bundle.
+fn located_at(bundle: &EngineBundle, where_from: &str) -> EngineLocatedBundle {
     EngineLocatedBundle {
         bundle: bundle.clone(),
-        rkey: format!("3kbundle{}", bundle.epoch_number),
-        cid: format!("bafy-{}", bundle.epoch_id),
+        rkey: format!("3k{where_from}"),
+        cid: format!("bafy-{where_from}"),
+    }
+}
+
+fn located(bundle: &EngineBundle) -> EngineLocatedBundle {
+    located_at(bundle, &bundle.epoch_id)
+}
+
+/// A bundle's branch id — what every test that used to write a `"bafy-…"` literal now asks for.
+fn bid(bundle: &EngineBundle) -> String {
+    branch_id_of(bundle).unwrap()
+}
+
+/// The record id of the identity record this member's engine would sign for them.
+///
+/// ⚡ What a minter *cites* about a member is now a value derived from that member's record, so a
+/// test citing one thing and resolving another is expressing a real disagreement rather than a
+/// bookkeeping slip — which is exactly what several tests below are for.
+fn record_id_of(e: &Engine, m: &EngineMember) -> String {
+    verified_record_id(&reading_of(e, m).record).unwrap()
+}
+
+/// A member whose cited record id matches the record they would actually publish.
+///
+/// ⓘ Needed wherever a test overrides a field of `member_of`'s result — a different sequence or a
+/// different device list is a different record, so it is a different id. Under the old `bafy-…`
+/// convention every revision of a person shared one string, which is precisely the collapse D64
+/// removed.
+fn cited(e: &Engine, m: EngineMember) -> EngineMember {
+    EngineMember {
+        identity_record_id: record_id_of(e, &m),
+        ..m
     }
 }
 
@@ -148,7 +183,9 @@ fn reading_of(e: &Engine, m: &EngineMember) -> EngineLocatedIdentity {
                 keys: m.device_keys.clone(),
             },
         ),
-        cid: m.identity_cid.clone(),
+        // ⓘ A locator, and nothing compares it any more (D64). It is still handed in because a reader
+        // that fetched a record knows where it fetched it, and the shape says so.
+        cid: format!("bafy-{}", e.did()),
         chain: Vec::new(),
     }
 }

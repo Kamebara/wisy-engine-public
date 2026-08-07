@@ -96,6 +96,8 @@ struct Protocol5 {
     message_signature: Vec<MessageSignatureVec>,
     #[serde(rename = "forkEvidence")]
     fork_evidence: Vec<ForkEvidenceVec>,
+    #[serde(rename = "derivedIds")]
+    derived_ids: Vec<DerivedIdVec>,
     #[serde(rename = "deviceSignature")]
     device_signature: Vec<DeviceSignatureVec>,
     #[serde(rename = "sealedField")]
@@ -210,6 +212,19 @@ struct ForkEvidenceVec {
     vote_hex: String,
 }
 
+/// A record's derived name, pinned over the transcript rather than over a whole record.
+///
+/// ⚡ What a second author can get wrong here is the **framing** — hashing the transcript raw,
+/// re-listing the fields, or dropping the head — and that is what these bytes catch. Whether the
+/// engine builds the right transcript in the first place is what every other vector here is for.
+#[derive(Deserialize)]
+struct DerivedIdVec {
+    kind: String,
+    #[serde(rename = "transcriptHex")]
+    transcript_hex: String,
+    id: String,
+}
+
 #[derive(Deserialize)]
 struct DeviceSignatureVec {
     #[serde(rename = "deviceSeedHex")]
@@ -300,8 +315,8 @@ struct AeadVec {
 struct RatchetChainVec {
     #[serde(rename = "rawEpochKeyHex")]
     raw_epoch_key_hex: String,
-    #[serde(rename = "branchCid")]
-    branch_cid: String,
+    #[serde(rename = "branchId")]
+    branch_id: String,
     #[serde(rename = "senderDid")]
     sender_did: String,
     #[serde(rename = "keyId")]
@@ -314,8 +329,8 @@ struct RatchetChainVec {
 struct RatchetSealVec {
     #[serde(rename = "rawEpochKeyHex")]
     raw_epoch_key_hex: String,
-    #[serde(rename = "branchCid")]
-    branch_cid: String,
+    #[serde(rename = "branchId")]
+    branch_id: String,
     #[serde(rename = "senderDid")]
     sender_did: String,
     #[serde(rename = "keyId")]
@@ -603,13 +618,13 @@ fn ratchet_chain_keys_are_pinned() {
     assert!(!v.ratchet_chain.is_empty());
     for c in &v.ratchet_chain {
         let raw = from_hex(&c.raw_epoch_key_hex);
-        let mut chain = derive_chain_root(&raw, &c.branch_cid, &c.sender_did, &c.key_id);
+        let mut chain = derive_chain_root(&raw, &c.branch_id, &c.sender_did, &c.key_id);
         for (i, want) in c.chain_keys_hex.iter().enumerate() {
             assert_eq!(
                 chain.as_slice(),
                 from_hex(want).as_slice(),
                 "chain key pos {i} for {}",
-                c.branch_cid
+                c.branch_id
             );
             chain = advance_chain_key(&chain);
         }
@@ -648,9 +663,11 @@ fn the_message_signature_transcript_is_pinned() {
 
 /// The two transcripts a contested height is argued with, pinned per byte and against each other.
 ///
-/// ⚠⚠ **The second assertion is the one that matters**: a withdrawal yielding to `x` and a vote for
-/// `x` name the same three coordinates, so under one head they would be the same bytes — and either
-/// signature would serve as the other, while they say opposite things about the signer's own record.
+/// ⚠⚠ **The second assertion is the one that matters, and D63 did not make it cheaper.** A withdrawal
+/// is targetless now, so the two transcripts also differ in length — but the separation must not rest
+/// on that: a shape is a fact about today's fields, and a **head** is a statement about meaning. Under
+/// one head, a future field that made the lengths agree would silently make either signature serve as
+/// the other, about statements that say opposite things.
 #[test]
 fn fork_evidence_transcripts_are_pinned_and_are_two_transcripts() {
     use wisy_protocol::wire::{fork_vote_transcript, withdrawal_transcript, ForkSlot};
@@ -665,7 +682,7 @@ fn fork_evidence_transcripts_are_pinned_and_are_two_transcripts() {
             parent: c.parent.as_deref(),
         };
         assert_eq!(
-            withdrawal_transcript(&slot, &c.target).as_slice(),
+            withdrawal_transcript(&slot).as_slice(),
             from_hex(&c.withdrawal_hex).as_slice(),
             "withdrawal transcript at height {}",
             c.height
@@ -735,7 +752,7 @@ fn ratchet_seal_is_pinned() {
     assert!(!v.ratchet_seal.is_empty());
     for c in &v.ratchet_seal {
         let coord = RatchetPos {
-            branch_cid: &c.branch_cid,
+            branch_id: &c.branch_id,
             sender_did: &c.sender_did,
             key_id: &c.key_id,
             pos: c.pos,
@@ -745,7 +762,7 @@ fn ratchet_seal_is_pinned() {
         // reproduce. The live path steps a chain instead, and both must agree.
         let key = message_key_at(
             &from_hex(&c.raw_epoch_key_hex),
-            coord.branch_cid,
+            coord.branch_id,
             coord.sender_did,
             coord.key_id,
             coord.pos,
@@ -761,8 +778,49 @@ fn ratchet_seal_is_pinned() {
             ct.as_slice(),
             from_hex(&c.ciphertext_hex).as_slice(),
             "ratchet seal ct for {} pos {}",
-            c.branch_cid,
+            c.branch_id,
             c.pos
         );
     }
+}
+
+/// The name a record derives from what its author signed, pinned per byte (D64).
+///
+/// ⚡⚡ **This is the value that replaced a storage address**, so it is worth saying what it buys: a
+/// name nobody can choose. An address is picked by whoever serves the bytes, which is how one signed
+/// record offered twice became two records nobody minted; a derived id cannot be duplicated without
+/// duplicating the signature's subject, and any party can recompute it from public bytes.
+///
+/// ⓘ The empty transcript is in here on purpose: it is the case where a raw hash and a framed one
+/// differ by exactly the framing, so an implementation that forgot the length prefix passes every
+/// other vector and fails this one.
+#[test]
+fn a_records_derived_name_is_pinned() {
+    use wisy_protocol::info::{branch_id_domain, identity_record_id_domain};
+    use wisy_protocol::wire::derived_id;
+
+    let v = protocol5();
+    assert!(!v.derived_ids.is_empty());
+    for c in &v.derived_ids {
+        let domain = match c.kind.as_str() {
+            "branch" => branch_id_domain(),
+            "identityRecord" => identity_record_id_domain(),
+            other => panic!("unknown derived id kind {other}"),
+        };
+        assert_eq!(
+            derived_id(domain, &from_hex(&c.transcript_hex)),
+            c.id,
+            "{} id over {}",
+            c.kind,
+            c.transcript_hex
+        );
+    }
+    // ⚠ And the two heads produce different names for the same bytes, which is the whole reason a
+    // domain is there: a bundle transcript and an identity transcript could otherwise collide into
+    // one name across two collections.
+    let same = from_hex("0500000068656c6c6f");
+    assert_ne!(
+        derived_id(branch_id_domain(), &same),
+        derived_id(identity_record_id_domain(), &same)
+    );
 }

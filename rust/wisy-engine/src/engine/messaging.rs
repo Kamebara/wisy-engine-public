@@ -12,7 +12,7 @@ impl Engine {
     /// this identity's device keys is sending; the position, **and the epoch**, are the engine's.
     ///
     /// ⚡⚡ **It no longer takes an epoch, and that is [[D57]] finally applied on the sending side.**
-    /// The branch a message is sealed on is a content address the engine derived; a caller naming an
+    /// The branch a message is sealed on is a branch id the engine derived; a caller naming an
     /// epoch was a caller choosing the key schedule its own message would be judged under — the exact
     /// input the receive side has refused since the `branchTag` selector landed. ⇒ the engine reads
     /// its own canonicalization and sends on the tip, which is the same answer every other reader of
@@ -90,7 +90,7 @@ impl Engine {
         let (root, tag, cid, version) = (
             held.root.clone(),
             branch.tag.clone(),
-            branch.cid.clone(),
+            branch.branch_id.clone(),
             branch.protocol_version,
         );
         let chains = &mut self
@@ -102,7 +102,7 @@ impl Engine {
             .chains;
         let (pos, key) = chains.send_at(root.as_slice(), &cid, &self.did, key_id)?;
         let coord = RatchetPos {
-            branch_cid: &cid,
+            branch_id: &cid,
             sender_did: &self.did,
             key_id,
             pos,
@@ -125,12 +125,12 @@ impl Engine {
     /// further ahead of the chain than a chain may jump, or if authentication fails.
     ///
     /// ⚡⚡ **The branch is selected here and never accepted from a caller (D57).** `branchTag` is
-    /// `HKDF(epochRootKey, channel, branchCid)`, so producing one is proof of holding the root, and it
+    /// `HKDF(epochRootKey, channel, branchId)`, so producing one is proof of holding the root, and it
     /// is distinct per record even where one root was used twice; this engine derives the tag of every
     /// branch it holds for the channel and looks for the one that matches. ⇒ the chain runs **tag →
     /// held root → the record that root was accepted at → its CID**, closed at both ends by values the
     /// engine computed itself. A host that mislabels a message finds no match, and one that invents a
-    /// label finds no match either — where a `branchCid` parameter would have let it choose the key
+    /// label finds no match either — where a `branchId` parameter would have let it choose the key
     /// schedule the message is judged under.
     pub fn open_message(
         &mut self,
@@ -188,7 +188,7 @@ impl Engine {
             EngineError::Invalid("this message is not signed by the device it says wrote it")
         })?;
         let coord = RatchetPos {
-            branch_cid: &branch.cid,
+            branch_id: &branch.branch_id,
             sender_did: &msg.sender_did,
             key_id: &msg.sender_key_id,
             pos: msg.pos,
@@ -206,7 +206,7 @@ impl Engine {
             .chains;
         let opening = chains.recv_prepare(
             held.root.as_slice(),
-            coord.branch_cid,
+            coord.branch_id,
             coord.sender_did,
             coord.key_id,
             coord.pos,

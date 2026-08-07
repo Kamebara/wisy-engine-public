@@ -23,11 +23,11 @@ fn rival(
         .provision_epoch(EngineProvisionParams {
             channel: chan(),
             epoch_id: epoch_id.into(),
-            bundle_rkey: format!("3kbundle{number}"),
+
             epoch_number: number,
             previous_epoch_id: Some(previous.epoch_id.clone()),
             previous_member_set_hash: Some(previous.member_set_hash.clone()),
-            previous_bundle_cid: Some(previous_cid.into()),
+            previous_branch_id: Some(previous_cid.into()),
             created_at: NOW,
             policy,
             members,
@@ -79,7 +79,7 @@ fn a_minter_holds_its_own_root_before_the_record_has_an_address_and_the_slot_is_
     assert!(!alice
         .epoch_keys
         .contains_key(&(chan(), EpochSlot::Pending("chan_epoch_1".into()))));
-    assert!(alice.holds_branch(&chan(), "bafy-chan_epoch_1"));
+    assert!(alice.holds_branch(&chan(), &bid(&bundle)));
     assert!(alice.holds_epoch(&chan(), "chan_epoch_1").unwrap());
     // ⓘ And exactly one root is held: the promotion moved it rather than copying it.
     assert_eq!(alice.epoch_keys.len(), 1);
@@ -93,13 +93,13 @@ fn two_rivals_sharing_one_epoch_id_are_two_roots_and_not_a_collision() {
     // opposite of what it was for. ⇒ the slot is the record's content address, so the two land in two
     // places and both are readable.
     let (mut alice, mut bob, first, members, readings) = forked();
-    let head = "bafy-chan_epoch_1";
+    let head = bid(&first);
     let a2 = rival(
         &mut alice,
         "chan_epoch_2",
         2,
         &first,
-        head,
+        &head,
         default_policy(),
         members.clone(),
     );
@@ -108,26 +108,17 @@ fn two_rivals_sharing_one_epoch_id_are_two_roots_and_not_a_collision() {
         "chan_epoch_2",
         2,
         &first,
-        head,
+        &head,
         default_policy(),
         members,
     );
     // ⓘ The same minter-chosen name on both, which is the whole point of the test.
     assert_eq!(a2.epoch_id, b2.epoch_id);
 
-    let a_at = EngineLocatedBundle {
-        bundle: a2.clone(),
-        rkey: "3kbundle2".into(),
-        cid: "bafy-two-a".into(),
-    };
-    let b_at = EngineLocatedBundle {
-        bundle: b2.clone(),
-        rkey: "3kbundle2".into(),
-        cid: "bafy-two-b".into(),
-    };
-    for at in [&a_at, &b_at] {
+    let (a_id, b_id) = (bid(&a2), bid(&b2));
+    for at in [located_at(&a2, "two-a"), located_at(&b2, "two-b")] {
         bob.accept_epoch(EngineAcceptParams {
-            next: at.clone(),
+            next: at,
             founded_by: "did:plc:alice".into(),
             resolved: readings.clone(),
         })
@@ -135,8 +126,8 @@ fn two_rivals_sharing_one_epoch_id_are_two_roots_and_not_a_collision() {
     }
 
     // ⇒ Both roots up, under two addresses, and neither refused the other.
-    assert!(bob.holds_branch(&chan(), "bafy-two-a"));
-    assert!(bob.holds_branch(&chan(), "bafy-two-b"));
+    assert!(bob.holds_branch(&chan(), &a_id));
+    assert!(bob.holds_branch(&chan(), &b_id));
     // ⚠⚠ And *which epoch is `chan_epoch_2`* is a question with no answer — **reported, not
     // answered `false`**. It used to come back as *no, nothing held*, which is the reply a
     // non-member gets, about an epoch this engine holds both halves of.
@@ -158,29 +149,29 @@ fn two_rivals_sharing_one_epoch_id_are_two_roots_and_not_a_collision() {
         bob.forget_epoch(&chan(), "chan_epoch_2").err(),
         Some(ambiguous)
     );
-    assert!(bob.holds_branch(&chan(), "bafy-two-a"));
-    assert!(bob.holds_branch(&chan(), "bafy-two-b"));
+    assert!(bob.holds_branch(&chan(), &a_id));
+    assert!(bob.holds_branch(&chan(), &b_id));
 
     // ⇒ The form that can express it: each rival is named by its own address, and forgetting one
     // reaches that one's root and that one's chains and stops there.
-    bob.forget_branch(&chan(), "bafy-two-a");
-    assert!(!bob.holds_branch(&chan(), "bafy-two-a"));
+    bob.forget_branch(&chan(), &a_id);
+    assert!(!bob.holds_branch(&chan(), &a_id));
     assert!(
-        bob.holds_branch(&chan(), "bafy-two-b"),
+        bob.holds_branch(&chan(), &b_id),
         "the rival's root is its own and this call never spoke about it"
     );
     assert!(
         !bob.channels[&chan()]
             .chains
             .branches()
-            .contains("bafy-two-a"),
+            .contains(a_id.as_str()),
         "and every secret derived from the forgotten root went with it"
     );
-    bob.forget_branch(&chan(), "bafy-two-b");
-    assert!(!bob.holds_branch(&chan(), "bafy-two-b"));
+    bob.forget_branch(&chan(), &b_id);
+    assert!(!bob.holds_branch(&chan(), &b_id));
     // ⓘ A record this engine holds no root for is not an error to forget: that is what every
     // non-member sees, and asking twice is not a fault.
-    bob.forget_branch(&chan(), "bafy-two-a");
+    bob.forget_branch(&chan(), &a_id);
 }
 
 #[test]
@@ -190,13 +181,13 @@ fn a_withdrawal_is_believed_only_from_the_key_the_did_it_names_is_established_on
     // all withdraws in a member's name — and a withdrawal is irrevocable, so what that buys is not a
     // bad record but a height **settled** to a record its supposed yielder never agreed to.
     let (mut alice, mut bob, first, members, readings) = forked();
-    let head = "bafy-chan_epoch_1";
+    let head = bid(&first);
     let a2 = rival(
         &mut alice,
         "chan_epoch_2a",
         2,
         &first,
-        head,
+        &head,
         default_policy(),
         members.clone(),
     );
@@ -205,7 +196,7 @@ fn a_withdrawal_is_believed_only_from_the_key_the_did_it_names_is_established_on
         "chan_epoch_2b",
         2,
         &first,
-        head,
+        &head,
         default_policy(),
         members,
     );
@@ -216,15 +207,11 @@ fn a_withdrawal_is_believed_only_from_the_key_the_did_it_names_is_established_on
     assert!(alice.channel_head(&chan()).unwrap().contested);
 
     // Mallory signs a withdrawal in Bob's name, over the right slot and the right target.
-    let mut mallory = engine("did:plc:bob", 9);
-    let honest = bob.withdraw_at(&chan(), "bafy-chan_epoch_2a").unwrap();
+    let mallory = engine("did:plc:bob", 9);
+    let honest = bob.withdraw_at(&chan(), 2, Some(&head)).unwrap();
     let forged = EngineForkStatement {
         signing_public_key: mallory.signing_public().to_vec(),
-        signature: mallory
-            .withdraw_at(&chan(), "x")
-            .err()
-            .map(|_| Vec::new())
-            .unwrap_or_default(),
+        signature: vec![0u8; 64],
         ..honest.clone()
     };
     // ⓘ A signature that does not even verify is the cheap half; the sharp half is below it.
@@ -236,16 +223,12 @@ fn a_withdrawal_is_believed_only_from_the_key_the_did_it_names_is_established_on
             founded_by: "did:plc:alice",
             channel_id: "chan",
             height: 2,
-            parent: Some(head),
+            parent: Some(&head),
         };
         EngineForkStatement {
             signing_public_key: mallory.signing_public().to_vec(),
-            signature: wisy_protocol::wire::sign_withdrawal(
-                mallory.identity.signing(),
-                &slot,
-                "bafy-chan_epoch_2a",
-            )
-            .to_vec(),
+            signature: wisy_protocol::wire::sign_withdrawal(mallory.identity.signing(), &slot)
+                .to_vec(),
             ..honest.clone()
         }
     };
@@ -266,8 +249,8 @@ fn a_withdrawal_is_believed_only_from_the_key_the_did_it_names_is_established_on
     alice.accept_withdrawal(&honest).unwrap();
     let head = alice.channel_head(&chan()).unwrap();
     assert!(!head.contested);
-    assert_eq!(head.cid, "bafy-chan_epoch_2a");
-    assert_eq!(head.withdrawn, vec!["bafy-chan_epoch_2b"]);
+    assert_eq!(head.branch_id, bid(&a2));
+    assert_eq!(head.withdrawn, vec![bid(&b2)]);
 }
 
 #[test]
@@ -299,11 +282,11 @@ fn a_newcomers_record_off_the_canonical_chain_is_advised_where_to_be_minted_agai
         .provision_epoch(EngineProvisionParams {
             channel: chan(),
             epoch_id: "chan_epoch_1".into(),
-            bundle_rkey: "3kbundle1".into(),
+
             epoch_number: 1,
             previous_epoch_id: None,
             previous_member_set_hash: None,
-            previous_bundle_cid: None,
+            previous_branch_id: None,
             created_at: NOW,
             policy: open.clone(),
             members: vec![am.clone(), bm.clone()],
@@ -319,7 +302,7 @@ fn a_newcomers_record_off_the_canonical_chain_is_advised_where_to_be_minted_agai
         "chan_epoch_2a",
         2,
         &first,
-        "bafy-chan_epoch_1",
+        &bid(&first),
         open.clone(),
         vec![am.clone(), bm.clone()],
     );
@@ -328,7 +311,7 @@ fn a_newcomers_record_off_the_canonical_chain_is_advised_where_to_be_minted_agai
         "chan_epoch_2b",
         2,
         &first,
-        "bafy-chan_epoch_1",
+        &bid(&first),
         open.clone(),
         vec![am.clone(), bm.clone()],
     );
@@ -336,12 +319,9 @@ fn a_newcomers_record_off_the_canonical_chain_is_advised_where_to_be_minted_agai
         accept(e, &a2, readings.clone()).unwrap();
         accept(e, &b2, readings.clone()).unwrap();
     }
-    let yielded = bob.withdraw_at(&chan(), "bafy-chan_epoch_2a").unwrap();
+    let yielded = bob.withdraw_at(&chan(), 2, Some(&bid(&first))).unwrap();
     alice.accept_withdrawal(&yielded).unwrap();
-    assert_eq!(
-        alice.channel_head(&chan()).unwrap().cid,
-        "bafy-chan_epoch_2a"
-    );
+    assert_eq!(alice.channel_head(&chan()).unwrap().branch_id, bid(&a2));
 
     // ⇒ Carol, offline throughout, admits herself at height 2 on the genesis both of them left.
     let joined = rival(
@@ -349,17 +329,13 @@ fn a_newcomers_record_off_the_canonical_chain_is_advised_where_to_be_minted_agai
         "chan_epoch_2c",
         2,
         &first,
-        "bafy-chan_epoch_1",
+        &bid(&first),
         open,
         vec![am, bm, cm],
     );
     let answer = alice
         .accept_epoch(EngineAcceptParams {
-            next: EngineLocatedBundle {
-                bundle: joined,
-                rkey: "3kbundle2".into(),
-                cid: "bafy-carol-joined".into(),
-            },
+            next: located_at(&joined, "carol-joined"),
             founded_by: "did:plc:alice".into(),
             resolved: readings,
         })
@@ -372,33 +348,30 @@ fn a_newcomers_record_off_the_canonical_chain_is_advised_where_to_be_minted_agai
         "the tip is the join's own parent"
     );
     let head = alice.channel_head(&chan()).unwrap();
-    assert_eq!(head.cid, "bafy-chan_epoch_1");
+    assert_eq!(head.branch_id, bid(&first));
     assert!(head.contested);
-    assert!(head.branches.contains(&"bafy-carol-joined".to_string()));
+    assert!(head.branches.contains(&bid(&joined)));
     assert!(head.rebase.is_empty());
 
     // ⇒ And the way out is the ordinary one. Alice and bob carry her rival's rival; the tip moves
     // onto it, and only *now* is there anywhere to tell carol to mint her join again.
-    alice.vote_for(&chan(), "bafy-chan_epoch_2a").unwrap();
-    let two = bob.vote_for(&chan(), "bafy-chan_epoch_2a").unwrap();
+    alice.vote_for(&chan(), &bid(&a2)).unwrap();
+    let two = bob.vote_for(&chan(), &bid(&a2)).unwrap();
     alice.accept_vote(&two).unwrap();
     let head = alice.channel_head(&chan()).unwrap();
-    assert_eq!(
-        head.cid, "bafy-chan_epoch_2a",
-        "the tip moves past the join"
-    );
+    assert_eq!(head.branch_id, bid(&a2), "the tip moves past the join");
     assert_eq!(
         head.rebase,
         vec![EngineRebase {
-            cid: "bafy-carol-joined".into(),
-            onto: "bafy-chan_epoch_2a".into(),
+            branch_id: bid(&joined),
+            onto: bid(&a2),
         }]
     );
     // ⚠⚠ **And the join is still a live record of this channel, with its root up.** The advice is
     // advice: nothing was refused, nothing was deleted, and if the argument later resolves carol's
     // way the entry simply disappears — which is why 5.1 never re-mints anything by itself.
-    assert!(head.branches.contains(&"bafy-carol-joined".to_string()));
-    assert!(alice.holds_branch(&chan(), "bafy-carol-joined"));
+    assert!(head.branches.contains(&bid(&joined)));
+    assert!(alice.holds_branch(&chan(), &bid(&joined)));
 }
 
 #[test]
@@ -415,26 +388,29 @@ fn a_checkpoint_carries_the_argument_and_the_answer_is_derived_again_from_it() {
     let mut bob = engine("did:plc:bob", 2);
     let am = member_of(&mut alice, true);
     let mint = bob.mint_device_key("dev", NOW).unwrap();
-    let bm = EngineMember {
-        did: "did:plc:bob".into(),
-        is_operator: false,
-        identity_cid: "bafy-did:plc:bob".into(),
-        identity_seq: 1,
-        device_keys: vec![mint.key.clone()],
-    };
+    let bm = cited(
+        &bob,
+        EngineMember {
+            did: "did:plc:bob".into(),
+            is_operator: false,
+            identity_record_id: String::new(),
+            identity_seq: 1,
+            device_keys: vec![mint.key.clone()],
+        },
+    );
     let readings = vec![reading_of(&alice, &am), reading_of(&bob, &bm)];
     let members = vec![am, bm];
     let first = provision(&mut alice, members.clone());
     accept(&mut alice, &first, readings.clone()).unwrap();
     accept(&mut bob, &first, readings.clone()).unwrap();
 
-    let head = "bafy-chan_epoch_1";
+    let head = bid(&first);
     let a2 = rival(
         &mut alice,
         "chan_epoch_2a",
         2,
         &first,
-        head,
+        &head,
         default_policy(),
         members.clone(),
     );
@@ -443,7 +419,7 @@ fn a_checkpoint_carries_the_argument_and_the_answer_is_derived_again_from_it() {
         "chan_epoch_2b",
         2,
         &first,
-        head,
+        &head,
         default_policy(),
         members,
     );
@@ -464,16 +440,16 @@ fn a_checkpoint_carries_the_argument_and_the_answer_is_derived_again_from_it() {
     );
     // ⚡ Both branches' roots come back, not only the tip's — a losing branch's messages stay
     // readable, and that is what *holding a key is not a decision* means in storage.
-    assert!(restarted.holds_branch(&chan(), "bafy-chan_epoch_2a"));
-    assert!(restarted.holds_branch(&chan(), "bafy-chan_epoch_2b"));
+    assert!(restarted.holds_branch(&chan(), &bid(&a2)));
+    assert!(restarted.holds_branch(&chan(), &bid(&b2)));
 
     // ⇒ And the restored engine can still be argued with: the withdrawal it never saw settles the
     // height, from evidence rather than from a verdict it was handed.
-    let yielded = bob.withdraw_at(&chan(), "bafy-chan_epoch_2a").unwrap();
+    let yielded = bob.withdraw_at(&chan(), 2, Some(&head)).unwrap();
     restarted.accept_withdrawal(&yielded).unwrap();
     let after = restarted.channel_head(&chan()).unwrap();
-    assert_eq!(after.cid, "bafy-chan_epoch_2a");
-    assert_eq!(after.withdrawn, vec!["bafy-chan_epoch_2b"]);
+    assert_eq!(after.branch_id, bid(&a2));
+    assert_eq!(after.withdrawn, vec![bid(&b2)]);
     assert!(!after.contested);
 
     // ⓘ And a second round trip carries the whole argument with it — the normalized statement
@@ -503,13 +479,13 @@ fn a_quorum_carries_a_rival_and_closes_nothing() {
     for e in [&mut alice, &mut bob, &mut carol] {
         accept(e, &first, readings.clone()).unwrap();
     }
-    let head = "bafy-chan_epoch_1";
+    let head = bid(&first);
     let a2 = rival(
         &mut alice,
         "chan_epoch_2a",
         2,
         &first,
-        head,
+        &head,
         default_policy(),
         members.clone(),
     );
@@ -518,7 +494,7 @@ fn a_quorum_carries_a_rival_and_closes_nothing() {
         "chan_epoch_2b",
         2,
         &first,
-        head,
+        &head,
         default_policy(),
         members,
     );
@@ -529,21 +505,21 @@ fn a_quorum_carries_a_rival_and_closes_nothing() {
     assert!(alice.channel_head(&chan()).unwrap().contested);
 
     // ⓘ `k = ⌊3/2⌋ + 1 = 2`, derived and never a policy field.
-    let one = alice.vote_for(&chan(), "bafy-chan_epoch_2a").unwrap();
+    let one = alice.vote_for(&chan(), &bid(&a2)).unwrap();
     assert!(alice.channel_head(&chan()).unwrap().contested);
-    let two = carol.vote_for(&chan(), "bafy-chan_epoch_2a").unwrap();
+    let two = carol.vote_for(&chan(), &bid(&a2)).unwrap();
     alice.accept_vote(&two).unwrap();
     carol.accept_vote(&one).unwrap();
 
     for e in [&alice, &carol] {
         let head = e.channel_head(&chan()).unwrap();
-        assert_eq!(head.cid, "bafy-chan_epoch_2a", "the tip moves");
+        assert_eq!(head.branch_id, bid(&a2), "the tip moves");
         assert!(head.withdrawn.is_empty(), "and nothing is dead");
         assert!(!head.contested);
         // ⚡ The loser is still a branch and its root is still held: a quorum is a working answer,
         // not a verdict, and a conflicting certificate returns the height to an argument.
-        assert!(head.branches.contains(&"bafy-chan_epoch_2b".to_string()));
-        assert!(e.holds_branch(&chan(), "bafy-chan_epoch_2b"));
+        assert!(head.branches.contains(&bid(&b2)));
+        assert!(e.holds_branch(&chan(), &bid(&b2)));
     }
 }
 
@@ -551,14 +527,21 @@ fn a_quorum_carries_a_rival_and_closes_nothing() {
 
 /// Alice and bob at genesis, each holding a rival at height 2 — the shape every standing test below
 /// argues about.
-fn arguing() -> (Engine, Engine, EngineBundle, Vec<EngineLocatedIdentity>) {
+fn arguing() -> (
+    Engine,
+    Engine,
+    EngineBundle,
+    EngineBundle,
+    EngineBundle,
+    Vec<EngineLocatedIdentity>,
+) {
     let (mut alice, mut bob, first, members, readings) = forked();
     let a2 = rival(
         &mut alice,
         "chan_epoch_2a",
         2,
         &first,
-        "bafy-chan_epoch_1",
+        &bid(&first),
         default_policy(),
         members.clone(),
     );
@@ -567,7 +550,7 @@ fn arguing() -> (Engine, Engine, EngineBundle, Vec<EngineLocatedIdentity>) {
         "chan_epoch_2b",
         2,
         &first,
-        "bafy-chan_epoch_1",
+        &bid(&first),
         default_policy(),
         members,
     );
@@ -575,62 +558,68 @@ fn arguing() -> (Engine, Engine, EngineBundle, Vec<EngineLocatedIdentity>) {
         accept(e, &a2, readings.clone()).unwrap();
         accept(e, &b2, readings.clone()).unwrap();
     }
-    (alice, bob, first, readings)
+    (alice, bob, first, a2, b2, readings)
 }
 
 #[test]
 fn a_statement_about_a_record_this_engine_has_not_accepted_is_not_yet_rather_than_wrong() {
-    // ⚡⚡ **Retryable, and that is the whole distinction from `Invalid`.** A reader that has not
-    // fetched the record a withdrawal is about cannot check it *yet*. Answered as malformed, delivery
-    // order would decide which honest statements a channel ever holds; answered as *not established
-    // yet*, the caller fetches what is named and the **same** statement is accepted.
-    let (alice, mut bob, first, readings) = arguing();
-    let yielded = bob.withdraw_at(&chan(), "bafy-chan_epoch_2a").unwrap();
-    let (a2, b2) = (
-        alice.channels[&chan()].branches.sealed()[1].located.clone(),
-        alice.channels[&chan()].branches.sealed()[2].located.clone(),
-    );
+    // ⚡⚡ **Retryable, and that is the whole distinction from `Invalid`.** A reader that cannot yet
+    // place the slot a statement is about cannot check it *yet*. Answered as malformed, delivery order
+    // would decide which honest statements a channel ever holds; answered as *not established yet*,
+    // the caller fetches what is missing and the **same** statement is accepted.
+    //
+    // ⚡ **And what is missing is now the *parent*, for a withdrawal (D63).** A renunciation names no
+    // record, so the only thing it depends on is the record below the slot — which is also why a
+    // minter can yield without having fetched the rival they are yielding to.
+    let (_alice, mut bob, first, a2, b2, readings) = arguing();
+    let yielded = bob.withdraw_at(&chan(), 3, Some(&bid(&a2))).unwrap();
 
-    // A reader that has the channel but neither rival.
+    // A reader that has the channel but neither rival, so it cannot place a slot above one of them.
     let mut late = engine("did:plc:alice", 1);
     accept(&mut late, &first, readings.clone()).unwrap();
     assert_eq!(
         late.accept_withdrawal(&yielded).err(),
         Some(EngineError::MissingDependency(
-            "this engine has not accepted the record this statement is about"
+            "this engine has not accepted the record the slot this statement names was built on"
         ))
     );
     assert!(late.channel_head(&chan()).unwrap().withdrawn.is_empty());
 
-    // ⇒ And the same statement, unchanged, once the record it names arrives.
-    for at in [a2, b2] {
-        late.accept_epoch(EngineAcceptParams {
-            next: at,
-            founded_by: "did:plc:alice".into(),
-            resolved: readings.clone(),
-        })
-        .unwrap();
+    // ⇒ And the same statement, unchanged, once the record the slot sits on arrives.
+    for at in [&a2, &b2] {
+        accept(&mut late, at, readings.clone()).unwrap();
     }
     late.accept_withdrawal(&yielded).unwrap();
+
+    // ⓘ A vote keeps the other shape of the same answer, because a vote names a record: what it waits
+    // for is the record it carries.
+    let mut voter = engine("did:plc:alice", 1);
+    accept(&mut voter, &first, readings.clone()).unwrap();
+    let vote = bob.vote_for(&chan(), &bid(&a2)).unwrap();
     assert_eq!(
-        late.channel_head(&chan()).unwrap().withdrawn,
-        vec!["bafy-chan_epoch_2b"]
+        voter.accept_vote(&vote).err(),
+        Some(EngineError::MissingDependency(
+            "this engine has not accepted the record this statement is about"
+        ))
     );
+    accept(&mut voter, &a2, readings.clone()).unwrap();
+    accept(&mut voter, &b2, readings).unwrap();
+    voter.accept_vote(&vote).unwrap();
 }
 
 #[test]
-fn a_statement_naming_a_slot_its_own_target_does_not_sit_in_is_refused_and_stored_nowhere() {
-    // ⚠⚠ **The right height on the wrong parent is the dangerous one**, because it looks like a
-    // statement that ends this argument and is a statement about a different one. ⇒ the slot is read
-    // off the record this engine accepted and then **compared**, never taken from the statement.
+fn a_stated_slot_is_checked_against_the_parent_and_never_taken_from_the_statement() {
+    // ⚠⚠ **A withdrawal states its own slot since D63, so the check moved and got stronger.** It used
+    // to be *does the slot you claim match the record you named* — an agreement between two things the
+    // signer chose. Now the parent is the only thing named, and it fixes the height by arithmetic:
+    // `height == parent.height + 1`, with the authority read off that same parent.
     //
     // ⚡⚡ **And the forger has to be the signer, which is the point.** The slot is *inside* the signed
-    // transcript, so a caller who edits a statement in flight breaks the signature — that door is
-    // shut by cryptography. What is left is a member signing a self-consistent pair that is a lie:
-    // this slot, that target, and the target does not sit there. Only the reader's own records can
-    // catch it.
-    let (mut alice, mut bob, _, _) = arguing();
-    let honest = bob.withdraw_at(&chan(), "bafy-chan_epoch_2a").unwrap();
+    // transcript, so a caller who edits a statement in flight breaks the signature — that door is shut
+    // by cryptography. What is left is a member signing a self-consistent slot that is a lie, and only
+    // the reader's own records can catch it.
+    let (mut alice, mut bob, first, a2, _b2, _readings) = arguing();
+    let honest = bob.withdraw_at(&chan(), 2, Some(&bid(&first))).unwrap();
     let forge = |height: u64, parent: Option<&str>| {
         let slot = wisy_protocol::wire::ForkSlot {
             founded_by: "did:plc:alice",
@@ -641,35 +630,53 @@ fn a_statement_naming_a_slot_its_own_target_does_not_sit_in_is_refused_and_store
         EngineForkStatement {
             height,
             parent: parent.map(str::to_string),
-            signature: wisy_protocol::wire::sign_withdrawal(
-                bob.identity.signing(),
-                &slot,
-                "bafy-chan_epoch_2a",
-            )
-            .to_vec(),
+            signature: wisy_protocol::wire::sign_withdrawal(bob.identity.signing(), &slot).to_vec(),
             ..honest.clone()
         }
     };
 
-    for wrong in [
-        // The right parent, one height up — a slot that exists and is not this record's.
-        forge(3, Some("bafy-chan_epoch_1")),
-        // The right height on a parent nobody minted on.
-        forge(2, Some("bafy-somewhere-else")),
-        // Genesis, where this record certainly does not sit.
-        forge(1, None),
-    ] {
-        assert_eq!(
-            alice.accept_withdrawal(&wrong).err(),
-            Some(EngineError::Invalid(
-                "this statement names a slot the record it is about does not sit in"
-            )),
-        );
-    }
+    // A height the parent does not lead to — genesis is height 1, so its slot is height 2 and no other.
+    assert_eq!(
+        alice.accept_withdrawal(&forge(3, Some(&bid(&first)))).err(),
+        Some(EngineError::Invalid(
+            "this statement names a height the record it says the slot sits on does not lead to"
+        ))
+    );
+    // A parent nobody minted: *not yet*, because a record that has not arrived is not a record that
+    // is wrong.
+    assert_eq!(
+        alice
+            .accept_withdrawal(&forge(2, Some("bafy-nowhere")))
+            .err(),
+        Some(EngineError::MissingDependency(
+            "this engine has not accepted the record the slot this statement names was built on"
+        ))
+    );
+    // Genesis itself: a real slot, and one whose authority is the founder alone.
+    assert_eq!(
+        alice.accept_withdrawal(&forge(1, None)).err(),
+        Some(EngineError::Invalid(
+            "this statement is made by a DID the record below that slot did not authorise to mint there"
+        ))
+    );
     // ⛔ Nothing was stored by any of them: the argument is exactly where it was.
     let head = alice.channel_head(&chan()).unwrap();
     assert!(head.contested);
     assert!(head.withdrawn.is_empty());
+
+    // ⓘ A vote still names a record, so it keeps the comparison a withdrawal no longer needs.
+    let vote = bob.vote_for(&chan(), &bid(&a2)).unwrap();
+    assert_eq!(
+        alice
+            .accept_vote(&EngineForkStatement {
+                height: 3,
+                ..vote.clone()
+            })
+            .err(),
+        Some(EngineError::Invalid(
+            "this statement names a slot the record it is about does not sit in"
+        ))
+    );
 
     // ⓘ The positive control — the same statement, with the slot it really sits in.
     alice.accept_withdrawal(&honest).unwrap();
@@ -700,7 +707,7 @@ fn a_statement_by_somebody_the_slot_never_authorised_is_refused_rather_than_kept
         "chan_epoch_2a",
         2,
         &first,
-        "bafy-chan_epoch_1",
+        &bid(&first),
         default_policy(),
         joined.clone(),
     );
@@ -709,7 +716,7 @@ fn a_statement_by_somebody_the_slot_never_authorised_is_refused_rather_than_kept
         "chan_epoch_2b",
         2,
         &first,
-        "bafy-chan_epoch_1",
+        &bid(&first),
         default_policy(),
         joined,
     );
@@ -721,21 +728,16 @@ fn a_statement_by_somebody_the_slot_never_authorised_is_refused_rather_than_kept
         founded_by: "did:plc:alice",
         channel_id: "chan",
         height: 2,
-        parent: Some("bafy-chan_epoch_1"),
+        parent: Some(&bid(&first)),
     };
     let forged = EngineForkStatement {
         channel: chan(),
         height: 2,
-        parent: Some("bafy-chan_epoch_1".into()),
-        target: "bafy-chan_epoch_2a".into(),
+        parent: Some(bid(&first)),
+        target: None,
         by: "did:plc:carol".into(),
         signing_public_key: carol.identity.signing_public().to_vec(),
-        signature: wisy_protocol::wire::sign_withdrawal(
-            carol.identity.signing(),
-            &slot,
-            "bafy-chan_epoch_2a",
-        )
-        .to_vec(),
+        signature: wisy_protocol::wire::sign_withdrawal(carol.identity.signing(), &slot).to_vec(),
     };
     assert_eq!(
         alice.accept_withdrawal(&forged).err(),
@@ -747,7 +749,7 @@ fn a_statement_by_somebody_the_slot_never_authorised_is_refused_rather_than_kept
     // ⇒ And she cannot be talked into signing one either: the refusal is asked before the signature
     // is made, because a statement this engine would decline to store is one it should not sign.
     assert_eq!(
-        carol.vote_for(&chan(), "bafy-chan_epoch_2a").err(),
+        carol.vote_for(&chan(), &bid(&a2)).err(),
         Some(EngineError::Invalid(
             "no acceptance state is held for this channel"
         ))
@@ -760,8 +762,11 @@ fn a_signer_who_keeps_signing_costs_this_channel_one_row() {
     // gets to answer.** Held as the list they arrived in, one member with a key could grow a
     // channel's persistent evidence without limit. ⇒ per `(slot, signer, kind)` there are three
     // states, and the third absorbs everything after it.
-    let (mut alice, mut bob, _, _) = arguing();
-    let yielded = bob.withdraw_at(&chan(), "bafy-chan_epoch_2a").unwrap();
+    // ⚡⚡ **And D63 took it one step further: a renunciation is one *bit*, not one row with three
+    // states.** A withdrawal names nothing, so a signer cannot contradict themselves about one — there
+    // is no second statement for them to make at this slot at all.
+    let (mut alice, mut bob, first, _a2, b2, _readings) = arguing();
+    let yielded = bob.withdraw_at(&chan(), 2, Some(&bid(&first))).unwrap();
     for _ in 0..500 {
         alice.accept_withdrawal(&yielded).unwrap();
     }
@@ -771,15 +776,15 @@ fn a_signer_who_keeps_signing_costs_this_channel_one_row() {
         "five hundred deliveries of one statement are one row"
     );
 
-    // ⇒ A *second, different* target from the same signer is the second state and not a second row.
-    let other = bob.withdraw_at(&chan(), "bafy-chan_epoch_2b").unwrap();
-    alice.accept_withdrawal(&other).unwrap();
+    // ⇒ And bob signing again is byte-for-byte the statement he already made.
+    let again = bob.withdraw_at(&chan(), 2, Some(&bid(&first))).unwrap();
+    assert_eq!(again, yielded);
+    alice.accept_withdrawal(&again).unwrap();
     assert_eq!(alice.channels[&chan()].branches.withdrawals().len(), 1);
-    // ⓘ And bob's own records at the slot are dead either way, because what a withdrawal *does* is
-    // renounce the slot — a contradiction does not give one back.
+    // ⓘ And bob's own records at the slot are dead, because what a withdrawal *does* is renounce.
     assert_eq!(
         alice.channel_head(&chan()).unwrap().withdrawn,
-        vec!["bafy-chan_epoch_2b"]
+        vec![bid(&b2)]
     );
 }
 
@@ -790,7 +795,7 @@ fn a_channel_at_its_evidence_ceiling_refuses_the_next_statement_and_moves_nothin
     // signer per slot, so a channel at the ceiling has an argument that has outgrown any reader, and
     // the answer is a cryptographic continuation of the same channel — same place, new chain, old
     // history still readable. ⓘ Not built this round; the mechanism is in the plan.
-    let (mut alice, mut bob, _, _) = arguing();
+    let (mut alice, mut bob, first, _a2, _b2, _readings) = arguing();
     let before = alice.channel_head(&chan()).unwrap();
     let ceiling = wisy_protocol::fork::EvidenceBudget::STANDARD.max_withdrawals;
     alice
@@ -800,7 +805,7 @@ fn a_channel_at_its_evidence_ceiling_refuses_the_next_statement_and_moves_nothin
         .branches
         .force_withdrawals(ceiling);
 
-    let yielded = bob.withdraw_at(&chan(), "bafy-chan_epoch_2a").unwrap();
+    let yielded = bob.withdraw_at(&chan(), 2, Some(&bid(&first))).unwrap();
     assert_eq!(
         alice.accept_withdrawal(&yielded).err(),
         Some(EngineError::ChannelReinitializationRequired(
@@ -814,4 +819,46 @@ fn a_channel_at_its_evidence_ceiling_refuses_the_next_statement_and_moves_nothin
         ceiling
     );
     assert_eq!(alice.channel_head(&chan()).unwrap(), before);
+}
+
+#[test]
+fn a_withdrawal_that_names_a_record_is_not_one_this_engine_made() {
+    // ⚠⚠ **The half of D63 that has to be *checked* rather than merely not written.** One statement
+    // type carries both kinds, so `target` is `Option` — and an optional field nobody looks at is an
+    // optional field somebody eventually writes a meaning into. A withdrawal naming a record is
+    // either a caller inventing a preference the protocol ignores or a decoder of somebody else's
+    // shape; both are refused, and the reverse — a vote with nothing to carry — is refused too.
+    let (mut alice, mut bob, first, a2, _b2, _readings) = arguing();
+    let honest = bob.withdraw_at(&chan(), 2, Some(&bid(&first))).unwrap();
+    assert_eq!(honest.target, None, "a renunciation names nothing");
+
+    assert_eq!(
+        alice
+            .accept_withdrawal(&EngineForkStatement {
+                target: Some(bid(&a2)),
+                ..honest.clone()
+            })
+            .err(),
+        Some(EngineError::Invalid(
+            "a withdrawal names no record, so one carrying a target is not one this engine made"
+        ))
+    );
+    assert_eq!(
+        alice
+            .accept_vote(&EngineForkStatement {
+                target: None,
+                ..honest.clone()
+            })
+            .err(),
+        Some(EngineError::Invalid(
+            "a vote is a statement about which record to carry, and this one names none"
+        ))
+    );
+    // ⛔ Neither one moved anything: the argument is where it was.
+    assert!(alice.channel_head(&chan()).unwrap().contested);
+    assert!(alice.channel_head(&chan()).unwrap().withdrawn.is_empty());
+
+    // ⓘ And the honest statement still lands.
+    alice.accept_withdrawal(&honest).unwrap();
+    assert!(!alice.channel_head(&chan()).unwrap().contested);
 }

@@ -9,7 +9,7 @@
 //! the wrap recipient *was* the identity key, so pinning the fingerprint into the signed set is what
 //! stopped a minter from wrapping to a key of its own choosing and calling it Bob's. D33 moved the
 //! recipient to a device key and D43 moved the authority with it — a member's keys are now stated by
-//! the epoch's own `deviceSnapshot`, as `(did, identityCid, identitySeq, keyIds)` under the same
+//! the epoch's own `deviceSnapshot`, as `(did, identityRecordId, identitySeq, keyIds)` under the same
 //! signature. ⇒ the fingerprints here answer no question any verifier still asks, and an ML-KEM
 //! fingerprint that is now always empty is worse than absent: a permanently blank field in a canonical
 //! form is a field two implementations can disagree about the encoding of.

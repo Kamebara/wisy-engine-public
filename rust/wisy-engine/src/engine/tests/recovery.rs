@@ -11,13 +11,16 @@ fn a_restored_session_recovers_access_and_never_replays_it() {
     let mut bob = engine("did:plc:bob", 2);
     let am = member_of(&mut alice, true);
     let mint = bob.mint_device_key("dev", NOW).unwrap();
-    let bm = EngineMember {
-        did: bob.did().to_string(),
-        is_operator: false,
-        identity_cid: format!("bafy-{}", bob.did()),
-        identity_seq: 1,
-        device_keys: vec![mint.key.clone()],
-    };
+    let bm = cited(
+        &bob,
+        EngineMember {
+            did: bob.did().to_string(),
+            is_operator: false,
+            identity_record_id: String::new(),
+            identity_seq: 1,
+            device_keys: vec![mint.key.clone()],
+        },
+    );
     let readings = vec![reading_of(&alice, &am), reading_of(&bob, &bm)];
     let first = provision(&mut alice, vec![am, bm]);
     assert!(accept(&mut bob, &first, readings.clone()).unwrap().held);
@@ -121,7 +124,7 @@ fn two_checkpoints_at_one_rkey_do_not_displace_each_other() {
     let hers_id = founded("did:plc:mallory", "chan");
 
     let real = provision(&mut alice, vec![am.clone(), bm.clone()]);
-    let hers = provision_naming(
+    let hers_bundle = provision_naming(
         &mut mallory,
         hers_id.clone(),
         1,
@@ -133,11 +136,7 @@ fn two_checkpoints_at_one_rkey_do_not_displace_each_other() {
     let her_readings = vec![reading_of(&mallory, &mm), reading_of(&bob, &bm)];
     accept(&mut bob, &real, mine_readings).unwrap();
     bob.accept_epoch(EngineAcceptParams {
-        next: EngineLocatedBundle {
-            bundle: hers,
-            rkey: "3kbundle1".into(),
-            cid: "bafy-hers-1".into(),
-        },
+        next: located_at(&hers_bundle, "hers-1"),
         founded_by: "did:plc:mallory".into(),
         resolved: her_readings,
     })
@@ -161,12 +160,12 @@ fn two_checkpoints_at_one_rkey_do_not_displace_each_other() {
         hers_id
     );
     assert_eq!(
-        next_session.channel_head(&chan()).unwrap().cid,
-        "bafy-chan_epoch_1"
+        next_session.channel_head(&chan()).unwrap().branch_id,
+        bid(&real)
     );
     assert_eq!(
-        next_session.channel_head(&hers_id).unwrap().cid,
-        "bafy-hers-1"
+        next_session.channel_head(&hers_id).unwrap().branch_id,
+        bid(&hers_bundle)
     );
 }
 
@@ -204,8 +203,8 @@ fn with_a_wrap_of_another_root(
         &p.ecdh_public,
         &p.mlkem_public,
         &DeviceWrapContext {
-            bundle_rkey: &format!("3kbundle{}", bundle.epoch_number),
-            epoch_number: bundle.epoch_number,
+            epoch_key_commitment: &bundle.epoch_key_commitment,
+            epoch_id: &bundle.epoch_id,
             key_id: &p.key_id,
             created_by: &bundle.created_by,
         },
@@ -246,7 +245,7 @@ fn resigned(minter: &Engine, mut bundle: EngineBundle) -> EngineBundle {
             created_at: bundle.created_at,
             member_set_hash: &bundle.member_set_hash,
             previous_member_set_hash: bundle.previous_member_set_hash.as_deref(),
-            previous_bundle_cid: bundle.previous_bundle_cid.as_deref(),
+            previous_branch_id: bundle.previous_branch_id.as_deref(),
             epoch_key_commitment: &bundle.epoch_key_commitment,
             policy: &policy,
             device_wraps_digest: &bundle.device_wraps_digest,
@@ -271,13 +270,16 @@ fn a_wrap_written_for_this_device_that_does_not_open_is_a_fault_and_never_an_abs
     let mut bob = engine("did:plc:bob", 2);
     let am = member_of(&mut alice, true);
     let mint = bob.mint_device_key("dev", NOW).unwrap();
-    let bm = EngineMember {
-        did: bob.did().to_string(),
-        is_operator: false,
-        identity_cid: format!("bafy-{}", bob.did()),
-        identity_seq: 1,
-        device_keys: vec![mint.key.clone()],
-    };
+    let bm = cited(
+        &bob,
+        EngineMember {
+            did: bob.did().to_string(),
+            is_operator: false,
+            identity_record_id: String::new(),
+            identity_seq: 1,
+            device_keys: vec![mint.key.clone()],
+        },
+    );
     let readings = vec![reading_of(&alice, &am), reading_of(&bob, &bm)];
     let honest = provision(&mut alice, vec![am, bm]);
     let broken = with_a_broken_wrap(&alice, honest, |w| w.member_did == "did:plc:bob");
@@ -358,13 +360,16 @@ fn a_wrap_that_opens_does_not_answer_for_the_other_wrap_this_device_was_addresse
         bob.mint_device_key("laptop", NOW).unwrap(),
         bob.mint_device_key("phone", NOW).unwrap(),
     );
-    let bm = EngineMember {
-        did: bob.did().to_string(),
-        is_operator: false,
-        identity_cid: format!("bafy-{}", bob.did()),
-        identity_seq: 1,
-        device_keys: vec![old.key.clone(), new.key.clone()],
-    };
+    let bm = cited(
+        &bob,
+        EngineMember {
+            did: bob.did().to_string(),
+            is_operator: false,
+            identity_record_id: String::new(),
+            identity_seq: 1,
+            device_keys: vec![old.key.clone(), new.key.clone()],
+        },
+    );
     let readings = vec![reading_of(&alice, &am), reading_of(&bob, &bm)];
     let honest = provision(&mut alice, vec![am, bm]);
     assert_eq!(honest.device_wraps.len(), 3);
@@ -441,13 +446,16 @@ fn a_second_seed_under_one_key_id_is_refused_and_the_key_that_works_stays() {
     let am = member_of(&mut alice, true);
     let mine = bob.mint_device_key("dev", NOW).unwrap();
     let other = bob.mint_device_key("spare", NOW).unwrap();
-    let bm = EngineMember {
-        did: bob.did().to_string(),
-        is_operator: false,
-        identity_cid: format!("bafy-{}", bob.did()),
-        identity_seq: 1,
-        device_keys: vec![mine.key.clone()],
-    };
+    let bm = cited(
+        &bob,
+        EngineMember {
+            did: bob.did().to_string(),
+            is_operator: false,
+            identity_record_id: String::new(),
+            identity_seq: 1,
+            device_keys: vec![mine.key.clone()],
+        },
+    );
     let readings = vec![reading_of(&alice, &am), reading_of(&bob, &bm)];
     let bundle = provision(&mut alice, vec![am, bm]);
 

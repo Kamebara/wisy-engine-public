@@ -19,8 +19,14 @@
 //! third time, in the one module built to delete it. [`Say::absorb`] is idempotent, commutative and
 //! absorbing, so the same statements in any order leave the same state, and the third and every later
 //! one add nothing to hold.
+//!
+//! ⚡⚡ **Since D63 that shape describes votes, and withdrawals need less of it.** A renunciation names
+//! no target, so a signer cannot contradict themselves about one: the three states collapse to two —
+//! nothing, or renounced — and [`Renunciations`] is the set that says so. ⓘ Deliberately a second type
+//! rather than a `Say` with an empty target: a value nobody reads is a value somebody eventually
+//! writes something into.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -189,9 +195,145 @@ impl From<Vec<Statement>> for Statements {
     }
 }
 
+/// One `(slot, signer)` renunciation, as it is written down.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Renunciation {
+    /// The height signed away.
+    pub height: u64,
+    /// The record the slot's rivals were all built on.
+    pub parent: Option<String>,
+    /// Who signed it away.
+    pub by: String,
+}
+
+/// Who has renounced which slot — one bounded row per `(slot, signer)`, and no value at all.
+///
+/// ⚡⚡ **There is nothing to fold here, and that is the point of D63.** A withdrawal used to name the
+/// record its signer yielded to, so two of them could disagree and the store had to hold *which state
+/// of disagreement* a signer was in. Targetless, a second withdrawal at one slot says exactly what the
+/// first said: the row is either there or it is not, so a signer's thousandth signature is not merely
+/// the same row — it is the same **bit**.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(into = "Vec<Renunciation>", from = "Vec<Renunciation>")]
+pub struct Renunciations {
+    by_slot: BTreeMap<SlotKey, BTreeSet<String>>,
+}
+
+impl Renunciations {
+    /// Record that `by` has renounced this slot. Idempotent by construction.
+    pub fn absorb(&mut self, height: u64, parent: Option<&str>, by: &str) {
+        self.by_slot
+            .entry((height, parent.map(str::to_string)))
+            .or_default()
+            .insert(by.to_string());
+    }
+
+    /// Whether `by` has renounced this slot. ⓘ One lookup, never a scan.
+    pub fn renounced(&self, height: u64, parent: Option<&str>, by: &str) -> bool {
+        self.by_slot
+            .get(&(height, parent.map(str::to_string)))
+            .is_some_and(|at| at.contains(by))
+    }
+
+    /// How many `(slot, signer)` rows are held — the count a budget bounds.
+    ///
+    /// ⓘ Summed at the moment of the question rather than kept beside the map, for the same reason
+    /// [`Statements::len`] is: a maintained counter is a second answer to *how many*, and the two only
+    /// ever disagree in the direction that allows more.
+    pub fn len(&self) -> usize {
+        self.by_slot.values().map(BTreeSet::len).sum()
+    }
+
+    /// Whether nobody has renounced anything.
+    pub fn is_empty(&self) -> bool {
+        self.by_slot.values().all(BTreeSet::is_empty)
+    }
+
+    /// Every identifier byte held here.
+    pub fn bytes(&self) -> usize {
+        self.by_slot
+            .iter()
+            .map(|((_, parent), at)| {
+                parent.as_ref().map_or(0, String::len) * at.len().max(1)
+                    + at.iter().map(String::len).sum::<usize>()
+            })
+            .sum()
+    }
+
+    /// Every row, slot-sorted then signer-sorted.
+    pub fn rows(&self) -> impl Iterator<Item = (&SlotKey, &String)> {
+        self.by_slot
+            .iter()
+            .flat_map(|(slot, at)| at.iter().map(move |by| (slot, by)))
+    }
+}
+
+impl From<Renunciations> for Vec<Renunciation> {
+    fn from(r: Renunciations) -> Self {
+        r.rows()
+            .map(|((height, parent), by)| Renunciation {
+                height: *height,
+                parent: parent.clone(),
+                by: by.clone(),
+            })
+            .collect()
+    }
+}
+
+impl From<Vec<Renunciation>> for Renunciations {
+    /// ⓘ A duplicated row is not a contradiction here and cannot be: there is no value to differ in.
+    fn from(rows: Vec<Renunciation>) -> Self {
+        let mut out = Self::default();
+        for row in rows {
+            out.absorb(row.height, row.parent.as_deref(), &row.by);
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_renunciation_repeated_is_one_row_and_stays_one_bit() {
+        let mut r = Renunciations::default();
+        for _ in 0..1000 {
+            r.absorb(2, Some("g"), "alice");
+        }
+        assert_eq!(r.len(), 1);
+        assert!(r.renounced(2, Some("g"), "alice"));
+        // ⚠ And the same slot under a different parent is a different argument, exactly as for a vote.
+        assert!(!r.renounced(2, Some("h"), "alice"));
+        assert!(!r.renounced(2, Some("g"), "bob"));
+    }
+
+    #[test]
+    fn a_written_list_of_renunciations_round_trips_and_cannot_smuggle_a_choice() {
+        let mut r = Renunciations::default();
+        r.absorb(2, Some("g"), "alice");
+        r.absorb(2, Some("g"), "bob");
+        r.absorb(3, None, "carol");
+        let rows: Vec<Renunciation> = r.clone().into();
+        assert_eq!(Renunciations::from(rows), r);
+
+        // ⓘ The counterpart of the forged-`Statements` test: two rows for one `(slot, signer)` are the
+        // same statement made twice, and there is no third state for them to be folded into.
+        let doubled = vec![
+            Renunciation {
+                height: 2,
+                parent: Some("g".into()),
+                by: "alice".into(),
+            },
+            Renunciation {
+                height: 2,
+                parent: Some("g".into()),
+                by: "alice".into(),
+            },
+        ];
+        assert_eq!(Renunciations::from(doubled).len(), 1);
+    }
 
     #[test]
     fn a_signer_repeating_themselves_is_one_row_and_one_target() {

@@ -16,6 +16,8 @@ const {
   sealChannelField,
   openChannelField,
   defaultPolicy,
+  branchId,
+  identityRecordId,
   createDna,
   encodeDna,
   decodeDna,
@@ -66,14 +68,21 @@ const CHAN = { foundedBy: 'did:plc:alice', channelId: 'chan' };
 
 // A member with one freshly minted device key, built the way a JS caller would.
 function member(e, isOperator) {
-  const mint = e.mintDeviceKey('dev', BigInt(NOW));
-  return {
+  const mint = e.mintDeviceKey("dev", BigInt(NOW));
+  return cited(e, {
     did: e.did,
     isOperator,
-    identityCid: `bafy-${e.did}`,
+    identityRecordId: "",
     identitySeq: 1,
     deviceKeys: [mint.key],
-  };
+  });
+}
+
+// A member whose cited record id is the one derived from the record they would publish (D64). What a
+// minter says it read about somebody is a name for what that person signed, never the address it was
+// fetched at — an address is chosen by whoever serves the bytes.
+function cited(e, m) {
+  return { ...m, identityRecordId: identityRecordId(resolved(e, m).record) };
 }
 
 // This member's identity record as a reader would have fetched it. The record itself crosses the
@@ -85,7 +94,7 @@ function resolved(e, m) {
       identitySeq: m.identitySeq,
       keys: m.deviceKeys,
     }),
-    cid: m.identityCid,
+    cid: `bafy-`,
   };
 }
 
@@ -105,11 +114,10 @@ function at(minter, epochNumber, previous, members) {
   return minter.provisionEpoch({
     channel: CHAN,
     epochId: `chan_epoch_${epochNumber}`,
-    bundleRkey: `3kbundle${epochNumber}`,
     epochNumber,
     previousEpochId: previous === null ? null : previous.epochId,
     previousMemberSetHash: previous === null ? null : previous.memberSetHash,
-    previousBundleCid: previous === null ? null : `bafy-${previous.epochId}`,
+    previousBranchId: previous === null ? null : branchId(previous),
     createdAt: NOW,
     policy: defaultPolicy(),
     members,
@@ -147,13 +155,13 @@ test('a device key loaded from its stored seed opens the wrap', () => {
   const mint = bob.mintDeviceKey('phone', BigInt(NOW));
 
   const aliceMember = member(alice, true);
-  const bobMember = {
+  const bobMember = cited(bob, {
     did: bob.did,
     isOperator: false,
-    identityCid: 'bafy-bob',
+    identityRecordId: "",
     identitySeq: 1,
     deviceKeys: [mint.key],
-  };
+  });
   const readings = [resolved(alice, aliceMember), resolved(bob, bobMember)];
   const bundle = at(alice, 1, null, [aliceMember, bobMember]);
   verifyEpochBundle(bundle);
@@ -200,23 +208,27 @@ test('a device key loaded from its stored seed opens the wrap', () => {
   // fresh engine resumes at the head without re-walking, and only this identity's engine can.
   const head = next.channelHead(CHAN);
   assert.equal(head.epochNumber, 1);
-  assert.equal(head.cid, 'bafy-chan_epoch_1');
+  assert.equal(head.branchId, branchId(bundle));
   const sealed = next.exportChannelCheckpoint(CHAN);
   const restarted = Engine.fromIdentitySeed('did:plc:bob', identitySeed(12));
   assert.deepEqual(restarted.importChannelCheckpoint(sealed), head);
   const mallory = Engine.fromIdentitySeed('did:plc:mallory', identitySeed(14));
   assert.throws(() => mallory.importChannelCheckpoint(sealed), /decryption failed/);
 
-  // And a wrap read from the wrong record does not open: the rkey is bound and is not in the bundle.
-  const other = Engine.fromIdentitySeed('did:plc:bob', identitySeed(12));
+  // ⛔ Attack test 7 across the bridge, and this assertion used to be a `throws`. The bundle's
+  // storage rkey was an input to the wrap's key derivation, so *where a record is filed* decided
+  // whether an epoch key opened — a repository that moved a record locked every member out of it.
+  // The wrap is bound to the commitment to the root itself now, and neither address takes part.
+  const other = Engine.fromIdentitySeed("did:plc:bob", identitySeed(12));
   other.loadDeviceKey(mint.key.keyId, mint.seed);
-  assert.throws(() =>
-    other.acceptEpoch({
-      next: { ...located(bundle), rkey: '3kwrongrkey' },
-      foundedBy: 'did:plc:alice',
-      resolved: readings,
-    }),
-  );
+  const elsewhere = other.acceptEpoch({
+    next: { bundle, rkey: "3kwrongrkey", cid: "bafy-somewhere-else" },
+    foundedBy: "did:plc:alice",
+    resolved: readings,
+  });
+  assert.equal(elsewhere.held, true);
+  // ⓘ And it is the same record either way: a locator was never its name.
+  assert.deepEqual(other.channelHead(CHAN).branches, [branchId(bundle)]);
 
   // ⚡⚡ And the epoch is refused outright when its signing key is not the one the minter's own record
   // publishes — the join nothing else in the bundle makes. Alice's reading is replaced with an
@@ -224,12 +236,16 @@ test('a device key loaded from its stored seed opens the wrap', () => {
   // which is what a reader fetching from the wrong repository would be holding.
   const stranger = Engine.fromIdentitySeed('did:plc:alice', identitySeed(13));
   const impostorReading = resolved(stranger, member(stranger, true));
+  // ⓘ Asked of a reader that has met nobody, so what refuses is the **minter join** and not the
+  // identity anchor. A reader that had already established Alice would turn this away one step
+  // earlier, which is a different rule with its own tests.
+  const cold = Engine.fromIdentitySeed('did:plc:carol', identitySeed(15));
   assert.throws(
     () =>
-      other.acceptEpoch({
+      cold.acceptEpoch({
         next: located(bundle),
         foundedBy: 'did:plc:alice',
-        resolved: [{ record: impostorReading.record, cid: readings[0].cid }, readings[1]],
+        resolved: [impostorReading, readings[1]],
       }),
     /not the one its minter publishes/,
   );
@@ -259,8 +275,8 @@ test('a second identity under a DID the chain already anchored is refused', () =
   assert.deepEqual(accepted.firstContact, ['did:plc:alice', 'did:plc:bob']);
 
   const forger = Engine.fromIdentitySeed('did:plc:alice', identitySeed(23));
-  const forged = { ...member(forger, true), identityCid: 'bafy-alice-forged', identitySeq: 2 };
-  const forgedReading = { ...resolved(forger, forged), cid: 'bafy-alice-forged' };
+  const forged = cited(forger, { ...member(forger, true), identitySeq: 2 });
+  const forgedReading = resolved(forger, forged);
   // ⓘ Faultless on its own, which is the whole of the problem: the one-record verifier takes it.
   verifyIdentityRecord(forgedReading.record);
   const second = at(forger, 2, first, [forged, bobMember]);
@@ -282,11 +298,10 @@ test('a second identity under a DID the chain already anchored is refused', () =
   const hers = mallory.provisionEpoch({
     channel: { foundedBy: 'did:plc:mallory', channelId: 'hers' },
     epochId: 'hers_epoch_1',
-    bundleRkey: '3kbundle1',
     epochNumber: 1,
     previousEpochId: null,
     previousMemberSetHash: null,
-    previousBundleCid: null,
+    previousBranchId: null,
     createdAt: NOW,
     policy: defaultPolicy(),
     members: [mm, forged, bobMember],

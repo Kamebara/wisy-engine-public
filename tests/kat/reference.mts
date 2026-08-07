@@ -86,8 +86,8 @@ const channelRefInfo = (foundedBy: string, channelId: string) =>
   parameterised('wisy|v5|channel-ref', text(foundedBy), text(channelId));
 const inviteeRefInfo = (foundedBy: string, channelId: string) =>
   parameterised('wisy|v5|invitee-ref', text(foundedBy), text(channelId));
-const msgChainInfo = (branchCid: string, senderDid: string, keyId: string) =>
-  parameterised('wisy|v5|msg-chain', text(branchCid), text(senderDid), text(keyId));
+const msgChainInfo = (branchId: string, senderDid: string, keyId: string) =>
+  parameterised('wisy|v5|msg-chain', text(branchId), text(senderDid), text(keyId));
 const msgKeyInfo = () => fixed('wisy|v5|msg-key');
 const msgNextInfo = () => fixed('wisy|v5|msg-next');
 const channelNameKeyInfo = () => fixed('wisy|v5|channel-name');
@@ -112,8 +112,8 @@ const identityFpTranscript = (did: string, ecdhPublic: Uint8Array, signingPublic
 
 // The ratchet AAD is not a label — it is bound by AES-GCM rather than read as fields by a KDF — but it
 // is written with the same encoder, and since protocol 5 it is framed like everything else.
-const ratchetAad = (branchCid: string, senderDid: string, keyId: string, pos: number) =>
-  concat(text('wisy|v5|msg-aad'), text(branchCid), text(senderDid), text(keyId), u64(pos));
+const ratchetAad = (branchId: string, senderDid: string, keyId: string, pos: number) =>
+  concat(text('wisy|v5|msg-aad'), text(branchId), text(senderDid), text(keyId), u64(pos));
 
 // The bytes a sending device's Ed25519 key signs. ⚡ Not the AAD under another head: the AAD binds the
 // branch the message KEY was derived from and this binds the branch the WIRE claims, so the two cover
@@ -224,8 +224,8 @@ const deriveChannelRef = async (foundedBy: string, channelId: string) =>
 const deriveInviteeRef = async (foundedBy: string, channelId: string, inviteeDid: string) =>
   b64url(await hkdf(utf8(inviteeDid), utf8(channelId), inviteeRefInfo(foundedBy, channelId), 16));
 
-const deriveChainRoot = (rawEpochKey: Uint8Array, branchCid: string, senderDid: string, keyId: string) =>
-  hkdf(rawEpochKey, EMPTY, msgChainInfo(branchCid, senderDid, keyId), 32);
+const deriveChainRoot = (rawEpochKey: Uint8Array, branchId: string, senderDid: string, keyId: string) =>
+  hkdf(rawEpochKey, EMPTY, msgChainInfo(branchId, senderDid, keyId), 32);
 
 const advanceChainKey = (chainKey: Uint8Array) => hkdf(chainKey, EMPTY, msgNextInfo(), 32);
 const messageKeyFromChain = (chainKey: Uint8Array) => hkdf(chainKey, EMPTY, msgKeyInfo(), 32);
@@ -286,7 +286,7 @@ type IdentityVec = {
 };
 type MemberSetVec = { members: MemberEntryVec[]; entries: MemberEntryVec[]; hash: string };
 type RatchetChainVec = {
-  rawEpochKeyHex: string; branchCid: string; senderDid: string; keyId: string; chainKeysHex: string[];
+  rawEpochKeyHex: string; branchId: string; senderDid: string; keyId: string; chainKeysHex: string[];
 };
 type RatchetSealVec = RatchetChainVec & {
   pos: number; nonceHex: string; plaintextHex: string; ciphertextHex: string;
@@ -311,6 +311,9 @@ const vectors = JSON.parse(readFileSync(join(here, 'protocol5.json'), 'utf8')) a
   forkEvidence: {
     foundedBy: string; channelId: string; height: number; parent: string | null;
     target: string; withdrawalHex: string; voteHex: string;
+  }[];
+  derivedIds: {
+    note: string; kind: 'branch' | 'identityRecord'; transcriptHex: string; id: string;
   }[];
 };
 
@@ -344,9 +347,9 @@ expect('memberSet canonical order',
   vectors.memberSet.entries.map((e) => `${e.did}/${e.role}`).join(','));
 
 for (const c of vectors.ratchetChain) {
-  let chain = await deriveChainRoot(fromHex(c.rawEpochKeyHex), c.branchCid, c.senderDid, c.keyId);
+  let chain = await deriveChainRoot(fromHex(c.rawEpochKeyHex), c.branchId, c.senderDid, c.keyId);
   for (let i = 0; i < c.chainKeysHex.length; i++) {
-    expect(`chainKey[${i}] for ${c.branchCid}`, toHex(chain), c.chainKeysHex[i]!);
+    expect(`chainKey[${i}] for ${c.branchId}`, toHex(chain), c.chainKeysHex[i]!);
     chain = await advanceChainKey(chain);
   }
 }
@@ -411,6 +414,8 @@ const TRANSCRIPT_HEADS: Record<string, string> = {
   'identity-fingerprint': 'wisy|v5|identity-fingerprint',
   'device-key': 'wisy|v5|device-key',
   'device-key-id': 'wisy|v5|device-key-id',
+  'branch-id': 'wisy|v5|branch-id',
+  'identity-record-id': 'wisy|v5|identity-record-id',
   'epoch-ref-body': 'wisy|v5|epoch-ref-body',
   'archive-entry': 'wisy|v5|archive-entry',
   'archive-body': 'wisy|v5|archive-body',
@@ -440,24 +445,44 @@ for (const row of transcriptRows) {
 
 // --- what a contested height is argued with -------------------------------------------------------
 //
-// ⚠⚠ Two heads over the same coordinates, on purpose: a withdrawal yielding to a record and a vote for
-// it say opposite things about the signer's own record, and one head would make either signature serve
-// as the other.
+// ⚠⚠ Two heads over the same coordinates, on purpose: a withdrawal and a vote say opposite things
+// about the signer's own record, and one head would make either signature serve as the other.
+//
+// ⚡⚡ Since D63 a withdrawal is **targetless** — it renounces a slot and names nothing — so only the
+// vote carries the record. The separation still rests on the head and not on the length: a shape is a
+// fact about today's fields, and a head is a statement about meaning.
 for (const c of vectors.forkEvidence) {
   const slot = [text(c.foundedBy), text(c.channelId), u64(c.height), optText(c.parent)];
   expect(`fork withdrawal at ${c.height}/${c.parent}`,
-    toHex(concat(text('wisy|v5|fork-withdrawal'), ...slot, text(c.target))), c.withdrawalHex);
+    toHex(concat(text('wisy|v5|fork-withdrawal'), ...slot)), c.withdrawalHex);
   expect(`fork vote at ${c.height}/${c.parent}`,
     toHex(concat(text('wisy|v5|fork-vote'), ...slot, text(c.target))), c.voteHex);
 }
 
+// --- a record's own name, derived from what its author signed --------------------------------------
+//
+// ⚡⚡ **D64's construction, and it is one construction used three times.** `keyId`, `branchId` and
+// `identityRecordId` are each a domain-separated hash of an already-canonical transcript written as a
+// SINGLE length-prefixed field — not a second listing of the record's fields, which would be a second
+// place two implementations can disagree.
+//
+// ⓘ Pinned over given transcript bytes rather than over a whole bundle fixture, because what a second
+// author can get wrong here is exactly the framing: hashing the transcript raw, or re-listing the
+// fields, or forgetting the head. Whether the engine builds the right transcript is what every other
+// vector in this file is for.
+for (const c of vectors.derivedIds) {
+  const head = c.kind === 'branch' ? 'wisy|v5|branch-id' : 'wisy|v5|identity-record-id';
+  const bytes = concat(text(head), field(fromHex(c.transcriptHex)));
+  expect(`${c.kind} id over ${c.note}`, b64(await sha256(bytes)), c.id);
+}
+
 for (const c of vectors.ratchetSeal) {
-  let chain = await deriveChainRoot(fromHex(c.rawEpochKeyHex), c.branchCid, c.senderDid, c.keyId);
+  let chain = await deriveChainRoot(fromHex(c.rawEpochKeyHex), c.branchId, c.senderDid, c.keyId);
   for (let i = 0; i < c.pos; i++) chain = await advanceChainKey(chain);
   const key = await messageKeyFromChain(chain);
-  const aad = ratchetAad(c.branchCid, c.senderDid, c.keyId, c.pos);
+  const aad = ratchetAad(c.branchId, c.senderDid, c.keyId, c.pos);
   const ct = await aesGcmSeal(key, fromHex(c.nonceHex), aad, fromHex(c.plaintextHex));
-  expect(`seal ${c.branchCid} pos ${c.pos}`, toHex(ct), c.ciphertextHex);
+  expect(`seal ${c.branchId} pos ${c.pos}`, toHex(ct), c.ciphertextHex);
 }
 
 if (!checked) {

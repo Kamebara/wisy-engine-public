@@ -44,7 +44,7 @@ pub fn verify_epoch_bundle(bundle: &EngineBundle) -> Result<()> {
     names_its_predecessor(
         bundle.epoch_number,
         bundle.previous_member_set_hash.as_deref(),
-        bundle.previous_bundle_cid.as_deref(),
+        bundle.previous_branch_id.as_deref(),
     )?;
 
     let entries = entries_of(bundle);
@@ -90,7 +90,7 @@ pub fn verify_epoch_bundle(bundle: &EngineBundle) -> Result<()> {
         created_at: bundle.created_at,
         member_set_hash: &bundle.member_set_hash,
         previous_member_set_hash: bundle.previous_member_set_hash.as_deref(),
-        previous_bundle_cid: bundle.previous_bundle_cid.as_deref(),
+        previous_branch_id: bundle.previous_branch_id.as_deref(),
         epoch_key_commitment: &bundle.epoch_key_commitment,
         policy: &policy,
         device_wraps_digest: &bundle.device_wraps_digest,
@@ -137,7 +137,7 @@ pub(super) fn check_coverage(
         .zip(&key_ids)
         .map(|(s, ids)| DeviceSnapshot {
             did: &s.did,
-            identity_cid: &s.identity_cid,
+            identity_record_id: &s.identity_record_id,
             identity_seq: s.identity_seq,
             key_ids: ids,
         })
@@ -147,7 +147,7 @@ pub(super) fn check_coverage(
         .iter()
         .map(|n| NotWrapped {
             did: &n.did,
-            identity_cid: &n.identity_cid,
+            identity_record_id: &n.identity_record_id,
             identity_seq: n.identity_seq,
         })
         .collect();
@@ -177,7 +177,13 @@ pub(super) fn seq_floor(map: &BTreeMap<String, u64>) -> Vec<EngineSeqFloor> {
 /// What one verified identity record establishes, in the shape the acceptance rules read.
 pub(super) struct Reading {
     pub(super) did: String,
-    pub(super) cid: String,
+    /// The record id this reader derived, which is what the minter's claim is compared against.
+    ///
+    /// ⚡⚡ **It was the CID the caller said it fetched at (D64).** Coverage compares this against what
+    /// the minter said it read, so one signed identity record served at two addresses made two honest
+    /// readers disagree — the member came back `unverified`, and every device the epoch wrapped for
+    /// them stayed uncredited, for nothing anybody had done wrong.
+    pub(super) record_id: String,
     pub(super) seq: u64,
     pub(super) live: Vec<String>,
     pub(super) signing: [u8; 32],
@@ -249,11 +255,14 @@ pub(super) fn verify_readings(
     let mut readings = BTreeMap::new();
     let mut established: BTreeMap<String, Established> = BTreeMap::new();
     for located in resolved {
-        // The links this record must attach to, oldest first. ⓘ Only the last carries an address:
-        // the rest are a rotation's intermediate records, which are proved by their signatures.
-        let mut walk: Vec<(&EngineIdentityRecord, Option<&str>)> =
-            located.chain.iter().map(|r| (r, None)).collect();
-        walk.push((&located.record, Some(located.cid.as_str())));
+        // The links this record must attach to, oldest first.
+        //
+        // ⚡ **Every one of them now carries an identifier, and it is one this engine derives.** The
+        // intermediate records of a rotation used to pass `None` — they had no address anybody had
+        // reported — and only the last one carried the CID the caller said it fetched. So the
+        // equal-sequence rule saw a value chosen by whoever served the bytes, and only sometimes.
+        let mut walk: Vec<&EngineIdentityRecord> = located.chain.iter().collect();
+        walk.push(&located.record);
         let mut devices = Vec::new();
         let (mut anchor, first_contact) = match identities.get(&located.record.did) {
             Some(known) => (known.clone(), false),
@@ -262,17 +271,20 @@ pub(super) fn verify_readings(
                 // behind the oldest record handed in, so it is *adopted* rather than checked — and
                 // the caller is told, because a client that cannot tell this moment from the others
                 // is one that can never know when to ask for a Shadow Seal.
-                let (oldest, cid) = walk.remove(0);
+                let oldest = walk.remove(0);
                 let fp = verify_identity_record(oldest)?;
                 devices.extend(devices_of(oldest)?);
-                (IdentityAnchor::adopt(oldest, &fp, cid), true)
+                (
+                    IdentityAnchor::adopt(oldest, &fp, &verified_record_id(oldest)?),
+                    true,
+                )
             }
         };
         let mut identity_fp = anchor.head.identity_fp.clone();
-        for (next, cid) in walk {
+        for next in walk {
             let fp = verify_identity_record(next)?;
             identity_fp = fp.identity.clone();
-            anchor.admit(next, &fp, cid)?;
+            anchor.admit(next, &fp, &verified_record_id(next)?)?;
             devices.extend(devices_of(next)?);
         }
         established.insert(
@@ -296,7 +308,7 @@ pub(super) fn verify_readings(
         )?;
         let reading = Reading {
             did: located.record.did.clone(),
-            cid: located.cid.clone(),
+            record_id: verified_record_id(&located.record)?,
             seq: located.record.identity_seq,
             live,
             signing,
@@ -336,7 +348,7 @@ pub(super) fn commits_to(
         &EpochKeyCommitCtx {
             channel: ChannelIdentity::new(founded_by, &bundle.channel_id),
             epoch_number: bundle.epoch_number,
-            previous_bundle_cid: bundle.previous_bundle_cid.as_deref(),
+            previous_branch_id: bundle.previous_branch_id.as_deref(),
             member_set_hash: &bundle.member_set_hash,
         },
     )?;
@@ -358,11 +370,9 @@ pub(super) fn head_of(channel: &EngineChannelIdentity, state: &ChannelState) -> 
     let tip = state.branches.tip();
     EngineChannelHead {
         channel: channel.clone(),
-        epoch_id: tip
-            .map(|b| b.located.bundle.epoch_id.clone())
-            .unwrap_or_default(),
-        epoch_number: tip.map(|b| b.located.bundle.epoch_number).unwrap_or(0),
-        cid: canonical.tip.clone().unwrap_or_default(),
+        epoch_id: tip.map(|b| b.bundle.epoch_id.clone()).unwrap_or_default(),
+        epoch_number: tip.map(|b| b.bundle.epoch_number).unwrap_or(0),
+        branch_id: canonical.tip.clone().unwrap_or_default(),
         seq_floor: seq_floor(&state.floor),
         contested: canonical.contested(),
         branches: canonical.branches.clone(),
@@ -371,7 +381,7 @@ pub(super) fn head_of(channel: &EngineChannelIdentity, state: &ChannelState) -> 
             .rebase
             .iter()
             .map(|r| EngineRebase {
-                cid: r.cid.clone(),
+                branch_id: r.branch_id.clone(),
                 onto: r.onto.clone(),
             })
             .collect(),

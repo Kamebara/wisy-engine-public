@@ -253,21 +253,27 @@ impl NodeEngine {
         &mut self,
         env: Env,
         channel: JsUnknown,
-        yields_to: String,
+        height: BigInt,
+        parent: Option<String>,
     ) -> Result<JsUnknown> {
         let channel: engine::EngineChannelIdentity = env.from_js_value(channel)?;
         let statement = self
             .inner
-            .withdraw_at(&channel, &yields_to)
+            .withdraw_at(&channel, height.get_u64().1, parent.as_deref())
             .map_err(to_napi)?;
         env.to_js_value(&statement)
     }
 
     /// Sign a vote carrying one rival at a contested height. `k = ⌊n/2⌋ + 1` of them move the tip.
     #[napi(js_name = "voteFor")]
-    pub fn vote_for(&mut self, env: Env, channel: JsUnknown, cid: String) -> Result<JsUnknown> {
+    pub fn vote_for(
+        &mut self,
+        env: Env,
+        channel: JsUnknown,
+        branch_id: String,
+    ) -> Result<JsUnknown> {
         let channel: engine::EngineChannelIdentity = env.from_js_value(channel)?;
-        let statement = self.inner.vote_for(&channel, &cid).map_err(to_napi)?;
+        let statement = self.inner.vote_for(&channel, &branch_id).map_err(to_napi)?;
         env.to_js_value(&statement)
     }
 
@@ -584,6 +590,29 @@ pub fn verify_identity_record(env: Env, record: JsUnknown) -> Result<JsUnknown> 
     let record: engine::EngineIdentityRecord = env.from_js_value(record)?;
     let fingerprints = engine::verify_identity_record(&record).map_err(to_napi)?;
     env.to_js_value(&fingerprints)
+}
+
+/// The record id of a verified identity record — what a minter cites about a member, and what every
+/// reader derives for itself when it checks that citation (D64).
+///
+/// ⚠⚠ **It is a name for what the author signed, and never the address the record was fetched at.**
+/// An address is chosen by whoever serves the bytes, so comparing one made two honest readers of the
+/// same record disagree — and, on the epoch side, made one signed record at two addresses read as two.
+#[napi(js_name = "identityRecordId")]
+pub fn identity_record_id(env: Env, record: JsUnknown) -> Result<String> {
+    let record: engine::EngineIdentityRecord = env.from_js_value(record)?;
+    engine::verified_record_id(&record).map_err(to_napi)
+}
+
+/// The branch id of one epoch bundle — the name every call that speaks *about* a record takes: which
+/// rival to vote for, whether a root is held, which branch to forget (D64).
+///
+/// ⚡ Computed here from a bundle the caller already holds, so two callers with one signed record get
+/// one answer. ⓘ A chain's *predecessor* needs no call: it is `channelHead().branchId`.
+#[napi(js_name = "branchId")]
+pub fn branch_id(env: Env, bundle: JsUnknown) -> Result<String> {
+    let bundle: engine::EngineBundle = env.from_js_value(bundle)?;
+    engine::branch_id(&bundle).map_err(to_napi)
 }
 
 /// Verify that `next` is the identity `previous` handed over to. Returns `next`'s fingerprints; throws

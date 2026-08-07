@@ -17,27 +17,23 @@ fn only_the_sender_a_message_names_can_have_sealed_it() {
     // that opens correctly and is attributed to them. The AAD does not help: it binds the very
     // coordinates the forger chose. ⇒ what a ratchet alone gives is group authentication, and
     // nothing about which member wrote a message (Q24).
-    let (mut alice, bob, _bundle, dev) = talking();
+    let (mut alice, bob, bundle, dev) = talking();
+    let branch = bid(&bundle);
     // Everything below is derived from what **Bob**, an ordinary member, already holds — and the
     // forgery is signed, with Bob's own real device key, so nothing about it is malformed. It is
     // simply not Alice's.
     let root = bob.epoch_key(&chan(), "chan_epoch_1").unwrap().clone();
-    let key = wisy_protocol::message::message_key_at(
-        root.as_slice(),
-        "bafy-chan_epoch_1",
-        "did:plc:alice",
-        &dev,
-        0,
-    )
-    .unwrap();
+    let key =
+        wisy_protocol::message::message_key_at(root.as_slice(), &branch, "did:plc:alice", &dev, 0)
+            .unwrap();
     let coord = wisy_protocol::message::RatchetPos {
-        branch_cid: "bafy-chan_epoch_1",
+        branch_id: &branch,
         sender_did: "did:plc:alice",
         key_id: &dev,
         pos: 0,
     };
     let iv = [7u8; NONCE_LEN];
-    let branch_tag = derive_branch_tag(root.as_slice(), &channel_of(&chan()), "bafy-chan_epoch_1");
+    let branch_tag = derive_branch_tag(root.as_slice(), &channel_of(&chan()), &branch);
     let ciphertext = wisy_protocol::message::seal_v2(&key, &coord, &iv, b"alice never said this");
     let mallory = bob.device_keys.values().next().expect("Bob's own device");
     let forged = EngineSealedMessage {
@@ -209,7 +205,11 @@ fn a_message_still_opens_after_its_package_leaves_the_current_record() {
     bob.identities
         .get_mut("did:plc:alice")
         .expect("Alice is established")
-        .admit(&pruned, &verify_identity_record(&pruned).unwrap(), None)
+        .admit(
+            &pruned,
+            &verify_identity_record(&pruned).unwrap(),
+            &verified_record_id(&pruned).unwrap(),
+        )
         .unwrap();
 
     // ⇒ The key id is gone from who she is now, and the catalog still says what it was.
@@ -366,8 +366,8 @@ fn evidence_that_arrives_late_makes_a_sender_readable_without_a_new_epoch() {
     // channel continued from* was settled by the acceptance.
     let after = carol.channel_head(&chan()).unwrap();
     assert_eq!(
-        (after.cid, after.epoch_number),
-        (before.cid, before.epoch_number)
+        (after.branch_id, after.epoch_number),
+        (before.branch_id, before.epoch_number)
     );
     // ⓘ Nor did it forget what it had already heard — a position consumed stays consumed.
     assert_eq!(
@@ -385,8 +385,15 @@ fn late_evidence_about_somebody_this_epoch_does_not_cite_establishes_nothing() {
     let mut carol = engine("did:plc:carol", 3);
     accept(&mut carol, &bundle, vec![readings[0].clone()]).unwrap();
 
-    let mut elsewhere = reading_of(&bob, &bm);
-    elsewhere.cid = "bafy-some-other-record".into();
+    // ⓘ A genuinely different record of the same person — a later revision. Under D64 a *different
+    // address* is no longer a different record, so expressing this needs different contents.
+    let elsewhere = reading_of(
+        &bob,
+        &EngineMember {
+            identity_seq: 4,
+            ..bm.clone()
+        },
+    );
     let answered = accept(&mut carol, &bundle, vec![elsewhere]).unwrap();
     assert_eq!(answered.unverified, vec!["did:plc:bob".to_string()]);
     assert!(!carol.identities.contains_key("did:plc:bob"));
@@ -466,7 +473,7 @@ fn forgetting_an_epoch_takes_every_key_derived_from_it() {
     // purpose — so the erasure left behind precisely the secrets the root was erased to destroy,
     // and sealed them into every checkpoint written afterwards.
     let (mut alice, mut bob, bundle, _members, _readings, dev) = talking_with_records();
-    let cid = format!("bafy-{}", bundle.epoch_id);
+    let cid = bid(&bundle);
     for text in [b"one".as_slice(), b"two".as_slice()] {
         let msg = alice.seal_message(&chan(), &dev, text).unwrap();
         bob.open_message(&chan(), &msg).unwrap();
@@ -578,13 +585,14 @@ fn chains_and_skipped_keys_grow_with_every_admitted_device_and_nothing_caps_them
                     .clone()
             })
             .collect();
-        members.push(EngineMember {
+        let m = EngineMember {
             did: format!("did:plc:sybil{i}"),
             is_operator: false,
-            identity_cid: format!("bafy-did:plc:sybil{i}"),
+            identity_record_id: String::new(),
             identity_seq: 1,
             device_keys: keys,
-        });
+        };
+        members.push(cited(s, m));
     }
     let readings: Vec<EngineLocatedIdentity> = core::iter::once(reading_of(&alice, &members[0]))
         .chain(

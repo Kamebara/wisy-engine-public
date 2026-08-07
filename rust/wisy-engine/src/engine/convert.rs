@@ -178,7 +178,7 @@ pub(super) fn digests(
         .zip(&key_ids)
         .map(|(s, ids)| DeviceSnapshot {
             did: &s.did,
-            identity_cid: &s.identity_cid,
+            identity_record_id: &s.identity_record_id,
             identity_seq: s.identity_seq,
             key_ids: ids,
         })
@@ -187,7 +187,7 @@ pub(super) fn digests(
         .iter()
         .map(|n| NotWrapped {
             did: &n.did,
-            identity_cid: &n.identity_cid,
+            identity_record_id: &n.identity_record_id,
             identity_seq: n.identity_seq,
         })
         .collect();
@@ -235,21 +235,22 @@ pub(super) fn to_policy(p: &EnginePolicy) -> Result<Policy> {
 ///
 /// ⚡⚡ **`Option` is genesis's, not a writer's.** Both fields exist as options because height 1 has no
 /// predecessor and no encoding can supply a statement nobody made — the same rule the epoch-key
-/// commitment applies to `previousBundleCid`. What they must never be is *optional to state*: an
+/// commitment applies to `previousBranchId`. What they must never be is *optional to state*: an
 /// optional field is a check a writer can decline, and the rule checks a claim rather than deciding
 /// whether the claim was worth making.
 ///
 /// ⓘ The two are not duplicates of each other. The member-set hash is what a verifier can check
-/// offline against a predecessor already in hand; the CID is what pins *which* of two rivals at that
-/// height — and the engine can only carry it, because computing a record's address is the host's.
+/// offline against a predecessor already in hand; the branch id is what pins *which* of two rivals at
+/// that height — and since D64 the engine can **check** it rather than carry it, because a branch id
+/// is derived from bytes somebody signed instead of from where they were served.
 pub(super) fn names_its_predecessor(
     epoch_number: u64,
     previous_member_set_hash: Option<&str>,
-    previous_bundle_cid: Option<&str>,
+    previous_branch_id: Option<&str>,
 ) -> Result<()> {
     let genesis = epoch_number == 1;
-    let named = previous_member_set_hash.is_some() && previous_bundle_cid.is_some();
-    let silent = previous_member_set_hash.is_none() && previous_bundle_cid.is_none();
+    let named = previous_member_set_hash.is_some() && previous_branch_id.is_some();
+    let silent = previous_member_set_hash.is_none() && previous_branch_id.is_none();
     match (genesis, named, silent) {
         (true, _, true) => Ok(()),
         (true, _, _) => Err(EngineError::Invalid(
@@ -260,6 +261,44 @@ pub(super) fn names_its_predecessor(
             "an epoch above genesis must name the epoch it was built on",
         )),
     }
+}
+
+/// The branch id of one epoch bundle — a hash of the bytes its minter signed (D64).
+///
+/// ⚡⚡ **Computed, never supplied, and the difference is the whole decision.** A caller needs this
+/// value to speak *about* a record — to vote for one rival at a contested height, to ask whether its
+/// root is held, to forget it — and every one of those calls takes an id. What none of them does is
+/// let a caller **introduce** a record under a name of their choosing: the id of an accepted record is
+/// derived by this engine from the bundle it accepted, and this function derives it from a bundle the
+/// caller already has. Two callers holding one signed record therefore get one answer.
+pub fn branch_id(bundle: &EngineBundle) -> Result<String> {
+    branch_id_of(bundle)
+}
+
+/// The branch id of a bundle this engine holds: a hash of the bytes its minter signed.
+///
+/// ⚡⚡ **Derived here and never accepted from anywhere.** There is no parameter for it on any engine
+/// call, and that is the whole of D64's first clause: a name a caller can supply is a name a caller
+/// can duplicate, and one signed record under two names was two records nobody minted. ⓘ Fallible
+/// only in the policy translation, which every other reader of this bundle performs too.
+pub(super) fn branch_id_of(bundle: &EngineBundle) -> Result<String> {
+    let policy = to_policy(&bundle.policy)?;
+    Ok(wire::branch_id(&DeviceBundleHeader {
+        protocol_version: bundle.protocol_version,
+        channel_id: &bundle.channel_id,
+        epoch_id: &bundle.epoch_id,
+        epoch_number: bundle.epoch_number,
+        previous_epoch_id: bundle.previous_epoch_id.as_deref(),
+        created_by: &bundle.created_by,
+        created_at: bundle.created_at,
+        member_set_hash: &bundle.member_set_hash,
+        previous_member_set_hash: bundle.previous_member_set_hash.as_deref(),
+        previous_branch_id: bundle.previous_branch_id.as_deref(),
+        epoch_key_commitment: &bundle.epoch_key_commitment,
+        policy: &policy,
+        device_wraps_digest: &bundle.device_wraps_digest,
+        device_claims_digest: &bundle.device_claims_digest,
+    }))
 }
 
 pub(super) fn to_authority(token: &str) -> Result<Authority> {

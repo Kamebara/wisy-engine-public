@@ -177,9 +177,8 @@ impl Engine {
         // epoch below the tip is one this device is still expected to be able to open.
         let mut roots = Vec::new();
         for branch in branches.all() {
-            let at = &branch.located;
-            if let Some(key) = self.open_epoch(&channel.founded_by, &at.bundle, &at.rkey)? {
-                roots.push((at.clone(), key));
+            if let Some(key) = self.open_epoch(&channel.founded_by, &branch.bundle)? {
+                roots.push(((branch.branch_id.clone(), branch.bundle.clone()), key));
             }
         }
         // ⚠⚠ **And the whole set of them is decided before any of it goes in.** Held one at a time

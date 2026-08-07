@@ -16,7 +16,7 @@
 //! That is how *"an unanswered PDS is not a cryptographic fact"* becomes the shape of the record
 //! rather than a rule to remember.
 //!
-//! **⚠⚠ Nothing here is a freshness check, and there is no such thing.** A cited `identityCid` fixes
+//! **⚠⚠ Nothing here is a freshness check, and there is no such thing.** A cited `identityRecordId` fixes
 //! *the authoritative snapshot for this transition* and proves nothing whatever about a newer record
 //! existing — no artefact can prove the absence of a later one. What [`verify_device_coverage`]
 //! enforces instead is a **ratchet**: a cited `identitySeq` may never go below what an earlier epoch
@@ -73,7 +73,7 @@ pub struct DeviceSnapshot<'a> {
     pub did: &'a str,
     /// Content address of the identity record the minter used. ⚠ Authority for *this* transition, and
     /// never evidence that no newer record exists.
-    pub identity_cid: &'a str,
+    pub identity_record_id: &'a str,
     /// The `identitySeq` that record carried.
     pub identity_seq: u64,
     /// The live key ids the minter saw in it, and therefore the ones it is obliged to wrap for.
@@ -89,7 +89,7 @@ pub struct NotWrapped<'a> {
     /// The member who received nothing.
     pub did: &'a str,
     /// Content address of the identity record that had no live key in it.
-    pub identity_cid: &'a str,
+    pub identity_record_id: &'a str,
     /// The `identitySeq` that record carried.
     pub identity_seq: u64,
 }
@@ -122,7 +122,7 @@ pub enum ResolvedIdentity<'a> {
         /// ⚠ Carried so the rule can tell **which question was answered**. Reading the member's
         /// *latest* record instead of the cited one is a different question, and citing an older
         /// record is legitimate here — so the two can differ without anybody having lied.
-        identity_cid: &'a str,
+        identity_record_id: &'a str,
         /// The `identitySeq` the resolved record actually carries.
         identity_seq: u64,
         /// The key ids live at the epoch's signed `created_at`, sorted.
@@ -328,7 +328,7 @@ pub fn verify_device_coverage(
     let mut unaddressable: BTreeSet<&str> = BTreeSet::new();
     for s in view.snapshots {
         if claimed
-            .insert(s.did, (s.identity_cid, s.identity_seq))
+            .insert(s.did, (s.identity_record_id, s.identity_seq))
             .is_some()
         {
             return Err(CoverageRefusal::ContradictoryDeviceClaim {
@@ -338,7 +338,7 @@ pub fn verify_device_coverage(
     }
     for n in view.not_wrapped {
         if claimed
-            .insert(n.did, (n.identity_cid, n.identity_seq))
+            .insert(n.did, (n.identity_record_id, n.identity_seq))
             .is_some()
         {
             return Err(CoverageRefusal::ContradictoryDeviceClaim {
@@ -431,7 +431,7 @@ pub fn verify_device_coverage(
     let mut unverified: Vec<String> = Vec::new();
     for (did, (cid, seq)) in &claimed {
         let Some(ResolvedIdentity::Seen {
-            identity_cid,
+            identity_record_id,
             identity_seq,
             live_key_ids,
             ..
@@ -443,7 +443,7 @@ pub fn verify_device_coverage(
         // ⚠ A reader that fetched something other than the cited record answered a different question,
         // and an answer to a different question is not an answer. It is not a refusal either: the
         // minter is entitled to cite an older record, so a disagreement here accuses nobody.
-        if identity_cid != cid {
+        if identity_record_id != cid {
             unverified.push((*did).to_string());
             continue;
         }
@@ -555,7 +555,7 @@ mod tests {
     ) -> DeviceSnapshot<'a> {
         DeviceSnapshot {
             did,
-            identity_cid: cid,
+            identity_record_id: cid,
             identity_seq: seq,
             key_ids,
         }
@@ -591,7 +591,7 @@ mod tests {
 
     fn seen_at<'a>(cid: &'a str, seq: u64, live: &'a [&'a str]) -> ResolvedIdentity<'a> {
         ResolvedIdentity::Seen {
-            identity_cid: cid,
+            identity_record_id: cid,
             identity_seq: seq,
             live_key_ids: live,
             signing_public: &SIGNING,
@@ -760,7 +760,7 @@ mod tests {
             snapshots: &snapshots,
             not_wrapped: &[NotWrapped {
                 did: "did:plc:bob",
-                identity_cid: CID,
+                identity_record_id: CID,
                 identity_seq: 7,
             }],
         };
@@ -1081,7 +1081,7 @@ mod tests {
             snapshots: &snapshots,
             not_wrapped: &[NotWrapped {
                 did: "did:plc:bob",
-                identity_cid: "bafy-bob",
+                identity_record_id: "bafy-bob",
                 identity_seq: 7,
             }],
         };

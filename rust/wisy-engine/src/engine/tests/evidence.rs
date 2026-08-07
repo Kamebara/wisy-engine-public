@@ -44,7 +44,14 @@ fn liveness_is_read_off_the_record_and_not_claimed() {
     let mut revoked = bm.clone();
     revoked.device_keys[0].revoked_at = Some(NOW);
     let readings = vec![reading_of(&alice, &am), reading_of(&bob, &revoked)];
-    let bundle = provision(&mut alice, vec![am, bm]);
+    // ⓘ The minter cites the record the reader will fetch — the one showing the key revoked — and
+    // wraps for the key anyway. Citing anything else would be a *different* fault: coverage would
+    // answer `unverified`, because the reader resolved a record this epoch does not name.
+    let claimed = EngineMember {
+        identity_record_id: record_id_of(&bob, &revoked),
+        ..bm
+    };
+    let bundle = provision(&mut alice, vec![am, claimed]);
 
     let mut carol = engine("did:plc:carol", 4);
     assert_eq!(
@@ -94,11 +101,12 @@ fn a_second_identity_under_a_did_the_chain_already_anchored_is_refused() {
     .unwrap();
 
     let mut forger = engine("did:plc:alice", 9);
-    let forged = EngineMember {
-        identity_cid: "bafy-alice-forged".into(),
+    let mut forged = EngineMember {
+        identity_record_id: String::new(),
         identity_seq: 2,
         ..member_of(&mut forger, true)
     };
+    forged.identity_record_id = record_id_of(&forger, &forged);
     let forged_reading = reading_of(&forger, &forged);
     // ⓘ It is a faultless record on its own, and the test says so out loud: the one-record
     // verifier is not what is being fixed, and a reader holding only this cannot see anything.
@@ -124,9 +132,8 @@ pub(super) fn rotate(
     seq: u64,
     at: &str,
 ) -> (EngineMember, EngineLocatedIdentity) {
-    let cid = format!("bafy-alice-{seq}");
-    let member = EngineMember {
-        identity_cid: cid.clone(),
+    let mut member = EngineMember {
+        identity_record_id: String::new(),
         identity_seq: seq,
         ..member_of(next, true)
     };
@@ -140,11 +147,14 @@ pub(super) fn rotate(
             keys: member.device_keys.clone(),
         },
     );
+    // ⓘ Derived from the record just signed — a rotated record is not one `reading_of` can rebuild,
+    // so this is the one place a test asks the verifier directly.
+    member.identity_record_id = verified_record_id(&record).unwrap();
     (
         member,
         EngineLocatedIdentity {
             record,
-            cid,
+            cid: format!("bafy-alice-{seq}"),
             chain: Vec::new(),
         },
     )
@@ -239,10 +249,11 @@ fn an_identity_record_older_than_the_one_established_is_refused() {
     // and an honest history is made of.
     let mut alice = engine("did:plc:alice", 1);
     let mut bob = engine("did:plc:bob", 2);
-    let am = EngineMember {
+    let at_four = EngineMember {
         identity_seq: 4,
         ..member_of(&mut alice, true)
     };
+    let am = cited(&alice, at_four);
     let bm = member_of(&mut bob, false);
     let bobs = reading_of(&bob, &bm);
     let first = provision(&mut alice, vec![am.clone(), bm.clone()]);
@@ -253,10 +264,13 @@ fn an_identity_record_older_than_the_one_established_is_refused() {
     )
     .unwrap();
 
-    let older = EngineMember {
-        identity_seq: 2,
-        ..am
-    };
+    let older = cited(
+        &alice,
+        EngineMember {
+            identity_seq: 2,
+            ..am
+        },
+    );
     let second = provision_at(&mut alice, 2, Some(&first), vec![older.clone(), bm]);
     assert_eq!(
         accept(&mut bob, &second, vec![reading_of(&alice, &older), bobs]).err(),
@@ -288,11 +302,12 @@ fn a_restart_does_not_reopen_the_identity_a_chain_established() {
     next_session.import_channel_checkpoint(&sealed).unwrap();
 
     let mut forger = engine("did:plc:alice", 9);
-    let forged = EngineMember {
-        identity_cid: "bafy-alice-forged".into(),
+    let mut forged = EngineMember {
+        identity_record_id: String::new(),
         identity_seq: 2,
         ..member_of(&mut forger, true)
     };
+    forged.identity_record_id = record_id_of(&forger, &forged);
     let forged_reading = reading_of(&forger, &forged);
     let second = provision_at(&mut forger, 2, Some(&first), vec![forged, bm]);
     assert_eq!(
@@ -320,21 +335,22 @@ fn an_identity_this_engine_anchored_holds_in_every_channel() {
     accept(&mut bob, &real, vec![reading_of(&alice, &am), bobs.clone()]).unwrap();
 
     let mut forger = engine("did:plc:alice", 9);
-    let forged = EngineMember {
-        identity_cid: "bafy-alice-forged".into(),
+    let mut forged = EngineMember {
+        identity_record_id: String::new(),
         identity_seq: 2,
         ..member_of(&mut forger, true)
     };
+    forged.identity_record_id = record_id_of(&forger, &forged);
     let forged_reading = reading_of(&forger, &forged);
     let hers = mallory
         .provision_epoch(EngineProvisionParams {
             channel: founded("did:plc:mallory", "hers"),
             epoch_id: "hers_epoch_1".into(),
-            bundle_rkey: "3kbundle1".into(),
+
             epoch_number: 1,
             previous_epoch_id: None,
             previous_member_set_hash: None,
-            previous_bundle_cid: None,
+            previous_branch_id: None,
             created_at: NOW,
             policy: default_policy(),
             members: vec![mm.clone(), forged, bm],
@@ -515,16 +531,12 @@ fn a_retired_signing_key_no_longer_advances_a_chain_the_rotation_never_reached()
         founded("did:plc:mallory", "hers"),
         2,
         Some(&stale),
-        Some("bafy-chan_epoch_1-1".into()),
+        Some(bid(&stale)),
         vec![mm.clone(), am.clone(), bm],
     );
     let refused = bob
         .accept_epoch(EngineAcceptParams {
-            next: EngineLocatedBundle {
-                bundle: stolen,
-                rkey: "3kbundle2".into(),
-                cid: "bafy-hers-2".into(),
-            },
+            next: located_at(&stolen, "hers-2"),
             founded_by: "did:plc:mallory".into(),
             resolved: vec![reading_of(&mallory, &mm), reading_of(&alice, &am), bobs],
         })
@@ -548,7 +560,7 @@ fn a_retired_signing_key_no_longer_advances_a_chain_the_rotation_never_reached()
     let head = bob
         .channel_head(&founded("did:plc:mallory", "hers"))
         .unwrap();
-    assert_eq!(head.cid, "bafy-chan_epoch_1-1");
+    assert_eq!(head.branch_id, bid(&stale));
     assert!(bob
         .holds_epoch(&founded("did:plc:mallory", "hers"), "chan_epoch_1")
         .unwrap());
@@ -573,10 +585,11 @@ fn a_checkpoint_that_disagrees_about_who_a_member_is_refuses_the_import() {
     // served a forgery there, where nothing it held could yet contradict it.
     let mut other_session = engine("did:plc:bob", 2);
     let mut forger = engine("did:plc:alice", 7);
-    let forged = EngineMember {
-        identity_cid: "bafy-alice-forged".into(),
+    let mut forged = EngineMember {
+        identity_record_id: String::new(),
         ..member_of(&mut forger, false)
     };
+    forged.identity_record_id = record_id_of(&forger, &forged);
     let hers = provision_naming(
         &mut mallory,
         founded("did:plc:mallory", "hers"),
@@ -626,11 +639,12 @@ fn a_second_identity_record_at_one_sequence_is_refused() {
     .unwrap();
 
     let extra = alice.mint_device_key("dev2", NOW).unwrap();
-    let equivocal = EngineMember {
-        identity_cid: "bafy-alice-also-one".into(),
+    let mut equivocal = EngineMember {
+        identity_record_id: String::new(),
         device_keys: vec![am.device_keys[0].clone(), extra.key.clone()],
         ..am
     };
+    equivocal.identity_record_id = record_id_of(&alice, &equivocal);
     let second = provision_at(&mut alice, 2, Some(&first), vec![equivocal.clone(), bm]);
     assert_eq!(
         accept(
@@ -662,10 +676,11 @@ fn a_record_the_epoch_does_not_cite_establishes_nothing() {
     let first = provision(&mut alice, vec![am.clone(), bm.clone(), cm.clone()]);
 
     let mut forger = engine("did:plc:carol", 9);
-    let forged = EngineMember {
-        identity_cid: "bafy-carol-forged".into(),
+    let mut forged = EngineMember {
+        identity_record_id: String::new(),
         ..member_of(&mut forger, false)
     };
+    forged.identity_record_id = record_id_of(&forger, &forged);
     let accepted = accept(
         &mut bob,
         &first,
@@ -717,14 +732,18 @@ fn the_minters_key_is_read_off_the_record_this_epoch_cites() {
     let mut bob = engine("did:plc:bob", 2);
     let bm = member_of(&mut bob, false);
     let bobs = reading_of(&bob, &bm);
+    let base = member_of(&mut forger, true);
+    // ⓘ The epoch cites a record that is genuinely not the one handed over: a second revision of the
+    // same identity, whose id is a different value because its contents are.
+    let elsewhere = EngineMember {
+        identity_seq: 9,
+        ..base.clone()
+    };
     let am = EngineMember {
-        identity_cid: "bafy-alice-real".into(),
-        ..member_of(&mut forger, true)
+        identity_record_id: record_id_of(&forger, &elsewhere),
+        ..base
     };
-    let forged_reading = EngineLocatedIdentity {
-        cid: "bafy-alice-forged".into(),
-        ..reading_of(&forger, &am)
-    };
+    let forged_reading = reading_of(&forger, &am);
     let bundle = provision(&mut forger, vec![am, bm]);
     assert_eq!(
             accept(&mut bob, &bundle, vec![forged_reading, bobs]).err(),
@@ -732,4 +751,35 @@ fn the_minters_key_is_read_off_the_record_this_epoch_cites() {
                 "the record resolved for the minter is not the one this epoch cites, so who signed it is unestablished"
             ))
         );
+}
+
+#[test]
+fn one_identity_record_served_from_two_places_is_one_record() {
+    // ⛔ **Attack test 5, and the mirror of what the same fault did to bundles.** The equal-sequence
+    // rule compared the *address* a record was fetched at, so one signed identity record served twice
+    // read as **an equivocation its author never committed** — an accusation manufactured by whoever
+    // stored the bytes, against somebody who signed once.
+    //
+    // ⇒ where the bundle path over-accepted (one record became two), this path over-refused. One
+    // cause: the value being compared was chosen by the party serving it.
+    let mut alice = engine("did:plc:alice", 1);
+    let mut bob = engine("did:plc:bob", 2);
+    let (am, bm) = (member_of(&mut alice, true), member_of(&mut bob, false));
+    let bobs = reading_of(&bob, &bm);
+    let first = provision(&mut alice, vec![am.clone(), bm.clone()]);
+    let alices = reading_of(&alice, &am);
+    accept(&mut bob, &first, vec![alices.clone(), bobs.clone()]).unwrap();
+
+    // The same record, byte for byte, from somewhere else entirely.
+    let elsewhere = EngineLocatedIdentity {
+        cid: "bafy-a-mirror-of-alices-repository".into(),
+        ..alices
+    };
+    let second = provision_at(&mut alice, 2, Some(&first), vec![am, bm]);
+    let accepted = accept(&mut bob, &second, vec![elsewhere, bobs]).unwrap();
+
+    // ⇒ Nothing is refused, and — the half that matters — alice is still **confirmed**, so the
+    // devices this epoch wrapped for her are credited rather than left unattributable.
+    assert!(accepted.unverified.is_empty());
+    assert_eq!(bob.channel_head(&chan()).unwrap().epoch_number, 2);
 }

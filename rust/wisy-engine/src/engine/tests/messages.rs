@@ -157,18 +157,20 @@ fn a_restart_keeps_the_send_counter_and_every_position_already_consumed() {
     let am = EngineMember {
         did: alice.did().to_string(),
         is_operator: true,
-        identity_cid: format!("bafy-{}", alice.did()),
+        identity_record_id: String::new(),
         identity_seq: 1,
         device_keys: vec![a_mint.key.clone()],
     };
+    let am = cited(&alice, am);
     let mint = bob.mint_device_key("dev", NOW).unwrap();
     let bm = EngineMember {
         did: bob.did().to_string(),
         is_operator: false,
-        identity_cid: format!("bafy-{}", bob.did()),
+        identity_record_id: String::new(),
         identity_seq: 1,
         device_keys: vec![mint.key.clone()],
     };
+    let bm = cited(&bob, bm);
     let readings = vec![reading_of(&alice, &am), reading_of(&bob, &bm)];
     let bundle = provision(&mut alice, vec![am, bm]);
     accept(&mut bob, &bundle, readings.clone()).unwrap();
