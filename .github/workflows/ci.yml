@@ -65,8 +65,14 @@ jobs:
       - name: Cache
         uses: Swatinem/rust-cache@v2
 
+      # Pinned, because the action's `latest` is a tag lookup rather than a release: on 2026-08-07 it
+      # resolved to v0.15.0 in the morning and v0.9.1 in the afternoon, and 0.9.1 predates workspace
+      # inheritance in a manifest — so `license.workspace = true` stopped parsing, on a commit that
+      # touched no manifest. A build tool that can move backwards is one every run is a coin toss on.
       - name: Install wasm-pack
         uses: jetli/wasm-pack-action@v0.4.0
+        with:
+          version: v0.15.0
 
       - name: Build and test the WASM binding (Node)
         working-directory: bindings/wasm

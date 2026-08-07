@@ -58,8 +58,12 @@ jobs:
         with:
           workspaces: . -> target
 
+      # Pinned for the reason CI gives: the action's `latest` has resolved backwards to a wasm-pack
+      # that cannot read a workspace-inherited manifest key. ⚠ A release job is the worse place for it.
       - name: Install wasm-pack
         uses: jetli/wasm-pack-action@v0.4.0
+        with:
+          version: v0.15.0
 
       - uses: actions/setup-node@v4
         with:
