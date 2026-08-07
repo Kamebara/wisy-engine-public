@@ -433,7 +433,7 @@ impl core::fmt::Display for Refusal {
 /// comparison is against something nobody else had a hand in — where an address would have been the
 /// caller's account of where it looked (D64.1).
 ///
-/// `issuer_identity_fps` is what the **reader** found: for each DID it resolved, the fingerprint of the
+/// `issuer_signing_fps` is what the **reader** found: for each DID it resolved, the fingerprint of the
 /// signing key that member's current, verified, non-retired identity record publishes. ⚡⚡ **It is a
 /// separate argument because it is a separate kind of fact** — everything else here comes off two
 /// signed records, and this comes off a fetch nothing in the records can influence. ⓘ An issuer absent
@@ -443,7 +443,7 @@ pub fn verify_epoch_transition(
     next: &EpochView,
     creator_did: &str,
     previous_branch_id: &str,
-    issuer_identity_fps: &BTreeMap<&str, &str>,
+    issuer_signing_fps: &BTreeMap<&str, &str>,
 ) -> Result<TransitionDelta, Refusal> {
     if previous.channel_id != next.channel_id {
         return Err(Refusal::NotThisChannel);
@@ -616,7 +616,7 @@ pub fn verify_epoch_transition(
         &added,
         creator_did,
         &before,
-        issuer_identity_fps,
+        issuer_signing_fps,
     )?;
 
     // `BTreeMap` iterates in key order, so both lists are already DID-sorted and two clients that
@@ -645,7 +645,7 @@ fn check_admissions(
     added: &[String],
     creator_did: &str,
     before: &BTreeMap<String, Role>,
-    issuer_identity_fps: &BTreeMap<&str, &str>,
+    issuer_signing_fps: &BTreeMap<&str, &str>,
 ) -> Result<(), Refusal> {
     // ⛔ Checked before anybody is admitted **and before anybody is not**, because a door with no lock
     // reads as locked for exactly as long as nobody tries it. An epoch carrying this policy is refused
@@ -796,7 +796,7 @@ fn check_admissions(
                 // states it and the predecessor's signature covers it, so naming a record to look it
                 // up in would be a second, weaker statement of the same thing. ⚠ Required empty rather
                 // than ignored — a field a verifier skips for one mode is a field a forger fills.
-                if cap.issuer != gate_fp || !cap.issuer_identity_fp.is_empty() {
+                if cap.issuer != gate_fp || !cap.issuer_signing_fp.is_empty() {
                     return Err(Refusal::AdmissionIssuerNotAuthorised(did.clone()));
                 }
             }
@@ -810,7 +810,7 @@ fn check_admissions(
                     .get(cap.issuer)
                     .ok_or_else(|| Refusal::AdmissionIssuerNotAuthorised(did.clone()))?;
                 if !policy.may_admit.permits(cap.issuer, *role, creator_did)
-                    || cap.issuer_identity_fp.is_empty()
+                    || cap.issuer_signing_fp.is_empty()
                 {
                     return Err(Refusal::AdmissionIssuerNotAuthorised(did.clone()));
                 }
@@ -820,13 +820,13 @@ fn check_admissions(
                 // ⓘ A **signing-key** fingerprint, not a record id: a device added or revoked mints a
                 // new identity record under an unchanged key, and an invitation that died of that would
                 // be answering an authority question with an inventory fact.
-                let current = issuer_identity_fps
+                let current = issuer_signing_fps
                     .get(cap.issuer)
                     .ok_or_else(|| Refusal::AdmissionIssuerIdentityUnresolved(did.clone()))?;
-                if cap.issuer_identity_fp != *current {
+                if cap.issuer_signing_fp != *current {
                     return Err(Refusal::AdmissionIssuerKeyIsNotCurrent {
                         did: did.clone(),
-                        named: cap.issuer_identity_fp.to_string(),
+                        named: cap.issuer_signing_fp.to_string(),
                     });
                 }
             }
@@ -1527,7 +1527,7 @@ mod tests {
             joiner_did: joiner,
             mode: AdmitMode::Invite,
             issuer: "did:plc:bbb",
-            issuer_identity_fp: BOBS_KEY,
+            issuer_signing_fp: BOBS_KEY,
             rules_version: RULES_VERSION_FLOOR,
             not_before: 0,
             not_after: u64::MAX,
@@ -1561,7 +1561,7 @@ mod tests {
         minter: &str,
         policy: &Policy,
         admissions: &[Admission],
-        issuer_identity_fps: &BTreeMap<&str, &str>,
+        issuer_signing_fps: &BTreeMap<&str, &str>,
     ) -> Result<TransitionDelta, Refusal> {
         let before = [
             entry(CREATOR, Role::Operator),
@@ -1579,7 +1579,7 @@ mod tests {
             &next,
             CREATOR,
             PARENT,
-            issuer_identity_fps,
+            issuer_signing_fps,
         )
     }
 
@@ -1750,7 +1750,7 @@ mod tests {
         // ⛔ And an invite that will not say which key signed it — the shape that leaves the choice to
         // the verifier, which is the whole point of the field.
         let cap = AdmitCapability {
-            issuer_identity_fp: "",
+            issuer_signing_fp: "",
             ..bobs_invite()
         };
         let cap_id = capability_id(&cap);
@@ -1841,7 +1841,7 @@ mod tests {
         assert_eq!(
             spend(
                 AdmitCapability {
-                    issuer_identity_fp: "fp-of-a-key-bob-retired-years-ago",
+                    issuer_signing_fp: "fp-of-a-key-bob-retired-years-ago",
                     ..bobs_invite()
                 },
                 &invite,

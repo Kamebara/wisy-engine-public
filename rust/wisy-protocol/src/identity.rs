@@ -151,6 +151,18 @@ pub fn identity_fingerprint_transcript(
         .into_bytes()
 }
 
+/// The fingerprint of an Ed25519 signing public key: [`Fingerprints::signing`], on its own.
+///
+/// ⚡⚡ **One construction, because there is one value.** An admission capability names the key that
+/// signed it by this ([`crate::capability::AdmitCapability::issuer_signing_fp`]), and the party
+/// checking it derives the same thing from a verified identity record — two places, and a formula
+/// written twice is a formula one of them can change. ⓘ It takes no DID and no second key, which is the
+/// whole property the field rests on: a member who adds a device publishes a new identity record and
+/// the same fingerprint.
+pub fn signing_fingerprint(signing_public: &[u8; 32]) -> String {
+    sha256_b64(signing_public)
+}
+
 /// Compute the three fingerprints from PUBLIC keys alone (no private material). A verifier uses this to
 /// check that a public identity record's claimed fingerprints actually match its keys, and to source a
 /// Shadow Seal from a peer's published keys. Identical formula to [`Identity::fingerprints`].
@@ -161,7 +173,7 @@ pub fn fingerprints_from_public(
 ) -> Fingerprints {
     Fingerprints {
         ecdh: sha256_b64(ecdh_public),
-        signing: sha256_b64(signing_public),
+        signing: signing_fingerprint(signing_public),
         identity: sha256_b64(&identity_fingerprint_transcript(
             did,
             ecdh_public,

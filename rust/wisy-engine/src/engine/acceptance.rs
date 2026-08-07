@@ -174,6 +174,37 @@ pub(super) fn seq_floor(map: &BTreeMap<String, u64>) -> Vec<EngineSeqFloor> {
         .collect()
 }
 
+/// Which signing key each member may have issued an admission capability under, at this epoch.
+///
+/// ⚡⚡ **Derived, and never accepted.** An invite names the signing key that issued it, and the value
+/// that is compared against is built here out of what this engine established for itself: a record that
+/// passed [`verify_identity_record`], continued the identity the anchor already held for that DID, and
+/// that the **coverage** rule confirmed is the one this epoch cites. ⛔ A host able to state an issuer's
+/// key is a host able to state the fingerprint of a key it holds, with every other check still passing —
+/// which is why no form of this crosses the boundary as an argument.
+///
+/// ⓘ It is the key that record publishes at **this epoch's** instant, not the one the DID publishes
+/// today. Comparing against today's would make one rotation render every past epoch that ever carried an
+/// invitation unwalkable — the same over-binding [[D32.1e]] corrected, one scale up.
+///
+/// ⚠ The residual is the minter join's, unchanged and not made worse: at **first contact** the oldest
+/// record of a walk is adopted rather than proved ([[D56.1]]), so an issuer this engine is meeting for
+/// the first time is trusted exactly as far as the caller's oath about whose repository it read.
+///
+/// ⚡ A member coverage returned as `unverified` contributes **nothing** rather than a key nobody
+/// confirmed — so `AdmissionIssuerIdentityUnresolved` is what an unverified issuer produces, which is a
+/// refusal and not a skip.
+pub(super) fn issuer_signing_keys(
+    readings: &BTreeMap<String, Reading>,
+    verified: &VerifiedCoverage,
+) -> Vec<(String, String)> {
+    readings
+        .values()
+        .filter(|r| verified.confirmed().contains_key(r.did.as_str()))
+        .map(|r| (r.did.clone(), signing_fingerprint(&r.signing)))
+        .collect()
+}
+
 /// What one verified identity record establishes, in the shape the acceptance rules read.
 pub(super) struct Reading {
     pub(super) did: String,
@@ -409,10 +440,32 @@ pub(super) fn head_of(channel: &EngineChannelIdentity, state: &ChannelState) -> 
 ///
 /// `creator_did` is the channel's creator, which a caller walking a chain already established with
 /// [`verify_epoch_genesis`]. It is what `mayMint`/`mayAdmit: creator` are measured against.
+/// ⚠⚠ **This form knows no identities, so it can credit no invite.** An invite's issuer is checked
+/// against the signing-key fingerprint their identity record publishes, and that is a fact about
+/// records this function is never handed — so it passes an empty set, and an issuer nothing resolved is
+/// a **refusal** rather than a skip. ⇒ a channel using `invite` is verified through
+/// [`Engine::accept_epoch`], which derives those fingerprints from evidence it has verified itself.
+/// ⓘ Fail-closed by construction: an empty map can only ever refuse.
 pub fn verify_epoch_transition(
     previous: &EngineBundle,
     next: &EngineBundle,
     creator_did: &str,
+) -> Result<EngineTransitionDelta> {
+    verify_epoch_transition_with(previous, next, creator_did, &BTreeMap::new())
+}
+
+/// The same rule, judged against the issuer signing-key fingerprints a caller **verified for itself**.
+///
+/// ⚠⚠ **`pub(super)` on purpose.** These fingerprints are an admission authority, so a public form of
+/// this would be a host stating which key may issue invitations — and a host that can state that can
+/// state the fingerprint of a key it holds, with every other check still passing. The only caller is
+/// [`Engine::accept_epoch`], which derives them from records it verified, continued from the anchor,
+/// and that the coverage rule confirmed this epoch cites.
+pub(super) fn verify_epoch_transition_with(
+    previous: &EngineBundle,
+    next: &EngineBundle,
+    creator_did: &str,
+    issuer_signing_fps: &BTreeMap<&str, &str>,
 ) -> Result<EngineTransitionDelta> {
     verify_epoch_bundle(previous)?;
     verify_epoch_bundle(next)?;
@@ -423,18 +476,12 @@ pub fn verify_epoch_transition(
     // one transition it may be spent on by the predecessor's branch id, so the value it is compared
     // against has to be one this verifier computed — see [`crate::branch_id`].
     let previous_branch_id = branch_id_of(previous)?;
-    // ⏳ **Empty, and fail-closed by it.** An invite's issuer is checked against the signing-key
-    // fingerprint their *current resolved* identity publishes, which is a reader's finding rather than
-    // anything in either record — so it arrives with the same commit that puts `admissions` on the
-    // bundle. Until then no proof reaches this call at all, and an unresolved issuer is a refusal
-    // rather than a skip, so an empty map can only ever refuse.
-    let resolved_issuers = BTreeMap::new();
     let delta = transition::verify_epoch_transition(
         &view(previous, &before, &before_policy),
         &view(next, &after, &after_policy),
         creator_did,
         &previous_branch_id,
-        &resolved_issuers,
+        issuer_signing_fps,
     )
     .map_err(refused)?;
     Ok(delta_of(delta))

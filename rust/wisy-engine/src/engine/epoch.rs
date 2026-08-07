@@ -272,19 +272,23 @@ impl Engine {
         // record at an accepted height is no longer refused as
         // *this height is already accepted* — it joins the set, and [`wisy_protocol::fork`] says what
         // the two come to. That refusal was `first-seen`, and it is what phase 5.1 exists to delete.
-        let (delta, parent) = match bundle.previous_branch_id.as_deref() {
+        //
+        // ⚠⚠ **Only *which* record it stands on is settled here; whether it may stand there is settled
+        // below the evidence.** The chain rule reads an admission proof, and an admission proof names
+        // the signing key its issuer must still publish — a fact that exists only once every resolved
+        // identity has been verified. Asking the chain rule first meant either taking that key from the
+        // caller or not checking it, and the first is a host handing the engine its own authority.
+        let parent = match bundle.previous_branch_id.as_deref() {
             None => {
                 if bundle.epoch_number != 1 {
                     return Err(EngineError::Invalid(
                         "an epoch after the first cannot be accepted before the chain that leads to it",
                     ));
                 }
-                verify_epoch_genesis(bundle, &founded_by)?;
-                (EngineTransitionDelta::default(), None)
+                None
             }
-            Some(parent_id) => {
-                let previous = self
-                    .channels
+            Some(parent_id) => Some(
+                self.channels
                     .get(&channel)
                     .and_then(|s| s.branches.get(parent_id))
                     .map(|b| b.bundle.clone())
@@ -295,13 +299,8 @@ impl Engine {
                     // be produced at all, and the caller's move in both cases is to go and fetch it.
                     .ok_or(EngineError::MissingDependency(
                         "it names a predecessor this engine has not accepted",
-                    ))?;
-                // ⓘ The founder is the policy authority `mayMint: creator` reads. They are the same
-                // DID until D6's transfer separates governing a channel from having founded it; the
-                // chain rule will read the founder either way, which is why the state keys on it.
-                let delta = verify_epoch_transition(&previous, bundle, &founded_by)?;
-                (delta, Some(previous))
-            }
+                    ))?,
+            ),
         };
         // ⚡⚡ **What entitled the minter, which is [[D62.1]]'s whole input.** A DID the parent's own
         // signed member set names is minting on the parent's policy: a claim on *that slot*, which
@@ -388,6 +387,27 @@ impl Engine {
                 "the record resolved for the minter is not the one this epoch cites, so who signed it is unestablished",
             ));
         }
+
+        // 7 · The chain rule, and the admission authority it reads is the engine's own finding —
+        // [`issuer_signing_keys`] says what that means and why it is derived rather than accepted.
+        let issuer_keys = issuer_signing_keys(&readings, &verified);
+        let issuer_signing_fps: BTreeMap<&str, &str> = issuer_keys
+            .iter()
+            .map(|(did, fp)| (did.as_str(), fp.as_str()))
+            .collect();
+
+        let delta = match &parent {
+            None => {
+                verify_epoch_genesis(bundle, &founded_by)?;
+                EngineTransitionDelta::default()
+            }
+            // ⓘ The founder is the policy authority `mayMint: creator` reads. They are the same DID
+            // until D6's transfer separates governing a channel from having founded it; the chain rule
+            // will read the founder either way, which is why the state keys on it.
+            Some(previous) => {
+                verify_epoch_transition_with(previous, bundle, &founded_by, &issuer_signing_fps)?
+            }
+        };
 
         // 7 · ⚡⚡ **[[Q21]], and the distinction that closes it is one only the branch model has.** A
         // retired signing key still satisfies every check in a channel whose D43 floor never reached

@@ -39,7 +39,8 @@ use wisy_protocol::epoch::{
 };
 use wisy_protocol::fork::{MintAuthority, Renunciations, Statements};
 use wisy_protocol::identity::{
-    fingerprints_from_public, Fingerprints, Identity, CRYPTO_IDENTITY_VERSION, CRYPTO_SUITE,
+    fingerprints_from_public, signing_fingerprint, Fingerprints, Identity, CRYPTO_IDENTITY_VERSION,
+    CRYPTO_SUITE,
 };
 use wisy_protocol::info::EpochKeyCommitCtx;
 use wisy_protocol::member_set::{

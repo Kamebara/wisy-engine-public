@@ -22,7 +22,7 @@
 //!   gate capability dies when the gate key is rotated out of the policy, and an invite capability dies
 //!   when the issuer's identity key is rotated or their `mayAdmit` is taken away. ⇒ *outstanding
 //!   invitations are reissued after a rotation*, which is the honest cost of the alternative being
-//!   worse — see [`AdmitCapability::issuer_identity_fp`].
+//!   worse — see [`AdmitCapability::issuer_signing_fp`].
 //!
 //!   ⛔ **And it must survive everything else, which the first attempt at that sentence did not
 //!   allow.** The field naming the issuer's key was an `issuerIdentityRecordId`, and a record id is a
@@ -128,6 +128,12 @@ pub struct AdmitCapability<'a> {
     /// one on a hardware change — **over-binding**, and precisely the rule one paragraph up says must
     /// not happen. ⇒ this names the key, which is the thing whose change is the rotation.
     ///
+    /// ⛔ **And it is not `identityFp`, which this was called for one commit.** That name is taken, by
+    /// [`crate::identity::Fingerprints::identity`] — a hash over the DID, the suite, the version and
+    /// **both** public keys — so a field carrying `Fingerprints::signing` under it is a value whose own
+    /// name points at a different, defined one. ⓘ A reader comparing the wrong fingerprint of the two
+    /// gets a mismatch on every honest invitation, and the name is what would have told them.
+    ///
     /// ⚡ A retired historical key still reads old messages — that is what forward secrecy's key
     /// retention is for — and it authorises **no new admission**. The two are different questions and
     /// this is where they stop sharing an answer.
@@ -135,7 +141,7 @@ pub struct AdmitCapability<'a> {
     /// ⓘ And it needs no locator, which retires [[D64.3]]'s hint for this one path: a fingerprint says
     /// *which authority*, and the issuer's current verified record supplies the key. Nothing has to be
     /// found by the name.
-    pub issuer_identity_fp: &'a str,
+    pub issuer_signing_fp: &'a str,
     /// The admission arithmetic this was issued under.
     ///
     /// ⚡ Compared against the **predecessor's** `rulesVersion`, so a capability issued under one
@@ -160,7 +166,7 @@ pub fn capability_signing_transcript(c: &AdmitCapability) -> Vec<u8> {
         .text(c.joiner_did)
         .text(c.mode.as_wire())
         .text(c.issuer)
-        .text(c.issuer_identity_fp)
+        .text(c.issuer_signing_fp)
         .u64(c.rules_version as u64)
         .u64(c.not_before)
         .u64(c.not_after)
@@ -281,7 +287,7 @@ mod tests {
             joiner_did: joiner,
             mode: AdmitMode::Gate,
             issuer: "gate-fp",
-            issuer_identity_fp: "",
+            issuer_signing_fp: "",
             rules_version: 1,
             not_before: 1_000,
             not_after: 2_000,
@@ -336,7 +342,7 @@ mod tests {
         AdmitCapability {
             mode: AdmitMode::Invite,
             issuer: "did:plc:bbb",
-            issuer_identity_fp: fp,
+            issuer_signing_fp: fp,
             ..cap("did:plc:zzz", "chan")
         }
     }

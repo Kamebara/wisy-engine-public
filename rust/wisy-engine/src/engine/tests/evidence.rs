@@ -160,6 +160,150 @@ pub(super) fn rotate(
     )
 }
 
+/// The fingerprint of an engine's own identity signing key — what an invite it issued would name.
+fn signing_fp_of(e: &Engine) -> String {
+    signing_fingerprint(&to_array::<32>(&e.signing_public(), "32 bytes").unwrap())
+}
+
+/// The issuer keys `accept_epoch` would derive from this epoch and these resolved records.
+///
+/// ⚠ It walks the same two steps the acceptance does — verify the records, then ask coverage whether
+/// each is the one this epoch cites — because the function under test **is** the join of them, and
+/// asserting it against anything shorter would be asserting it against a different question.
+fn issuer_keys_for(
+    bundle: &EngineBundle,
+    resolved: &[EngineResolvedIdentity],
+) -> Vec<(String, String)> {
+    let evidence = verify_readings(resolved, bundle.created_at, &BTreeMap::new()).unwrap();
+    let live: Vec<Vec<&str>> = evidence
+        .readings
+        .values()
+        .map(|r| r.live.iter().map(String::as_str).collect())
+        .collect();
+    let view: BTreeMap<&str, ResolvedIdentity> = evidence
+        .readings
+        .values()
+        .zip(&live)
+        .map(|(r, keys)| {
+            (
+                r.did.as_str(),
+                ResolvedIdentity::Seen {
+                    identity_record_id: &r.record_id,
+                    identity_seq: r.seq,
+                    live_key_ids: keys,
+                    signing_public: &r.signing,
+                },
+            )
+        })
+        .collect();
+    let verified = check_coverage(bundle, &entries_of(bundle), &view, &BTreeMap::new()).unwrap();
+    issuer_signing_keys(&evidence.readings, &verified)
+}
+
+#[test]
+fn an_issuer_key_is_the_engines_own_finding_and_survives_a_device_change() {
+    // ⚡⚡ **The value an invite is checked against, and where it comes from.** A capability names the
+    // signing key that issued it; what that is compared against is derived here from a record the
+    // engine verified and coverage confirmed. ⛔ A host able to state it is a host able to state the
+    // fingerprint of a key it holds, with every other check still passing.
+    let mut alice = engine("did:plc:alice", 1);
+    let mut bob = engine("did:plc:bob", 2);
+    let (am, bm) = (member_of(&mut alice, true), member_of(&mut bob, false));
+    let bundle = provision(&mut alice, vec![am.clone(), bm.clone()]);
+    let readings = vec![reading_of(&alice, &am), reading_of(&bob, &bm)];
+
+    // ⓘ Each member's own signing key, and nothing anybody handed in.
+    assert_eq!(
+        issuer_keys_for(&bundle, &readings),
+        vec![
+            ("did:plc:alice".to_string(), signing_fp_of(&alice)),
+            ("did:plc:bob".to_string(), signing_fp_of(&bob)),
+        ]
+    );
+
+    // ⚡ **Bob adds a device.** A different identity record — different id, different `identitySeq` —
+    // and the *same* key, so an invitation he wrote before the phone existed is still his. That is the
+    // whole of why the capability names a fingerprint rather than a record id.
+    let bob_phone = bob.mint_device_key("phone", NOW).unwrap();
+    let grown = cited(
+        &bob,
+        EngineMember {
+            identity_seq: 2,
+            device_keys: vec![bm.device_keys[0].clone(), bob_phone.key.clone()],
+            ..bm.clone()
+        },
+    );
+    assert_ne!(grown.identity_record_id, bm.identity_record_id);
+    let after = provision_at(
+        &mut alice,
+        2,
+        Some(&bundle),
+        vec![am.clone(), grown.clone()],
+    );
+    let with_phone = vec![reading_of(&alice, &am), reading_of(&bob, &grown)];
+    assert_eq!(
+        issuer_keys_for(&after, &with_phone)[1].1,
+        signing_fp_of(&bob),
+        "a device change is not a rotation"
+    );
+}
+
+#[test]
+fn an_unconfirmed_record_contributes_no_issuer_key_at_all() {
+    // ⚠⚠ **Refused rather than skipped, and this is the input that makes it so.** A member whose
+    // resolved record is not the one this epoch cites comes back from coverage as `unverified` — an
+    // exhibit answering a different question — so they contribute nothing here, and an invite naming
+    // them is `AdmissionIssuerIdentityUnresolved` rather than an invite checked against a key nobody
+    // confirmed.
+    let mut alice = engine("did:plc:alice", 1);
+    let mut bob = engine("did:plc:bob", 2);
+    let (am, bm) = (member_of(&mut alice, true), member_of(&mut bob, false));
+    // ⓘ Bob is cited at a record id that is not the one the reader resolves — same sequence, so this
+    // is *a different record*, not a stale one.
+    let miscited = EngineMember {
+        identity_record_id: record_id_of(&alice, &am),
+        ..bm.clone()
+    };
+    let bundle = provision(&mut alice, vec![am.clone(), miscited]);
+    let keys = issuer_keys_for(&bundle, &[reading_of(&alice, &am), reading_of(&bob, &bm)]);
+
+    assert_eq!(
+        keys,
+        vec![("did:plc:alice".to_string(), signing_fp_of(&alice))],
+        "an unverified member is absent, not present with an unconfirmed key"
+    );
+}
+
+#[test]
+fn a_rotation_moves_the_issuer_key_and_a_retired_one_is_never_offered() {
+    // ⛔ **The other half of the device case, and it must move.** A fingerprint that survived a real
+    // re-keying would be the *any key ever held* reading — a stolen retired key issuing fresh
+    // invitations for as long as a window stays open.
+    let mut alice = engine("did:plc:alice", 1);
+    let mut bob = engine("did:plc:bob", 2);
+    let (am, bm) = (member_of(&mut alice, true), member_of(&mut bob, false));
+    let first = provision(&mut alice, vec![am.clone(), bm.clone()]);
+    let bobs = reading_of(&bob, &bm);
+    accept(
+        &mut bob,
+        &first,
+        vec![reading_of(&alice, &am), bobs.clone()],
+    )
+    .unwrap();
+
+    let mut alice2 = engine("did:plc:alice", 5);
+    let (am2, alices) = rotate(&alice, &mut alice2, 2, "2026-07-26T00:00:00.000Z");
+    let second = provision_at(&mut alice2, 2, Some(&first), vec![am2, bm.clone()]);
+    let keys = issuer_keys_for(&second, &[alices, bobs]);
+
+    assert_eq!(keys[0].1, signing_fp_of(&alice2));
+    assert_ne!(
+        keys[0].1,
+        signing_fp_of(&alice),
+        "the key she replaced authorises no new admission"
+    );
+}
+
 #[test]
 fn a_rotation_the_reader_can_see_carries_the_member_across() {
     // ⚡ The positive control the refusal above needs. *Refuse a key that changed* is easy and
