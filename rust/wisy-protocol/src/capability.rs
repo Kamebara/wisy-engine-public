@@ -14,8 +14,15 @@
 //! ## Two documents, because they answer two questions
 //!
 //! - An [`AdmitCapability`] says *this person may enter this channel through this door*. It names **no
-//!   height and no predecessor**, so it survives a delay, a rotation and a rebase — which is what makes
-//!   a portable admission ([[D62.1]]) re-mintable by the joiner alone, with nobody online.
+//!   height and no predecessor**, so it survives a delay and a **rebase** — which is what makes a
+//!   portable admission ([[D62.1]]) re-mintable by the joiner alone, with nobody online.
+//!
+//!   ⚠⚠ **It does not survive a rotation, and an earlier draft of this sentence said it did.** A
+//!   capability is good for exactly as long as the authority that signed it is still the authority: a
+//!   gate capability dies when the gate key is rotated out of the policy, and an invite capability dies
+//!   when the issuer's identity key is rotated or their `mayAdmit` is taken away. ⇒ *outstanding
+//!   invitations are reissued after a rotation*, which is the honest cost of the alternative being
+//!   worse — see [`AdmitCapability::issuer_identity_record_id`].
 //! - A [`Redemption`] says *I am entering at exactly this transition*. It is signed by the **joiner's
 //!   own** identity key and binds one predecessor, one height and the exact resulting membership.
 //!
@@ -44,6 +51,17 @@ use crate::info::{admit_cap_domain, admit_redeem_domain, capability_id_domain};
 use crate::wire::derived_id;
 use wisy_crypto::error::Result;
 use wisy_crypto::sign::{verify, Ed25519KeyPair};
+
+/// The only capability format this build reads.
+///
+/// ⚡ A version field nothing compares is [[D64.1]]'s fault in miniature: an unread field in a security
+/// structure is one a reader eventually mistakes for a checked one. ⇒ an unknown version is a **named
+/// refusal**, not a document read under rules it never claimed.
+pub const CAPABILITY_VERSION: u16 = 1;
+
+/// The only redemption format this build reads. ⓘ Separate from [`CAPABILITY_VERSION`] because the two
+/// documents are separately revisable — sharing a constant would be sharing a fate they do not have.
+pub const REDEMPTION_VERSION: u16 = 1;
 
 /// Which door a capability opens. ⓘ Compared against the predecessor's `join`, never inferred from it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,6 +102,25 @@ pub struct AdmitCapability<'a> {
     pub mode: AdmitMode,
     /// The gate key's fingerprint, or the issuing member's DID.
     pub issuer: &'a str,
+    /// **Which key of the issuer's** signed it, by the identity record's derived id — empty for
+    /// [`AdmitMode::Gate`], where the issuer *is* a key and has no identity record.
+    ///
+    /// ⚠⚠ **A DID does not name a key, and an invite signed by "the issuer" is a document with two
+    /// wrong readings.** Verify under the issuer's *current* key and a rotation kills every invitation
+    /// outstanding — including ones the issuer is still standing behind. Accept **any** key the DID
+    /// ever held and a stolen retired key writes fresh invitations and backdates them into a window
+    /// that has not closed, for ever. ⇒ the capability says which key, so neither reading is available:
+    /// the signature is checked against **exactly** the identity record this names, as the predecessor
+    /// pinned it.
+    ///
+    /// ⚡ A retired historical key still reads old messages — that is what forward secrecy's key
+    /// retention is for — and it authorises **no new admission**. The two are different questions and
+    /// this is where they stop sharing an answer.
+    ///
+    /// ⓘ Like `identityRecordId` everywhere else (D64.3), this **names** a record and does not find
+    /// one: locating it is the host's, through an unsigned hint that decides nothing, and the engine
+    /// recomputes the id from the record it is handed.
+    pub issuer_identity_record_id: &'a str,
     /// The admission arithmetic this was issued under.
     ///
     /// ⚡ Compared against the **predecessor's** `rulesVersion`, so a capability issued under one
@@ -108,6 +145,7 @@ pub fn capability_signing_transcript(c: &AdmitCapability) -> Vec<u8> {
         .text(c.joiner_did)
         .text(c.mode.as_wire())
         .text(c.issuer)
+        .text(c.issuer_identity_record_id)
         .u64(c.rules_version as u64)
         .u64(c.not_before)
         .u64(c.not_after)
@@ -170,8 +208,11 @@ pub struct Redemption<'a> {
     pub epoch_number: u64,
     /// The exact membership the transition results in.
     pub next_member_set_hash: &'a str,
-    /// When the joiner signed it. ⓘ Not a window — the window is the capability's.
-    pub issued_at: u64,
+    // ⛔ **No `issuedAt`, and it was here.** It was in the signing transcript and read by no decision:
+    // the window is the capability's and is judged against the bundle's signed instant, so an instant
+    // *the joiner chooses* proves no new fact — it is a value a reader eventually mistakes for a
+    // checked one, which is the same fault `EngineLocatedBundle` was deleted for (D64.1). ⇒ removed
+    // rather than enforced, because there is nothing to enforce it against.
 }
 
 /// The bytes a redemption's signature covers.
@@ -185,7 +226,6 @@ pub fn redemption_signing_transcript(r: &Redemption) -> Vec<u8> {
         .text(r.previous_branch_id)
         .u64(r.epoch_number)
         .text(r.next_member_set_hash)
-        .u64(r.issued_at)
         .into_bytes()
 }
 
@@ -225,6 +265,7 @@ mod tests {
             joiner_did: joiner,
             mode: AdmitMode::Gate,
             issuer: "gate-fp",
+            issuer_identity_record_id: "",
             rules_version: 1,
             not_before: 1_000,
             not_after: 2_000,
@@ -264,6 +305,21 @@ mod tests {
         ] {
             assert_ne!(capability_id(&a), capability_id(&different));
         }
+
+        // ⚡⚡ **Which key signed it is part of what it says.** One issuer under two identity records is
+        // two capabilities — without that, a name that exists precisely to distinguish a live key from
+        // a retired one would be invisible to the id, and a redemption naming one could be answered
+        // with the other.
+        let invite = |record: &'static str| AdmitCapability {
+            mode: AdmitMode::Invite,
+            issuer: "did:plc:bbb",
+            issuer_identity_record_id: record,
+            ..cap("did:plc:zzz", "chan")
+        };
+        assert_ne!(
+            capability_id(&invite("identity-record-1")),
+            capability_id(&invite("identity-record-2"))
+        );
     }
 
     #[test]
@@ -297,7 +353,6 @@ mod tests {
             previous_branch_id: "branch-1",
             epoch_number: 2,
             next_member_set_hash: "set-2",
-            issued_at: 1_500,
         };
         let sig = sign_redemption(&joiner, &base);
         verify_redemption(&joiner.public_bytes(), &base, &sig).unwrap();
@@ -344,7 +399,6 @@ mod tests {
             previous_branch_id: "branch-1",
             epoch_number: 2,
             next_member_set_hash: "set-2",
-            issued_at: 1_500,
         };
         assert_ne!(
             capability_signing_transcript(&c),

@@ -73,11 +73,14 @@ pub const RULES_VERSION_CEILING: u16 = 1;
 /// ⚡ **Every value here is enforced** (D32.1a) — see the module docs for what this used to say.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Join {
-    /// Anybody may be added, and still shows who authorised them.
+    /// **Anybody may be added, and no proof is required** — the door is not locked, so there is
+    /// nothing to have passed.
     ///
-    /// ⓘ Not *no proof*: a channel that opened its door has not agreed that anybody may claim to have
-    /// come through a gate. What `open` drops is the requirement that the issuer be a particular
-    /// party, not the requirement that somebody signed and that the joiner spent it here.
+    /// ⛔ This used to say *"and still shows who authorised them"*, which the code has never done and
+    /// the approved authority matrix does not ask for: `open` needs nothing. ⚡ What is true, and is
+    /// the sentence that was reaching for it: a proof **carried** under `open` is still checked in
+    /// full, because an exhibit nobody validates is one anybody can write, and a badge reading
+    /// *authorised by X* is something a reader gets shown.
     Open,
     /// The capability must be signed by a member the policy's [`Policy::may_admit`] permits.
     Invite,

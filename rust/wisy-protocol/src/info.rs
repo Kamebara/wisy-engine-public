@@ -971,9 +971,15 @@ pub fn identity_record_id_domain() -> &'static str {
 /// Head of the transcript an admission capability's signature covers.
 ///
 /// ⚡ **The door, and never the transition.** A capability names no height and no predecessor, so it
-/// survives a delay, a rotation of the chain and a rebase — which is what makes [[D62.1]]'s portable
-/// admission performable at all. What binds it to one transition is the redemption
-/// ([`admit_redeem_domain`]), signed by the joiner and by nobody else.
+/// survives a delay and a **rebase** — which is what makes [[D62.1]]'s portable admission performable
+/// at all. What binds it to one transition is the redemption ([`admit_redeem_domain`]), signed by the
+/// joiner and by nobody else.
+///
+/// ⚠ **It does not survive a rotation, and this said it did.** A capability lives exactly as long as
+/// the authority that signed it: rotating a gate key out of the policy, or the issuer's identity key
+/// out of their record, ends every invitation outstanding under it. ⇒ they are reissued, which is the
+/// price of the alternatives — *verify under the current key* has the same effect by accident, and
+/// *accept any key ever held* lets a stolen retired key issue new ones for ever.
 pub fn admit_cap_domain() -> &'static str {
     domain("admit-cap")
 }
@@ -984,8 +990,10 @@ pub fn admit_cap_domain() -> &'static str {
 /// bytes.** The draft made `capabilityId` a value the issuer picked and called it *the anti-replay
 /// handle* — a name a caller can choose, in the one structure whose entire job is to be a proof, doing
 /// exactly the work [[D64]] took names off records for. ⓘ Two capabilities agreeing on channel,
-/// joiner, mode, issuer, version and window collapse to one id, which is right: they say the same
-/// thing.
+/// joiner, mode, issuer, **the issuer key that signed it**, version and window collapse to one id,
+/// which is right: they say the same thing. ⚡ And the issuer's key is in that list, so one member
+/// under two identity records issues two capabilities — without it, the field distinguishing a live
+/// key from a retired one would be invisible to the name a redemption spends.
 pub fn capability_id_domain() -> &'static str {
     domain("capability-id")
 }

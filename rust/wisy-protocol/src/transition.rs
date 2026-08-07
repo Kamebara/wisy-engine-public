@@ -41,7 +41,9 @@
 //! the system is drawn from the member set, so without this the list on the screen is not the list
 //! that can read.
 
-use crate::capability::{capability_id, AdmitCapability, AdmitMode, Redemption};
+use crate::capability::{
+    capability_id, AdmitCapability, AdmitMode, Redemption, CAPABILITY_VERSION, REDEMPTION_VERSION,
+};
 use crate::member_set::{MemberSetEntry, Role};
 use crate::policy::{Join, Policy, RULES_VERSION_CEILING, RULES_VERSION_FLOOR};
 use std::collections::BTreeMap;
@@ -235,12 +237,34 @@ pub enum Refusal {
     AdmissionNamesSomebodyElse(String),
     /// The capability names an issuer the predecessor's policy does not authorise.
     AdmissionIssuerNotAuthorised(String),
+    /// An admission proof is about a different channel than the one it is being redeemed in.
+    ///
+    /// ⚡⚡ **A channel's identity is both halves** (D10), and the founder half is the one an attacker
+    /// does not choose: an rkey is picked by whoever creates the channel, so anybody may create a
+    /// channel carrying the same `channelId` as somebody else's. ⇒ both documents are compared against
+    /// the **creator** the chain walker established at genesis, never merely against each other.
+    AdmissionForADifferentChannel(String),
     /// The epoch carries an admission proof for a DID it does not add.
     ///
     /// ⚠ The `verify_recipients` shape, for the same reason: an exhibit nobody is admitted by is one a
     /// reader has to decide what to do with, and *ignore it* is how a proof for the wrong person ends
     /// up being the one somebody checks.
     AdmissionForANonNewcomer(String),
+    /// One newcomer is carried in with more than one admission proof.
+    ///
+    /// ⚡⚡ **Refused rather than resolved, because every resolution is a choice.** Taking the first
+    /// leaves the second unchecked, taking the last leaves the first unchecked, and either way a
+    /// forger who can also get one *valid* proof carried gets a second document into the record that
+    /// nothing ever looked at. ⓘ Which is the shape of `indexed`'s duplicate-member rule: a set with
+    /// two answers is refused, never quietly narrowed to one.
+    DuplicateAdmission(String),
+    /// An admission document names a format version this build does not implement.
+    AdmissionVersionUnsupported {
+        /// The DID being admitted by it.
+        did: String,
+        /// The version the document claims.
+        claimed: u16,
+    },
 }
 
 impl core::fmt::Display for Refusal {
@@ -343,9 +367,20 @@ impl core::fmt::Display for Refusal {
                 f,
                 "{did}'s proof names an issuer this channel's rules do not authorise"
             ),
+            Refusal::AdmissionForADifferentChannel(did) => write!(
+                f,
+                "{did}'s proof is about a different channel than the one it was redeemed in"
+            ),
             Refusal::AdmissionForANonNewcomer(did) => {
                 write!(f, "a proof was carried for {did}, whom this epoch does not add")
             }
+            Refusal::DuplicateAdmission(did) => {
+                write!(f, "{did} is admitted by more than one proof")
+            }
+            Refusal::AdmissionVersionUnsupported { did, claimed } => write!(
+                f,
+                "{did}'s proof is version {claimed}, which this build does not implement"
+            ),
         }
     }
 }
@@ -538,7 +573,14 @@ pub fn verify_epoch_transition(
     // ⚡⚡ **The door, checked last and checked for everybody.** It runs whoever minted: a member
     // carrying somebody in and a newcomer carrying themselves face the same question, because *what a
     // newcomer must show* is a fact about the channel's rules and not about who is holding the pen.
-    check_admissions(policy, next, previous_branch_id, &added)?;
+    check_admissions(
+        policy,
+        next,
+        previous_branch_id,
+        &added,
+        creator_did,
+        &before,
+    )?;
 
     // `BTreeMap` iterates in key order, so both lists are already DID-sorted and two clients that
     // agree on the sets agree on the delta byte for byte.
@@ -551,7 +593,7 @@ pub fn verify_epoch_transition(
 /// ⚠⚠ **Signatures are deliberately not verified here.** This function has no key store and cannot get
 /// one honestly: the gate's verify key comes off the predecessor's signed policy, but an inviter's and
 /// a joiner's come off identity records a *reader* resolved. ⇒ this establishes that a proof exists,
-/// says what it must say, and is spent on **this** transition; [`crate::capability::verify_capability`]
+/// says what it must say, names the key that must have signed it, and is spent on **this** transition; [`crate::capability::verify_capability`]
 /// and [`crate::capability::verify_redemption`] establish that the right parties made the bytes. ⓘ The
 /// same three-way split `verify_device_bundle` / `verify_minter_key` / [`verify_epoch_transition`]
 /// already uses — all of them, or none of them means anything.
@@ -560,6 +602,8 @@ fn check_admissions(
     next: &EpochView,
     previous_branch_id: &str,
     added: &[String],
+    creator_did: &str,
+    before: &BTreeMap<String, Role>,
 ) -> Result<(), Refusal> {
     // ⛔ Checked before anybody is admitted **and before anybody is not**, because a door with no lock
     // reads as locked for exactly as long as nobody tries it. An epoch carrying this policy is refused
@@ -570,9 +614,21 @@ fn check_admissions(
 
     // ⚠ An exhibit for somebody this epoch does not add. The `verify_recipients` shape and the same
     // reason: ignoring it is how a proof for the wrong person becomes the one somebody checks.
+    //
+    // ⚡⚡ **And exactly one each**, which is the other half of the same sentence. The lookup below is a
+    // `find`, so a second proof for one newcomer would ride along unread beside a first that passed —
+    // *an exhibit nobody validates is one anybody can write*, and here it would be one anybody can
+    // write **next to a valid one**. ⓘ Refused rather than resolved: first-wins and last-wins each
+    // leave a document in the record that nothing looked at.
+    let mut proven: BTreeMap<&str, ()> = BTreeMap::new();
     for a in next.admissions {
         if !added.iter().any(|did| did == a.capability.joiner_did) {
             return Err(Refusal::AdmissionForANonNewcomer(
+                a.capability.joiner_did.to_string(),
+            ));
+        }
+        if proven.insert(a.capability.joiner_did, ()).is_some() {
+            return Err(Refusal::DuplicateAdmission(
                 a.capability.joiner_did.to_string(),
             ));
         }
@@ -604,6 +660,22 @@ fn check_admissions(
         };
         let (cap, redeem) = (&a.capability, &a.redemption);
 
+        // 0 · ⚡ **The format, before anything is read out of it.** Not a formality and not `rulesVersion`
+        // over again: that one says which admission *arithmetic* the channel is judged by, this one says
+        // which document this is. A version field nothing compares is a field a reader eventually
+        // mistakes for a checked one (D64.1), and reading version 2 under version 1's rules is exactly
+        // the approximation `rulesVersion` exists to refuse elsewhere.
+        if cap.v != CAPABILITY_VERSION || redeem.v != REDEMPTION_VERSION {
+            return Err(Refusal::AdmissionVersionUnsupported {
+                did: did.clone(),
+                claimed: if cap.v != CAPABILITY_VERSION {
+                    cap.v
+                } else {
+                    redeem.v
+                },
+            });
+        }
+
         // 1 · The door.
         let expected = match policy.join {
             Join::Gated => AdmitMode::Gate,
@@ -630,14 +702,26 @@ fn check_admissions(
             return Err(Refusal::AdmissionOutsideItsWindow(did.clone()));
         }
 
-        // 4 · Who it authorises, and who spent it. ⚠ The joiner signs their own redemption and nobody
+        // 4 · ⚡⚡ **Which channel, by both halves** (D10) — and both halves against the **chain**, not
+        // against each other. Comparing `redeem.foundedBy` to `cap.foundedBy` establishes that two
+        // documents agree, which they always will: one party wrote both. What an rkey cannot carry is
+        // uniqueness — anybody may found a channel under the `channelId` somebody else chose — so a
+        // capability for Alice's `chan` was a capability for Mallory's `chan`, and `mayAdmit` in
+        // Mallory's channel was all it took to spend it there. ⇒ the founder half is compared to
+        // `creator_did`, which the walker established at genesis from an rkey in the creator's own
+        // repository and which no record under test supplied.
+        if cap.founded_by != creator_did
+            || redeem.founded_by != creator_did
+            || cap.channel_id != next.channel_id
+            || redeem.channel_id != next.channel_id
+        {
+            return Err(Refusal::AdmissionForADifferentChannel(did.clone()));
+        }
+
+        // 4b · Who it authorises, and who spent it. ⚠ The joiner signs their own redemption and nobody
         // signs it for them, which is what makes `gated`/`invite` mean *nobody enters who has not
         // themselves signed*.
-        if cap.channel_id != next.channel_id
-            || redeem.channel_id != next.channel_id
-            || redeem.founded_by != cap.founded_by
-            || redeem.joiner_did != cap.joiner_did
-        {
+        if redeem.joiner_did != cap.joiner_did {
             return Err(Refusal::AdmissionNamesSomebodyElse(did.clone()));
         }
 
@@ -659,14 +743,38 @@ fn check_admissions(
         // *if absent, assume the gate* — a verifier reading an authority off a missing field, which is
         // the shape of every downgrade in this protocol. It can be mandatory because a gate has an
         // issuer: the gate.
-        if cap.mode == AdmitMode::Gate {
-            let gate_fp = policy
-                .gate
-                .as_ref()
-                .map(|g| g.verify_key.as_str())
-                .ok_or_else(|| Refusal::AdmissionIssuerNotAuthorised(did.clone()))?;
-            if cap.issuer != gate_fp {
-                return Err(Refusal::AdmissionIssuerNotAuthorised(did.clone()));
+        match cap.mode {
+            AdmitMode::Gate => {
+                let gate_fp = policy
+                    .gate
+                    .as_ref()
+                    .map(|g| g.verify_key.as_str())
+                    .ok_or_else(|| Refusal::AdmissionIssuerNotAuthorised(did.clone()))?;
+                // ⓘ And a gate carries no identity record, because a gate **is** a key: the policy
+                // states it and the predecessor's signature covers it, so naming a record to look it
+                // up in would be a second, weaker statement of the same thing. ⚠ Required empty rather
+                // than ignored — a field a verifier skips for one mode is a field a forger fills.
+                if cap.issuer != gate_fp || !cap.issuer_identity_record_id.is_empty() {
+                    return Err(Refusal::AdmissionIssuerNotAuthorised(did.clone()));
+                }
+            }
+            // ⚡⚡ **An invite names a member, and a member is not a key.** Two things are checked here
+            // and the reader checks the third: that the issuer was **in the predecessor's set** and
+            // that the predecessor's `mayAdmit` permits them — the same authority the *minter* is held
+            // to, because otherwise an invite is a way of admitting somebody that routes around the
+            // grant on admitting somebody. And the capability must say **which of the issuer's keys**
+            // signed it, so a verifier is never left choosing between *the current key* (a rotation
+            // kills every invitation outstanding) and *any key ever held* (a stolen retired key writes
+            // fresh invitations for ever).
+            AdmitMode::Invite => {
+                let role = before
+                    .get(cap.issuer)
+                    .ok_or_else(|| Refusal::AdmissionIssuerNotAuthorised(did.clone()))?;
+                if !policy.may_admit.permits(cap.issuer, *role, creator_did)
+                    || cap.issuer_identity_record_id.is_empty()
+                {
+                    return Err(Refusal::AdmissionIssuerNotAuthorised(did.clone()));
+                }
             }
         }
     }
@@ -1341,6 +1449,318 @@ mod tests {
             &view(2, Some("chan_epoch_1"), CREATOR, &before, &gated)
         )
         .is_ok());
+    }
+
+    /// A signature these tests never look at. ⓘ [`check_admissions`] deliberately verifies no
+    /// signatures — it establishes that a proof exists, says what it must say and is spent here — so
+    /// every test in this module is about the **documents**, and a real signature would be decoration.
+    const UNREAD: [u8; 64] = [0u8; 64];
+
+    /// An invite capability naming its channel by **both halves**.
+    fn invite_cap(founded_by: &'static str, joiner: &'static str) -> AdmitCapability<'static> {
+        AdmitCapability {
+            v: 1,
+            founded_by,
+            channel_id: "chan",
+            joiner_did: joiner,
+            mode: AdmitMode::Invite,
+            issuer: "did:plc:bbb",
+            issuer_identity_record_id: "bobs-identity-record",
+            rules_version: RULES_VERSION_FLOOR,
+            not_before: 0,
+            not_after: u64::MAX,
+        }
+    }
+
+    /// The redemption that spends `cap` at height 2 of the chain `view` builds.
+    fn spend_at_two<'a>(cap: &AdmitCapability<'a>, cap_id: &'a str) -> Redemption<'a> {
+        Redemption {
+            v: 1,
+            founded_by: cap.founded_by,
+            channel_id: cap.channel_id,
+            joiner_did: cap.joiner_did,
+            capability_id: cap_id,
+            previous_branch_id: PARENT,
+            epoch_number: 2,
+            next_member_set_hash: "hash-of-2",
+        }
+    }
+
+    /// The predecessor, the successor and the transition an admission test runs against: the creator
+    /// alone, then the creator plus `did:plc:zzz`, minted by Bob who holds `mayAdmit`.
+    fn admitting(policy: &Policy, admissions: &[Admission]) -> Result<TransitionDelta, Refusal> {
+        let before = [
+            entry(CREATOR, Role::Operator),
+            entry("did:plc:bbb", Role::Member),
+        ];
+        let after = [
+            entry(CREATOR, Role::Operator),
+            entry("did:plc:bbb", Role::Member),
+            entry("did:plc:zzz", Role::Member),
+        ];
+        let mut next = view(2, Some("chan_epoch_1"), "did:plc:bbb", &after, policy);
+        next.admissions = admissions;
+        verify_epoch_transition(
+            &view(1, None, CREATOR, &before, policy),
+            &next,
+            CREATOR,
+            PARENT,
+        )
+    }
+
+    /// An invite capability from Bob for `did:plc:zzz`, in the creator's channel.
+    fn bobs_invite() -> AdmitCapability<'static> {
+        invite_cap(CREATOR, "did:plc:zzz")
+    }
+
+    #[test]
+    fn a_capability_from_another_founders_channel_is_not_a_proof_here() {
+        // ⛔ **Attack test, P0 · one rkey, two founders.** A channel's identity is **both halves**
+        // (D10), and this check only ever compared the *channel* half against the record and the
+        // *founder* half against itself. ⇒ two documents agreeing with each other, about a channel
+        // neither of them is being redeemed in.
+        //
+        // ⚠⚠ **A different `channelId` would not have tested this.** An rkey is chosen by whoever
+        // creates the channel, so Mallory picks Alice's — that is the whole attack, and a test that
+        // varies the half nobody controls asserts nothing.
+        let mut invite = open();
+        invite.join = Join::Invite;
+        // ⓘ Bob is a member of both channels, so the issuer is authorised in each and the only thing
+        // left between the capability and acceptance is the founder.
+        let before = [
+            entry("did:plc:mallory", Role::Operator),
+            entry("did:plc:bbb", Role::Member),
+        ];
+        let after = [
+            entry("did:plc:mallory", Role::Operator),
+            entry("did:plc:bbb", Role::Member),
+            entry("did:plc:zzz", Role::Member),
+        ];
+
+        let cap = invite_cap("did:plc:alice", "did:plc:zzz");
+        let cap_id = capability_id(&cap);
+        let redemption = spend_at_two(&cap, &cap_id);
+        let admissions = [Admission {
+            capability: cap,
+            capability_signature: &UNREAD,
+            redemption,
+            redemption_signature: &UNREAD,
+        }];
+        let mut next = view(2, Some("chan_epoch_1"), "did:plc:bbb", &after, &invite);
+        next.admissions = &admissions;
+
+        assert_eq!(
+            verify_epoch_transition(
+                &view(1, None, "did:plc:mallory", &before, &invite),
+                &next,
+                "did:plc:mallory",
+                PARENT,
+            ),
+            Err(Refusal::AdmissionForADifferentChannel("did:plc:zzz".into()))
+        );
+
+        // ⚡ The positive control, and it is the same bytes: in the channel the capability was written
+        // for, it is exactly a proof. What refuses it above is the founder and nothing else.
+        let alices = [
+            entry("did:plc:alice", Role::Operator),
+            entry("did:plc:bbb", Role::Member),
+        ];
+        let alices_after = [
+            entry("did:plc:alice", Role::Operator),
+            entry("did:plc:bbb", Role::Member),
+            entry("did:plc:zzz", Role::Member),
+        ];
+        let cap = invite_cap("did:plc:alice", "did:plc:zzz");
+        let cap_id = capability_id(&cap);
+        let redemption = spend_at_two(&cap, &cap_id);
+        let admissions = [Admission {
+            capability: cap,
+            capability_signature: &UNREAD,
+            redemption,
+            redemption_signature: &UNREAD,
+        }];
+        let mut next = view(
+            2,
+            Some("chan_epoch_1"),
+            "did:plc:bbb",
+            &alices_after,
+            &invite,
+        );
+        next.admissions = &admissions;
+        assert!(verify_epoch_transition(
+            &view(1, None, "did:plc:alice", &alices, &invite),
+            &next,
+            "did:plc:alice",
+            PARENT,
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn an_invite_names_an_authorised_issuer_and_the_key_that_signed_it() {
+        // ⚡⚡ **An invite names a member, and a member is not a key.** Both are checked here, and the
+        // second is the one with two wrong answers behind it: *the issuer's current key* kills every
+        // invitation outstanding the moment somebody rotates, and *any key the DID ever held* lets a
+        // stolen retired key issue fresh invitations for as long as the window is open. ⇒ the
+        // capability says which record, and a verifier is never choosing.
+        let mut invite = open();
+        invite.join = Join::Invite;
+
+        // The positive control: an authorised issuer, naming the key.
+        let cap = bobs_invite();
+        let cap_id = capability_id(&cap);
+        let redemption = spend_at_two(&cap, &cap_id);
+        assert!(admitting(
+            &invite,
+            &[Admission {
+                capability: cap,
+                capability_signature: &UNREAD,
+                redemption,
+                redemption_signature: &UNREAD,
+            }]
+        )
+        .is_ok());
+
+        // ⛔ An issuer the predecessor's set does not name at all, and an issuer it names whom
+        // `mayAdmit` does not permit. ⚡ The second is the one that matters: without it an invite is a
+        // way of admitting somebody that routes around the grant on admitting somebody.
+        let mut only_the_creator_admits = invite.clone();
+        only_the_creator_admits.may_admit = Authority::Creator;
+        for (policy, issuer) in [
+            (&invite, "did:plc:nobody"),
+            (&only_the_creator_admits, "did:plc:bbb"),
+        ] {
+            let cap = AdmitCapability {
+                issuer,
+                ..bobs_invite()
+            };
+            let cap_id = capability_id(&cap);
+            let redemption = spend_at_two(&cap, &cap_id);
+            let outcome = admitting(
+                policy,
+                &[Admission {
+                    capability: cap,
+                    capability_signature: &UNREAD,
+                    redemption,
+                    redemption_signature: &UNREAD,
+                }],
+            );
+            // ⓘ Under the narrowed policy Bob cannot mint an admission at all, so `mayAdmit` refuses
+            // him as the *minter* first — which is the rule working twice rather than once.
+            assert!(matches!(
+                outcome,
+                Err(Refusal::AdmissionIssuerNotAuthorised(_))
+                    | Err(Refusal::NotPermittedToAdmit(_))
+            ));
+        }
+
+        // ⛔ And an invite that will not say which key signed it — the shape that leaves the choice to
+        // the verifier, which is the whole point of the field.
+        let cap = AdmitCapability {
+            issuer_identity_record_id: "",
+            ..bobs_invite()
+        };
+        let cap_id = capability_id(&cap);
+        let redemption = spend_at_two(&cap, &cap_id);
+        assert_eq!(
+            admitting(
+                &invite,
+                &[Admission {
+                    capability: cap,
+                    capability_signature: &UNREAD,
+                    redemption,
+                    redemption_signature: &UNREAD,
+                }]
+            ),
+            Err(Refusal::AdmissionIssuerNotAuthorised("did:plc:zzz".into()))
+        );
+    }
+
+    #[test]
+    fn two_proofs_for_one_newcomer_are_refused_in_either_order() {
+        // ⛔ **Attack test · the unread second document.** The lookup is a `find`, so one valid proof
+        // and one forgery for the same newcomer meant whichever came first decided and the other was
+        // never looked at — and *never looked at* is a document in the record that a reader can be
+        // shown. ⚡ Refused rather than resolved: first-wins and last-wins both leave one unchecked.
+        let mut invite = open();
+        invite.join = Join::Invite;
+
+        // ⓘ The forgery is a capability from somebody with no standing at all, which is exactly what a
+        // first-wins rule would have carried in beside a good one.
+        let good = bobs_invite();
+        let good_id = capability_id(&good);
+        let forged = AdmitCapability {
+            issuer: "did:plc:nobody",
+            ..bobs_invite()
+        };
+        let forged_id = capability_id(&forged);
+
+        for reversed in [false, true] {
+            let good = bobs_invite();
+            let forged = AdmitCapability {
+                issuer: "did:plc:nobody",
+                ..bobs_invite()
+            };
+            let mut pair = vec![
+                Admission {
+                    redemption: spend_at_two(&good, &good_id),
+                    capability: good,
+                    capability_signature: &UNREAD,
+                    redemption_signature: &UNREAD,
+                },
+                Admission {
+                    redemption: spend_at_two(&forged, &forged_id),
+                    capability: forged,
+                    capability_signature: &UNREAD,
+                    redemption_signature: &UNREAD,
+                },
+            ];
+            if reversed {
+                pair.reverse();
+            }
+            assert_eq!(
+                admitting(&invite, &pair),
+                Err(Refusal::DuplicateAdmission("did:plc:zzz".into()))
+            );
+        }
+    }
+
+    #[test]
+    fn an_admission_document_of_an_unknown_version_is_refused_by_name() {
+        // ⚡ Not `rulesVersion` over again: that says which admission **arithmetic** the channel is
+        // judged by, this says **which document this is**. ⛔ Both were in the transcript and read by
+        // nothing, which is the fault an unread field always is — a reader eventually treats it as
+        // checked, and reading a version 2 document under version 1's rules is the approximation
+        // `rulesVersion` refuses everywhere else.
+        let mut invite = open();
+        invite.join = Join::Invite;
+
+        for (cap_v, redeem_v, claimed) in [(2, 1, 2), (1, 7, 7)] {
+            let cap = AdmitCapability {
+                v: cap_v,
+                ..bobs_invite()
+            };
+            let cap_id = capability_id(&cap);
+            let redemption = Redemption {
+                v: redeem_v,
+                ..spend_at_two(&cap, &cap_id)
+            };
+            assert_eq!(
+                admitting(
+                    &invite,
+                    &[Admission {
+                        capability: cap,
+                        capability_signature: &UNREAD,
+                        redemption,
+                        redemption_signature: &UNREAD,
+                    }]
+                ),
+                Err(Refusal::AdmissionVersionUnsupported {
+                    did: "did:plc:zzz".into(),
+                    claimed,
+                })
+            );
+        }
     }
 
     #[test]
