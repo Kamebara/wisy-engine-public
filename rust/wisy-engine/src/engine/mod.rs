@@ -201,8 +201,8 @@ pub(super) struct HoldStep {
 
 /// What one accepted record says about the epoch it carries, beyond the key.
 struct Branch {
-    /// The record's branch id — the chain coordinate, and since D64 genuinely the one value in it
-    /// nobody chooses: it is a hash of the bytes the minter signed, not the address it was served at.
+    /// The record's branch id — the chain coordinate, and since D64 a value no host or caller has any
+    /// say in: it is a hash of the bytes the minter signed, not the address it was served at.
     branch_id: String,
     /// `branchTag` for this root **at this record**, derived once and compared against, never trusted
     /// from a message.

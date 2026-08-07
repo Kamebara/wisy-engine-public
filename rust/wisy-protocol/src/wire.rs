@@ -226,12 +226,23 @@ pub fn sign_device_bundle(signing: &Ed25519KeyPair, header: &DeviceBundleHeader)
 /// is keyed on a value chosen by whoever served the bytes — one signed bundle offered at two addresses
 /// became two records nobody minted, a contested height with no minter behind it, and two of
 /// everything downstream: two branch tags, two message chains, two rows against the evidence budget.
-/// A branch id cannot be chosen and cannot be duplicated without duplicating what the signature is
-/// over, and any party can recompute it from public bytes (D64).
+/// A branch id cannot be duplicated without duplicating what the signature is over, and any party can
+/// recompute it from public bytes (D64).
 ///
-/// ⓘ Two different signatures over one transcript therefore collapse to one branch, which is correct:
-/// they say the same thing. What stays an argument is two *different* signed bundles at one height —
-/// including a founder's two genesis bundles, which is a real equivocation and not an addressing one.
+/// ⚠⚠ **The claim is *unrelabelable*, not *unchooseable*.** A minter picks every field this transcript
+/// is taken over and may re-mint until the digest pleases it; what nobody serving, indexing or
+/// forwarding the record can do is give an **unchanged signed transcript** a second name. ⓘ The
+/// grinding is harmless only because [`crate::fork::canonicalize`] breaks no tie on content — it
+/// resolves by signature or stays contested — so a lowest-hash-wins rule anywhere downstream would
+/// hand the grinder the thing it was grinding for.
+///
+/// ⓘ Two different signatures over one transcript collapse to one branch here, which is correct at
+/// this layer: they say the same thing, and this layer never sees a signature. ⚠ The engine's
+/// acceptance boundary is deliberately stricter — a record re-presented with different bytes under an
+/// accepted name is refused rather than answered from the stored record, because *that document is
+/// proven* is a report only the bytes actually verified may earn. What stays an argument in both
+/// places is two *different* signed bundles at one height — including a founder's two genesis
+/// bundles, which is a real equivocation and not an addressing one.
 pub fn branch_id(h: &DeviceBundleHeader) -> String {
     derived_id(branch_id_domain(), &device_bundle_signing_transcript(h))
 }

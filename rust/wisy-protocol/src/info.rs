@@ -926,8 +926,9 @@ pub fn device_key_id_domain() -> &'static str {
 /// ⚡⚡ **This is what makes a record's name a fact about the record.** A chain keyed on a *storage*
 /// address is keyed on a value whoever served the bytes chose — so one signed bundle offered at two
 /// addresses became two records nobody minted, and the reader could not tell by looking. A branch id
-/// is derived from the bytes the minter signed, so it cannot be chosen, cannot be duplicated without
-/// duplicating the signature's subject, and any party can recompute it (D64).
+/// is derived from the bytes the minter signed, so no party but that minter has a say in it, it cannot
+/// be duplicated without duplicating the signature's subject, and any party can recompute it (D64).
+/// ⓘ [`crate::wire::branch_id`] states the boundary of that claim — unrelabelable, not unchooseable.
 pub fn branch_id_domain() -> &'static str {
     domain("branch-id")
 }

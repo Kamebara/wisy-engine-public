@@ -217,10 +217,11 @@ impl Engine {
             channel_id: bundle.channel_id.clone(),
         };
 
-        // ⚡⚡ **The record's name, computed here and taken from nobody (D64).** Every lookup, every
+        // ⚡⚡ **The record's name, computed here and taken from no caller (D64).** Every lookup, every
         // slot, every tag and every row of evidence below keys on this — and it is a hash of the bytes
         // the minter signed, so the same signed record fetched from two places is one record, and two
-        // different signed records can never share a name.
+        // different signed records can never share a name. ⓘ Not *nobody chooses it*: a minter chooses
+        // what it signs. See [`branch_id_of`] for the property that actually holds.
         let branch_id = branch_id_of(bundle)?;
 
         // 1 · A record this engine has already accepted. ⚡ Re-presenting it re-derives access rather
@@ -228,11 +229,33 @@ impl Engine {
         // the keys, and `held` is a fact about this key store at this moment. ⓘ A fault taking the
         // root up is refused here exactly as on a first acceptance — a record being one this engine
         // has seen before does not make its wrap any less broken.
-        if self
+        if let Some(held) = self
             .channels
             .get(&channel)
-            .is_some_and(|s| s.branches.get(&branch_id).is_some())
+            .and_then(|s| s.branches.get(&branch_id))
+            .map(|b| b.bundle.clone())
         {
+            // ⚠⚠ **A duplicate has to *be* a duplicate, and the branch id is not enough to say so.**
+            // The name is a hash of the signed transcript, and a signature is not inside a transcript
+            // over itself — nor are the member set and the wrap list, which it carries only digests
+            // of. So every one of those could be replaced while the name stayed the accepted record's
+            // own, and the early return would answer `Ok` for bytes nobody signed. Nothing downstream
+            // read them — this path works entirely off the stored bundle — which is precisely the
+            // shape [[D64.1]] named: a field nothing reads is one somebody eventually reports as
+            // checked, and here the report was `this record is accepted`.
+            //
+            // ⓘ Equality rather than a second verification, because it is the stronger statement and
+            // needs no argument about which proofs over one transcript count as the same proof: this
+            // engine holds the record it accepted, so *the same record arriving again* is a question
+            // it can settle against itself. ⚠ Deliberately stricter than
+            // [`wisy_protocol::wire::branch_id`], where two signatures over one transcript are one
+            // branch — true of a layer that never sees a signature, and not a licence for this one to
+            // report a document proven on the strength of a different document's proof.
+            if held != *bundle {
+                return Err(EngineError::Invalid(
+                    "a record already accepted under this branch id was re-presented with different bytes",
+                ));
+            }
             self.take_up_record(&channel, &branch_id)?;
             // ⚡⚡ **And the evidence beside it is read, which it used to not be.** Returning here on
             // the strength of *I have seen this record* threw away every identity record the caller
@@ -244,7 +267,8 @@ impl Engine {
         // 2 · ⚡⚡ **Where this epoch stands is judged against the record it names, never against
         // *the* head.** A rival at a contested height agrees with its twin on every field either can
         // state; what tells them apart is which record each was built on — and a record is named by
-        // the hash of what its own minter signed, which nobody at this height can steer. ⇒ a second
+        // the hash of what its own minter signed, which nobody serving or indexing the bytes can
+        // relabel, and which no tie-break downstream rewards grinding. ⇒ a second
         // record at an accepted height is no longer refused as
         // *this height is already accepted* — it joins the set, and [`wisy_protocol::fork`] says what
         // the two come to. That refusal was `first-seen`, and it is what phase 5.1 exists to delete.

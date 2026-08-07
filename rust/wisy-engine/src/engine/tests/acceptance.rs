@@ -273,6 +273,76 @@ fn one_signed_record_served_from_two_places_is_one_branch() {
     assert_eq!(bob.epoch_keys.len(), 1);
 }
 
+#[test]
+fn a_re_presentation_carrying_a_broken_proof_is_refused_rather_than_answered_from_the_record() {
+    // ⛔ **The other half of the same delivery, and it was open.** Re-presenting an accepted record
+    // answers from what acceptance established — which is right, and is what makes at-least-once
+    // delivery ordinary. But the branch id is a hash of the **signed transcript**, and a signature is
+    // not in a transcript over itself: `signature` and `signingPublicKey` are outside it by
+    // construction. So the caller could keep every signed field and replace the proof, get the same
+    // name, take the early return, and be told `Ok`.
+    //
+    // ⚠⚠ **Nothing downstream was corrupted — and that is not the answer.** Every fact came off the
+    // stored bundle, so no root, head or evidence moved. What moved is what the caller was *told*: a
+    // host asking *is this record proven* got `Ok` for a document nobody signed. ⇒ D64.1's own
+    // sentence, one layer up: a proof nothing reads is one somebody eventually reports as checked.
+    //
+    // ⓘ The answer is not to re-verify: it is that a duplicate must **be** a duplicate. The engine
+    // holds the record it accepted, so *the same record arriving again* is a statement it can settle
+    // by itself, without an argument about which signatures over one transcript are equivalent.
+    let (_alice, mut bob, bundle, readings) = genesis();
+    let accepted = accept(&mut bob, &bundle, readings.clone()).unwrap();
+    let before = (
+        bob.epoch_keys.len(),
+        bob.identities.len(),
+        bob.devices.clone(),
+    );
+
+    for forged in [
+        {
+            let mut b = bundle.clone();
+            b.signature[0] ^= 0xff;
+            b
+        },
+        {
+            let mut b = bundle.clone();
+            b.signing_public_key[0] ^= 0xff;
+            b
+        },
+        // ⚡ And the lists the transcript only carries a digest of. They are checked at a first
+        // acceptance and never looked at again, so an early return is exactly where a swapped wrap
+        // list would have gone unread.
+        {
+            let mut b = bundle.clone();
+            b.device_wraps.clear();
+            b
+        },
+    ] {
+        // The transcript is untouched, so this is the accepted record's own name.
+        assert_eq!(bid(&forged), bid(&bundle));
+        assert_eq!(
+            accept(&mut bob, &forged, readings.clone()).err(),
+            Some(EngineError::Invalid(
+                "a record already accepted under this branch id was re-presented with different bytes"
+            ))
+        );
+    }
+
+    // ⇒ nothing moved, and the honest re-presentation still answers exactly as acceptance did.
+    let head = bob.channel_head(&chan()).unwrap();
+    assert_eq!(head.branches, vec![bid(&bundle)]);
+    assert!(!head.contested);
+    assert_eq!(
+        (
+            bob.epoch_keys.len(),
+            bob.identities.len(),
+            bob.devices.clone()
+        ),
+        before
+    );
+    assert_eq!(accept(&mut bob, &bundle, readings).unwrap(), accepted);
+}
+
 /// A rival: the same height on the same predecessor, under an epoch id of its own — which is the
 /// only thing that makes it a second record rather than the same one twice.
 fn provision_rival(

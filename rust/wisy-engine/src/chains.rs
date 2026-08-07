@@ -120,8 +120,9 @@ impl Chain {
 /// Every chain of one channel, both directions, keyed by the branch they belong to.
 ///
 /// ⚠⚠ **The branch is a branch id and never the epoch id.** An `epochId` is a string its minter
-/// chooses, so two rivals at one height can share it; the record's own address cannot be chosen by
-/// anybody and is what the message key and the AAD are derived over (D57).
+/// chooses freely, so two rivals at one height can share it; a branch id is a hash of the whole signed
+/// record, which nobody but that record's minter has any say in — and it is what the message key and
+/// the AAD are derived over (D57).
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", from = "ChainsWire", into = "ChainsWire")]
 pub(crate) struct Chains {

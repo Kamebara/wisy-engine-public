@@ -5,14 +5,16 @@
 //! two members minting the height after a head they both accepted split the channel permanently — and
 //! *which* of them won was decided by whose record reached whose reader first. That is the fault
 //! [`wisy_protocol::fork`] exists to delete, and this is the state it needed: a channel holds **every**
-//! record it has accepted, keyed by the one value in a record nobody chooses, and *which chain this is*
-//! is a function computed over them rather than a fact recorded when they arrived.
+//! record it has accepted, keyed by a value nobody but its own minter has any say in, and *which chain
+//! this is* is a function computed over them rather than a fact recorded when they arrived.
 //!
-//! ⚠⚠ **And *nobody chooses* only became true with D64.** The key was the record's **storage address**
-//! until then — a value chosen by whoever served the bytes — so one signed bundle offered at two
-//! addresses sat here as two rivals nobody minted, with two branch tags, two message chains and two
-//! rows against the evidence budget behind them. It is a **branch id** now: a hash of the bytes the
-//! minter signed, computed by this engine, and no call anywhere accepts one from a caller.
+//! ⚠⚠ **And that key only became honest with D64.** It was the record's **storage address** until then
+//! — a value chosen by whoever served the bytes — so one signed bundle offered at two addresses sat
+//! here as two rivals nobody minted, with two branch tags, two message chains and two rows against the
+//! evidence budget behind them. It is a **branch id** now: a hash of the bytes the minter signed,
+//! computed by this engine, and no call anywhere accepts one from a caller. ⓘ Which is a claim about
+//! *hosts and readers*, not about minters — see [`crate::engine::convert::branch_id_of`] for what it
+//! does and does not say.
 //!
 //! ⚠⚠ **Nothing here is ever dropped, and that is Protocol 5 v1.** An earlier draft compacted the
 //! argument below a settled height away; the ruling removed both, because what compaction dropped was

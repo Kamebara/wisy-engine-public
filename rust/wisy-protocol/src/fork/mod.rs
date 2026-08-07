@@ -112,9 +112,10 @@ pub enum MintAuthority {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BranchRecord {
-    /// The record's branch id — ⚡ **now genuinely the one value in it nobody chooses.** It was the
+    /// The record's branch id — ⚡ **now a value nobody but the minter has a say in.** It was the
     /// storage address until D64, which read as the same sentence and was not: an address is chosen
-    /// by whoever serves the bytes.
+    /// by whoever serves the bytes, while this is chosen — as far as anyone can choose a hash — only
+    /// by whoever signed them. See [`wisy_protocol::wire::branch_id`] for the exact claim.
     pub branch_id: String,
     /// Its height in the chain.
     pub height: u64,

@@ -281,6 +281,18 @@ pub fn branch_id(bundle: &EngineBundle) -> Result<String> {
 /// call, and that is the whole of D64's first clause: a name a caller can supply is a name a caller
 /// can duplicate, and one signed record under two names was two records nobody minted. ⓘ Fallible
 /// only in the policy translation, which every other reader of this bundle performs too.
+///
+/// ⚠⚠ **And the property is not *nobody chooses this value*, which would be false.** A minter chooses
+/// every field the transcript is taken over, and can grind the hash by re-minting until it likes the
+/// result. What no *host, index or caller* can do is relabel an **unchanged signed transcript** — and
+/// that is the whole of what the branch id was ever asked to guarantee: the same record is the same
+/// record wherever it was served from, and two different signed records are never one.
+///
+/// ⓘ Grinding buys nothing today because nothing downstream breaks a tie on content:
+/// [`wisy_protocol::fork::canonicalize`] resolves a contested height by signature or leaves it
+/// contested, and a rule like *the lowest hash wins* is exactly what it refuses to have. ⚠ That is a
+/// property of the canonicalizer, so it is a property to keep there — the day a content tie-break is
+/// introduced, grindability stops being harmless.
 pub(super) fn branch_id_of(bundle: &EngineBundle) -> Result<String> {
     let policy = to_policy(&bundle.policy)?;
     Ok(wire::branch_id(&DeviceBundleHeader {
