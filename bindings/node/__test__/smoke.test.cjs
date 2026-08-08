@@ -16,6 +16,8 @@ const {
   sealChannelField,
   openChannelField,
   defaultPolicy,
+  createGate,
+  issueGateCapability,
   branchId,
   identityRecordId,
   createDna,
@@ -477,3 +479,80 @@ test('a self-index value seals to the identity and to nobody else', () => {
 // ⓘ This costs nothing that was not already decided. `WISY-KEY-1` codes are refused rather than
 // migrated, so a v1 account does not become a v5 one — a self-index it wrote is not a record this
 // engine will ever be handed.
+
+// ⚡⚡ The whole admission lifecycle across N-API — and it is the half a client could not perform
+// before: creating a gate, issuing under it, and spending it. ⛔ No epoch key appears in any of these
+// calls, in either direction, which is what a gate delivering nothing means in practice.
+test('a gate is created, issued under and spent through the binding', () => {
+  const alice = Engine.fromIdentitySeed('did:plc:alice', identitySeed(21));
+  const bob = Engine.fromIdentitySeed('did:plc:bob', identitySeed(22));
+
+  const created = createGate('epoch-code', 'a generated code, not a chosen word');
+  assert.equal(typeof created.gate.verifyKey, 'string');
+  assert.equal(typeof created.sealedSeed.ciphertext, 'string');
+  assert.equal(created.gate.kind, 'epoch-code');
+
+  const policy = { ...defaultPolicy(), join: 'gated', gate: created.gate };
+  const aliceMember = member(alice, true);
+  const bobMember = member(bob, false);
+  const genesis = alice.provisionEpoch({
+    channel: CHAN,
+    epochId: 'chan_epoch_1',
+    epochNumber: 1,
+    previousEpochId: null,
+    previousMemberSetHash: null,
+    previousBranchId: null,
+    createdAt: NOW,
+    policy,
+    members: [aliceMember],
+    admissions: [],
+  });
+
+  // ⓘ A free function, because a gate is a key and not a person: whoever holds the code issues, and
+  // no `Engine` is involved at all.
+  const cap = issueGateCapability(
+    CHAN,
+    genesis,
+    created.sealedSeed,
+    'a generated code, not a chosen word',
+    bob.did,
+    BigInt(0),
+    BigInt(Number.MAX_SAFE_INTEGER),
+  );
+  assert.equal(cap.capability.mode, 'gate');
+  assert.equal(cap.capability.issuer, created.gate.verifyKey);
+  assert.equal(cap.capability.issuerSigningFp, '', 'a gate is a key, so there is no second key to name');
+  assert.equal(cap.signature.length, 64);
+
+  // The joiner spends it: every derived field is the engine's, and a capability naming somebody else
+  // cannot be spent here at all.
+  const members = [aliceMember, bobMember];
+  const proof = bob.redeemCapability(cap, genesis, members);
+  assert.equal(proof.redemption.epochNumber, 2);
+  assert.equal(proof.redemption.previousBranchId, branchId(genesis));
+  assert.throws(() => alice.redeemCapability(cap, genesis, members), /signed by the joiner/);
+
+  // And Bob mints his own arrival with nobody else online, which a reader then accepts.
+  const second = bob.provisionEpoch({
+    channel: CHAN,
+    epochId: 'chan_epoch_2',
+    epochNumber: 2,
+    previousEpochId: genesis.epochId,
+    previousMemberSetHash: genesis.memberSetHash,
+    previousBranchId: branchId(genesis),
+    createdAt: NOW,
+    policy,
+    members,
+    admissions: [proof],
+  });
+  const carol = Engine.fromIdentitySeed('did:plc:carol', identitySeed(23));
+  const readings = [resolved(alice, aliceMember), resolved(bob, bobMember)];
+  carol.acceptEpoch({ next: genesis, foundedBy: 'did:plc:alice', resolved: [resolved(alice, aliceMember)] });
+  const accepted = carol.acceptEpoch({ next: second, foundedBy: 'did:plc:alice', resolved: readings });
+  assert.deepEqual(accepted.delta.added, ['did:plc:bob']);
+
+  // ⛔ The wrong secret opens nothing, and there is no partial answer to inspect.
+  assert.throws(() =>
+    issueGateCapability(CHAN, genesis, created.sealedSeed, 'wrong', bob.did, BigInt(0), BigInt(1)),
+  );
+});

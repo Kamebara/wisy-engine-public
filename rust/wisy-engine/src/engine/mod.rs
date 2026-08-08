@@ -62,12 +62,13 @@ use wisy_protocol::PROTOCOL_VERSION;
 
 use crate::error::{EngineError, Result};
 use crate::types::{
-    EngineAcceptParams, EngineAcceptedEpoch, EngineAdmission, EngineBundle, EngineChannelHead,
-    EngineChannelIdentity, EngineDeviceKey, EngineDeviceKeyMint, EngineDeviceList,
-    EngineDeviceSnapshot, EngineDna, EngineEncryptedRef, EngineEpochRef, EngineFingerprints,
-    EngineForkStatement, EngineIdentityRecord, EngineMemberSetEntry, EngineNotWrapped,
-    EnginePolicy, EngineProvisionParams, EngineRebase, EngineRecoveryFault, EngineResolvedIdentity,
-    EngineRotationProof, EngineSealedField, EngineSealedMessage, EngineSeqFloor, EngineShadowSeal,
+    EngineAcceptParams, EngineAcceptedEpoch, EngineAdmission, EngineAdmitCapability, EngineBundle,
+    EngineChannelHead, EngineChannelIdentity, EngineDeviceKey, EngineDeviceKeyMint,
+    EngineDeviceList, EngineDeviceSnapshot, EngineDna, EngineEncryptedRef, EngineEpochRef,
+    EngineFingerprints, EngineForkStatement, EngineGate, EngineIdentityRecord, EngineMember,
+    EngineMemberSetEntry, EngineNotWrapped, EnginePolicy, EngineProvisionParams, EngineRebase,
+    EngineRecoveryFault, EngineRedemption, EngineResolvedIdentity, EngineRotationProof,
+    EngineSealedField, EngineSealedMessage, EngineSeqFloor, EngineShadowSeal,
     EngineTransitionDelta, EngineWrappedKey,
 };
 
@@ -501,6 +502,7 @@ use messaging::signed_view;
 // `use wisy_protocol::…` of its parent, so a same-named pair would silently make every `dna::` in this
 // crate mean the wrapper instead of the protocol.
 mod acceptance;
+mod admission;
 mod branches;
 mod convert;
 mod dna_code;
@@ -515,6 +517,7 @@ mod session;
 mod tests;
 
 pub use acceptance::{inspect_epoch_transition, verify_epoch_bundle, verify_epoch_genesis};
+pub use admission::{create_gate, issue_gate_capability};
 pub use convert::{branch_id, default_policy};
 pub use dna_code::{create_dna, decode_dna, encode_dna};
 pub use identity::{verify_identity_record, verify_identity_successor};

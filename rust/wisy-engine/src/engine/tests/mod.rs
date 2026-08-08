@@ -18,6 +18,7 @@ mod epoch_keys;
 mod evidence;
 mod fork;
 mod identity;
+mod issuing;
 mod messages;
 mod recovery;
 mod restart;

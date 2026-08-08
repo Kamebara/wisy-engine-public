@@ -541,6 +541,54 @@ impl Engine {
     //
     // ⚠ A v4 gate reaching this build is refused for its **shape**, in `accept_epoch`, before any
     // signature is looked at.
+
+    /// Issue an admission capability as an inviting member, signed with this identity's own key.
+    /// Returns an `EngineSignedCapability` (JSON).
+    ///
+    /// ⚡ The issuer is **not** a parameter — it is this engine's DID and current signing fingerprint.
+    /// `previous_json` is the record the issuer is reading; `channel_json` states the founder half,
+    /// which no bundle names.
+    pub fn issue_invite_capability(
+        &self,
+        channel_json: String,
+        previous_json: String,
+        joiner_did: String,
+        not_before: u64,
+        not_after: u64,
+    ) -> Result<String, WisyError> {
+        let channel: engine::EngineChannelIdentity = parse(&channel_json)?;
+        let previous: engine::EngineBundle = parse(&previous_json)?;
+        dump(&self.inner.lock().issue_invite_capability(
+            &channel,
+            &previous,
+            &joiner_did,
+            not_before,
+            not_after,
+        )?)
+    }
+
+    /// Spend a capability at exactly one transition, signed with this identity's own key. Returns an
+    /// `EngineAdmission` (JSON).
+    ///
+    /// ⚡⚡ The joiner signs their own arrival: a capability naming somebody else is refused here.
+    /// `members_json` is the same list that goes to `provision_epoch`, and the member-set hash the
+    /// redemption names is computed from it.
+    pub fn redeem_capability(
+        &self,
+        capability_json: String,
+        previous_json: String,
+        members_json: String,
+    ) -> Result<String, WisyError> {
+        let capability: engine::EngineSignedCapability = parse(&capability_json)?;
+        let previous: engine::EngineBundle = parse(&previous_json)?;
+        let members: Vec<engine::EngineMember> = parse(&members_json)?;
+        dump(
+            &self
+                .inner
+                .lock()
+                .redeem_capability(&capability, &previous, &members)?,
+        )
+    }
 }
 
 // --- free functions --------------------------------------------------------
@@ -550,6 +598,44 @@ impl Engine {
 #[uniffi::export]
 pub fn default_policy() -> Result<String, WisyError> {
     dump(&engine::default_policy())
+}
+
+/// Create a channel gate: an `EngineCreatedGate` (JSON) of `{ gate, sealedSeed }`. `kind` is
+/// `epoch-code` or `question`.
+///
+/// ⛔ The seed signs admissions and opens nothing — no epoch key is reachable from it, ever.
+#[uniffi::export]
+pub fn create_gate(kind: String, secret: String) -> Result<String, WisyError> {
+    dump(&engine::create_gate(&kind, &secret)?)
+}
+
+/// Issue a capability under a channel's gate: open the sealed seed with the secret, sign one `admit`
+/// for one joiner, and drop the seed. Returns an `EngineSignedCapability` (JSON).
+///
+/// ⚡ No engine and no membership — a gate is a key, so whoever holds the secret can issue. ⛔ The seed
+/// itself never crosses this boundary.
+#[uniffi::export]
+pub fn issue_gate_capability(
+    channel_json: String,
+    previous_json: String,
+    sealed_seed_json: String,
+    secret: String,
+    joiner_did: String,
+    not_before: u64,
+    not_after: u64,
+) -> Result<String, WisyError> {
+    let channel: engine::EngineChannelIdentity = parse(&channel_json)?;
+    let previous: engine::EngineBundle = parse(&previous_json)?;
+    let sealed: engine::EngineSealedGateSeed = parse(&sealed_seed_json)?;
+    dump(&engine::issue_gate_capability(
+        &channel,
+        &previous,
+        &sealed,
+        &secret,
+        &joiner_did,
+        not_before,
+        not_after,
+    )?)
 }
 
 /// Verify a public crypto-identity record end to end (fingerprint consistency, own signature, and the

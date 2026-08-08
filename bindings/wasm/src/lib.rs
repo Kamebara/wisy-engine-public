@@ -16,8 +16,9 @@ use wasm_bindgen::prelude::*;
 
 use wisy_engine::{
     self as engine, EngineAcceptParams, EngineBundle, EngineChannelIdentity, EngineDeviceList,
-    EngineEncryptedRef, EngineEpochRef, EngineForkStatement, EngineIdentityRecord,
-    EngineProvisionParams, EngineRotationProof, EngineSealedField, EngineSealedMessage,
+    EngineEncryptedRef, EngineEpochRef, EngineForkStatement, EngineIdentityRecord, EngineMember,
+    EngineProvisionParams, EngineRotationProof, EngineSealedField, EngineSealedGateSeed,
+    EngineSealedMessage, EngineSignedCapability,
 };
 
 fn to_js<T: serde::Serialize>(value: &T) -> Result<JsValue, JsError> {
@@ -437,6 +438,53 @@ impl WasmEngine {
     //
     // ⚠ A v4 gate reaching this build is refused for its **shape**, in `acceptEpoch`, before any
     // signature is looked at.
+
+    /// Issue an admission capability as an inviting member, signed with this identity's own key.
+    ///
+    /// ⚡ The issuer is **not** a parameter — it is this engine's DID and current signing fingerprint.
+    /// `previous` is the record the issuer is reading; `channel` states the founder half, which no
+    /// bundle names.
+    #[wasm_bindgen(js_name = issueInviteCapability)]
+    pub fn issue_invite_capability(
+        &self,
+        channel: JsValue,
+        previous: JsValue,
+        joiner_did: String,
+        not_before: u64,
+        not_after: u64,
+    ) -> Result<JsValue, JsError> {
+        let channel: EngineChannelIdentity = from_js(channel)?;
+        let previous: EngineBundle = from_js(previous)?;
+        to_js(&self.inner.issue_invite_capability(
+            &channel,
+            &previous,
+            &joiner_did,
+            not_before,
+            not_after,
+        )?)
+    }
+
+    /// Spend a capability at exactly one transition, signed with this identity's own key.
+    ///
+    /// ⚡⚡ The joiner signs their own arrival: a capability naming somebody else is refused here.
+    /// `members` is the same list that goes to `provisionEpoch`, and the member-set hash the
+    /// redemption names is computed from it.
+    #[wasm_bindgen(js_name = redeemCapability)]
+    pub fn redeem_capability(
+        &self,
+        capability: JsValue,
+        previous: JsValue,
+        members: JsValue,
+    ) -> Result<JsValue, JsError> {
+        let capability: EngineSignedCapability = from_js(capability)?;
+        let previous: EngineBundle = from_js(previous)?;
+        let members: Vec<EngineMember> = from_js(members)?;
+        to_js(
+            &self
+                .inner
+                .redeem_capability(&capability, &previous, &members)?,
+        )
+    }
 }
 
 // --- free functions --------------------------------------------------------
@@ -445,6 +493,43 @@ impl WasmEngine {
 #[wasm_bindgen(js_name = defaultPolicy)]
 pub fn default_policy() -> Result<JsValue, JsError> {
     to_js(&engine::default_policy())
+}
+
+/// Create a channel gate: `{ gate, sealedSeed }`. `kind` is `epoch-code` or `question`.
+///
+/// ⛔ The seed signs admissions and opens nothing — no epoch key is reachable from it, ever.
+#[wasm_bindgen(js_name = createGate)]
+pub fn create_gate(kind: String, secret: String) -> Result<JsValue, JsError> {
+    to_js(&engine::create_gate(&kind, &secret)?)
+}
+
+/// Issue a capability under a channel's gate: open the sealed seed with the secret, sign one `admit`
+/// for one joiner, and drop the seed.
+///
+/// ⚡ No engine and no membership — a gate is a key, so whoever holds the secret can issue. ⛔ The seed
+/// itself never crosses this boundary.
+#[wasm_bindgen(js_name = issueGateCapability)]
+pub fn issue_gate_capability(
+    channel: JsValue,
+    previous: JsValue,
+    sealed_seed: JsValue,
+    secret: String,
+    joiner_did: String,
+    not_before: u64,
+    not_after: u64,
+) -> Result<JsValue, JsError> {
+    let channel: EngineChannelIdentity = from_js(channel)?;
+    let previous: EngineBundle = from_js(previous)?;
+    let sealed: EngineSealedGateSeed = from_js(sealed_seed)?;
+    to_js(&engine::issue_gate_capability(
+        &channel,
+        &previous,
+        &sealed,
+        &secret,
+        &joiner_did,
+        not_before,
+        not_after,
+    )?)
 }
 
 /// Verify a public crypto-identity record end to end (fingerprint consistency, own signature, and the
@@ -622,8 +707,8 @@ mod tests {
     use super::*;
     use wasm_bindgen_test::wasm_bindgen_test;
     use wisy_engine::{
-        EngineChannelIdentity, EngineDeviceKeyMint, EngineMember, EnginePolicy,
-        EngineProvisionParams, EngineResolvedIdentity,
+        EngineAdmission, EngineChannelIdentity, EngineCreatedGate, EngineDeviceKeyMint,
+        EngineMember, EnginePolicy, EngineProvisionParams, EngineResolvedIdentity,
     };
 
     /// The channel these tests are about: Alice's, at rkey `chan`. ⓘ A channel is the pair, so it
@@ -1180,4 +1265,93 @@ mod tests {
     // untouched, but the `channel-name` label moved from `shadowcaster|v1|` to `wisy|v5|`, so nothing
     // that client wrote opens under this key. What it proved is pinned in `tests/kat/protocol5.json`
     // now and reproduced by `tests/kat/reference.mts` — a second author rather than a frozen one.
+
+    // ⚡⚡ The admission lifecycle across the ABI — the half a browser could not perform before. ⛔ No
+    // epoch key crosses in any of these calls, in either direction.
+    #[wasm_bindgen_test]
+    fn a_gate_is_created_issued_under_and_spent_through_the_binding() {
+        const SECRET: &str = "a generated code, not a chosen word";
+        // ⚠⚠ **A real instant, and `u64::MAX` is not one this binding can carry.** JavaScript numbers
+        // stop being exact above 2^53, so a capability whose `notAfter` is the u64 sentinel fails to
+        // cross — *serialising* it, before any rule looks at it. ⓘ A window is meant to be short
+        // anyway (a one-time code is a gate the channel drops plus a near `notAfter`), so nothing here
+        // wants the sentinel; what is owed is a decision about whether one written elsewhere should be
+        // readable in a browser at all.
+        const FAR_FUTURE: u64 = 4_102_444_800_000; // 2100-01-01T00:00:00Z
+        let created: EngineCreatedGate =
+            from_js(create_gate("epoch-code".into(), SECRET.into()).unwrap()).unwrap();
+        assert_eq!(created.gate.kind, "epoch-code");
+
+        let mut alice =
+            WasmEngine::from_identity_seed("did:plc:alice".into(), &identity_seed(21)).unwrap();
+        let mut bob =
+            WasmEngine::from_identity_seed("did:plc:bob".into(), &identity_seed(22)).unwrap();
+        let (am, bm) = (member(&mut alice, true), member(&mut bob, false));
+
+        let gated = EnginePolicy {
+            join: "gated".into(),
+            gate: Some(created.gate.clone()),
+            ..engine::default_policy()
+        };
+        let genesis_params = EngineProvisionParams {
+            policy: gated.clone(),
+            ..params(1, None, vec![am.clone()])
+        };
+        let genesis: EngineBundle = from_js(
+            alice
+                .provision_epoch(serde_wasm_bindgen::to_value(&genesis_params).unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+
+        // ⓘ A free function: a gate is a key, so whoever holds the code issues and no engine is
+        // involved at all.
+        let cap: EngineSignedCapability = from_js(
+            issue_gate_capability(
+                to_js(&chan_identity()).unwrap(),
+                to_js(&genesis).unwrap(),
+                to_js(&created.sealed_seed).unwrap(),
+                SECRET.into(),
+                "did:plc:bob".into(),
+                0,
+                FAR_FUTURE,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(cap.capability.mode, "gate");
+        assert_eq!(cap.capability.issuer, created.gate.verify_key);
+        assert!(cap.capability.issuer_signing_fp.is_empty());
+
+        let members = vec![am, bm];
+        let proof: EngineAdmission = from_js(
+            bob.redeem_capability(
+                to_js(&cap).unwrap(),
+                to_js(&genesis).unwrap(),
+                to_js(&members).unwrap(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(proof.redemption.epoch_number, 2);
+
+        // ⛔ And the wrong secret opens nothing — no partial answer to inspect.
+        assert!(issue_gate_capability(
+            to_js(&chan_identity()).unwrap(),
+            to_js(&genesis).unwrap(),
+            to_js(&created.sealed_seed).unwrap(),
+            "wrong".into(),
+            "did:plc:bob".into(),
+            0,
+            1,
+        )
+        .is_err());
+    }
+
+    fn chan_identity() -> EngineChannelIdentity {
+        EngineChannelIdentity {
+            founded_by: "did:plc:alice".into(),
+            channel_id: "chan".into(),
+        }
+    }
 }

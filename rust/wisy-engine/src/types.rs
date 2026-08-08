@@ -183,6 +183,56 @@ pub struct EngineGate {
     pub verify_key: String,
 }
 
+/// A gate's signing seed, sealed under the code or answer that opens it.
+///
+/// ⚠⚠ **This is the only thing a gate's secret ever unseals**, and the difference from v4 is the whole
+/// of D32.1a: what used to ride in an envelope like this was an **epoch key** (or an ECDH private key
+/// every epoch was wrapped for), so grinding the secret bought the history. What rides here signs
+/// admissions and opens nothing.
+///
+/// ⓘ Safe to publish beside the channel — PBKDF2 is a cost and not a wall, so the envelope is worth
+/// exactly the entropy of the secret. A generated code is entropy; a question gate is a password, and
+/// is to be described as one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineSealedGateSeed {
+    /// Base64 PBKDF2 salt.
+    pub salt: String,
+    /// Base64 AES-GCM nonce.
+    pub iv: String,
+    /// Base64 AES-GCM `ciphertext || tag`.
+    pub ciphertext: String,
+}
+
+/// What creating a gate produces: the public half for the policy, and the sealed seed for whoever
+/// keeps it.
+///
+/// ⚡ Two halves that go to two places, which is why they are returned together exactly once. The gate
+/// goes into a **signed** policy, so rotating it is an act the chain records; the envelope is stored
+/// beside the channel and decides nothing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineCreatedGate {
+    /// The gate as the policy will carry it.
+    pub gate: EngineGate,
+    /// The signing seed, sealed under the secret.
+    pub sealed_seed: EngineSealedGateSeed,
+}
+
+/// A capability and the signature its issuer made over it.
+///
+/// ⓘ No `capabilityId` here either: it is derived from the capability, and the redemption that spends
+/// it derives the same value rather than being told one (D64).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineSignedCapability {
+    /// Who may enter, through which door, inside which window.
+    pub capability: EngineAdmitCapability,
+    /// The issuer's Ed25519 signature over it (64 bytes).
+    #[serde(with = "serde_bytes")]
+    pub signature: Vec<u8>,
+}
+
 /// The channel's rules as one epoch states them (D42).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

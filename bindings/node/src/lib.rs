@@ -497,6 +497,61 @@ impl NodeEngine {
     //
     // ⚠ A v4 gate reaching this build is refused for its **shape**, in `acceptEpoch`, before any
     // signature is looked at.
+
+    /// Issue an admission capability as an inviting member, signed with this identity's own key.
+    ///
+    /// ⚡ The issuer is **not** a parameter — it is this engine's DID and current signing fingerprint.
+    /// `previous` is the record the issuer is reading; `channel` states the founder half, which no
+    /// bundle names.
+    #[napi(js_name = "issueInviteCapability")]
+    pub fn issue_invite_capability(
+        &self,
+        env: Env,
+        channel: JsUnknown,
+        previous: JsUnknown,
+        joiner_did: String,
+        not_before: BigInt,
+        not_after: BigInt,
+    ) -> Result<JsUnknown> {
+        let channel: engine::EngineChannelIdentity = env.from_js_value(channel)?;
+        let previous: engine::EngineBundle = env.from_js_value(previous)?;
+        env.to_js_value(
+            &self
+                .inner
+                .issue_invite_capability(
+                    &channel,
+                    &previous,
+                    &joiner_did,
+                    not_before.get_u64().1,
+                    not_after.get_u64().1,
+                )
+                .map_err(to_napi)?,
+        )
+    }
+
+    /// Spend a capability at exactly one transition, signed with this identity's own key.
+    ///
+    /// ⚡⚡ The joiner signs their own arrival: a capability naming somebody else is refused here.
+    /// `members` is the same list that goes to `provisionEpoch`, and the member-set hash the
+    /// redemption names is computed from it.
+    #[napi(js_name = "redeemCapability")]
+    pub fn redeem_capability(
+        &self,
+        env: Env,
+        capability: JsUnknown,
+        previous: JsUnknown,
+        members: JsUnknown,
+    ) -> Result<JsUnknown> {
+        let capability: engine::EngineSignedCapability = env.from_js_value(capability)?;
+        let previous: engine::EngineBundle = env.from_js_value(previous)?;
+        let members: Vec<engine::EngineMember> = env.from_js_value(members)?;
+        env.to_js_value(
+            &self
+                .inner
+                .redeem_capability(&capability, &previous, &members)
+                .map_err(to_napi)?,
+        )
+    }
 }
 
 // --- free functions --------------------------------------------------------
@@ -505,6 +560,48 @@ impl NodeEngine {
 #[napi(js_name = "defaultPolicy")]
 pub fn default_policy(env: Env) -> Result<JsUnknown> {
     env.to_js_value(&engine::default_policy())
+}
+
+/// Create a channel gate: `{ gate, sealedSeed }`. `kind` is `epoch-code` or `question`.
+///
+/// ⛔ The seed signs admissions and opens nothing — no epoch key is reachable from it, ever.
+#[napi(js_name = "createGate")]
+pub fn create_gate(env: Env, kind: String, secret: String) -> Result<JsUnknown> {
+    env.to_js_value(&engine::create_gate(&kind, &secret).map_err(to_napi)?)
+}
+
+/// Issue a capability under a channel's gate: open the sealed seed with the secret, sign one `admit`
+/// for one joiner, and drop the seed.
+///
+/// ⚡ No engine and no membership — a gate is a key, so whoever holds the secret can issue. ⛔ The seed
+/// itself never crosses this boundary.
+#[napi(js_name = "issueGateCapability")]
+#[allow(clippy::too_many_arguments)]
+pub fn issue_gate_capability(
+    env: Env,
+    channel: JsUnknown,
+    previous: JsUnknown,
+    sealed_seed: JsUnknown,
+    secret: String,
+    joiner_did: String,
+    not_before: BigInt,
+    not_after: BigInt,
+) -> Result<JsUnknown> {
+    let channel: engine::EngineChannelIdentity = env.from_js_value(channel)?;
+    let previous: engine::EngineBundle = env.from_js_value(previous)?;
+    let sealed: engine::EngineSealedGateSeed = env.from_js_value(sealed_seed)?;
+    env.to_js_value(
+        &engine::issue_gate_capability(
+            &channel,
+            &previous,
+            &sealed,
+            &secret,
+            &joiner_did,
+            not_before.get_u64().1,
+            not_after.get_u64().1,
+        )
+        .map_err(to_napi)?,
+    )
 }
 
 /// Verify a public crypto-identity record end to end (fingerprint consistency, own signature, and the

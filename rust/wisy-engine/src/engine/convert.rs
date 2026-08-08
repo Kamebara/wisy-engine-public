@@ -478,37 +478,52 @@ pub(super) fn to_admissions(list: &[EngineAdmission]) -> Result<Vec<Admission<'_
     list.iter()
         .map(|a| {
             Ok(Admission {
-                capability: AdmitCapability {
-                    v: a.capability.v,
-                    founded_by: &a.capability.founded_by,
-                    channel_id: &a.capability.channel_id,
-                    joiner_did: &a.capability.joiner_did,
-                    mode: match a.capability.mode.as_str() {
-                        "gate" => AdmitMode::Gate,
-                        "invite" => AdmitMode::Invite,
-                        _ => return Err(EngineError::Invalid("unknown admission mode")),
-                    },
-                    issuer: &a.capability.issuer,
-                    issuer_signing_fp: &a.capability.issuer_signing_fp,
-                    rules_version: a.capability.rules_version,
-                    not_before: a.capability.not_before,
-                    not_after: a.capability.not_after,
-                },
+                capability: to_capability(&a.capability)?,
                 capability_signature: to_signature(&a.capability_signature)?,
-                redemption: Redemption {
-                    v: a.redemption.v,
-                    founded_by: &a.redemption.founded_by,
-                    channel_id: &a.redemption.channel_id,
-                    joiner_did: &a.redemption.joiner_did,
-                    capability_id: &a.redemption.capability_id,
-                    previous_branch_id: &a.redemption.previous_branch_id,
-                    epoch_number: a.redemption.epoch_number,
-                    next_member_set_hash: &a.redemption.next_member_set_hash,
-                },
+                redemption: to_redemption(&a.redemption),
                 redemption_signature: to_signature(&a.redemption_signature)?,
             })
         })
         .collect()
+}
+
+/// One capability read into the protocol's borrowed type.
+///
+/// ⓘ Its own function because the **writing** side needs it too: a capability is signed over the
+/// transcript of this shape, and an issuer that assembled its own copy would be a second construction
+/// of the one structure whose whole job is to be checked against the first.
+pub(super) fn to_capability(c: &EngineAdmitCapability) -> Result<AdmitCapability<'_>> {
+    Ok(AdmitCapability {
+        v: c.v,
+        founded_by: &c.founded_by,
+        channel_id: &c.channel_id,
+        joiner_did: &c.joiner_did,
+        mode: match c.mode.as_str() {
+            "gate" => AdmitMode::Gate,
+            "invite" => AdmitMode::Invite,
+            _ => return Err(EngineError::Invalid("unknown admission mode")),
+        },
+        issuer: &c.issuer,
+        issuer_signing_fp: &c.issuer_signing_fp,
+        rules_version: c.rules_version,
+        not_before: c.not_before,
+        not_after: c.not_after,
+    })
+}
+
+/// One redemption read into the protocol's borrowed type. ⓘ Infallible — every field is a string or a
+/// number, and the signature that covers it is checked separately.
+pub(super) fn to_redemption(r: &EngineRedemption) -> Redemption<'_> {
+    Redemption {
+        v: r.v,
+        founded_by: &r.founded_by,
+        channel_id: &r.channel_id,
+        joiner_did: &r.joiner_did,
+        capability_id: &r.capability_id,
+        previous_branch_id: &r.previous_branch_id,
+        epoch_number: r.epoch_number,
+        next_member_set_hash: &r.next_member_set_hash,
+    }
 }
 
 /// A signature **borrowed** rather than copied, because the exhibit that holds it outlives the view.
