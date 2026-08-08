@@ -16,9 +16,8 @@ use wasm_bindgen::prelude::*;
 
 use wisy_engine::{
     self as engine, EngineAcceptParams, EngineBundle, EngineChannelIdentity, EngineDeviceList,
-    EngineEncryptedRef, EngineEpochRef, EngineForkStatement, EngineGateEnvelope,
-    EngineIdentityRecord, EnginePassphraseEnvelope, EngineProvisionParams, EngineRotationProof,
-    EngineSealedField, EngineSealedMessage,
+    EngineEncryptedRef, EngineEpochRef, EngineForkStatement, EngineIdentityRecord,
+    EngineProvisionParams, EngineRotationProof, EngineSealedField, EngineSealedMessage,
 };
 
 fn to_js<T: serde::Serialize>(value: &T) -> Result<JsValue, JsError> {
@@ -430,89 +429,17 @@ impl WasmEngine {
         Ok(self.inner.open_self_index(&field)?)
     }
 
-    // --- admission gates ---------------------------------------------------
-
-    /// Provisioner: wrap a held epoch key under a one-time code (epoch-code gate). Throws if not held.
-    #[wasm_bindgen(js_name = buildEpochCodeGate)]
-    pub fn build_epoch_code_gate(
-        &self,
-        channel: JsValue,
-        epoch_id: String,
-        code: String,
-    ) -> Result<JsValue, JsError> {
-        let channel: EngineChannelIdentity = from_js(channel)?;
-        to_js(
-            &self
-                .inner
-                .build_epoch_code_gate(&channel, &epoch_id, &code)?,
-        )
-    }
-
-    /// Joiner: recover an epoch key from an epoch-code gate and hold it — **once that epoch has been
-    /// accepted**, whose own signed commitment is what vouches for the key. A wrong code throws, and
-    /// so does an epoch that is not this channel's accepted head. ⓘ Accepting first costs a joiner
-    /// nothing: a non-member accepts every epoch and holds none.
-    #[wasm_bindgen(js_name = redeemEpochCodeGate)]
-    pub fn redeem_epoch_code_gate(
-        &mut self,
-        channel: JsValue,
-        epoch_id: String,
-        env: JsValue,
-        code: String,
-    ) -> Result<(), JsError> {
-        let channel: EngineChannelIdentity = from_js(channel)?;
-        let env: EnginePassphraseEnvelope = from_js(env)?;
-        self.inner
-            .redeem_epoch_code_gate(&channel, &epoch_id, &env, &code)?;
-        Ok(())
-    }
-
-    /// Provisioner: ECDH-wrap a held epoch key for a channel's question-gate public key. Throws if not
-    /// held.
-    #[wasm_bindgen(js_name = wrapEpochForGate)]
-    pub fn wrap_epoch_for_gate(
-        &self,
-        channel: JsValue,
-        epoch_id: String,
-        gate_public: &[u8],
-    ) -> Result<JsValue, JsError> {
-        let channel: EngineChannelIdentity = from_js(channel)?;
-        to_js(
-            &self
-                .inner
-                .wrap_epoch_for_gate(&channel, &epoch_id, gate_public)?,
-        )
-    }
-
-    /// Joiner: recover the gate private key with the answer, unwrap the epoch key, and hold it —
-    /// **once that epoch has been accepted**, as `redeemEpochCodeGate` describes. A wrong answer or
-    /// mismatched context throws.
-    #[wasm_bindgen(js_name = redeemQuestionGate)]
-    pub fn redeem_question_gate(
-        &mut self,
-        channel: JsValue,
-        epoch_id: String,
-        env: JsValue,
-        wrapped_private: JsValue,
-        answer: String,
-    ) -> Result<(), JsError> {
-        let channel: EngineChannelIdentity = from_js(channel)?;
-        let env: EngineGateEnvelope = from_js(env)?;
-        let wrapped_private: EnginePassphraseEnvelope = from_js(wrapped_private)?;
-        self.inner
-            .redeem_question_gate(&channel, &epoch_id, &env, &wrapped_private, &answer)?;
-        Ok(())
-    }
+    // ⛔⛔ **The admission gates stood here: `buildEpochCodeGate`, `redeemEpochCodeGate`,
+    // `wrapEpochForGate`, `redeemQuestionGate` and `createQuestionGate`.** Every one of them moved an
+    // **epoch key** to somebody who typed a secret, which is the arrangement D32.1a reversed: a gate
+    // authorises entry and delivers no key. What passing a gate buys now is one signed capability to
+    // mint the *next* epoch — membership from the next height, and not one message of what came before.
+    //
+    // ⚠ A v4 gate reaching this build is refused for its **shape**, in `acceptEpoch`, before any
+    // signature is looked at.
 }
 
 // --- free functions --------------------------------------------------------
-
-/// Mint a fresh question-gate. The raw private key is generated, answer-wrapped, and dropped — only the
-/// public key and the wrapped blob are returned.
-#[wasm_bindgen(js_name = createQuestionGate)]
-pub fn create_question_gate(answer: String) -> Result<JsValue, JsError> {
-    to_js(&engine::create_question_gate(&answer)?)
-}
 
 /// The rules a new channel is created with — so a caller says what it wants to differ, not all seven.
 #[wasm_bindgen(js_name = defaultPolicy)]

@@ -532,98 +532,18 @@ impl Engine {
         Ok(self.inner.lock().open_self_index(&field)?)
     }
 
-    // --- admission gates ---------------------------------------------------
-
-    /// Provisioner: wrap a held epoch key under a one-time code (epoch-code gate). Returns an
-    /// `EnginePassphraseEnvelope` (JSON). Fails if the key is not held.
-    pub fn build_epoch_code_gate(
-        &self,
-        founded_by: String,
-        channel_id: String,
-        epoch_id: String,
-        code: String,
-    ) -> Result<String, WisyError> {
-        let channel = channel_of(founded_by, channel_id);
-        let out = self
-            .inner
-            .lock()
-            .build_epoch_code_gate(&channel, &epoch_id, &code)?;
-        dump(&out)
-    }
-
-    /// Joiner: recover an epoch key from an epoch-code gate and hold it — **once that epoch has been
-    /// accepted**, whose own signed commitment is what vouches for the key. `envelope_json` is an
-    /// `EnginePassphraseEnvelope`. A wrong code fails closed, and so does an epoch that is not this
-    /// channel's accepted head. ⓘ Accepting first costs a joiner nothing: a non-member accepts every
-    /// epoch and holds none.
-    pub fn redeem_epoch_code_gate(
-        &self,
-        founded_by: String,
-        channel_id: String,
-        epoch_id: String,
-        envelope_json: String,
-        code: String,
-    ) -> Result<(), WisyError> {
-        let channel = channel_of(founded_by, channel_id);
-        let envelope: engine::EnginePassphraseEnvelope = parse(&envelope_json)?;
-        self.inner
-            .lock()
-            .redeem_epoch_code_gate(&channel, &epoch_id, &envelope, &code)?;
-        Ok(())
-    }
-
-    /// Provisioner: ECDH-wrap a held epoch key for a channel's question-gate public key. Returns an
-    /// `EngineGateEnvelope` (JSON). Fails if the key is not held.
-    pub fn wrap_epoch_for_gate(
-        &self,
-        founded_by: String,
-        channel_id: String,
-        epoch_id: String,
-        gate_public: Vec<u8>,
-    ) -> Result<String, WisyError> {
-        let channel = channel_of(founded_by, channel_id);
-        let out = self
-            .inner
-            .lock()
-            .wrap_epoch_for_gate(&channel, &epoch_id, &gate_public)?;
-        dump(&out)
-    }
-
-    /// Joiner: recover the gate private key with the answer, unwrap the epoch key, and hold it —
-    /// **once that epoch has been accepted**, as `redeem_epoch_code_gate` describes. `envelope_json`
-    /// is an `EngineGateEnvelope`, `wrapped_private_json` an `EnginePassphraseEnvelope`. A wrong
-    /// answer or mismatched context fails closed.
-    pub fn redeem_question_gate(
-        &self,
-        founded_by: String,
-        channel_id: String,
-        epoch_id: String,
-        envelope_json: String,
-        wrapped_private_json: String,
-        answer: String,
-    ) -> Result<(), WisyError> {
-        let channel = channel_of(founded_by, channel_id);
-        let envelope: engine::EngineGateEnvelope = parse(&envelope_json)?;
-        let wrapped_private: engine::EnginePassphraseEnvelope = parse(&wrapped_private_json)?;
-        self.inner.lock().redeem_question_gate(
-            &channel,
-            &epoch_id,
-            &envelope,
-            &wrapped_private,
-            &answer,
-        )?;
-        Ok(())
-    }
+    // ⛔⛔ **The admission gates stood here: `build_epoch_code_gate`, `redeem_epoch_code_gate`,
+    // `wrap_epoch_for_gate`, `redeem_question_gate` and `create_question_gate`.** Every one of them
+    // moved an **epoch key** to somebody who typed a secret, which is the arrangement D32.1a reversed:
+    // a gate authorises entry and delivers no key. What passing a gate buys now is one signed
+    // capability to mint the *next* epoch — membership from the next height, and not one message of
+    // what came before.
+    //
+    // ⚠ A v4 gate reaching this build is refused for its **shape**, in `accept_epoch`, before any
+    // signature is looked at.
 }
 
 // --- free functions --------------------------------------------------------
-
-/// Mint a fresh question-gate. The raw private key is generated, answer-wrapped, and dropped — only
-/// the public key and the wrapped blob are returned (as an `EngineQuestionGate`, JSON).
-#[uniffi::export]
-pub fn create_question_gate(answer: String) -> Result<String, WisyError> {
-    dump(&engine::create_question_gate(&answer)?)
-}
 
 /// The rules a new channel is created with, as an `EnginePolicy` (JSON) — so a caller says what it
 /// wants to differ, not all seven fields.

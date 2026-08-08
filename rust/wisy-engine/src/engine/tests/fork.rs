@@ -134,9 +134,11 @@ fn two_rivals_sharing_one_epoch_id_are_two_roots_and_not_a_collision() {
         bob.holds_epoch(&chan(), "chan_epoch_2").err(),
         Some(ambiguous.clone())
     );
+    // ⓘ And every other call that names an epoch by that id says the same thing, rather than picking
+    // a rival. `build_epoch_code_gate` stood here until the v4 gate was deleted; `channel_tag` makes
+    // the same point and is a live call.
     assert_eq!(
-        bob.build_epoch_code_gate(&chan(), "chan_epoch_2", "J4K7-Q2ZP")
-            .err(),
+        bob.channel_tag(&chan(), "chan_epoch_2").err(),
         Some(ambiguous.clone())
     );
     // ⚠⚠ **And forgetting one used to be a silent no-op**, which is the worst answer this API can

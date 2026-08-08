@@ -47,6 +47,7 @@ use crate::capability::{
 use crate::member_set::{MemberSetEntry, Role};
 use crate::policy::{Join, Policy, RULES_VERSION_CEILING, RULES_VERSION_FLOOR};
 use std::collections::BTreeMap;
+use wisy_crypto::encoding::b64_decode;
 
 /// The parts of a signed epoch bundle the acceptance rule reads. Everything here is already covered
 /// by the bundle signature, so a caller must verify the bundle before asking these questions of it.
@@ -228,6 +229,22 @@ pub enum Refusal {
     /// that newcomers are expected. ⓘ Refused wherever it appears, not only where somebody is added,
     /// because a door with no lock reads as locked for as long as nobody tries it.
     GatedWithoutAGate,
+    /// The policy's gate key is not a gate key of this protocol — carrying the length found, or `None`
+    /// when the field is not Base64 at all.
+    ///
+    /// ⛔⛔ **A v4 gate, refused by its shape and not by a signature that will not verify.** In v4 a
+    /// gate was an ECDH P-256 pseudo-member: the key on the record was a 65-byte uncompressed point,
+    /// and passing the gate delivered the epoch key. Under D32.1a a gate signs and holds no key, so
+    /// this field is a 32-byte Ed25519 **verify** key and 65 is not a near-miss — it is the other
+    /// arrangement, on a record this build must not read as an unlucky one of its own.
+    ///
+    /// ⚡⚡ **Refused where the length is read, before any exhibit is opened.** Letting it fall through
+    /// to the signature check would be right for the wrong reason twice over: the objection would name
+    /// a forged capability where the truth is a version this build cannot speak, and it would arrive
+    /// only when somebody tried the door — so a channel whose gate no current client can operate would
+    /// look healthy until the first joiner. ⓘ The same shape as D55's archive rule: *cannot read* is a
+    /// number's answer, and is not a verdict on anybody's bytes.
+    GateKeyNotEd25519(Option<usize>),
     /// An admission proof does not match the door the predecessor's policy opens.
     AdmissionModeMismatch(String),
     /// An admission proof was issued under different admission arithmetic than it is redeemed under.
@@ -398,6 +415,13 @@ impl core::fmt::Display for Refusal {
                 f,
                 "the rules say newcomers arrive through a gate and name no gate"
             ),
+            Refusal::GateKeyNotEd25519(Some(len)) => write!(
+                f,
+                "the rules carry a {len}-byte gate key, and a gate key is 32 bytes"
+            ),
+            Refusal::GateKeyNotEd25519(None) => {
+                write!(f, "the rules carry a gate key that is not Base64 at all")
+            }
             Refusal::AdmissionModeMismatch(did) => write!(
                 f,
                 "{did}'s proof opens a different door than this channel's rules"
@@ -711,6 +735,23 @@ fn check_admissions(
         return Err(Refusal::GatedWithoutAGate);
     }
 
+    // ⛔⛔ **A v4 gate, refused for being one.** Its key was a 65-byte uncompressed ECDH point, because
+    // in v4 a gate *received* the epoch key; here the field is a 32-byte Ed25519 verify key, because a
+    // gate signs and holds nothing (D32.1a). ⇒ the length answers it, and it answers before any exhibit
+    // is opened — a signature failure would name a forged capability where the truth is a version this
+    // build cannot speak.
+    //
+    // ⚡ Checked whenever a gate is *present*, and not only under `Join::Gated`, for the reason the rule
+    // above is: a field nothing reads until somebody tries the door is a channel that looks healthy
+    // until its first joiner. ⓘ Flipping an `open` policy to `gated` must not be what discovers it.
+    if let Some(gate) = policy.gate.as_ref() {
+        match b64_decode(&gate.verify_key) {
+            Ok(raw) if raw.len() == 32 => {}
+            Ok(raw) => return Err(Refusal::GateKeyNotEd25519(Some(raw.len()))),
+            Err(_) => return Err(Refusal::GateKeyNotEd25519(None)),
+        }
+    }
+
     // ⚠ An exhibit for somebody this epoch does not add. The `verify_recipients` shape and the same
     // reason: ignoring it is how a proof for the wrong person becomes the one somebody checks.
     //
@@ -962,9 +1003,11 @@ pub fn verify_epoch_genesis(first: &EpochView, creator_did: &str) -> Result<(), 
 /// passenger admitted this way reads everything sealed under the epoch while appearing in no roster,
 /// because every roster in the system is drawn from the member set.
 ///
-/// ⚠ **`recipients` is the wrap list only.** An admission gate rides beside the bundle in its own
-/// field and is not a recipient here — a gate wrap addressed to a channel's pseudo-member would
-/// otherwise look exactly like the passenger this refuses.
+/// ⚡⚡ **And it is exhaustive now, which it could not be while a gate received a key.** This carried a
+/// caveat — *a gate's wrap rides beside the bundle and is not a recipient here* — because under v4 one
+/// legitimate wrap was addressed to no member and therefore looked exactly like the passenger this
+/// refuses. Deleting the v4 gate deletes the exception: **every wrap an epoch carries is for a device
+/// of a member it names, with no second list anywhere for the one that is not.**
 pub fn verify_recipients(recipients: &[&str], members: &[MemberSetEntry]) -> Result<(), Refusal> {
     let named = indexed(members)?;
     let mut seen: BTreeMap<&str, ()> = BTreeMap::new();
@@ -1564,7 +1607,7 @@ mod tests {
         gated.join = Join::Gated;
         gated.gate = Some(Gate {
             kind: GateKind::Question,
-            verify_key: "not-a-real-key".into(),
+            verify_key: GATE_KEY.into(),
         });
         let before = [entry(CREATOR, Role::Operator)];
         let after = [
@@ -1593,6 +1636,13 @@ mod tests {
     /// signatures — it establishes that a proof exists, says what it must say and is spent here — so
     /// every test in this module is about the **documents**, and a real signature would be decoration.
     const UNREAD: [u8; 64] = [0u8; 64];
+
+    /// A gate verify key of the right **shape**, which is all these tests need it to be.
+    ///
+    /// ⓘ It has to be a real 32 bytes even where no signature is checked, because the policy is now
+    /// refused for its gate's length before anything else about the transition is read — a placeholder
+    /// string would make every gated test refuse for the wrong reason.
+    const GATE_KEY: &str = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=";
 
     /// The fingerprint of the signing key Bob's identity currently publishes.
     const BOBS_KEY: &str = "fp-of-bobs-signing-key";
@@ -2143,6 +2193,60 @@ mod tests {
             ),
             Err(Refusal::GatedWithoutAGate)
         );
+    }
+
+    #[test]
+    fn a_v4_gate_is_refused_by_its_shape_and_not_by_a_signature() {
+        // ⛔⛔ **Attack test, phase 5.2 · the previous arrangement, offered to this one.** A v4 gate was
+        // an ECDH P-256 pseudo-member: 65 bytes, uncompressed, and passing the gate delivered the epoch
+        // key — which is what bought a grinder the whole history. Under D32.1a a gate signs and holds
+        // nothing, so the field is a 32-byte Ed25519 verify key.
+        //
+        // ⚡⚡ **65 is not a near-miss, it is the other protocol**, so the length answers it. Falling
+        // through to a signature check would have been right for the wrong reason twice: the objection
+        // would name a forged capability where the truth is a version this build cannot speak, and it
+        // would arrive only when somebody first tried the door.
+        let mut v4 = open();
+        v4.join = Join::Gated;
+        v4.gate = Some(Gate {
+            kind: GateKind::Question,
+            verify_key: "BBERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERE="
+                .into(),
+        });
+        let before = [entry(CREATOR, Role::Operator)];
+
+        // ⚡ Refused on a rotation that adds nobody — the point of checking a gate that is *present*
+        // rather than a gate that is being *used*. A channel no current client can admit through must
+        // not look healthy until its first joiner arrives.
+        assert_eq!(
+            step(
+                &view(1, None, CREATOR, &before, &v4),
+                &view(2, Some("chan_epoch_1"), CREATOR, &before, &v4)
+            ),
+            Err(Refusal::GateKeyNotEd25519(Some(65)))
+        );
+
+        // A field that is not Base64 at all has no length to report, and says so rather than
+        // reporting one.
+        let mut garbled = v4.clone();
+        garbled.gate.as_mut().unwrap().verify_key = "not a key".into();
+        assert_eq!(
+            step(
+                &view(1, None, CREATOR, &before, &garbled),
+                &view(2, Some("chan_epoch_1"), CREATOR, &before, &garbled)
+            ),
+            Err(Refusal::GateKeyNotEd25519(None))
+        );
+
+        // ⚡ The positive control: the same policy with a gate of the right shape passes this rule, so
+        // the refusals above are about the key and not about carrying a gate.
+        let mut ok = v4.clone();
+        ok.gate.as_mut().unwrap().verify_key = GATE_KEY.into();
+        assert!(step(
+            &view(1, None, CREATOR, &before, &ok),
+            &view(2, Some("chan_epoch_1"), CREATOR, &before, &ok)
+        )
+        .is_ok());
     }
 
     #[test]

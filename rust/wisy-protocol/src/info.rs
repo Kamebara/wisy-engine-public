@@ -155,6 +155,14 @@ pub struct Label {
     pub inputs: &'static [InputSpec],
     /// The protocol version this row's byte shape was introduced in.
     pub introduced_in: u16,
+    /// The protocol version that stopped deriving anything under this head, if one has.
+    ///
+    /// ⚡⚡ **A retired row stays in the list, because the registry is a reservation and not an
+    /// inventory.** Deleting the row would free the name, and a later version reusing it for different
+    /// bytes is exactly the collision domain separation exists to prevent — the name would be new to
+    /// this build and old to a stored record. ⓘ So the head keeps its pin and loses its accessor: there
+    /// is no way to derive under it, and no way for anything else to be called it either.
+    pub retired_in: Option<u16>,
 }
 
 impl Label {
@@ -216,6 +224,7 @@ pub const LABELS: &[Label] = &[
             text("createdBy"),
         ],
         introduced_in: 5,
+        retired_in: None,
     },
     Label {
         name: "epoch-key-commit",
@@ -230,14 +239,21 @@ pub const LABELS: &[Label] = &[
             text("memberSetHash"),
         ],
         introduced_in: 5,
+        retired_in: None,
     },
+    // ⛔⛔ **Retired in 5, and kept for the reason a reservation is kept.** This head derived the
+    // wrapping key for an epoch key addressed to a channel's gate — the v4 arrangement where passing a
+    // gate handed over a key, and so handed over the history. [[D32.1a]] reversed it: a gate authorises
+    // entry and holds no key of the channel's. ⓘ The row keeps its pin and has no accessor: nothing can
+    // derive under it, and nothing else can be called it either.
     Label {
         name: "gate-wrap",
         head: "wisy|v5|gate-wrap",
         feeds: Feeds::Hkdf,
-        purpose: "epoch-key wrap addressed to a channel's join-policy gate",
+        purpose: "RETIRED in 5: an epoch-key wrap addressed to a channel's gate, which a gate no longer receives",
         inputs: &[text("foundedBy"), text("channelId"), text("epochId")],
         introduced_in: 5,
+        retired_in: Some(5),
     },
     Label {
         name: "channel-tag",
@@ -246,6 +262,7 @@ pub const LABELS: &[Label] = &[
         purpose: "per-epoch opaque channel pseudonym, keyed on the epoch key (members only)",
         inputs: &[text("foundedBy"), text("channelId")],
         introduced_in: 5,
+        retired_in: None,
     },
     Label {
         name: "branch-tag",
@@ -254,6 +271,7 @@ pub const LABELS: &[Label] = &[
         purpose: "per-branch opaque pseudonym a message is filed and selected under (members only)",
         inputs: &[text("foundedBy"), text("channelId"), text("branchId")],
         introduced_in: 5,
+        retired_in: None,
     },
     Label {
         name: "channel-ref",
@@ -262,6 +280,7 @@ pub const LABELS: &[Label] = &[
         purpose: "per-channel opaque reference, derivable by anyone who knows the channel",
         inputs: &[text("foundedBy"), text("channelId")],
         introduced_in: 5,
+        retired_in: None,
     },
     Label {
         name: "invitee-ref",
@@ -270,6 +289,7 @@ pub const LABELS: &[Label] = &[
         purpose: "opaque per-(channel, invitee) reference keeping the invitation graph closed",
         inputs: &[text("foundedBy"), text("channelId")],
         introduced_in: 5,
+        retired_in: None,
     },
     Label {
         name: "channel-name",
@@ -278,6 +298,7 @@ pub const LABELS: &[Label] = &[
         purpose: "key that seals a channel's display fields, derived from the channel id",
         inputs: &[],
         introduced_in: 5,
+        retired_in: None,
     },
     Label {
         name: "self-index",
@@ -286,6 +307,7 @@ pub const LABELS: &[Label] = &[
         purpose: "identity-derived key that seals a member's own channel index",
         inputs: &[],
         introduced_in: 5,
+        retired_in: None,
     },
     Label {
         name: "epoch-ref-key",
@@ -294,6 +316,7 @@ pub const LABELS: &[Label] = &[
         purpose: "epoch-key subkey that seals the channel reference on a public epoch record",
         inputs: &[],
         introduced_in: 5,
+        retired_in: None,
     },
     Label {
         name: "identity-signing-seed",
@@ -302,6 +325,7 @@ pub const LABELS: &[Label] = &[
         purpose: "identity Ed25519 signing seed, from the DNA's identitySeed",
         inputs: &[],
         introduced_in: 5,
+        retired_in: None,
     },
     Label {
         name: "identity-ecdh-scalar",
@@ -310,6 +334,7 @@ pub const LABELS: &[Label] = &[
         purpose: "P-256 self-seal half of the identity, with the same rejection counter",
         inputs: &[num("counter")],
         introduced_in: 5,
+        retired_in: None,
     },
     Label {
         name: "device-mlkem-seed",
@@ -318,6 +343,7 @@ pub const LABELS: &[Label] = &[
         purpose: "ML-KEM half of a device key, from that device's stored seed",
         inputs: &[],
         introduced_in: 5,
+        retired_in: None,
     },
     Label {
         name: "device-ecdh-scalar",
@@ -327,6 +353,7 @@ pub const LABELS: &[Label] = &[
             "P-256 half of a device key; the counter makes a rejected draw's retry deterministic",
         inputs: &[num("counter")],
         introduced_in: 5,
+        retired_in: None,
     },
     Label {
         name: "device-signing-seed",
@@ -335,6 +362,7 @@ pub const LABELS: &[Label] = &[
         purpose: "Ed25519 signing half of a device key, from that device's stored seed",
         inputs: &[],
         introduced_in: 5,
+        retired_in: None,
     },
     Label {
         name: "vault-mlkem-seed",
@@ -343,6 +371,7 @@ pub const LABELS: &[Label] = &[
         purpose: "ML-KEM half of the archival key, from the DNA's vaultSeed",
         inputs: &[],
         introduced_in: 5,
+        retired_in: None,
     },
     Label {
         name: "vault-ecdh-scalar",
@@ -351,6 +380,7 @@ pub const LABELS: &[Label] = &[
         purpose: "P-256 half of the archival key, with the same rejection counter",
         inputs: &[num("counter")],
         introduced_in: 5,
+        retired_in: None,
     },
     Label {
         name: "archive-ref-key",
@@ -360,6 +390,7 @@ pub const LABELS: &[Label] = &[
             "the archive's pointer sub-key: enough to write and find an entry, never to read one",
         inputs: &[],
         introduced_in: 5,
+        retired_in: None,
     },
     Label {
         name: "archive-ref",
@@ -368,6 +399,7 @@ pub const LABELS: &[Label] = &[
         purpose: "one channel's opaque archive reference — the rkey prefix deletion lists by",
         inputs: &[text("foundedBy"), text("channelId")],
         introduced_in: 5,
+        retired_in: None,
     },
     Label {
         name: "archive-wrap",
@@ -376,6 +408,7 @@ pub const LABELS: &[Label] = &[
         purpose: "the wrap sealing one archived epoch to the vault key",
         inputs: &[],
         introduced_in: 5,
+        retired_in: None,
     },
     Label {
         name: "acceptance-checkpoint",
@@ -384,6 +417,7 @@ pub const LABELS: &[Label] = &[
         purpose: "identity-derived key that seals a channel's acceptance state across a restart",
         inputs: &[],
         introduced_in: 5,
+        retired_in: None,
     },
     Label {
         name: "msg-chain",
@@ -392,6 +426,7 @@ pub const LABELS: &[Label] = &[
         purpose: "chainKey[0] of one (branch, sender, key) message ratchet, from the epoch root",
         inputs: &[text("branchId"), text("senderDid"), text("keyId")],
         introduced_in: 5,
+        retired_in: None,
     },
     Label {
         name: "msg-key",
@@ -400,6 +435,7 @@ pub const LABELS: &[Label] = &[
         purpose: "chainKey[i] -> the AES-256-GCM key for that position",
         inputs: &[],
         introduced_in: 5,
+        retired_in: None,
     },
     Label {
         name: "msg-next",
@@ -408,6 +444,7 @@ pub const LABELS: &[Label] = &[
         purpose: "chainKey[i] -> chainKey[i+1]",
         inputs: &[],
         introduced_in: 5,
+        retired_in: None,
     },
     // --- transcripts: signatures, digests, and one AAD ----------------------
     Label {
@@ -417,6 +454,7 @@ pub const LABELS: &[Label] = &[
         purpose: "the bytes an epoch bundle's signature covers (crate::wire::bundle_transcript)",
         inputs: &[],
         introduced_in: 5,
+        retired_in: None,
     },
     Label {
         name: "device-wraps",
@@ -425,6 +463,7 @@ pub const LABELS: &[Label] = &[
         purpose: "digest over the key-id-sorted device wrap list (crate::wire::device_wraps_digest)",
         inputs: &[],
         introduced_in: 5,
+        retired_in: None,
     },
     Label {
         name: "device-claims",
@@ -435,6 +474,7 @@ pub const LABELS: &[Label] = &[
              not address (crate::wire::device_claims_digest)",
         inputs: &[],
         introduced_in: 5,
+        retired_in: None,
     },
     Label {
         name: "fork-withdrawal",
@@ -444,6 +484,7 @@ pub const LABELS: &[Label] = &[
                   one record (crate::wire::withdrawal_transcript)",
         inputs: &[],
         introduced_in: 5,
+        retired_in: None,
     },
     Label {
         name: "fork-vote",
@@ -453,6 +494,7 @@ pub const LABELS: &[Label] = &[
                   (crate::wire::fork_vote_transcript)",
         inputs: &[],
         introduced_in: 5,
+        retired_in: None,
     },
     Label {
         name: "member-set",
@@ -461,6 +503,7 @@ pub const LABELS: &[Label] = &[
         purpose: "the canonical member-set snapshot that is hashed (crate::member_set)",
         inputs: &[],
         introduced_in: 5,
+        retired_in: None,
     },
     Label {
         name: "identity",
@@ -469,6 +512,7 @@ pub const LABELS: &[Label] = &[
         purpose: "the bytes an identity record's signature covers (crate::wire)",
         inputs: &[],
         introduced_in: 5,
+        retired_in: None,
     },
     Label {
         name: "identity-rotation",
@@ -477,6 +521,7 @@ pub const LABELS: &[Label] = &[
         purpose: "the previous key's attestation to a successor identity fingerprint (crate::wire)",
         inputs: &[],
         introduced_in: 5,
+        retired_in: None,
     },
     Label {
         name: "identity-fingerprint",
@@ -485,6 +530,7 @@ pub const LABELS: &[Label] = &[
         purpose: "the hashed source of the identity fingerprint and the Shadow Seal (crate::identity)",
         inputs: &[],
         introduced_in: 5,
+        retired_in: None,
     },
     Label {
         name: "device-key",
@@ -493,6 +539,7 @@ pub const LABELS: &[Label] = &[
         purpose: "the bytes a device key package's own signature covers (crate::wire)",
         inputs: &[],
         introduced_in: 5,
+        retired_in: None,
     },
     Label {
         name: "device-key-id",
@@ -501,6 +548,7 @@ pub const LABELS: &[Label] = &[
         purpose: "derivation of a key id from a package's own signed contents (crate::wire)",
         inputs: &[],
         introduced_in: 5,
+        retired_in: None,
     },
     Label {
         name: "branch-id",
@@ -509,6 +557,7 @@ pub const LABELS: &[Label] = &[
         purpose: "derivation of a branch id from an epoch bundle's own signed transcript (crate::wire)",
         inputs: &[],
         introduced_in: 5,
+        retired_in: None,
     },
     Label {
         name: "identity-record-id",
@@ -518,6 +567,7 @@ pub const LABELS: &[Label] = &[
             "derivation of a record id from an identity record's own signed transcript (crate::wire)",
         inputs: &[],
         introduced_in: 5,
+        retired_in: None,
     },
     Label {
         name: "admit-cap",
@@ -527,6 +577,7 @@ pub const LABELS: &[Label] = &[
                   whom, inside which window (crate::capability)",
         inputs: &[],
         introduced_in: 5,
+        retired_in: None,
     },
     Label {
         name: "admissions",
@@ -536,6 +587,7 @@ pub const LABELS: &[Label] = &[
                   (crate::wire::admissions_digest)",
         inputs: &[],
         introduced_in: 5,
+        retired_in: None,
     },
     Label {
         name: "capability-id",
@@ -545,6 +597,7 @@ pub const LABELS: &[Label] = &[
                   (crate::capability)",
         inputs: &[],
         introduced_in: 5,
+        retired_in: None,
     },
     Label {
         name: "admit-redeem",
@@ -553,6 +606,7 @@ pub const LABELS: &[Label] = &[
         purpose: "a joiner spending one capability at exactly one transition (crate::capability)",
         inputs: &[],
         introduced_in: 5,
+        retired_in: None,
     },
     Label {
         name: "epoch-ref-body",
@@ -561,6 +615,7 @@ pub const LABELS: &[Label] = &[
         purpose: "the plaintext sealed as a public epoch record's channel reference (crate::wire)",
         inputs: &[],
         introduced_in: 5,
+        retired_in: None,
     },
     Label {
         name: "archive-entry",
@@ -569,6 +624,7 @@ pub const LABELS: &[Label] = &[
         purpose: "the bytes an archive entry's identity signature covers (crate::wire)",
         inputs: &[],
         introduced_in: 5,
+        retired_in: None,
     },
     Label {
         name: "archive-body",
@@ -577,6 +633,7 @@ pub const LABELS: &[Label] = &[
         purpose: "the sealed body of an archive entry, which names the epoch it is (crate::wire)",
         inputs: &[],
         introduced_in: 5,
+        retired_in: None,
     },
     Label {
         name: "msg-aad",
@@ -585,6 +642,7 @@ pub const LABELS: &[Label] = &[
         purpose: "the wire coordinates AES-GCM binds to a sealed message (crate::message)",
         inputs: &[],
         introduced_in: 5,
+        retired_in: None,
     },
     Label {
         name: "msg-sig",
@@ -594,6 +652,7 @@ pub const LABELS: &[Label] = &[
                   (crate::message)",
         inputs: &[],
         introduced_in: 5,
+        retired_in: None,
     },
 ];
 
@@ -727,11 +786,8 @@ fn channel_segs<'a>(channel: &ChannelIdentity<'a>) -> [Seg<'a>; 2] {
     [Seg::Text(channel.founded_by), Seg::Text(channel.channel_id)]
 }
 
-/// Epoch-key wrap addressed to a channel's join-policy gate (question-gate pseudo-member).
-pub fn gate_wrap_info(channel: &ChannelIdentity, epoch_id: &str) -> Vec<u8> {
-    let [a, b] = channel_segs(channel);
-    label("gate-wrap").render(&[a, b, Seg::Text(epoch_id)])
-}
+// ⛔ `gate_wrap_info` stood here. Its row is retired rather than removed, and it has no accessor: a
+// gate receives no epoch key, so nothing may derive under that head again.
 
 /// Per-epoch opaque channel pseudonym ("channelTag").
 pub fn channel_tag_info(channel: &ChannelIdentity) -> Vec<u8> {
@@ -1181,10 +1237,6 @@ mod tests {
             cat(&[f("wisy|v5|invitee-ref"), f("did:plc:alice"), f("chan")])
         );
         assert_eq!(
-            gate_wrap_info(&ChannelIdentity::new("f", "c"), "e"),
-            cat(&[f("wisy|v5|gate-wrap"), f("f"), f("c"), f("e")])
-        );
-        assert_eq!(
             archive_ref_info(&CHAN),
             cat(&[f("wisy|v5|archive-ref"), f("did:plc:alice"), f("chan")])
         );
@@ -1213,8 +1265,8 @@ mod tests {
         // ⚡⚡ The reason the check is gone rather than centralised. Under the old form both of these
         // rendered `…|a|b|c`; a `|` in a segment had to be refused because it was one input
         // impersonating two. Now the two are simply different byte strings, and neither is refused.
-        let left = gate_wrap_info(&ChannelIdentity::new("f", "a|b"), "c");
-        let right = gate_wrap_info(&ChannelIdentity::new("f", "a"), "b|c");
+        let left = channel_ref_info(&ChannelIdentity::new("a|b", "c"));
+        let right = channel_ref_info(&ChannelIdentity::new("a", "b|c"));
         assert_ne!(left, right);
 
         // And the same holds for every parameterised, all-text label at once.
@@ -1388,7 +1440,35 @@ mod tests {
             for input in spec.inputs {
                 assert!(!input.name.is_empty(), "{} has an unnamed input", spec.name);
             }
+            if let Some(gone) = spec.retired_in {
+                assert!(
+                    gone >= spec.introduced_in,
+                    "{} was retired before it existed",
+                    spec.name
+                );
+            }
         }
+    }
+
+    #[test]
+    fn a_retired_head_keeps_its_reservation_and_loses_its_accessor() {
+        // ⛔⛔ **The row is why the name cannot come back.** `gate-wrap` derived the wrapping key for an
+        // epoch key addressed to a channel's gate — the v4 arrangement D32.1a reversed, where passing a
+        // gate bought the history. Deleting the row would have freed the string, and a later version
+        // reusing it for different bytes is the collision domain separation exists to prevent: new to
+        // this build, old to a record somebody stored.
+        //
+        // ⚡ So it is pinned and unusable at once. The pin is this list; the unusability is that no
+        // accessor renders it, which the module's `pub(crate) render` makes structural rather than a
+        // convention — an outside caller has no route to a head at all, and this crate has no function
+        // that takes this one.
+        let retired = row("gate-wrap", Feeds::Hkdf);
+        assert_eq!(retired.retired_in, Some(5));
+        assert_eq!(retired.head, "wisy|v5|gate-wrap");
+        assert!(
+            retired.purpose.starts_with("RETIRED"),
+            "a retired row must say so where a binding author reads it"
+        );
     }
 
     #[test]

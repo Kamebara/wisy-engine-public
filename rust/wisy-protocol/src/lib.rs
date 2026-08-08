@@ -11,7 +11,6 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
-pub mod admission;
 pub mod archive;
 pub mod capability;
 pub mod channel;
@@ -27,6 +26,7 @@ pub mod identity;
 pub mod info;
 pub mod member_set;
 pub mod message;
+pub mod passphrase;
 pub mod policy;
 pub mod refs;
 pub mod sealing;

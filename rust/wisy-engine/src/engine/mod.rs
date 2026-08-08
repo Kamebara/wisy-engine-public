@@ -24,7 +24,6 @@ use wisy_crypto::aead::NONCE_LEN;
 use wisy_crypto::ecdh::EcdhKeyPair;
 use wisy_crypto::encoding::{b64, b64_decode};
 use wisy_crypto::sign::{verify, KEY_LEN as SIGN_KEY_LEN};
-use wisy_protocol::admission;
 use wisy_protocol::capability::{
     verify_capability, verify_redemption, AdmitCapability, AdmitMode, Redemption,
 };
@@ -66,9 +65,8 @@ use crate::types::{
     EngineAcceptParams, EngineAcceptedEpoch, EngineAdmission, EngineBundle, EngineChannelHead,
     EngineChannelIdentity, EngineDeviceKey, EngineDeviceKeyMint, EngineDeviceList,
     EngineDeviceSnapshot, EngineDna, EngineEncryptedRef, EngineEpochRef, EngineFingerprints,
-    EngineForkStatement, EngineGateEnvelope, EngineIdentityRecord, EngineMemberSetEntry,
-    EngineNotWrapped, EnginePassphraseEnvelope, EnginePolicy, EngineProvisionParams,
-    EngineQuestionGate, EngineRebase, EngineRecoveryFault, EngineResolvedIdentity,
+    EngineForkStatement, EngineIdentityRecord, EngineMemberSetEntry, EngineNotWrapped,
+    EnginePolicy, EngineProvisionParams, EngineRebase, EngineRecoveryFault, EngineResolvedIdentity,
     EngineRotationProof, EngineSealedField, EngineSealedMessage, EngineSeqFloor, EngineShadowSeal,
     EngineTransitionDelta, EngineWrappedKey,
 };
@@ -508,7 +506,6 @@ mod convert;
 mod dna_code;
 mod epoch;
 mod fork;
-mod gates;
 mod identity;
 mod messaging;
 mod naming;
@@ -520,6 +517,5 @@ mod tests;
 pub use acceptance::{inspect_epoch_transition, verify_epoch_bundle, verify_epoch_genesis};
 pub use convert::{branch_id, default_policy};
 pub use dna_code::{create_dna, decode_dna, encode_dna};
-pub use gates::create_question_gate;
 pub use identity::{verify_identity_record, verify_identity_successor};
 pub use naming::{derive_channel_ref, derive_invitee_ref, open_channel_field, seal_channel_field};

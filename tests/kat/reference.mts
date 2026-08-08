@@ -599,8 +599,28 @@ const TRANSCRIPT_HEADS: Record<string, string> = {
 };
 
 const catalog = JSON.parse(readFileSync(join(here, 'catalog.json'), 'utf8')) as {
-  name: string; feeds: string; bytesHex: string;
+  name: string; feeds: string; introducedIn: number; retiredIn?: number; bytesHex: string;
 }[];
+
+// ⛔⛔ A retired row is one this file must NOT implement, and the check is what makes that a rule rather
+// than an omission. `gate-wrap` derived the wrapping key for an epoch key addressed to a channel's gate
+// — the v4 arrangement where passing a gate delivered the history — and D32.1a reversed it. The row
+// stays so the name stays taken: deleting it would free the string for a later version to reuse for
+// different bytes, which is the collision domain separation exists to prevent.
+const RETIRED = new Set(['gate-wrap']);
+for (const row of catalog) {
+  const retired = row.retiredIn !== undefined;
+  if (retired !== RETIRED.has(row.name)) {
+    console.error(
+      `reference oracle: the catalog says ${row.name} is ${retired ? '' : 'not '}retired and this ` +
+      'file says the opposite — a retirement crossed without a second author',
+    );
+    process.exit(1);
+  }
+  if (retired && row.retiredIn! < row.introducedIn) {
+    failures.push(`catalog row ${row.name} was retired before it existed`);
+  }
+}
 const transcriptRows = catalog.filter((e) => e.feeds === 'transcript');
 if (transcriptRows.length !== Object.keys(TRANSCRIPT_HEADS).length) {
   console.error(

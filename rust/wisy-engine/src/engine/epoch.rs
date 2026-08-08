@@ -174,8 +174,9 @@ impl Engine {
     /// engine that exposes *open this wrap* and *check this epoch* as two calls is an engine whose
     /// safety depends on four clients making the second call, in the right order, on every path — which
     /// is the divergence this crate exists to end. So opening is not public: a root enters the engine
-    /// through this function, or through a gate redemption it has already vouched for
-    /// ([`Engine::hold_redeemed`]), and never otherwise.
+    /// through this function and by no other route at all. ⓘ There used to be a second — a gate
+    /// redemption, vouched for after the fact — and deleting the v4 gate deleted it, because a gate
+    /// hands over no key to hold.
     ///
     /// ⚡⚡ **And it is the only complete acceptance verdict this crate has.** Everything else exported
     /// answers a narrower question and now says so in its name: [`verify_epoch_bundle`] is a record
@@ -620,45 +621,11 @@ impl Engine {
         Ok(root)
     }
 
-    /// Hold a root a gate redemption produced, against the epoch's own signed commitment.
-    ///
-    /// ⚡⚡ **A gate proves the code, and says nothing about which epoch the key inside belongs to.**
-    /// The envelope names an `epochId` nobody signed, so holding what it hands over on its own say-so
-    /// let a forgery take the slot: an epoch has one key, so a wrong key arriving first would refuse
-    /// the right one for ever, for the price of one record. The epoch's `epochKeyCommitment` is a KDF
-    /// over the real root and that epoch's own coordinates ⇒ a key that reproduces it **is** the root.
-    ///
-    /// ⚡ **So the epoch has to be accepted first, and that ordering removes the problem rather than
-    /// reporting it.** An earlier draft parked an unvouched key until an acceptance could judge it —
-    /// and a parked forgery then made an *honest* epoch's acceptance fail, which is the wrong party
-    /// punished and a refusal a stranger can steer. ⓘ Nothing is lost: the gate envelope comes off a
-    /// channel record the joiner has already read, and accepting that channel's epoch needs no key at
-    /// all — a non-member accepts every epoch and holds none.
-    pub(super) fn hold_redeemed(
-        &mut self,
-        channel: &EngineChannelIdentity,
-        epoch_id: &str,
-        key: Zeroizing<[u8; EPOCH_KEY_LEN]>,
-    ) -> Result<()> {
-        let at = self
-            .channels
-            .get(channel)
-            .ok_or(EngineError::Invalid(
-                "no epoch of that channel has been accepted, so nothing can vouch for the key",
-            ))?
-            .branches
-            .by_epoch_id(epoch_id)?
-            .ok_or(EngineError::Invalid(
-                "this epoch is not one this engine has accepted a record for, so nothing can vouch for the key",
-            ))?
-            .clone();
-        if !commits_to(&channel.founded_by, &at.bundle, &key)? {
-            return Err(EngineError::Invalid(
-                "a redeemed gate key does not commit to this epoch",
-            ));
-        }
-        self.hold(channel, epoch_id, key, Some((&at.branch_id, &at.bundle)))
-    }
+    // ⛔⛔ `hold_redeemed` stood here, and it went with the v4 gate that fed it. It held a root a gate
+    // redemption produced, against the epoch's own signed commitment — careful machinery for a thing
+    // that may no longer happen: under D32.1a a gate authorises entry and hands over no key, so no root
+    // arrives from a secret somebody typed. ⚡ What survives is the one entry point: a root enters this
+    // engine by being unwrapped for a device key, inside an acceptance, and by no other route at all.
 
     /// Take up the roots of **every** record this engine has accepted for one channel, if this
     /// session can now open them.

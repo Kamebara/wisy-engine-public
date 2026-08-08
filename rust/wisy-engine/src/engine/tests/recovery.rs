@@ -56,56 +56,12 @@ fn a_restored_session_recovers_access_and_never_replays_it() {
     assert_eq!(restored.open_message(&chan(), &msg).unwrap(), b"history");
 }
 
-#[test]
-fn a_gate_of_one_channel_does_not_open_the_same_named_epoch_of_another() {
-    // ⚡ The falsifier the head check alone cannot give: Bob has walked BOTH chains, so both
-    // epochs are accepted heads under the same epoch id and the ordering rule passes for either.
-    // What refuses is the wrap itself — the gate's HKDF context names the channel, and a channel is
-    // the pair, so Mallory's envelope is not addressed to Alice's epoch at all.
-    let mut alice = engine("did:plc:alice", 1);
-    let mut bob = engine("did:plc:bob", 2);
-    let mut mallory = engine("did:plc:mallory", 9);
-    let (am, bm) = (member_of(&mut alice, true), member_of(&mut bob, false));
-    let mm = member_of(&mut mallory, true);
-    let hers_id = founded("did:plc:mallory", "chan");
-
-    let real = provision(&mut alice, vec![am.clone(), bm.clone()]);
-    let hers = provision_naming(
-        &mut mallory,
-        hers_id.clone(),
-        1,
-        None,
-        None,
-        vec![mm.clone(), bm.clone()],
-    );
-    let mine_readings = vec![reading_of(&alice, &am), reading_of(&bob, &bm)];
-    let her_readings = vec![reading_of(&mallory, &mm), reading_of(&bob, &bm)];
-    accept(&mut bob, &real, mine_readings).unwrap();
-    bob.accept_epoch(EngineAcceptParams {
-        next: hers,
-        founded_by: "did:plc:mallory".into(),
-        resolved: her_readings,
-    })
-    .unwrap();
-
-    let q = create_question_gate("favorite color?blue").unwrap();
-    let env = mallory
-        .wrap_epoch_for_gate(&hers_id, "chan_epoch_1", &q.gate_public)
-        .unwrap();
-    let mut carol = engine("did:plc:carol", 5);
-    assert_eq!(
-        carol
-            .redeem_question_gate(
-                &chan(),
-                "chan_epoch_1",
-                &env,
-                &q.wrapped_private,
-                "favorite color?blue"
-            )
-            .err(),
-        Some(EngineError::Crypto("decryption failed"))
-    );
-}
+// ⛔ `a_gate_of_one_channel_does_not_open_the_same_named_epoch_of_another` stood here. It asserted D10
+// through the v4 gate: the gate wrap's HKDF context named the channel, so Mallory's envelope did not
+// open Alice's same-numbered epoch even for a reader who had walked both chains. The mechanism is gone
+// and the rule is not — `a_capability_from_another_founders_channel_is_not_a_proof_here` in
+// `wisy-protocol::transition` asks the same question of the document that replaced it, and asks it of
+// a stricter thing: an rkey is a name anybody may choose, so both halves must be compared.
 
 #[test]
 fn two_checkpoints_at_one_rkey_do_not_displace_each_other() {

@@ -43,6 +43,12 @@ pub struct CatalogEntry {
     pub feeds: String,
     /// The protocol version this byte shape was introduced in.
     pub introduced_in: u16,
+    /// The protocol version that stopped deriving under this head, if one has.
+    ///
+    /// ⚡⚡ **A retired row is still published, because the row is what keeps the name taken.** A fifth
+    /// implementation reads this to know there is nothing to implement — not that the string is free.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub retired_in: Option<u16>,
     /// The rendered bytes, lowercase hex.
     pub bytes_hex: String,
 }
@@ -59,6 +65,7 @@ pub fn catalog() -> Vec<CatalogEntry> {
             name,
             feeds: feeds.to_string(),
             introduced_in: spec.introduced_in,
+            retired_in: spec.retired_in,
             bytes_hex: hex(&bytes),
         };
         match spec.feeds {

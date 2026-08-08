@@ -55,6 +55,12 @@ pub(super) fn refused(refusal: Refusal) -> EngineError {
         // ⓘ A catch-all here would have made every admission failure the same sentence, which is how a
         // rule that stopped running becomes indistinguishable from one that refused.
         Refusal::GatedWithoutAGate => "the channel is gated and its rules name no gate",
+        // ⛔ Its own sentence, because it is not an objection to anybody's bytes: the channel's gate is
+        // the previous protocol's, and this build cannot operate one. A caller acts on it by saying so,
+        // not by asking for another signature.
+        Refusal::GateKeyNotEd25519(_) => {
+            "the channel's gate is not a gate this version can operate"
+        }
         Refusal::AdmissionProofMissing(_) => "a newcomer arrives with no proof of admission",
         Refusal::AdmissionForANonNewcomer(_) => {
             "an admission proof is for somebody this epoch does not add"
@@ -527,18 +533,5 @@ pub(super) fn from_engine_fp(fp: &EngineFingerprints) -> Fingerprints {
     }
 }
 
-pub(super) fn to_engine_env(env: admission::PassphraseEnvelope) -> EnginePassphraseEnvelope {
-    EnginePassphraseEnvelope {
-        salt: env.salt,
-        iv: env.iv,
-        ciphertext: env.ciphertext,
-    }
-}
-
-pub(super) fn from_engine_env(env: &EnginePassphraseEnvelope) -> admission::PassphraseEnvelope {
-    admission::PassphraseEnvelope {
-        salt: env.salt.clone(),
-        iv: env.iv.clone(),
-        ciphertext: env.ciphertext.clone(),
-    }
-}
+// ⓘ The two `PassphraseEnvelope` converters stood here. Nothing crosses the boundary in that shape
+// any more: the only thing the engine ever sealed under a typed secret was a v4 gate.

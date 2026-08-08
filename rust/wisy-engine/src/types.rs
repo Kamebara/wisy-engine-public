@@ -778,18 +778,6 @@ pub struct EngineEncryptedRef {
     pub ciphertext: Vec<u8>,
 }
 
-/// A passphrase-wrapped payload (all Base64), safe to store on a public record.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct EnginePassphraseEnvelope {
-    /// Base64 PBKDF2 salt (16 bytes).
-    pub salt: String,
-    /// Base64 AES-GCM nonce (12 bytes).
-    pub iv: String,
-    /// Base64 AES-GCM `ciphertext || tag`.
-    pub ciphertext: String,
-}
-
 /// A sealed display field of a channel record (all Base64), exactly as it is stored.
 ///
 /// The field names are the ones already on deployed records — `iv` and `ciphertext` — because this
@@ -804,32 +792,10 @@ pub struct EngineSealedField {
     pub ciphertext: String,
 }
 
-/// A freshly minted question-gate: the channel's stable pseudo-member public key and its private key
-/// wrapped under the human answer. The raw private key is never returned — only its wrapped form.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct EngineQuestionGate {
-    /// Raw uncompressed SEC1 gate public point (65 bytes) — published on the channel record.
-    #[serde(with = "serde_bytes")]
-    pub gate_public: Vec<u8>,
-    /// The gate private key wrapped under the answer.
-    pub wrapped_private: EnginePassphraseEnvelope,
-}
-
-/// An epoch key ECDH-wrapped for a channel's question-gate pseudo-member (rides the epoch upload).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct EngineGateEnvelope {
-    /// Raw uncompressed SEC1 ephemeral ECDH public point (65 bytes).
-    #[serde(with = "serde_bytes")]
-    pub ephemeral_public: Vec<u8>,
-    /// AES-GCM nonce (12 bytes).
-    #[serde(with = "serde_bytes")]
-    pub iv: Vec<u8>,
-    /// AES-GCM `ciphertext || tag` of the raw epoch key.
-    #[serde(with = "serde_bytes")]
-    pub ciphertext: Vec<u8>,
-}
+// ⛔⛔ `EnginePassphraseEnvelope`, `EngineQuestionGate` and `EngineGateEnvelope` stood here — the whole
+// v4 gate on the boundary. All three exist to move a key to somebody who typed a secret, which is the
+// arrangement D32.1a reversed: **a gate authorises entry and delivers no key.** ⓘ What a gate produces
+// now is a signed capability, and the shapes for that are the admission types above.
 
 /// A rotation continuity proof: a PREVIOUS identity attesting, with its old key, to a successor
 /// identity fingerprint. Carried on the successor's identity record so a verifier can chain trust.

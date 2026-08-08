@@ -81,6 +81,13 @@ Increment 2 — identity keygen + the compositions and AEAD:
   - The genesis-shaped bundle carries the **empty** digest rather than omitting the field: *absent* and
     *none* must be different bytes, or a stripped list reads as an epoch that honestly admitted nobody.
   - ⓘ Computed by `reference.mts` first and pinned from there, so the engine is the party agreeing.
+- **A retired head** — `gate-wrap` carries `retiredIn: 5` and keeps its bytes. It derived the wrapping
+  key for an epoch key addressed to a channel's gate, which is the v4 arrangement D32.1a reversed: a
+  gate authorises entry and delivers no key. ⚠⚠ **The row stays because the registry is a reservation
+  and not an inventory** — deleting it would free the string, and a later version reusing it for
+  different bytes is the collision domain separation exists to prevent, new to that build and old to a
+  record somebody stored. The oracle keeps its own list of retired names and refuses to run if the two
+  disagree, so a retirement cannot cross without a second author either.
 
 ## Regenerate
 

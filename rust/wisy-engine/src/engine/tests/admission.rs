@@ -526,3 +526,73 @@ fn adding_a_device_leaves_an_outstanding_invitation_valid() {
     .delta;
     assert_eq!(delta.added, vec!["did:plc:bob".to_string()]);
 }
+
+#[test]
+fn a_v4_gate_reaching_this_engine_is_refused_for_being_one() {
+    // ⛔⛔ **The previous arrangement, offered to this one.** A v4 gate was an ECDH P-256
+    // pseudo-member: a 65-byte uncompressed point on the record, and every epoch wrapped for it, so
+    // whoever ground the answer read the history — permanently and invisibly. [[D32.1a]] reversed it:
+    // a gate signs and holds no key, and the field is a 32-byte Ed25519 verify key.
+    //
+    // ⚡⚡ **65 is not a near-miss, it is the other protocol** ⇒ answered by the length. Left to fall
+    // through, this would have surfaced as a signature that would not verify — an objection naming a
+    // forged capability where the truth is a version this build cannot speak.
+    let v4 = EnginePolicy {
+        gate: Some(EngineGate {
+            kind: "question".into(),
+            // An uncompressed SEC1 point: the 0x04 tag and 64 bytes of coordinates.
+            verify_key: b64(&{
+                let mut p = [0x11u8; 65];
+                p[0] = 0x04;
+                p
+            }),
+        }),
+        ..gated_policy()
+    };
+    let mut w = waiting_under(v4.clone());
+
+    // ⚠ On a rotation that adds nobody, which is the point of checking a gate that is *present*
+    // rather than one being *used*: a channel no current client can admit through must not look
+    // healthy until its first joiner arrives.
+    let second = provision_admitting(
+        &mut w.alice,
+        2,
+        Some(&w.genesis),
+        v4,
+        vec![w.am.clone()],
+        vec![],
+    )
+    .unwrap();
+
+    let mut reader = engine("did:plc:dora", 6);
+    accept(&mut reader, &w.genesis, vec![reading_of(&w.alice, &w.am)]).unwrap();
+    let before = reader.channel_head(&chan()).unwrap();
+    assert_eq!(
+        accept(&mut reader, &second, vec![reading_of(&w.alice, &w.am)]).err(),
+        Some(EngineError::Invalid(
+            "the channel's gate is not a gate this version can operate"
+        ))
+    );
+    assert_eq!(reader.channel_head(&chan()).unwrap(), before);
+
+    // ⚡ The positive control: the same shape of transition, with a gate of the right length, is
+    // accepted — so the refusal is about the key and not about carrying a gate at all.
+    let mut ok = waiting_under(gated_policy());
+    let fine = provision_admitting(
+        &mut ok.alice,
+        2,
+        Some(&ok.genesis),
+        gated_policy(),
+        vec![ok.am.clone()],
+        vec![],
+    )
+    .unwrap();
+    let mut reader = engine("did:plc:dora", 6);
+    accept(
+        &mut reader,
+        &ok.genesis,
+        vec![reading_of(&ok.alice, &ok.am)],
+    )
+    .unwrap();
+    accept(&mut reader, &fine, vec![reading_of(&ok.alice, &ok.am)]).unwrap();
+}

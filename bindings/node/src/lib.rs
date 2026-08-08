@@ -489,94 +489,17 @@ impl NodeEngine {
         self.inner.open_self_index(&field).map_err(to_napi)
     }
 
-    // --- admission gates ---------------------------------------------------
-
-    /// Provisioner: wrap a held epoch key under a one-time code (epoch-code gate). Throws if not held.
-    #[napi(js_name = "buildEpochCodeGate")]
-    pub fn build_epoch_code_gate(
-        &self,
-        env: Env,
-        channel: JsUnknown,
-        epoch_id: String,
-        code: String,
-    ) -> Result<JsUnknown> {
-        let channel: engine::EngineChannelIdentity = env.from_js_value(channel)?;
-        let out = self
-            .inner
-            .build_epoch_code_gate(&channel, &epoch_id, &code)
-            .map_err(to_napi)?;
-        env.to_js_value(&out)
-    }
-
-    /// Joiner: recover an epoch key from an epoch-code gate and hold it — **once that epoch has been
-    /// accepted**, whose own signed commitment is what vouches for the key. A wrong code throws, and
-    /// so does an epoch that is not this channel's accepted head. ⓘ Accepting first costs a joiner
-    /// nothing: a non-member accepts every epoch and holds none.
-    #[napi(js_name = "redeemEpochCodeGate")]
-    pub fn redeem_epoch_code_gate(
-        &mut self,
-        env: Env,
-        channel: JsUnknown,
-        epoch_id: String,
-        envelope: JsUnknown,
-        code: String,
-    ) -> Result<()> {
-        let channel: engine::EngineChannelIdentity = env.from_js_value(channel)?;
-        let envelope: engine::EnginePassphraseEnvelope = env.from_js_value(envelope)?;
-        self.inner
-            .redeem_epoch_code_gate(&channel, &epoch_id, &envelope, &code)
-            .map_err(to_napi)
-    }
-
-    /// Provisioner: ECDH-wrap a held epoch key for a channel's question-gate public key. Throws if not
-    /// held.
-    #[napi(js_name = "wrapEpochForGate")]
-    pub fn wrap_epoch_for_gate(
-        &self,
-        env: Env,
-        channel: JsUnknown,
-        epoch_id: String,
-        gate_public: Buffer,
-    ) -> Result<JsUnknown> {
-        let channel: engine::EngineChannelIdentity = env.from_js_value(channel)?;
-        let out = self
-            .inner
-            .wrap_epoch_for_gate(&channel, &epoch_id, &gate_public)
-            .map_err(to_napi)?;
-        env.to_js_value(&out)
-    }
-
-    /// Joiner: recover the gate private key with the answer, unwrap the epoch key, and hold it —
-    /// **once that epoch has been accepted**, as `redeemEpochCodeGate` describes. A wrong answer or
-    /// mismatched context throws.
-    #[napi(js_name = "redeemQuestionGate")]
-    pub fn redeem_question_gate(
-        &mut self,
-        env: Env,
-        channel: JsUnknown,
-        epoch_id: String,
-        envelope: JsUnknown,
-        wrapped_private: JsUnknown,
-        answer: String,
-    ) -> Result<()> {
-        let channel: engine::EngineChannelIdentity = env.from_js_value(channel)?;
-        let envelope: engine::EngineGateEnvelope = env.from_js_value(envelope)?;
-        let wrapped_private: engine::EnginePassphraseEnvelope =
-            env.from_js_value(wrapped_private)?;
-        self.inner
-            .redeem_question_gate(&channel, &epoch_id, &envelope, &wrapped_private, &answer)
-            .map_err(to_napi)
-    }
+    // ⛔⛔ **The admission gates stood here: `buildEpochCodeGate`, `redeemEpochCodeGate`,
+    // `wrapEpochForGate`, `redeemQuestionGate` and `createQuestionGate`.** Every one of them moved an
+    // **epoch key** to somebody who typed a secret, which is the arrangement D32.1a reversed: a gate
+    // authorises entry and delivers no key. What passing a gate buys now is one signed capability to
+    // mint the *next* epoch — membership from the next height, and not one message of what came before.
+    //
+    // ⚠ A v4 gate reaching this build is refused for its **shape**, in `acceptEpoch`, before any
+    // signature is looked at.
 }
 
 // --- free functions --------------------------------------------------------
-
-/// Mint a fresh question-gate. The raw private key is generated, answer-wrapped, and dropped — only the
-/// public key and the wrapped blob are returned.
-#[napi(js_name = "createQuestionGate")]
-pub fn create_question_gate(env: Env, answer: String) -> Result<JsUnknown> {
-    env.to_js_value(&engine::create_question_gate(&answer).map_err(to_napi)?)
-}
 
 /// The rules a new channel is created with — so a caller says what it wants to differ, not all seven.
 #[napi(js_name = "defaultPolicy")]
