@@ -31,6 +31,7 @@ fn rival(
             created_at: NOW,
             policy,
             members,
+            admissions: vec![],
         })
         .unwrap()
 }
@@ -100,7 +101,7 @@ fn two_rivals_sharing_one_epoch_id_are_two_roots_and_not_a_collision() {
         2,
         &first,
         &head,
-        default_policy(),
+        open_policy(),
         members.clone(),
     );
     let b2 = rival(
@@ -109,7 +110,7 @@ fn two_rivals_sharing_one_epoch_id_are_two_roots_and_not_a_collision() {
         2,
         &first,
         &head,
-        default_policy(),
+        open_policy(),
         members,
     );
     // ⓘ The same minter-chosen name on both, which is the whole point of the test.
@@ -183,7 +184,7 @@ fn a_withdrawal_is_believed_only_from_the_key_the_did_it_names_is_established_on
         2,
         &first,
         &head,
-        default_policy(),
+        open_policy(),
         members.clone(),
     );
     let b2 = rival(
@@ -192,7 +193,7 @@ fn a_withdrawal_is_believed_only_from_the_key_the_did_it_names_is_established_on
         2,
         &first,
         &head,
-        default_policy(),
+        open_policy(),
         members,
     );
     for e in [&mut alice, &mut bob] {
@@ -264,9 +265,10 @@ fn a_newcomers_record_off_the_canonical_chain_is_advised_where_to_be_minted_agai
     let mut carol = engine("did:plc:carol", 4);
     let (am, bm) = (member_of(&mut alice, true), member_of(&mut bob, false));
     let cm = member_of(&mut carol, false);
-    // ⓘ `default_policy()` is already `join: open`, which is what this test needed `selfAdmit` for:
-    // a newcomer carrying their own mint. The switch is gone and the door says it.
-    let open = default_policy();
+    // ⓘ `open` is what this test needed `selfAdmit` for: a newcomer carrying their own mint. The
+    // switch is gone and the door says it — and it is stated rather than defaulted, because the
+    // default is `invite` and a newcomer under `invite` owes a proof this test is not about.
+    let open = open_policy();
     let readings = vec![
         reading_of(&alice, &am),
         reading_of(&bob, &bm),
@@ -284,6 +286,7 @@ fn a_newcomers_record_off_the_canonical_chain_is_advised_where_to_be_minted_agai
             created_at: NOW,
             policy: open.clone(),
             members: vec![am.clone(), bm.clone()],
+            admissions: vec![],
         })
         .unwrap();
     for e in [&mut alice, &mut bob] {
@@ -405,7 +408,7 @@ fn a_checkpoint_carries_the_argument_and_the_answer_is_derived_again_from_it() {
         2,
         &first,
         &head,
-        default_policy(),
+        open_policy(),
         members.clone(),
     );
     let b2 = rival(
@@ -414,7 +417,7 @@ fn a_checkpoint_carries_the_argument_and_the_answer_is_derived_again_from_it() {
         2,
         &first,
         &head,
-        default_policy(),
+        open_policy(),
         members,
     );
     accept(&mut bob, &a2, readings.clone()).unwrap();
@@ -480,7 +483,7 @@ fn a_quorum_carries_a_rival_and_closes_nothing() {
         2,
         &first,
         &head,
-        default_policy(),
+        open_policy(),
         members.clone(),
     );
     let b2 = rival(
@@ -489,7 +492,7 @@ fn a_quorum_carries_a_rival_and_closes_nothing() {
         2,
         &first,
         &head,
-        default_policy(),
+        open_policy(),
         members,
     );
     for e in [&mut alice, &mut carol] {
@@ -536,7 +539,7 @@ fn arguing() -> (
         2,
         &first,
         &bid(&first),
-        default_policy(),
+        open_policy(),
         members.clone(),
     );
     let b2 = rival(
@@ -545,7 +548,7 @@ fn arguing() -> (
         2,
         &first,
         &bid(&first),
-        default_policy(),
+        open_policy(),
         members,
     );
     for e in [&mut alice, &mut bob] {
@@ -702,7 +705,7 @@ fn a_statement_by_somebody_the_slot_never_authorised_is_refused_rather_than_kept
         2,
         &first,
         &bid(&first),
-        default_policy(),
+        open_policy(),
         joined.clone(),
     );
     let b2 = rival(
@@ -711,7 +714,7 @@ fn a_statement_by_somebody_the_slot_never_authorised_is_refused_rather_than_kept
         2,
         &first,
         &bid(&first),
-        default_policy(),
+        open_policy(),
         joined,
     );
     accept(&mut alice, &a2, readings.clone()).unwrap();

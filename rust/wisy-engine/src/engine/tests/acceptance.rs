@@ -363,8 +363,9 @@ fn provision_rival(
             previous_member_set_hash: Some(previous.member_set_hash.clone()),
             previous_branch_id: Some(previous_branch_id.into()),
             created_at: NOW,
-            policy: default_policy(),
+            policy: open_policy(),
             members,
+            admissions: vec![],
         })
         .unwrap()
 }

@@ -204,6 +204,80 @@ pub struct EnginePolicy {
     pub may_change_policy: String,
 }
 
+/// One newcomer's proof of entry as it crosses the engine boundary: the capability that authorised
+/// them, and the redemption that spends it at exactly one transition.
+///
+/// ⚠⚠ **Two documents and two signatures, and none of the four is optional.** A capability alone is a
+/// bearer token good at every height for ever; a redemption alone is somebody asserting their own
+/// admission. ⓘ The engine verifies both signatures itself — against the gate key in the
+/// **predecessor's** signed policy, or the identity keys it resolved for the issuer and the joiner.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineAdmission {
+    /// Who may enter, through which door, inside which window.
+    pub capability: EngineAdmitCapability,
+    /// The issuer's Ed25519 signature over the capability (64 bytes).
+    #[serde(with = "serde_bytes")]
+    pub capability_signature: Vec<u8>,
+    /// This one spending of it.
+    pub redemption: EngineRedemption,
+    /// The **joiner's own** Ed25519 signature over the redemption (64 bytes).
+    #[serde(with = "serde_bytes")]
+    pub redemption_signature: Vec<u8>,
+}
+
+/// An admission capability, as carried on the wire.
+///
+/// ⓘ No `capabilityId`: it is **derived** from these fields (D64), so carrying one would be a name a
+/// caller chose in the one structure whose whole job is to be a proof.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineAdmitCapability {
+    /// Capability format version.
+    pub v: u16,
+    /// The founder half of the channel identity (D10).
+    pub founded_by: String,
+    /// The channel half — an rkey, unique only inside its founder's repository.
+    pub channel_id: String,
+    /// Who this authorises.
+    pub joiner_did: String,
+    /// `gate` or `invite`.
+    pub mode: String,
+    /// The gate's verify key, or the inviting member's DID.
+    pub issuer: String,
+    /// **Which signing key of the issuer's** signed it — the Base64 SHA-256 of that Ed25519 public
+    /// key. ⓘ Empty for a gate capability, because a gate **is** a key.
+    pub issuer_signing_fp: String,
+    /// Which admission arithmetic it was issued under.
+    pub rules_version: u16,
+    /// The start of its window, against the bundle's signed instant.
+    pub not_before: u64,
+    /// The end of its window.
+    pub not_after: u64,
+}
+
+/// One capability spent at exactly one transition.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineRedemption {
+    /// Redemption format version.
+    pub v: u16,
+    /// The founder half of the channel identity.
+    pub founded_by: String,
+    /// The channel half.
+    pub channel_id: String,
+    /// The joiner — and the signer, by rule rather than by convention.
+    pub joiner_did: String,
+    /// Which capability is being spent, by its **derived** id.
+    pub capability_id: String,
+    /// The branch id of the one predecessor this is good for.
+    pub previous_branch_id: String,
+    /// The height being minted.
+    pub epoch_number: u64,
+    /// The exact membership the transition results in.
+    pub next_member_set_hash: String,
+}
+
 /// One entry of the deterministic member-set snapshot.
 ///
 /// ⚡⚡ **A DID and a role, and nothing about keys.** The fingerprints this used to carry were the
@@ -558,6 +632,13 @@ pub struct EngineProvisionParams {
     pub policy: EnginePolicy,
     /// Every member of the new epoch, as the minter read them (include the minter).
     pub members: Vec<EngineMember>,
+    /// One admission exhibit for each DID this epoch adds, and none for a rotation that adds nobody.
+    ///
+    /// ⚠⚠ **Carried, never manufactured.** The engine signs these into the bundle and refuses them by
+    /// the same rules every other reader will — a minter that could produce its own proofs would be
+    /// the door checking a document it wrote, which is the bypass this phase exists to close.
+    #[serde(default)]
+    pub admissions: Vec<EngineAdmission>,
 }
 
 /// A fully provisioned, signed epoch bundle ready to upload. The raw epoch key is NOT here — it is held
@@ -599,6 +680,14 @@ pub struct EngineBundle {
     pub not_wrapped: Vec<EngineNotWrapped>,
     /// Base64 SHA-256 of the two lists above.
     pub device_claims_digest: String,
+    /// One admission exhibit per DID this epoch adds (D32.1a). Empty for a rotation that adds nobody.
+    #[serde(default)]
+    pub admissions: Vec<EngineAdmission>,
+    /// Base64 SHA-256 of the list above.
+    ///
+    /// ⚠⚠ **Present even when the list is empty**, and signed either way: *absent* and *none* have to
+    /// be different bytes, or stripping the exhibits reads as an epoch that admitted nobody.
+    pub admissions_digest: String,
     /// Ed25519 signature over the bundle header (64 bytes).
     #[serde(with = "serde_bytes")]
     pub signature: Vec<u8>,

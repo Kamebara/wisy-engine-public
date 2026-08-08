@@ -417,6 +417,7 @@ const TRANSCRIPT_HEADS: Record<string, string> = {
   'branch-id': 'wisy|v5|branch-id',
   'identity-record-id': 'wisy|v5|identity-record-id',
   'admit-cap': 'wisy|v5|admit-cap',
+  admissions: 'wisy|v5|admissions',
   'capability-id': 'wisy|v5|capability-id',
   'admit-redeem': 'wisy|v5|admit-redeem',
   'epoch-ref-body': 'wisy|v5|epoch-ref-body',

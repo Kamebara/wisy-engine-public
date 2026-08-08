@@ -234,6 +234,12 @@
     "bytesHex": "11000000776973797c76357c61646d69742d636170"
   },
   {
+    "name": "admissions",
+    "feeds": "transcript",
+    "introducedIn": 5,
+    "bytesHex": "12000000776973797c76357c61646d697373696f6e73"
+  },
+  {
     "name": "capability-id",
     "feeds": "transcript",
     "introducedIn": 5,

@@ -686,8 +686,8 @@ mod tests {
     use super::*;
     use wasm_bindgen_test::wasm_bindgen_test;
     use wisy_engine::{
-        EngineChannelIdentity, EngineDeviceKeyMint, EngineMember, EngineProvisionParams,
-        EngineResolvedIdentity,
+        EngineChannelIdentity, EngineDeviceKeyMint, EngineMember, EnginePolicy,
+        EngineProvisionParams, EngineResolvedIdentity,
     };
 
     /// The channel these tests are about: Alice's, at rkey `chan`. ⓘ A channel is the pair, so it
@@ -747,8 +747,14 @@ mod tests {
             previous_member_set_hash: previous.map(|p| p.member_set_hash.clone()),
             previous_branch_id: previous.map(|p| engine::branch_id(p).unwrap()),
             created_at: NOW as u64,
-            policy: engine::default_policy(),
+            // ⓘ `open`, because these tests are about the marshalling path and not the door — a
+            // newcomer under the `invite` default owes an exhibit that has nothing to do with the ABI.
+            policy: EnginePolicy {
+                join: "open".into(),
+                ..engine::default_policy()
+            },
             members,
+            admissions: vec![],
         }
     }
 

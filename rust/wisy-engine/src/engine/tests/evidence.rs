@@ -197,7 +197,7 @@ fn issuer_keys_for(
         })
         .collect();
     let verified = check_coverage(bundle, &entries_of(bundle), &view, &BTreeMap::new()).unwrap();
-    issuer_signing_keys(&evidence.readings, &verified)
+    issuer_signing_fps(&confirmed_signing_keys(&evidence.readings, &verified))
 }
 
 #[test]
@@ -498,6 +498,7 @@ fn an_identity_this_engine_anchored_holds_in_every_channel() {
             created_at: NOW,
             policy: default_policy(),
             members: vec![mm.clone(), forged, bm],
+            admissions: vec![],
         })
         .unwrap();
     assert_eq!(

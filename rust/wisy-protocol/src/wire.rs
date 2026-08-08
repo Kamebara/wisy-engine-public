@@ -25,17 +25,19 @@
 //! class of thing (a constant two implementations must agree on byte for byte) and since protocol 5
 //! both go through [`crate::framing`], so the only difference is which function consumes the bytes.
 
+use crate::capability::{capability_signing_transcript, redemption_signing_transcript};
 use crate::coverage::{DeviceRecipient, DeviceSnapshot, NotWrapped, NOT_WRAPPED_REASON};
 use crate::epoch::WrappedEpochKey;
 use crate::framing::{transcript, Reader, Writer};
 use crate::identity::Fingerprints;
 use crate::info::{
-    archive_body_domain, archive_entry_domain, branch_id_domain, device_claims_domain,
-    device_key_domain, device_key_id_domain, device_wraps_domain, epoch_bundle_domain,
-    epoch_ref_body_domain, epoch_ref_key_info, fork_vote_domain, fork_withdrawal_domain,
-    identity_domain, identity_record_id_domain, identity_rotation_domain,
+    admissions_domain, archive_body_domain, archive_entry_domain, branch_id_domain,
+    device_claims_domain, device_key_domain, device_key_id_domain, device_wraps_domain,
+    epoch_bundle_domain, epoch_ref_body_domain, epoch_ref_key_info, fork_vote_domain,
+    fork_withdrawal_domain, identity_domain, identity_record_id_domain, identity_rotation_domain,
 };
 use crate::policy::Policy;
+use crate::transition::Admission;
 use wisy_crypto::aead::{self, NONCE_LEN};
 use wisy_crypto::error::{CryptoError, Result};
 use wisy_crypto::hash::sha256_b64;
@@ -117,6 +119,33 @@ pub fn device_claims_digest(snapshots: &[DeviceSnapshot], not_wrapped: &[NotWrap
     sha256_b64(&w.into_bytes())
 }
 
+/// Base64 SHA-256 over the admission exhibits an epoch carries, joiner-sorted.
+///
+/// ⚡⚡ **Each exhibit is digested as the exact bytes its own signature covers**, not as a re-listing of
+/// its fields. A second enumeration of a capability's fields here would be a second place two
+/// implementations can disagree about what the document is — and the one place they must not, because
+/// this digest and that signature would then be talking about different records while both verifying.
+///
+/// ⚡ **The signatures are inside it.** Without them a minter could keep the documents and swap the
+/// bytes that authorise them; with them the header commits to the whole proof.
+///
+/// ⓘ Sorted by joiner DID, which is unique across a bundle by rule — [`crate::transition`] refuses a
+/// second exhibit for one newcomer rather than resolving it — so there is always a total order.
+pub fn admissions_digest(admissions: &[Admission]) -> String {
+    let mut sorted: Vec<&Admission> = admissions.iter().collect();
+    sorted.sort_by(|a, b| a.capability.joiner_did.cmp(b.capability.joiner_did));
+
+    let mut w = transcript(admissions_domain()).u64(sorted.len() as u64);
+    for a in sorted {
+        w = w
+            .field(&capability_signing_transcript(&a.capability))
+            .field(a.capability_signature)
+            .field(&redemption_signing_transcript(&a.redemption))
+            .field(a.redemption_signature);
+    }
+    sha256_b64(&w.into_bytes())
+}
+
 // --- signed epoch bundle ----------------------------------------------------
 
 /// The signed header of a protocol-5 epoch bundle, whose recipients are device keys.
@@ -173,6 +202,15 @@ pub struct DeviceBundleHeader<'a> {
     pub device_wraps_digest: &'a str,
     /// Base64 SHA-256 of the minter's device claims (see [`device_claims_digest`]).
     pub device_claims_digest: &'a str,
+    /// Base64 SHA-256 of the admission exhibits this epoch carries (see [`admissions_digest`]).
+    ///
+    /// ⚡⚡ **This is what turns a `join` mode from a rule the minter follows into one a reader
+    /// enforces.** The exhibits rode beside the signature until now: a minter could strip the proof it
+    /// was admitted under and the bundle still verified, so the door was checkable only by whoever
+    /// happened to still be holding the documents. ⓘ Always present, and an epoch that admits nobody
+    /// digests the **empty list** — *absent* and *none* must be different bytes, or stripping the field
+    /// reads as an honest rotation.
+    pub admissions_digest: &'a str,
 }
 
 /// The canonical bytes a protocol-5 epoch-bundle signature covers.
@@ -196,6 +234,7 @@ pub fn device_bundle_signing_transcript(h: &DeviceBundleHeader) -> Vec<u8> {
     policy_transcript(w, h.policy)
         .text(h.device_wraps_digest)
         .text(h.device_claims_digest)
+        .text(h.admissions_digest)
         .into_bytes()
 }
 
@@ -811,6 +850,7 @@ pub fn decrypt_epoch_ref(epoch_key: &[u8; 32], env: &EpochRefEnvelope) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::capability::{AdmitCapability, AdmitMode, Redemption};
     use crate::policy::{Authority, Gate, GateKind, Join};
 
     fn wrapped(member_byte: u8, kem: Option<Vec<u8>>) -> WrappedEpochKey {
@@ -1047,6 +1087,7 @@ mod tests {
             policy,
             device_wraps_digest: "wrap-digest",
             device_claims_digest: "claim-digest",
+            admissions_digest: "admissions-digest",
         }
     }
 
@@ -1096,6 +1137,76 @@ mod tests {
         let mut relabelled_root = device_bundle(&policy);
         relabelled_root.epoch_key_commitment = "commit-to-a-different-root";
         assert!(verify_device_bundle(&public, &relabelled_root, &signature).is_err());
+
+        // ⛔ **And the exhibits.** Without this line the `join` rule reads documents the signature
+        // never covered, so a minter strips the proof it was admitted under and the bundle still
+        // verifies — the door checkable only by whoever happens to still hold the papers.
+        let mut stripped = device_bundle(&policy);
+        stripped.admissions_digest = "the-digest-of-no-proofs-at-all";
+        assert!(verify_device_bundle(&public, &stripped, &signature).is_err());
+    }
+
+    /// A capability and its redemption, with signatures these tests read as bytes rather than verify.
+    fn exhibit<'a>(
+        joiner: &'a str,
+        capability_signature: &'a [u8; 64],
+        redemption_signature: &'a [u8; 64],
+    ) -> Admission<'a> {
+        Admission {
+            capability: AdmitCapability {
+                v: 1,
+                founded_by: "did:plc:alice",
+                channel_id: "chan",
+                joiner_did: joiner,
+                mode: AdmitMode::Invite,
+                issuer: "did:plc:bbb",
+                issuer_signing_fp: "fp-of-bobs-signing-key",
+                rules_version: 1,
+                not_before: 0,
+                not_after: u64::MAX,
+            },
+            capability_signature,
+            redemption: Redemption {
+                v: 1,
+                founded_by: "did:plc:alice",
+                channel_id: "chan",
+                joiner_did: joiner,
+                capability_id: "cap-id",
+                previous_branch_id: "branch-of-the-predecessor",
+                epoch_number: 2,
+                next_member_set_hash: "hash-of-2",
+            },
+            redemption_signature,
+        }
+    }
+
+    #[test]
+    fn the_admissions_digest_covers_the_documents_their_signatures_and_the_set() {
+        let (a, b, c, d) = ([1u8; 64], [2u8; 64], [3u8; 64], [4u8; 64]);
+        let base = admissions_digest(&[exhibit("did:plc:zzz", &a, &b)]);
+
+        // ⚡ **None is not absent.** An epoch that admits nobody still digests a list, so stripping the
+        // exhibits cannot be made to look like an honest rotation.
+        assert_ne!(base, admissions_digest(&[]));
+
+        // ⛔ The signatures are inside it: keeping both documents and swapping the bytes that
+        // authorise them must not produce the same digest.
+        assert_ne!(base, admissions_digest(&[exhibit("did:plc:zzz", &c, &b)]));
+        assert_ne!(base, admissions_digest(&[exhibit("did:plc:zzz", &a, &c)]));
+
+        // ⓘ And it is a digest over the **set**: adding a second newcomer changes it.
+        let two = [
+            exhibit("did:plc:zzz", &a, &b),
+            exhibit("did:plc:yyy", &c, &d),
+        ];
+        assert_ne!(base, admissions_digest(&two));
+
+        // ⚡ Order is the joiner's, not the caller's — two clients holding the same set agree.
+        let flipped = [
+            exhibit("did:plc:yyy", &c, &d),
+            exhibit("did:plc:zzz", &a, &b),
+        ];
+        assert_eq!(admissions_digest(&two), admissions_digest(&flipped));
     }
 
     #[test]

@@ -53,6 +53,7 @@ fn provision_json(engine: &Engine) -> String {
             identity_seq: 1,
             device_keys: vec![mint.key.clone()],
         }],
+        admissions: vec![],
     };
     serde_json::to_string(&params).unwrap()
 }

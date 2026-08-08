@@ -78,6 +78,14 @@ pub fn verify_epoch_bundle(bundle: &EngineBundle) -> Result<()> {
             "device claims do not hash to the signed deviceClaimsDigest",
         ));
     }
+    // ⚡⚡ **The exhibits are checked against the header before anything reads one.** Everything below
+    // judges the proofs on their merits; this establishes they are the proofs the minter signed, so a
+    // stripped one is a refusal here rather than a `join` rule that quietly had nothing to run on.
+    if wire::admissions_digest(&to_admissions(&bundle.admissions)?) != bundle.admissions_digest {
+        return Err(EngineError::Invalid(
+            "admissions do not hash to the signed admissionsDigest",
+        ));
+    }
 
     let policy = to_policy(&bundle.policy)?;
     let header = DeviceBundleHeader {
@@ -95,6 +103,7 @@ pub fn verify_epoch_bundle(bundle: &EngineBundle) -> Result<()> {
         policy: &policy,
         device_wraps_digest: &bundle.device_wraps_digest,
         device_claims_digest: &bundle.device_claims_digest,
+        admissions_digest: &bundle.admissions_digest,
     };
     wire::verify_device_bundle(&signing, &header, &signature)?;
 
@@ -174,7 +183,12 @@ pub(super) fn seq_floor(map: &BTreeMap<String, u64>) -> Vec<EngineSeqFloor> {
         .collect()
 }
 
-/// Which signing key each member may have issued an admission capability under, at this epoch.
+/// Which signing key this engine established for each member cited by this epoch.
+///
+/// ⚡ **One derivation with two readers**, because there is one fact: the acceptance rule asks *which
+/// key may have issued this invitation* and gets a fingerprint, and the signature check asks *which key
+/// signed these bytes* and gets the key — and a second walk of the same records for the second question
+/// is a second answer waiting to disagree with the first.
 ///
 /// ⚡⚡ **Derived, and never accepted.** An invite names the signing key that issued it, and the value
 /// that is compared against is built here out of what this engine established for itself: a record that
@@ -194,15 +208,81 @@ pub(super) fn seq_floor(map: &BTreeMap<String, u64>) -> Vec<EngineSeqFloor> {
 /// ⚡ A member coverage returned as `unverified` contributes **nothing** rather than a key nobody
 /// confirmed — so `AdmissionIssuerIdentityUnresolved` is what an unverified issuer produces, which is a
 /// refusal and not a skip.
-pub(super) fn issuer_signing_keys(
+pub(super) fn confirmed_signing_keys(
     readings: &BTreeMap<String, Reading>,
     verified: &VerifiedCoverage,
-) -> Vec<(String, String)> {
+) -> Vec<(String, [u8; 32])> {
     readings
         .values()
         .filter(|r| verified.confirmed().contains_key(r.did.as_str()))
-        .map(|r| (r.did.clone(), signing_fingerprint(&r.signing)))
+        .map(|r| (r.did.clone(), r.signing))
         .collect()
+}
+
+/// The same finding as a fingerprint, which is the form the acceptance rule compares against.
+pub(super) fn issuer_signing_fps(keys: &[(String, [u8; 32])]) -> Vec<(String, String)> {
+    keys.iter()
+        .map(|(did, k)| (did.clone(), signing_fingerprint(k)))
+        .collect()
+}
+
+/// Both signatures on every admission exhibit, against keys nobody handed in.
+///
+/// ⚡⚡ **The obligation [`transition::verify_epoch_transition`] deliberately leaves to its caller**, and
+/// the split is the same three-way one `verify_device_bundle` / `verify_minter_key` / the chain rule
+/// already use: that layer establishes a proof exists, says what it must say and is spent here; this
+/// establishes the right parties made the bytes. All of them, or none of them means anything.
+///
+/// ⚡ **Two documents, two different keys, and neither is the minter's.** A capability is the *issuer's*
+/// — the gate key the predecessor's signed policy names, or the signing key the engine resolved for the
+/// inviting member. A redemption is the **joiner's own**, which is what makes `gated` and `invite` mean
+/// *nobody enters who has not themselves signed*. ⓘ A minter can therefore carry somebody in and still
+/// not be able to manufacture their arrival.
+///
+/// ⚠⚠ **The gate key comes off the `previous` policy**, never `next`'s: a bundle naming the gate its own
+/// capabilities were signed by would be a door that unlocks itself, which is the rule D42 already
+/// applies to every other authority.
+pub(super) fn verify_admission_signatures(
+    admissions: &[Admission],
+    previous_policy: &Policy,
+    signing_keys: &BTreeMap<&str, &[u8; 32]>,
+) -> Result<()> {
+    for a in admissions {
+        let issuer_key: [u8; 32] = match a.capability.mode {
+            AdmitMode::Gate => {
+                let gate = previous_policy
+                    .gate
+                    .as_ref()
+                    .ok_or(EngineError::Invalid("the channel's rules name no gate"))?;
+                to_array::<32>(
+                    &b64_decode(&gate.verify_key)?,
+                    "a gate verify key is 32 bytes",
+                )?
+            }
+            // ⓘ Absent rather than wrong when the issuer is unresolved — but the chain rule has already
+            // refused that case by name, so reaching it here would mean the two ran out of order.
+            AdmitMode::Invite => {
+                **signing_keys
+                    .get(a.capability.issuer)
+                    .ok_or(EngineError::Invalid(
+                        "no established key for the issuer of an admission proof",
+                    ))?
+            }
+        };
+        verify_capability(&issuer_key, &a.capability, a.capability_signature).map_err(|_| {
+            EngineError::Invalid("an admission capability's signature does not verify")
+        })?;
+
+        let joiner_key = signing_keys
+            .get(a.redemption.joiner_did)
+            .ok_or(EngineError::Invalid(
+                "no established key for the joiner of an admission proof",
+            ))?;
+        verify_redemption(joiner_key, &a.redemption, a.redemption_signature).map_err(|_| {
+            EngineError::Invalid("an admission redemption's signature does not verify")
+        })?;
+    }
+    Ok(())
 }
 
 /// What one verified identity record establishes, in the shape the acceptance rules read.
@@ -476,9 +556,16 @@ pub(super) fn verify_epoch_transition_with(
     // one transition it may be spent on by the predecessor's branch id, so the value it is compared
     // against has to be one this verifier computed — see [`crate::branch_id`].
     let previous_branch_id = branch_id_of(previous)?;
+    // ⓘ The predecessor's own exhibits are read too, and they matter for nothing here — the door is a
+    // rule about `next`. Building both views the same way is the point: a view with a hole in it is a
+    // view somebody eventually asks the question the hole answers.
+    let (before_admissions, after_admissions) = (
+        to_admissions(&previous.admissions)?,
+        to_admissions(&next.admissions)?,
+    );
     let delta = transition::verify_epoch_transition(
-        &view(previous, &before, &before_policy),
-        &view(next, &after, &after_policy),
+        &view(previous, &before, &before_policy, &before_admissions),
+        &view(next, &after, &after_policy, &after_admissions),
         creator_did,
         &previous_branch_id,
         issuer_signing_fps,
@@ -498,13 +585,16 @@ pub fn verify_epoch_genesis(first: &EngineBundle, creator_did: &str) -> Result<(
     verify_epoch_bundle(first)?;
     let entries = entries_of(first);
     let policy = to_policy(&first.policy)?;
-    transition::verify_epoch_genesis(&view(first, &entries, &policy), creator_did).map_err(refused)
+    let admissions = to_admissions(&first.admissions)?;
+    transition::verify_epoch_genesis(&view(first, &entries, &policy, &admissions), creator_did)
+        .map_err(refused)
 }
 
 pub(super) fn view<'a>(
     bundle: &'a EngineBundle,
     entries: &'a [MemberSetEntry],
     policy: &'a Policy,
+    admissions: &'a [Admission<'a>],
 ) -> EpochView<'a> {
     EpochView {
         channel_id: &bundle.channel_id,
@@ -517,13 +607,10 @@ pub(super) fn view<'a>(
         member_set_hash: &bundle.member_set_hash,
         previous_member_set_hash: bundle.previous_member_set_hash.as_deref(),
         policy,
-        // ⏳ **Empty until the bundle carries its proofs**, which is the next step of phase 5.2: an
-        // `admissions` field on the record, covered by the header transcript so a minter cannot strip
-        // it. ⚠⚠ Until then this is **fail-closed and never fail-open** — every `gated` and `invite`
-        // admission is refused as `AdmissionProofMissing`, which is strictly tighter than the bypass
-        // it replaces and is the wrong answer only for channels that could not previously enforce the
-        // door at all.
-        admissions: &[],
+        // ⚡ The record's own exhibits, and the caller has already established they are the ones the
+        // header committed to — a view built from a bundle whose `admissionsDigest` was never checked
+        // would be the door reading documents nobody signed for.
+        admissions,
     }
 }
 

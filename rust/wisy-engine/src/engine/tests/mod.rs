@@ -10,6 +10,7 @@ use wisy_crypto::sign::Ed25519KeyPair;
 use zeroize::Zeroize;
 
 mod acceptance;
+mod admission;
 mod attribution;
 mod bundle;
 mod dna;
@@ -23,6 +24,22 @@ mod recovery;
 mod restart;
 mod self_index;
 mod transition;
+
+/// The ordinary channel these tests run in: [`default_policy`] with the door open.
+///
+/// ⚡⚡ **The default is `invite` now, and almost none of this suite is about the door.** A test of the
+/// ratchet, the fork rules, coverage or recovery that had to carry an admission exhibit for every
+/// member it adds would be a test of two things, failing for the wrong one. ⇒ one helper says *open*,
+/// once, and a test about admission builds its own policy and says which door it means.
+///
+/// ⚠ It is `default_policy()` with one field replaced rather than six fields written out, so a
+/// default that changes elsewhere still reaches every test that is not about that field.
+fn open_policy() -> EnginePolicy {
+    EnginePolicy {
+        join: Join::Open.as_wire().to_string(),
+        ..default_policy()
+    }
+}
 
 fn identity_seed(seed: u8) -> [u8; 32] {
     let mut s = [0u8; 32];
@@ -117,10 +134,60 @@ fn provision_naming(
             previous_member_set_hash: previous.map(|p| p.member_set_hash.clone()),
             previous_branch_id,
             created_at: NOW,
-            policy: default_policy(),
+            policy: open_policy(),
             members,
+            admissions: vec![],
         })
         .unwrap()
+}
+
+/// A mint that states its own door and carries its own proofs, for the tests that are about those.
+///
+/// ⓘ Fallible where [`provision_naming`] unwraps: an exhibit the minter cannot read is refused at the
+/// source, and that refusal is one of the things worth asserting.
+fn provision_admitting(
+    minter: &mut Engine,
+    number: u64,
+    previous: Option<&EngineBundle>,
+    policy: EnginePolicy,
+    members: Vec<EngineMember>,
+    admissions: Vec<EngineAdmission>,
+) -> Result<EngineBundle> {
+    minter.provision_epoch(EngineProvisionParams {
+        channel: chan(),
+        epoch_id: format!("chan_epoch_{number}"),
+        epoch_number: number,
+        previous_epoch_id: previous.map(|p| p.epoch_id.clone()),
+        previous_member_set_hash: previous.map(|p| p.member_set_hash.clone()),
+        previous_branch_id: previous.map(|p| branch_id_of(p).unwrap()),
+        created_at: NOW,
+        policy,
+        members,
+        admissions,
+    })
+}
+
+/// The member-set hash a transition over these members will result in — the value a redemption has to
+/// name before the epoch it names exists.
+///
+/// ⚡ Computed with the protocol's own function rather than read off a bundle minted twice: a minter
+/// holds one root per epoch, so provisioning once to learn the hash and again to carry the proof is a
+/// second key for one height.
+fn resulting_hash(members: &[EngineMember]) -> String {
+    compute_member_set(
+        &members
+            .iter()
+            .map(|m| MemberSetEntry {
+                did: m.did.clone(),
+                role: if m.is_operator {
+                    Role::Operator
+                } else {
+                    Role::Member
+                },
+            })
+            .collect::<Vec<_>>(),
+    )
+    .1
 }
 
 /// A bundle's branch id — what every test that used to write a `"bafy-…"` literal now asks for.

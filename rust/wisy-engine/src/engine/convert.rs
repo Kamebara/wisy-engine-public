@@ -47,6 +47,47 @@ pub(super) fn refused(refusal: Refusal) -> EngineError {
         }
         Refusal::MemberNotWrappedFor(_) => "a named member has no wrapped key",
         Refusal::DuplicateRecipient(_) => "somebody is wrapped for more than once",
+        // ⚡ Named one by one rather than falling to the line below, because these are the refusals a
+        // caller acts on: *reissue the invitation*, *ask the issuer to re-sign*, *this door is shut*.
+        // ⓘ A catch-all here would have made every admission failure the same sentence, which is how a
+        // rule that stopped running becomes indistinguishable from one that refused.
+        Refusal::GatedWithoutAGate => "the channel is gated and its rules name no gate",
+        Refusal::AdmissionProofMissing(_) => "a newcomer arrives with no proof of admission",
+        Refusal::AdmissionForANonNewcomer(_) => {
+            "an admission proof is for somebody this epoch does not add"
+        }
+        Refusal::DuplicateAdmission(_) => "a newcomer carries more than one proof",
+        Refusal::AdmissionVersionUnsupported { .. } => {
+            "an admission proof is written in a format this build does not read"
+        }
+        Refusal::AdmissionModeMismatch(_) => "an admission proof is for a different kind of door",
+        Refusal::AdmissionRulesVersionMismatch(_) => {
+            "an admission proof was issued under different rules than it is redeemed under"
+        }
+        Refusal::AdmissionOutsideItsWindow(_) => {
+            "an admission proof has expired or is not yet valid"
+        }
+        Refusal::AdmissionForADifferentChannel(_) => {
+            "an admission proof is about a different channel"
+        }
+        Refusal::AdmissionNamesSomebodyElse(_) => {
+            "an admission proof authorises or was signed by somebody else"
+        }
+        Refusal::AdmissionNotForThisTransition(_) => {
+            "an admission proof was not spent on this transition"
+        }
+        Refusal::AdmissionIssuerNotAuthorised(_) => {
+            "an admission proof names an issuer this channel's rules do not authorise"
+        }
+        Refusal::AdmissionIssuerRemovedInThisTransition { .. } => {
+            "an admission proof was issued by somebody this same epoch removes"
+        }
+        Refusal::AdmissionIssuerKeyIsNotCurrent { .. } => {
+            "an admission proof was signed under a key its issuer no longer publishes"
+        }
+        Refusal::AdmissionIssuerIdentityUnresolved(_) => {
+            "the issuer of an admission proof has no identity this reader could resolve"
+        }
         _ => "the epoch was refused",
     })
 }
@@ -313,6 +354,7 @@ pub(super) fn branch_id_of(bundle: &EngineBundle) -> Result<String> {
         policy: &policy,
         device_wraps_digest: &bundle.device_wraps_digest,
         device_claims_digest: &bundle.device_claims_digest,
+        admissions_digest: &bundle.admissions_digest,
     }))
 }
 
@@ -329,13 +371,17 @@ pub(super) fn to_authority(token: &str) -> Result<Authority> {
 /// *the ordinary thing*. ⓘ `mayChangePolicy: creator` is D42.3's default, and the one value here that
 /// is a decision rather than a convenience.
 ///
-/// ⚠ `join: open` means **a newcomer shows nothing**, which is the same behaviour this default always
-/// had and now says so in one place instead of two: it used to be `open` *plus* `selfAdmit: false`,
-/// and that pair was `invite` with the signature omitted. A channel wanting a proof asks for `invite`.
+/// ⚡⚡ **`join: invite`, and the flip belongs to this commit rather than a later one.** The default was
+/// `open` — *a newcomer shows nothing* — for exactly as long as the bundle could not carry a proof: a
+/// default demanding a document the wire had no field for would have made every ordinary channel
+/// unusable, so the loosening was deliberate, written down, and temporary. The field exists now, so the
+/// reason is gone, and **a default is what almost every channel will actually run**: leaving it open
+/// would make the door a thing only the careful switch on. ⓘ A channel that genuinely wants anyone to
+/// walk in asks for `open` and says so.
 pub fn default_policy() -> EnginePolicy {
     EnginePolicy {
         rules_version: wisy_protocol::policy::RULES_VERSION_FLOOR,
-        join: Join::Open.as_wire().to_string(),
+        join: Join::Invite.as_wire().to_string(),
         gate: None,
         may_mint: Authority::AnyMember.as_wire().to_string(),
         may_admit: Authority::AnyMember.as_wire().to_string(),
@@ -407,6 +453,55 @@ pub(super) fn from_epoch_ref(r: EpochRef) -> EngineEpochRef {
         epoch_number: r.epoch_number,
         previous_epoch_id: r.previous_epoch_id,
     }
+}
+
+/// Read the boundary admission exhibits into the protocol's own borrowed types.
+///
+/// ⚠ Every token and every signature length is refused rather than defaulted, for the reason
+/// [`to_policy`] gives: a field that fell back to a value when it could not be read would be checked
+/// against something nobody wrote.
+pub(super) fn to_admissions(list: &[EngineAdmission]) -> Result<Vec<Admission<'_>>> {
+    list.iter()
+        .map(|a| {
+            Ok(Admission {
+                capability: AdmitCapability {
+                    v: a.capability.v,
+                    founded_by: &a.capability.founded_by,
+                    channel_id: &a.capability.channel_id,
+                    joiner_did: &a.capability.joiner_did,
+                    mode: match a.capability.mode.as_str() {
+                        "gate" => AdmitMode::Gate,
+                        "invite" => AdmitMode::Invite,
+                        _ => return Err(EngineError::Invalid("unknown admission mode")),
+                    },
+                    issuer: &a.capability.issuer,
+                    issuer_signing_fp: &a.capability.issuer_signing_fp,
+                    rules_version: a.capability.rules_version,
+                    not_before: a.capability.not_before,
+                    not_after: a.capability.not_after,
+                },
+                capability_signature: to_signature(&a.capability_signature)?,
+                redemption: Redemption {
+                    v: a.redemption.v,
+                    founded_by: &a.redemption.founded_by,
+                    channel_id: &a.redemption.channel_id,
+                    joiner_did: &a.redemption.joiner_did,
+                    capability_id: &a.redemption.capability_id,
+                    previous_branch_id: &a.redemption.previous_branch_id,
+                    epoch_number: a.redemption.epoch_number,
+                    next_member_set_hash: &a.redemption.next_member_set_hash,
+                },
+                redemption_signature: to_signature(&a.redemption_signature)?,
+            })
+        })
+        .collect()
+}
+
+/// A signature **borrowed** rather than copied, because the exhibit that holds it outlives the view.
+fn to_signature(bytes: &[u8]) -> Result<&[u8; 64]> {
+    bytes
+        .try_into()
+        .map_err(|_| EngineError::Invalid("a signature is 64 bytes"))
 }
 
 pub(super) fn to_array<const N: usize>(bytes: &[u8], err: &'static str) -> Result<[u8; N]> {

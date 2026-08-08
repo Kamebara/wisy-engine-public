@@ -108,7 +108,9 @@ function at(minter, epochNumber, previous, members) {
     previousMemberSetHash: previous === null ? null : previous.memberSetHash,
     previousBranchId: previous === null ? null : branchId(previous),
     createdAt: NOW,
-    policy: defaultPolicy(),
+    // `open`, because these tests are about the N-API path and not the door: the default is `invite`
+    // now, and a newcomer under it owes an exhibit that has nothing to do with the marshalling.
+    policy: { ...defaultPolicy(), join: 'open' },
     members,
   });
 }

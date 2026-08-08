@@ -193,6 +193,9 @@ pub(super) fn reseal(mut bundle: EngineBundle) -> EngineBundle {
     bundle.device_wraps_digest = wraps_digest;
     bundle.device_claims_digest = claims_digest;
     bundle.member_set_hash = member_set_hash(&entries_of(&bundle));
+    // ⓘ Recomputed, so a test that alters the exhibits is testing the **rule** rather than the digest
+    // check that already refuses a mismatch. The digest's own coverage is asserted separately.
+    bundle.admissions_digest = wire::admissions_digest(&to_admissions(&bundle.admissions).unwrap());
 
     let policy = to_policy(&bundle.policy).unwrap();
     let header = DeviceBundleHeader {
@@ -210,6 +213,7 @@ pub(super) fn reseal(mut bundle: EngineBundle) -> EngineBundle {
         policy: &policy,
         device_wraps_digest: &bundle.device_wraps_digest,
         device_claims_digest: &bundle.device_claims_digest,
+        admissions_digest: &bundle.admissions_digest,
     };
     let signature = wire::sign_device_bundle(&signer, &header).to_vec();
     EngineBundle {

@@ -128,6 +128,7 @@ fn a_forged_gate_key_cannot_bar_the_real_one() {
             created_at: NOW,
             policy: default_policy(),
             members: vec![hers],
+            admissions: vec![],
         })
         .unwrap();
     let trap = mallory

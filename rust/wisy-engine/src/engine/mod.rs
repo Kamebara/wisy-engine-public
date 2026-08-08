@@ -25,6 +25,9 @@ use wisy_crypto::ecdh::EcdhKeyPair;
 use wisy_crypto::encoding::{b64, b64_decode};
 use wisy_crypto::sign::{verify, KEY_LEN as SIGN_KEY_LEN};
 use wisy_protocol::admission;
+use wisy_protocol::capability::{
+    verify_capability, verify_redemption, AdmitCapability, AdmitMode, Redemption,
+};
 use wisy_protocol::channel::ChannelIdentity;
 use wisy_protocol::checkpoint::{self, SecretBuffer};
 use wisy_protocol::coverage::{
@@ -51,7 +54,7 @@ use wisy_protocol::policy::{Authority, Gate, GateKind, Join, Policy};
 use wisy_protocol::refs::{self, derive_branch_tag, derive_channel_tag};
 use wisy_protocol::sealing;
 use wisy_protocol::self_index;
-use wisy_protocol::transition::{self, EpochView, Refusal, TransitionDelta};
+use wisy_protocol::transition::{self, Admission, EpochView, Refusal, TransitionDelta};
 use wisy_protocol::wire::{
     self, DeviceBundleHeader, DeviceListEntry, DeviceWrapDigestEntry, EpochRef, EpochRefEnvelope,
     IdentityHeader, RotationHeader,
@@ -60,7 +63,7 @@ use wisy_protocol::PROTOCOL_VERSION;
 
 use crate::error::{EngineError, Result};
 use crate::types::{
-    EngineAcceptParams, EngineAcceptedEpoch, EngineBundle, EngineChannelHead,
+    EngineAcceptParams, EngineAcceptedEpoch, EngineAdmission, EngineBundle, EngineChannelHead,
     EngineChannelIdentity, EngineDeviceKey, EngineDeviceKeyMint, EngineDeviceList,
     EngineDeviceSnapshot, EngineDna, EngineEncryptedRef, EngineEpochRef, EngineFingerprints,
     EngineForkStatement, EngineGateEnvelope, EngineIdentityRecord, EngineMemberSetEntry,

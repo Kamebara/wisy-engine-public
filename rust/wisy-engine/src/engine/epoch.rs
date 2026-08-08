@@ -110,6 +110,10 @@ impl Engine {
         }
 
         let (device_wraps_digest, device_claims_digest) = digests(&wraps, &snapshot, &not_wrapped)?;
+        // ⓘ Computed from the exhibits the caller carried, translated through the same reader every
+        // verifier uses — so a proof this minter cannot parse is refused *here*, rather than signed
+        // into a bundle nobody else will accept.
+        let admissions_digest = wire::admissions_digest(&to_admissions(&params.admissions)?);
 
         let header = DeviceBundleHeader {
             protocol_version: PROTOCOL_VERSION,
@@ -126,6 +130,7 @@ impl Engine {
             policy: &policy,
             device_wraps_digest: &device_wraps_digest,
             device_claims_digest: &device_claims_digest,
+            admissions_digest: &admissions_digest,
         };
         let signature = wire::sign_device_bundle(self.identity.signing(), &header).to_vec();
 
@@ -154,6 +159,8 @@ impl Engine {
             device_snapshot: snapshot,
             not_wrapped,
             device_claims_digest,
+            admissions: params.admissions,
+            admissions_digest,
             signature,
             signing_public_key: self.identity.signing_public().to_vec(),
             protocol_version: PROTOCOL_VERSION,
@@ -389,9 +396,10 @@ impl Engine {
         }
 
         // 7 · The chain rule, and the admission authority it reads is the engine's own finding —
-        // [`issuer_signing_keys`] says what that means and why it is derived rather than accepted.
-        let issuer_keys = issuer_signing_keys(&readings, &verified);
-        let issuer_signing_fps: BTreeMap<&str, &str> = issuer_keys
+        // [`confirmed_signing_keys`] says what that means and why it is derived rather than accepted.
+        let signing_keys = confirmed_signing_keys(&readings, &verified);
+        let fps = issuer_signing_fps(&signing_keys);
+        let issuer_fps: BTreeMap<&str, &str> = fps
             .iter()
             .map(|(did, fp)| (did.as_str(), fp.as_str()))
             .collect();
@@ -405,9 +413,27 @@ impl Engine {
             // until D6's transfer separates governing a channel from having founded it; the chain rule
             // will read the founder either way, which is why the state keys on it.
             Some(previous) => {
-                verify_epoch_transition_with(previous, bundle, &founded_by, &issuer_signing_fps)?
+                verify_epoch_transition_with(previous, bundle, &founded_by, &issuer_fps)?
             }
         };
+
+        // 7b · ⚡⚡ **And the bytes were made by the parties the rule just said they had to be.** The
+        // chain rule establishes that a proof exists, says what it must say, names a key its issuer
+        // still publishes and is spent on this transition — every one of which a forger can satisfy
+        // with documents nobody signed. ⓘ It runs *after* that rule and not before: the keys it checks
+        // against are the ones the rule established are the right ones to check against, and checking
+        // a signature before knowing whose it should be is checking that a forger can sign.
+        if let Some(previous) = &parent {
+            let keys: BTreeMap<&str, &[u8; 32]> = signing_keys
+                .iter()
+                .map(|(did, k)| (did.as_str(), k))
+                .collect();
+            verify_admission_signatures(
+                &to_admissions(&bundle.admissions)?,
+                &to_policy(&previous.policy)?,
+                &keys,
+            )?;
+        }
 
         // 7 · ⚡⚡ **[[Q21]], and the distinction that closes it is one only the branch model has.** A
         // retired signing key still satisfies every check in a channel whose D43 floor never reached

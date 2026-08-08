@@ -33,10 +33,9 @@ fn a_stranger_mints_a_valid_bundle_and_what_stops_them_is_the_door() {
     // proof, promoted to a policy value. With the switch gone, `open` means what it says: Mallory
     // carrying exactly her own arrival is an ordinary portable admission (D31).
     //
-    // ⛔ **Which is why the default has to move to `invite`, and it is the next commit's job**: the
-    // engine cannot yet carry an admission proof on a bundle, so changing it today would refuse every
-    // admission rather than require a signature for one. ⓘ Nothing is published on protocol 5 and no
-    // binding is released, so this state reaches no channel — see the phase 5.2 plan.
+    // ⓘ **The default has moved to `invite` since**, so this is no longer what a channel gets by
+    // asking for nothing — it is what a channel gets by asking for `open`, which is why the helper
+    // this test mints through states the door outright.
     let mut alice = engine("did:plc:alice", 1);
     let mut mallory = engine("did:plc:mallory", 9);
 

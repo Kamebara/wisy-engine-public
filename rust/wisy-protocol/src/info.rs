@@ -529,6 +529,15 @@ pub const LABELS: &[Label] = &[
         introduced_in: 5,
     },
     Label {
+        name: "admissions",
+        head: "wisy|v5|admissions",
+        feeds: Feeds::Transcript,
+        purpose: "digest over every admission exhibit an epoch carries, signatures included \
+                  (crate::wire::admissions_digest)",
+        inputs: &[],
+        introduced_in: 5,
+    },
+    Label {
         name: "capability-id",
         head: "wisy|v5|capability-id",
         feeds: Feeds::Transcript,
@@ -987,6 +996,18 @@ pub fn identity_record_id_domain() -> &'static str {
 /// fingerprint, and that is the value whose change is the rotation.
 pub fn admit_cap_domain() -> &'static str {
     domain("admit-cap")
+}
+
+/// Head of the digest over every admission exhibit an epoch carries.
+///
+/// ⚡⚡ **Signatures are inside it, which is the whole point.** The two documents are already named by
+/// their own heads; what this covers is *the set of exhibits this bundle carries* — so a minter cannot
+/// drop a proof, add one, or swap the signature on one for another and still produce a header the
+/// predecessor's members will verify. ⓘ An epoch with no newcomers digests an empty list rather than
+/// omitting the field: *absent* and *none* have to be different bytes, or a stripped list reads as an
+/// honest epoch that admitted nobody.
+pub fn admissions_domain() -> &'static str {
+    domain("admissions")
 }
 
 /// Head of the derivation of a capability id from the capability's own signed transcript.
