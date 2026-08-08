@@ -58,7 +58,7 @@ fn invite(
         issuer_signing_fp: signing_fp_of(issuer),
         rules_version: wisy_protocol::policy::RULES_VERSION_FLOOR,
         not_before: 0,
-        not_after: u64::MAX,
+        not_after: FAR_FUTURE,
     };
     let redemption = EngineRedemption {
         v: 1,
@@ -94,7 +94,7 @@ fn gate_admission(
         issuer_signing_fp: String::new(),
         rules_version: wisy_protocol::policy::RULES_VERSION_FLOOR,
         not_before: 0,
-        not_after: u64::MAX,
+        not_after: FAR_FUTURE,
     };
     let redemption = EngineRedemption {
         v: 1,
@@ -441,7 +441,7 @@ fn a_founding_record_may_not_carry_a_proof_of_admission() {
             issuer_signing_fp: String::new(),
             rules_version: wisy_protocol::policy::RULES_VERSION_FLOOR,
             not_before: 0,
-            not_after: u64::MAX,
+            not_after: FAR_FUTURE,
         },
         EngineRedemption {
             v: 1,

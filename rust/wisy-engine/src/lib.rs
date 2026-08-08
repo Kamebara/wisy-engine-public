@@ -31,6 +31,18 @@ pub use types::*;
 
 pub use wisy_protocol::PROTOCOL_VERSION;
 
+/// The last instant an admission window may name.
+///
+/// ⚡⚡ **It is `Number.MAX_SAFE_INTEGER`, and that is not a coincidence — it is the whole reason.** A
+/// capability is a document written by one client and checked by another, so a value one runtime can
+/// write and another cannot read back is a rule enforced by a serialiser's error message. ⇒ the bound
+/// is the last integer JavaScript carries exactly, which makes *what the browser can hold* and *what
+/// the protocol accepts* one number instead of two.
+///
+/// ⓘ Exported because a host builds the picker: an interface offering *never expires* has to know what
+/// the engine will mint. ⚠ 2⁵³ ms is the year 287396; nothing honest is near it.
+pub use wisy_protocol::capability::MAX_INSTANT;
+
 /// Every domain-separating string in the protocol, rendered over fixed inputs.
 ///
 /// ⚡⚡ **The surface a fifth implementation is held to.** Takes nothing, cannot fail, and answers one

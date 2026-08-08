@@ -27,7 +27,8 @@ use super::*;
 use wisy_crypto::random;
 use wisy_crypto::sign::{Ed25519KeyPair, KEY_LEN as SIGN_SEED_LEN};
 use wisy_protocol::capability::{
-    capability_id, sign_capability, sign_redemption, CAPABILITY_VERSION, REDEMPTION_VERSION,
+    capability_id, sign_capability, sign_redemption, CAPABILITY_VERSION, MAX_INSTANT,
+    REDEMPTION_VERSION,
 };
 use wisy_protocol::passphrase::{self, PassphraseEnvelope};
 
@@ -94,6 +95,9 @@ pub fn issue_gate_capability(
     not_before: u64,
     not_after: u64,
 ) -> Result<EngineSignedCapability> {
+    // ⛔ Before the envelope is opened. A window this protocol cannot carry is a caller's mistake, and
+    // answering it after unsealing would have put the gate's seed on the heap to sign nothing.
+    representable(not_before, not_after)?;
     same_channel(channel, previous)?;
     let gate = previous
         .policy
@@ -149,6 +153,7 @@ impl Engine {
         not_before: u64,
         not_after: u64,
     ) -> Result<EngineSignedCapability> {
+        representable(not_before, not_after)?;
         same_channel(channel, previous)?;
         let capability = EngineAdmitCapability {
             v: CAPABILITY_VERSION,
@@ -218,6 +223,26 @@ impl Engine {
             redemption_signature: signature,
         })
     }
+}
+
+/// Both ends of an admission window have to be instants this protocol carries.
+///
+/// ⛔⛔ **Refused at the source, and not only where a reader would meet it.** `notAfter: u64::MAX` is
+/// how *this never expires* gets written, and it is a capability that cannot be serialised to a
+/// browser: above 2⁵³ a JavaScript number stops being exact, so the document dies at the boundary
+/// rather than at a rule. ⇒ the engine will not mint one, and a reader refuses one by name — the same
+/// shape as a gate's kind, which is checked at creation rather than at the first mint.
+///
+/// ⚡ The engine's own message, not the acceptance rule's: here the fault is a caller's argument and
+/// there it is a document somebody published, and a refusal that reads the same in both places is one
+/// nobody can act on.
+fn representable(not_before: u64, not_after: u64) -> Result<()> {
+    if not_before > MAX_INSTANT || not_after > MAX_INSTANT {
+        return Err(EngineError::Invalid(
+            "an admission window must name instants this protocol can carry",
+        ));
+    }
+    Ok(())
 }
 
 /// The record an issuer is reading and the channel it says it is in have to be the same channel.

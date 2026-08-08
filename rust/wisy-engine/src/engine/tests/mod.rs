@@ -59,6 +59,14 @@ fn devices(identity_seq: u64, keys: Vec<EngineDeviceKey>) -> EngineDeviceList {
 
 const NOW: u64 = 1_721_800_000_000;
 
+/// The `notAfter` of a capability a test does not want to think about.
+///
+/// ⚠⚠ **This was `u64::MAX` everywhere, which is a capability no client could have produced.** *Never
+/// expires*, written the obvious way — and above 2⁵³ a JavaScript number stops being exact, so the
+/// document dies while it is being serialised rather than at any rule. ⓘ The year 2100: far enough
+/// past [`NOW`] that no test is about the window, and an instant this protocol carries.
+const FAR_FUTURE: u64 = 4_102_444_800_000;
+
 /// The channel these tests are about: Alice's, at rkey `chan`.
 fn chan() -> EngineChannelIdentity {
     founded("did:plc:alice", "chan")

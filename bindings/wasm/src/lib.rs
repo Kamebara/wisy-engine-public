@@ -708,7 +708,7 @@ mod tests {
     use wasm_bindgen_test::wasm_bindgen_test;
     use wisy_engine::{
         EngineAdmission, EngineChannelIdentity, EngineCreatedGate, EngineDeviceKeyMint,
-        EngineMember, EnginePolicy, EngineProvisionParams, EngineResolvedIdentity,
+        EngineMember, EnginePolicy, EngineProvisionParams, EngineResolvedIdentity, MAX_INSTANT,
     };
 
     /// The channel these tests are about: Alice's, at rkey `chan`. ⓘ A channel is the pair, so it
@@ -1273,10 +1273,9 @@ mod tests {
         const SECRET: &str = "a generated code, not a chosen word";
         // ⚠⚠ **A real instant, and `u64::MAX` is not one this binding can carry.** JavaScript numbers
         // stop being exact above 2^53, so a capability whose `notAfter` is the u64 sentinel fails to
-        // cross — *serialising* it, before any rule looks at it. ⓘ A window is meant to be short
-        // anyway (a one-time code is a gate the channel drops plus a near `notAfter`), so nothing here
-        // wants the sentinel; what is owed is a decision about whether one written elsewhere should be
-        // readable in a browser at all.
+        // cross — *serialising* it, before any rule looks at it. ⛔ That is settled now: the engine
+        // refuses an unrepresentable window rather than the wire growing to carry one, so the failure
+        // has a name and arrives at the person who chose the value. See the boundary case below.
         const FAR_FUTURE: u64 = 4_102_444_800_000; // 2100-01-01T00:00:00Z
         let created: EngineCreatedGate =
             from_js(create_gate("epoch-code".into(), SECRET.into()).unwrap()).unwrap();
@@ -1346,6 +1345,38 @@ mod tests {
             1,
         )
         .is_err());
+
+        // ⛔⛔ **The bound, at the boundary that made it necessary.** `MAX_INSTANT` is exactly
+        // `Number.MAX_SAFE_INTEGER`, so the last window this engine mints is the last one a browser can
+        // hold — one number, not two. ⓘ 2^53 itself is still exactly representable as an f64, which is
+        // why this case can even be *expressed* here: what it asserts is that the engine refuses it,
+        // not that the wire dropped it.
+        let window = |not_before, not_after| {
+            issue_gate_capability(
+                to_js(&chan_identity()).unwrap(),
+                to_js(&genesis).unwrap(),
+                to_js(&created.sealed_seed).unwrap(),
+                SECRET.into(),
+                "did:plc:bob".into(),
+                not_before,
+                not_after,
+            )
+        };
+        assert!(window(0, MAX_INSTANT).is_ok());
+        assert!(window(0, MAX_INSTANT + 1).is_err());
+        assert!(window(MAX_INSTANT + 1, FAR_FUTURE).is_err());
+
+        // ⓘ And through the method form too, because a caller reaching for *never expires* is more
+        // likely to be an inviting member than somebody holding a code.
+        assert!(alice
+            .issue_invite_capability(
+                to_js(&chan_identity()).unwrap(),
+                to_js(&genesis).unwrap(),
+                "did:plc:bob".into(),
+                0,
+                MAX_INSTANT + 1,
+            )
+            .is_err());
     }
 
     fn chan_identity() -> EngineChannelIdentity {

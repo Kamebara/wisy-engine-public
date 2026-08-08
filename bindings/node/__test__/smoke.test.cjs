@@ -555,4 +555,36 @@ test('a gate is created, issued under and spent through the binding', () => {
   assert.throws(() =>
     issueGateCapability(CHAN, genesis, created.sealedSeed, 'wrong', bob.did, BigInt(0), BigInt(1)),
   );
+
+  // ⛔⛔ **The window bound, in the runtime it exists for.** `notAfter: u64::MAX` is how *this never
+  // expires* gets written, and it is a capability this runtime cannot hold: above 2^53 a JavaScript
+  // number stops being exact, so the document would die while being read back rather than at a rule.
+  // ⇒ the engine's bound **is** `Number.MAX_SAFE_INTEGER` — one number for what the protocol accepts
+  // and what a browser can carry, instead of two that drift.
+  const LAST = BigInt(Number.MAX_SAFE_INTEGER);
+  const window = (notBefore, notAfter) =>
+    issueGateCapability(
+      CHAN,
+      genesis,
+      created.sealedSeed,
+      'a generated code, not a chosen word',
+      bob.did,
+      notBefore,
+      notAfter,
+    );
+  // ⓘ It comes back a `BigInt` here — N-API carries `u64` exactly, which is why *this* binding never
+  // showed the fault. The one that did is wasm, where the same field crosses as a JavaScript number.
+  // ⇒ the bound is the protocol's rather than one runtime's, and that is the whole reason it is one
+  // number in one place instead of a note in whichever binding noticed.
+  assert.equal(window(BigInt(0), LAST).capability.notAfter, LAST);
+  for (const claimed of [LAST + BigInt(1), BigInt('18446744073709551615')]) {
+    assert.throws(() => window(BigInt(0), claimed), /instants this protocol can carry/);
+    // ⚠ Both ends: the objection is that an *instant* is unrepresentable, not that a window ends late.
+    assert.throws(() => window(claimed, LAST), /instants this protocol can carry/);
+    // ⓘ And through the invite form, which is the one a member reaching for "never" would use.
+    assert.throws(
+      () => alice.issueInviteCapability(CHAN, genesis, bob.did, BigInt(0), claimed),
+      /instants this protocol can carry/,
+    );
+  }
 });

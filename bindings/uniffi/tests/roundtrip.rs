@@ -508,6 +508,115 @@ fn an_epoch_is_accepted_through_the_bridge_and_refused_when_the_minter_key_is_no
     assert!(bob.accept_epoch(elsewhere).is_err());
 }
 
+/// ⛔⛔ **The whole gate path across the bridge, and the window bound at it.**
+///
+/// ⚠⚠ **Nothing here was covered on this surface at all** — the four admission calls landed on all
+/// three bindings and only two of them had a test. A binding is exactly the layer where *the engine
+/// refuses it* and *the caller can express it* stop being the same question, so a rule with no test
+/// here is a rule a phone finds out about from a stack trace.
+///
+/// ⓘ The instants matter more here than in Rust: this bridge hands `u64` to Swift and Kotlin, which
+/// carry it fine — and then to a JSON document a browser may have to read back. The bound is the
+/// protocol's, so it is the same number on every surface rather than the one runtime that noticed.
+#[test]
+fn a_gate_is_created_issued_under_and_spent_across_the_bridge() {
+    const SECRET: &str = "a generated code, not a chosen word";
+    /// 2100-01-01, and an instant this protocol carries.
+    const FAR_FUTURE: u64 = 4_102_444_800_000;
+
+    let alice = Engine::from_identity_seed(ALICE.to_string(), identity_seed(11)).unwrap();
+    let bob = Engine::from_identity_seed("did:plc:bob".to_string(), identity_seed(12)).unwrap();
+    let created: serde_json::Value = serde_json::from_str(
+        &wisy_uniffi::create_gate("epoch-code".into(), SECRET.into()).unwrap(),
+    )
+    .unwrap();
+    let sealed_seed = created["sealedSeed"].to_string();
+
+    // Alice's channel, gated by the key that was just minted.
+    let mut params: EngineProvisionParams = serde_json::from_str(&provision_json(&alice)).unwrap();
+    params.policy.join = "gated".to_string();
+    params.policy.gate = serde_json::from_value(created["gate"].clone()).unwrap();
+    let genesis: EngineBundle = serde_json::from_str(
+        &alice
+            .provision_epoch(serde_json::to_string(&params).unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    let genesis_json = serde_json::to_string(&genesis).unwrap();
+    let channel_json = serde_json::to_string(&EngineChannelIdentity {
+        founded_by: ALICE.to_string(),
+        channel_id: "chan".to_string(),
+    })
+    .unwrap();
+
+    // ⓘ A free function, because a gate is a key: whoever holds the code issues, member or not.
+    let issue = |not_before, not_after| {
+        wisy_uniffi::issue_gate_capability(
+            channel_json.clone(),
+            genesis_json.clone(),
+            sealed_seed.clone(),
+            SECRET.to_string(),
+            bob.did(),
+            not_before,
+            not_after,
+        )
+    };
+    let cap = issue(0, FAR_FUTURE).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&cap).unwrap();
+    assert_eq!(parsed["capability"]["mode"], "gate");
+    assert_eq!(parsed["capability"]["issuer"], created["gate"]["verifyKey"]);
+    // ⓘ And what comes back is a signature and its capability — the envelope is not echoed and the
+    // seed inside it never had a form on this side of the call. ⚠ A weak assertion on purpose: what
+    // makes the seed unreachable is that `issue_gate_capability` returns a signed document, and the
+    // strong version of this claim is the signature of that function rather than a search of its
+    // output.
+    assert!(!cap.contains(&sealed_seed));
+    assert_eq!(parsed["signature"].as_array().map(Vec::len), Some(64));
+
+    // Bob spends it, and the derived fields are the engine's rather than the caller's.
+    let mints: EngineDeviceKeyMint =
+        serde_json::from_str(&bob.mint_device_key("dev".to_string(), NOW).unwrap()).unwrap();
+    let members = vec![
+        params.members[0].clone(),
+        EngineMember {
+            did: bob.did(),
+            is_operator: false,
+            identity_record_id: record_id(&bob, 1, std::slice::from_ref(&mints.key)),
+            identity_seq: 1,
+            device_keys: vec![mints.key.clone()],
+        },
+    ];
+    let proof: serde_json::Value = serde_json::from_str(
+        &bob.redeem_capability(
+            cap,
+            genesis_json.clone(),
+            serde_json::to_string(&members).unwrap(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(proof["redemption"]["epochNumber"], 2);
+    assert_eq!(proof["redemption"]["joinerDid"], bob.did());
+
+    // ⛔⛔ **The bound, on the surface that has to agree with the browser's.** `MAX_INSTANT` is the last
+    // integer JavaScript carries exactly, so a capability minted here past it is one a web client
+    // could never read back — refused by name instead of by a serialiser.
+    assert!(issue(0, wisy_engine::MAX_INSTANT).is_ok());
+    for claimed in [wisy_engine::MAX_INSTANT + 1, u64::MAX] {
+        assert!(issue(0, claimed).is_err());
+        assert!(issue(claimed, FAR_FUTURE).is_err());
+        assert!(alice
+            .issue_invite_capability(
+                channel_json.clone(),
+                genesis_json.clone(),
+                bob.did(),
+                0,
+                claimed
+            )
+            .is_err());
+    }
+}
+
 // Malformed JSON is rejected with a generic, secret-free message — the offending input is not echoed.
 #[test]
 fn malformed_json_is_rejected_generically() {

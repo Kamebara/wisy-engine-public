@@ -70,6 +70,31 @@ pub const CAPABILITY_VERSION: u16 = 1;
 /// documents are separately revisable — sharing a constant would be sharing a fate they do not have.
 pub const REDEMPTION_VERSION: u16 = 1;
 
+/// The largest instant a capability's window may name: 2⁵³−1 milliseconds.
+///
+/// ⛔⛔ **`notAfter: u64::MAX` was the obvious way to write *this never expires*, and it is a document
+/// that cannot leave the engine.** JavaScript numbers stop being exact above 2⁵³, so the sentinel fails
+/// while the capability is being **serialised** — before any rule in this module looks at it. A
+/// structure whose whole job is to be checked against somebody else's copy must not have a value that
+/// one runtime can write and another cannot read back: that is a rule enforced by a serialiser's
+/// error message, in a client, at the far end of somebody's join.
+///
+/// ⚡⚡ **Bounded rather than carried as a `BigInt`**, which was the other way out. Widening the wire
+/// would change how *every* `u64` in this protocol crosses, for a value nothing wants: a window is
+/// meant to be **short** — a one-time code is a gate the channel drops at its next mint plus a near
+/// `notAfter` — and 2⁵³ ms is the year 287396. ⇒ nothing honest is refused and nothing has to grow.
+///
+/// ⚠⚠ **Both ends of the window, and the owner named only `notAfter`.** That is this module's call,
+/// stated so it can be struck: the argument is about an **instant being representable**, not about the
+/// end of a window, so a `notBefore` above the bound is the identical document that cannot be read back
+/// — and a rule that catches one of two identical cases is one somebody later has to discover.
+///
+/// ⓘ Milliseconds since the Unix epoch, the same clock [`crate::transition::EpochView::created_at`]
+/// carries. ⚠ A bundle's own `createdAt` is unbounded here and has the same representability problem;
+/// it comes off a real clock rather than a caller's choice, and bounding it is a wire question of its
+/// own.
+pub const MAX_INSTANT: u64 = (1u64 << 53) - 1;
+
 /// Which door a capability opens. ⓘ Compared against the predecessor's `join`, never inferred from it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AdmitMode {

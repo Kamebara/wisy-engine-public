@@ -42,7 +42,8 @@
 //! that can read.
 
 use crate::capability::{
-    capability_id, AdmitCapability, AdmitMode, Redemption, CAPABILITY_VERSION, REDEMPTION_VERSION,
+    capability_id, AdmitCapability, AdmitMode, Redemption, CAPABILITY_VERSION, MAX_INSTANT,
+    REDEMPTION_VERSION,
 };
 use crate::member_set::{MemberSetEntry, Role};
 use crate::policy::{Join, Policy, RULES_VERSION_CEILING, RULES_VERSION_FLOOR};
@@ -268,6 +269,23 @@ pub enum Refusal {
     AdmissionRulesVersionMismatch(String),
     /// The bundle's own signed instant falls outside the capability's window.
     AdmissionOutsideItsWindow(String),
+    /// A capability's window names an instant this protocol will not carry.
+    ///
+    /// ⛔⛔ **`notAfter: u64::MAX` — *this never expires*, written the obvious way.** It is a capability
+    /// that cannot cross a browser boundary at all: above 2⁵³ a JavaScript number stops being exact, so
+    /// the sentinel fails while the document is being **serialised**, before a single rule reads it. ⇒ a
+    /// value one runtime can write and another cannot read back is refused **here**, where the refusal
+    /// has a name, rather than in a serialiser's error at the far end of somebody's join.
+    ///
+    /// ⚡ Checked before the window itself, because comparing an instant against a bound that cannot be
+    /// carried is arithmetic on a number that was never going to arrive. ⓘ See
+    /// [`crate::capability::MAX_INSTANT`] for why the answer is a bound and not a wider wire.
+    AdmissionWindowUnrepresentable {
+        /// The DID being admitted by it.
+        did: String,
+        /// The instant the capability names.
+        claimed: u64,
+    },
     /// A redemption names a predecessor, a height or a resulting membership that is not this one.
     ///
     /// ⚡ Which is the replay rule and the bundled-removal rule at once: a redemption good at one
@@ -454,6 +472,10 @@ impl core::fmt::Display for Refusal {
             Refusal::AdmissionOutsideItsWindow(did) => {
                 write!(f, "{did}'s proof is not valid at the instant this was minted")
             }
+            Refusal::AdmissionWindowUnrepresentable { did, claimed } => write!(
+                f,
+                "{did}'s proof names instant {claimed}, which is past the last one this protocol carries"
+            ),
             Refusal::AdmissionNotForThisTransition(did) => {
                 write!(f, "{did}'s proof was not spent on this transition")
             }
@@ -862,6 +884,21 @@ fn check_admissions(
         // never redeemed under another.
         if cap.rules_version != policy.rules_version {
             return Err(Refusal::AdmissionRulesVersionMismatch(did.clone()));
+        }
+
+        // 2b · ⛔⛔ **An instant this protocol can carry, before it is compared to anything.** `notAfter:
+        // u64::MAX` is how *never expires* gets written, and it is a capability that cannot be
+        // serialised to a browser: above 2⁵³ a JavaScript number is no longer exact, so the document
+        // dies at the boundary rather than at a rule. ⇒ refused by name here, where there is something
+        // to say about it. ⓘ Both ends, because the objection is that an **instant** is unrepresentable
+        // and not that a window ends late — see [`crate::capability::MAX_INSTANT`].
+        for claimed in [cap.not_before, cap.not_after] {
+            if claimed > MAX_INSTANT {
+                return Err(Refusal::AdmissionWindowUnrepresentable {
+                    did: did.clone(),
+                    claimed,
+                });
+            }
         }
 
         // 3 · The window, judged against the **bundle's signed instant** — the clock D43 already uses,
@@ -1697,9 +1734,17 @@ mod tests {
             issuer_signing_fp: BOBS_KEY,
             rules_version: RULES_VERSION_FLOOR,
             not_before: 0,
-            not_after: u64::MAX,
+            not_after: FAR_FUTURE,
         }
     }
+
+    /// An instant far past anything these tests mint at, and one this protocol carries.
+    ///
+    /// ⚠⚠ **This was `u64::MAX`, in every capability the suite built.** *Never expires* written the
+    /// obvious way — and a document that cannot be serialised to a browser at all, so the whole fixture
+    /// was a shape no client could have produced. ⓘ The year 2100, which is what a window meant to be
+    /// short looks like when a test wants it not to matter.
+    const FAR_FUTURE: u64 = 4_102_444_800_000;
 
     /// The redemption that spends `cap` at height 2 of the chain `view` builds.
     fn spend_at_two<'a>(cap: &AdmitCapability<'a>, cap_id: &'a str) -> Redemption<'a> {
@@ -2336,6 +2381,231 @@ mod tests {
         assert!(refusal(&gated_with(gate_key())).is_ok());
     }
 
+    /// A channel whose door is the gate `key` opens.
+    fn gated(key: String) -> Policy {
+        let mut p = open();
+        p.join = Join::Gated;
+        p.gate = Some(Gate {
+            kind: GateKind::EpochCode,
+            verify_key: key,
+        });
+        p
+    }
+
+    /// A capability the channel's gate issued — the door that needs no identity resolved, which is
+    /// what makes it the right one for a test about an authority rather than about an issuer.
+    fn gate_cap<'a>(joiner: &'a str, key: &'a str) -> AdmitCapability<'a> {
+        AdmitCapability {
+            v: 1,
+            founded_by: CREATOR,
+            channel_id: "chan",
+            joiner_did: joiner,
+            mode: AdmitMode::Gate,
+            issuer: key,
+            issuer_signing_fp: "",
+            rules_version: RULES_VERSION_FLOOR,
+            not_before: 0,
+            not_after: FAR_FUTURE,
+        }
+    }
+
+    #[test]
+    fn a_window_names_instants_this_protocol_can_carry() {
+        // ⛔⛔ **Attack test, phase 5.2 · the sentinel that cannot be read back.** `notAfter: u64::MAX`
+        // is how *this never expires* gets written, and it is a capability no browser can receive: a
+        // JavaScript number stops being exact above 2⁵³, so the document fails while it is being
+        // **serialised** — before one rule in this module looks at it. ⇒ a value one runtime writes and
+        // another cannot read is refused where the refusal has a name.
+        //
+        // ⚡ The alternative was carrying every `u64` as a `BigInt`, which widens the wire for a value
+        // nothing wants: a window is meant to be short, and 2⁵³ ms is the year 287396.
+        let mut invite = open();
+        invite.join = Join::Invite;
+
+        // ⚡ The positive control first, and it is the bound itself: the largest instant this protocol
+        // carries is carried, so the refusals below are about being **past** it and not about being big.
+        assert!(spend(
+            AdmitCapability {
+                not_after: MAX_INSTANT,
+                ..bobs_invite()
+            },
+            &invite,
+            &resolved()
+        )
+        .is_ok());
+
+        for claimed in [MAX_INSTANT + 1, u64::MAX] {
+            assert_eq!(
+                spend(
+                    AdmitCapability {
+                        not_after: claimed,
+                        ..bobs_invite()
+                    },
+                    &invite,
+                    &resolved()
+                ),
+                Err(Refusal::AdmissionWindowUnrepresentable {
+                    did: "did:plc:zzz".into(),
+                    claimed,
+                })
+            );
+        }
+
+        // ⚠⚠ **And the other end, which the ruling did not name.** The objection is that an *instant*
+        // is unrepresentable, not that a window ends late — so a `notBefore` past the bound is the same
+        // document that cannot be read back, and a rule catching one of two identical cases is one
+        // somebody discovers later. ⓘ Refused **before** the window comparison, so what is reported is
+        // the unrepresentable value and not *outside its window*, which would be true and useless.
+        assert_eq!(
+            spend(
+                AdmitCapability {
+                    not_before: u64::MAX,
+                    ..bobs_invite()
+                },
+                &invite,
+                &resolved()
+            ),
+            Err(Refusal::AdmissionWindowUnrepresentable {
+                did: "did:plc:zzz".into(),
+                claimed: u64::MAX,
+            })
+        );
+    }
+
+    #[test]
+    fn a_newcomer_carrying_a_real_proof_still_admits_only_themselves() {
+        // ⛔⛔ **Attack test, phase 5.2 · the removal that rides in on a genuine admission.** Every
+        // earlier version of this case had the stranger carry **no** proof, so the refusal could have
+        // been about the missing document. Here the door is real, the capability is exactly what the
+        // policy asks for, and the only thing wrong with the record is that admitting one person is not
+        // the only thing it does.
+        //
+        // ⚡⚡ A removal is *reported and never validated*, because this layer cannot tell a departure
+        // from an outage — which is precisely why a stranger may not carry one: they have no standing to
+        // report either, and the rule that lets honest removals through is the one that would have let
+        // this through with them.
+        let key = gate_key();
+        let policy = gated(key.clone());
+        let before = [
+            entry(CREATOR, Role::Operator),
+            entry("did:plc:bbb", Role::Member),
+        ];
+
+        let arrive = |after: &[MemberSetEntry]| {
+            let cap = gate_cap("did:plc:zzz", &key);
+            let cap_id = capability_id(&cap);
+            let redemption = spend_at_two(&cap, &cap_id);
+            let admissions = [Admission {
+                capability: cap,
+                capability_signature: &UNREAD,
+                redemption,
+                redemption_signature: &UNREAD,
+            }];
+            let mut next = view(2, Some("chan_epoch_1"), "did:plc:zzz", after, &policy);
+            next.admissions = &admissions;
+            verify_epoch_transition(
+                &view(1, None, CREATOR, &before, &policy),
+                &next,
+                CREATOR,
+                PARENT,
+                &resolved(),
+            )
+        };
+
+        // ⚡ The positive control, and it is the same proof: arriving is exactly what this capability
+        // authorises, so everything refused below is refused for what the mint did *besides* arriving.
+        let honest = [
+            entry(CREATOR, Role::Operator),
+            entry("did:plc:bbb", Role::Member),
+            entry("did:plc:zzz", Role::Member),
+        ];
+        assert_eq!(arrive(&honest).unwrap().added, vec!["did:plc:zzz"]);
+
+        // ⛔ Joining and throwing Bob out in the one record.
+        let kicked = [
+            entry(CREATOR, Role::Operator),
+            entry("did:plc:zzz", Role::Member),
+        ];
+        assert_eq!(
+            arrive(&kicked),
+            Err(Refusal::SelfAdmissionIsNotJustThemselves(
+                "did:plc:zzz".into()
+            ))
+        );
+
+        // ⛔ And bringing a friend who has no proof of their own — one capability admitting two people
+        // is the same fault counted the other way.
+        let plus_one = [
+            entry(CREATOR, Role::Operator),
+            entry("did:plc:bbb", Role::Member),
+            entry("did:plc:yyy", Role::Member),
+            entry("did:plc:zzz", Role::Member),
+        ];
+        assert_eq!(
+            arrive(&plus_one),
+            Err(Refusal::SelfAdmissionIsNotJustThemselves(
+                "did:plc:zzz".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn minting_and_admitting_are_two_grants_and_a_valid_proof_buys_neither() {
+        // ⛔⛔ **Attack test, phase 5.2 · both directions, and the proof is genuine in each.** `mayMint`
+        // and `mayAdmit` are separate authorities, so a channel can grant either without the other and
+        // a verifier must refuse for the one that is missing — by its **own** name.
+        //
+        // ⚠⚠ **The door is `gated` on purpose.** Under `invite` the capability's issuer is a member and
+        // is itself measured against `mayAdmit`, so a refusal would have two possible sources and an
+        // `A | B` assertion over them would still pass with one of the rules deleted. A gate is a key:
+        // it satisfies the door outright, which leaves exactly one question about the **minter**.
+        let key = gate_key();
+        let carry = |policy: &Policy, minter: &str| {
+            let cap = gate_cap("did:plc:zzz", &key);
+            let cap_id = capability_id(&cap);
+            let redemption = spend_at_two(&cap, &cap_id);
+            admitting_as(
+                minter,
+                policy,
+                &[Admission {
+                    capability: cap,
+                    capability_signature: &UNREAD,
+                    redemption,
+                    redemption_signature: &UNREAD,
+                }],
+                &resolved(),
+            )
+        };
+
+        // 1 · May mint, may not admit. ⇒ a member with a perfect capability in hand still cannot be the
+        // one who carries somebody in.
+        let mut mints_only = gated(key.clone());
+        mints_only.may_admit = Authority::Creator;
+        assert_eq!(
+            carry(&mints_only, "did:plc:bbb"),
+            Err(Refusal::NotPermittedToAdmit("did:plc:bbb".into()))
+        );
+        assert!(carry(&mints_only, CREATOR).is_ok());
+
+        // 2 · **The mirror**, and it is the direction nothing asserted. May admit, may not mint: the
+        // grant on carrying somebody in is not a grant on minting, so the refusal is about the mint and
+        // arrives before the door is consulted at all.
+        let mut admits_only = gated(key.clone());
+        admits_only.may_mint = Authority::Creator;
+        assert_eq!(
+            carry(&admits_only, "did:plc:bbb"),
+            Err(Refusal::NotPermittedToMint("did:plc:bbb".into()))
+        );
+        assert!(carry(&admits_only, CREATOR).is_ok());
+
+        // ⚡ And the control that makes both refusals mean something: with both grants wide, the same
+        // minter and the same proof are accepted.
+        assert_eq!(
+            carry(&gated(key.clone()), "did:plc:bbb").unwrap().added,
+            vec!["did:plc:zzz"]
+        );
+    }
+
     #[test]
     fn an_ordinary_admission_is_accepted_and_reports_the_newcomer() {
         let policy = open();
@@ -2623,6 +2893,42 @@ mod tests {
             verify_recipients(&["did:plc:aaa", "did:plc:zzz"], &members),
             Err(Refusal::RecipientNotNamed("did:plc:zzz".into()))
         );
+    }
+
+    #[test]
+    fn a_gate_is_never_a_recipient_of_an_epoch_root() {
+        // ⛔⛔ **Attack test, phase 5.2 · the v4 arrangement, tried as a wrap.** Under v4 a gate *was* a
+        // recipient: the epoch key was wrapped for its public key, which is exactly what made grinding
+        // the answer buy the channel's history. D32.5 deleted the machinery; this is the rule that makes
+        // the deletion enforceable rather than merely done.
+        //
+        // ⚡⚡ **And the deletion is what makes this list exhaustive.** While one legitimate wrap was
+        // addressed to no member, this check had to carry an exception — *a gate's wrap rides beside
+        // the bundle* — and an exception is indistinguishable from the passenger it excuses. ⇒ every
+        // wrap an epoch carries is for a member it names, and there is no second list anywhere.
+        //
+        // ⓘ A gate has no DID and never could have one, so the closest a hostile minter gets is
+        // addressing a wrap to the gate's own verify key. That is a stranger, by this rule's own
+        // reckoning, and is refused as one.
+        let members = [
+            entry(CREATOR, Role::Operator),
+            entry("did:plc:bbb", Role::Member),
+        ];
+        let key = gate_key();
+        assert_eq!(
+            verify_recipients(&[CREATOR, "did:plc:bbb", &key], &members),
+            Err(Refusal::RecipientNotNamed(key.clone()))
+        );
+
+        // ⛔ And the gate cannot be smuggled in as a member either — not because this rule refuses it,
+        // but because a member set entry is a **DID**, and a channel whose roster names a gate is a
+        // channel that shows the gate to everybody as a person. ⇒ the honest statement is that the wrap
+        // list and the member set are one list, asserted rather than described.
+        assert!(verify_recipients(&[CREATOR, "did:plc:bbb"], &members).is_ok());
+
+        // ⚡ The positive control that the refusal above is about the *extra* recipient: dropping it
+        // leaves a list that passes, with the gate present in the policy and absent from the wraps.
+        assert!(gated(key).gate.is_some());
     }
 
     #[test]

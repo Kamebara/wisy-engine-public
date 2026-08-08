@@ -81,6 +81,13 @@ pub(super) fn refused(refusal: Refusal) -> EngineError {
         Refusal::AdmissionOutsideItsWindow(_) => {
             "an admission proof has expired or is not yet valid"
         }
+        // ⚠ Its own sentence, and kept apart from the one above. *Expired* is a fact about a clock and
+        // a person can act on it; this is a document that cannot be carried at all, and telling a
+        // caller their invitation ran out when the truth is that it can never be read back is a
+        // refusal that sends them to reissue the same thing.
+        Refusal::AdmissionWindowUnrepresentable { .. } => {
+            "an admission proof names an instant this protocol cannot carry"
+        }
         Refusal::AdmissionForADifferentChannel(_) => {
             "an admission proof is about a different channel"
         }

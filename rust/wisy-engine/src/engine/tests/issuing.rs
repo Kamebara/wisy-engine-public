@@ -16,7 +16,9 @@
 //! which is why that file's hand-built helpers stay exactly where they are.
 
 use super::*;
+use crate::types::{EngineAdmitCapability, EngineSignedCapability, EngineWrappedKey};
 use crate::{create_gate, issue_gate_capability};
+use wisy_protocol::capability::MAX_INSTANT;
 
 const SECRET: &str = "the answer is a password and is described as one";
 
@@ -82,7 +84,7 @@ fn an_invitation_is_issued_spent_and_accepted_with_the_inviter_offline() {
     let mut w = outside(default_policy());
     let cap = w
         .alice
-        .issue_invite_capability(&chan(), &w.genesis, w.bob.did(), 0, u64::MAX)
+        .issue_invite_capability(&chan(), &w.genesis, w.bob.did(), 0, FAR_FUTURE)
         .unwrap();
     let proof = w
         .bob
@@ -127,7 +129,7 @@ fn a_gate_is_created_signed_and_spent_and_no_call_touches_an_epoch_key() {
         SECRET,
         w.bob.did(),
         0,
-        u64::MAX,
+        FAR_FUTURE,
     )
     .unwrap();
     assert_eq!(cap.capability.mode, "gate");
@@ -156,7 +158,7 @@ fn the_wrong_secret_and_the_wrong_gate_are_both_refused_before_a_signature_exist
         "not the answer",
         w.bob.did(),
         0,
-        u64::MAX,
+        FAR_FUTURE,
     )
     .is_err());
 
@@ -172,7 +174,7 @@ fn the_wrong_secret_and_the_wrong_gate_are_both_refused_before_a_signature_exist
             SECRET,
             w.bob.did(),
             0,
-            u64::MAX,
+            FAR_FUTURE,
         )
         .err(),
         Some(EngineError::Invalid(
@@ -190,7 +192,7 @@ fn the_wrong_secret_and_the_wrong_gate_are_both_refused_before_a_signature_exist
             SECRET,
             open.bob.did(),
             0,
-            u64::MAX,
+            FAR_FUTURE,
         )
         .err(),
         Some(EngineError::Invalid("this channel has no gate"))
@@ -235,7 +237,7 @@ fn the_grinder_admits_themselves_and_gets_not_one_message_of_the_history() {
         SECRET,
         mallory.did(),
         0,
-        u64::MAX,
+        FAR_FUTURE,
     )
     .unwrap();
     let both = vec![am.clone(), mm.clone()];
@@ -283,7 +285,7 @@ fn a_capability_for_somebody_else_cannot_be_spent_here() {
     let w = outside(default_policy());
     let cap = w
         .alice
-        .issue_invite_capability(&chan(), &w.genesis, "did:plc:carol", 0, u64::MAX)
+        .issue_invite_capability(&chan(), &w.genesis, "did:plc:carol", 0, FAR_FUTURE)
         .unwrap();
     assert_eq!(
         w.bob.redeem_capability(&cap, &w.genesis, &w.with_bob).err(),
@@ -323,7 +325,7 @@ fn a_redemption_names_the_membership_the_mint_produces_and_cannot_name_another()
     .unwrap();
 
     let cap = alice
-        .issue_invite_capability(&chan(), &genesis, bob.did(), 0, u64::MAX)
+        .issue_invite_capability(&chan(), &genesis, bob.did(), 0, FAR_FUTURE)
         .unwrap();
     // Bob signs for the honest outcome: everybody who was here, plus himself.
     let honest = vec![am.clone(), cm.clone(), bm.clone()];
@@ -383,6 +385,443 @@ fn a_redemption_names_the_membership_the_mint_produces_and_cannot_name_another()
     .unwrap()
     .delta;
     assert_eq!(delta.added, vec!["did:plc:bob".to_string()]);
+}
+
+#[test]
+fn a_window_this_protocol_cannot_carry_is_refused_before_a_seed_is_opened() {
+    // ⛔⛔ **`notAfter: u64::MAX` — *never expires*, written the obvious way, and a capability no
+    // browser can receive.** Above 2⁵³ a JavaScript number stops being exact, so the document fails
+    // while it is being **serialised**: not at a rule, not with a reason, and at the far end of
+    // somebody's join. ⇒ the engine will not mint one, and the reading side refuses one by name.
+    //
+    // ⚡ The bound rather than a wider wire: carrying every `u64` as a `BigInt` would change how the
+    // whole protocol crosses, for a value nothing wants — a window is meant to be short, and 2⁵³ ms is
+    // the year 287396.
+    let created = create_gate("epoch-code", SECRET).unwrap();
+    let policy = gated_by(created.gate.clone());
+    let w = outside(policy);
+    let unrepresentable = Some(EngineError::Invalid(
+        "an admission window must name instants this protocol can carry",
+    ));
+
+    // ⚡ The positive control, and it is the bound itself: the largest instant this protocol carries is
+    // issued, so what is refused below is being **past** it and not being large.
+    assert!(w
+        .alice
+        .issue_invite_capability(&chan(), &w.genesis, w.bob.did(), 0, MAX_INSTANT)
+        .is_ok());
+
+    for claimed in [MAX_INSTANT + 1, u64::MAX] {
+        assert_eq!(
+            w.alice
+                .issue_invite_capability(&chan(), &w.genesis, w.bob.did(), 0, claimed)
+                .err(),
+            unrepresentable
+        );
+        // ⛔ And under a gate, where the refusal has to arrive **before the envelope is opened** — a
+        // window a caller got wrong must not be answered by first putting the gate's signing seed on
+        // the heap to sign nothing.
+        assert_eq!(
+            issue_gate_capability(
+                &chan(),
+                &w.genesis,
+                &created.sealed_seed,
+                SECRET,
+                w.bob.did(),
+                0,
+                claimed,
+            )
+            .err(),
+            unrepresentable
+        );
+    }
+
+    // ⚠⚠ **Both ends, and the ruling named only `notAfter`.** The objection is that an *instant* is
+    // unrepresentable rather than that a window ends late, so a `notBefore` past the bound is the same
+    // document that cannot be read back.
+    assert_eq!(
+        w.alice
+            .issue_invite_capability(&chan(), &w.genesis, w.bob.did(), u64::MAX, FAR_FUTURE)
+            .err(),
+        unrepresentable
+    );
+}
+
+#[test]
+fn a_hostile_window_is_refused_on_the_way_in_and_moves_nothing() {
+    // ⛔⛔ **The reading half of the same rule, and the state test the ruling asked for.** An engine
+    // that will not *mint* one says nothing about a record somebody else published: a hostile minter
+    // writes the sentinel by hand, and what a reader owes is a refusal that costs the channel nothing.
+    // ⇒ the head is read before and after, and it is the same head.
+    let mut w = outside(default_policy());
+    let cap = w
+        .alice
+        .issue_invite_capability(&chan(), &w.genesis, w.bob.did(), 0, FAR_FUTURE)
+        .unwrap();
+
+    // The capability is real — Alice signed it — and one field of it is then moved past the bound.
+    // ⓘ Which breaks its signature too, and that is the point of asserting the *named* refusal: the
+    // representability rule runs first, so a reader is told what is actually wrong with the document.
+    let hostile = EngineSignedCapability {
+        capability: EngineAdmitCapability {
+            not_after: u64::MAX,
+            ..cap.capability.clone()
+        },
+        ..cap.clone()
+    };
+    let proof = w
+        .bob
+        .redeem_capability(&hostile, &w.genesis, &w.with_bob)
+        .unwrap();
+    let second = provision_admitting(
+        &mut w.bob,
+        2,
+        Some(&w.genesis),
+        default_policy(),
+        w.with_bob.clone(),
+        vec![proof],
+    )
+    .unwrap();
+
+    let mut reader = engine("did:plc:carol", 4);
+    accept(&mut reader, &w.genesis, vec![reading_of(&w.alice, &w.am)]).unwrap();
+    let head = reader.channel_head(&chan()).unwrap();
+    assert_eq!(
+        accept(
+            &mut reader,
+            &second,
+            vec![reading_of(&w.alice, &w.am), reading_of(&w.bob, &w.bm)]
+        )
+        .err(),
+        Some(EngineError::Invalid(
+            "an admission proof names an instant this protocol cannot carry"
+        ))
+    );
+    assert_eq!(reader.channel_head(&chan()).unwrap(), head);
+}
+
+#[test]
+fn no_epoch_root_is_ever_wrapped_for_the_gate() {
+    // ⛔⛔ **Attack test, phase 5.2 · the v4 arrangement tried as a wrap.** Under v4 the gate *was* a
+    // recipient — the epoch key was wrapped for its public key — and that fusion is exactly what made
+    // grinding an answer buy the channel's whole history. D32.5 deleted the machinery; this is what
+    // makes the deletion a rule rather than an absence.
+    //
+    // ⚡⚡ **Two statements, and the first is the stronger one.** There is no way to *ask* for it: a
+    // mint's recipients are derived from `members`, and a gate has no DID and no device key, so the
+    // wrap list of a gated channel names exactly the people in its member set. The second is for the
+    // minter who builds one anyway.
+    let created = create_gate("epoch-code", SECRET).unwrap();
+    let policy = gated_by(created.gate.clone());
+    let w = outside(policy);
+
+    // 1 · The gate is in the signed policy for the whole of this channel's life, and in no wrap.
+    assert!(w.genesis.policy.gate.is_some());
+    for wrap in &w.genesis.device_wraps {
+        assert!(
+            w.genesis
+                .member_set
+                .iter()
+                .any(|m| m.did == wrap.member_did),
+            "every wrap is addressed to a member this epoch names"
+        );
+        assert_ne!(wrap.member_did, created.gate.verify_key);
+    }
+
+    // 2 · ⛔ And a minter who addresses one to the gate by hand is refused by the coverage rule, which
+    // is where a wrap and the member set are compared. ⓘ The refusal names the gate as a stranger,
+    // because by this rule's reckoning that is exactly what it is — the exception that used to excuse
+    // it went with the v4 machinery, and an exception is indistinguishable from the passenger it
+    // covers.
+    let mut smuggled = w.genesis.clone();
+    let honest = smuggled.device_wraps[0].clone();
+    smuggled.device_wraps.push(EngineWrappedKey {
+        member_did: created.gate.verify_key.clone(),
+        ..honest
+    });
+    let entries = entries_of(&smuggled);
+    assert!(check_coverage(
+        &smuggled,
+        &entries,
+        &Default::default(),
+        &Default::default()
+    )
+    .is_err());
+
+    // 3 · And through the front door it does not even reach that rule: the header committed to the
+    // wrap list, so the extra one is a bundle that no longer hashes to what its minter signed.
+    assert_eq!(
+        verify_epoch_bundle(&smuggled).err(),
+        Some(EngineError::Invalid(
+            "device wraps do not hash to the signed deviceWrapsDigest"
+        ))
+    );
+}
+
+#[test]
+fn a_newcomer_carrying_a_real_gate_proof_still_admits_only_themselves() {
+    // ⛔⛔ **Attack test, phase 5.2 · the removal that rides in on a genuine admission.** The proof is
+    // everything the policy asks for — the channel's own gate signed it, the joiner signed the
+    // redemption, and it names this predecessor and this height. The only thing wrong with the record
+    // is that admitting one person is not all it does.
+    //
+    // ⚡⚡ A removal is *reported and never validated*, because no verifier can tell a departure from an
+    // outage — which is why a stranger may not carry one. The rule that lets honest removals through is
+    // the same rule that would have let this through beside them.
+    let created = create_gate("epoch-code", SECRET).unwrap();
+    let policy = gated_by(created.gate.clone());
+
+    let mut alice = engine("did:plc:alice", 1);
+    let mut carol = engine("did:plc:carol", 4);
+    let mut mallory = engine("did:plc:mallory", 9);
+    let (am, cm, mm) = (
+        member_of(&mut alice, true),
+        member_of(&mut carol, false),
+        member_of(&mut mallory, false),
+    );
+    let genesis = provision_admitting(
+        &mut alice,
+        1,
+        None,
+        policy.clone(),
+        vec![am.clone(), cm.clone()],
+        vec![],
+    )
+    .unwrap();
+
+    // Mallory holds the code and a perfectly good capability, and mints an arrival that drops Carol.
+    let cap = issue_gate_capability(
+        &chan(),
+        &genesis,
+        &created.sealed_seed,
+        SECRET,
+        mallory.did(),
+        0,
+        FAR_FUTURE,
+    )
+    .unwrap();
+    let without_carol = vec![am.clone(), mm.clone()];
+    let proof = mallory
+        .redeem_capability(&cap, &genesis, &without_carol)
+        .unwrap();
+    accept(&mut mallory, &genesis, vec![reading_of(&alice, &am)]).unwrap();
+    let hostile = provision_admitting(
+        &mut mallory,
+        2,
+        Some(&genesis),
+        policy.clone(),
+        without_carol,
+        vec![proof],
+    )
+    .unwrap();
+
+    let mut reader = engine("did:plc:dora", 6);
+    accept(
+        &mut reader,
+        &genesis,
+        vec![reading_of(&alice, &am), reading_of(&carol, &cm)],
+    )
+    .unwrap();
+    let head = reader.channel_head(&chan()).unwrap();
+    assert_eq!(
+        accept(
+            &mut reader,
+            &hostile,
+            vec![reading_of(&alice, &am), reading_of(&mallory, &mm)]
+        )
+        .err(),
+        Some(EngineError::Invalid(
+            "a newcomer's own admission changed something besides admitting them"
+        ))
+    );
+    assert_eq!(reader.channel_head(&chan()).unwrap(), head);
+
+    // ⚡ The positive control, and it is the same capability: arriving is what it authorises, so what
+    // was refused above is what the mint did *besides* arriving.
+    let mut mallory_again = engine("did:plc:mallory", 9);
+    let mm2 = member_of(&mut mallory_again, false);
+    let everyone = vec![am.clone(), cm.clone(), mm2.clone()];
+    let cap = issue_gate_capability(
+        &chan(),
+        &genesis,
+        &created.sealed_seed,
+        SECRET,
+        mallory_again.did(),
+        0,
+        FAR_FUTURE,
+    )
+    .unwrap();
+    let proof = mallory_again
+        .redeem_capability(&cap, &genesis, &everyone)
+        .unwrap();
+    accept(&mut mallory_again, &genesis, vec![reading_of(&alice, &am)]).unwrap();
+    let honest = provision_admitting(
+        &mut mallory_again,
+        2,
+        Some(&genesis),
+        policy,
+        everyone,
+        vec![proof],
+    )
+    .unwrap();
+    let delta = accept(
+        &mut reader,
+        &honest,
+        vec![
+            reading_of(&alice, &am),
+            reading_of(&carol, &cm),
+            reading_of(&mallory_again, &mm2),
+        ],
+    )
+    .unwrap()
+    .delta;
+    assert_eq!(delta.added, vec!["did:plc:mallory".to_string()]);
+    assert!(delta.removed.is_empty());
+}
+
+#[test]
+fn minting_and_admitting_are_two_grants_and_a_real_capability_buys_neither() {
+    // ⛔⛔ **Attack test, phase 5.2 · both directions, with a capability the channel's own gate signed.**
+    // `mayMint` and `mayAdmit` are separate authorities: a channel may grant either without the other,
+    // and a verifier must refuse for the one that is missing, under its **own** name.
+    //
+    // ⚠⚠ **A gate, on purpose.** Under `invite` the issuer is a member and is itself measured against
+    // `mayAdmit`, so a refusal would have two possible sources and an `A | B` assertion over them would
+    // survive one of the rules being deleted. A gate satisfies the door outright, which leaves exactly
+    // one question, about the minter.
+    let created = create_gate("epoch-code", SECRET).unwrap();
+    let gated = gated_by(created.gate.clone());
+
+    let mut alice = engine("did:plc:alice", 1);
+    let mut bob = engine("did:plc:bob", 2);
+    let mut zoe = engine("did:plc:zoe", 7);
+    let (am, bm, zm) = (
+        member_of(&mut alice, true),
+        member_of(&mut bob, false),
+        member_of(&mut zoe, false),
+    );
+
+    // ⓘ Alice is the creator and an operator; Bob is an ordinary member and the minter under test.
+    let carry = |policy: EnginePolicy, minter: &mut Engine, from: &EngineBundle, proof| {
+        provision_admitting(
+            minter,
+            2,
+            Some(from),
+            policy,
+            vec![am.clone(), bm.clone(), zm.clone()],
+            vec![proof],
+        )
+    };
+    let start = |policy: EnginePolicy, alice: &mut Engine| {
+        provision_admitting(alice, 1, None, policy, vec![am.clone(), bm.clone()], vec![]).unwrap()
+    };
+
+    // 1 · May mint, may not admit. ⇒ a member holding a perfect capability still may not be the one who
+    // carries somebody in.
+    let mints_only = EnginePolicy {
+        may_admit: Authority::Creator.as_wire().to_string(),
+        ..gated.clone()
+    };
+    let genesis = start(mints_only.clone(), &mut alice);
+    let cap = issue_gate_capability(
+        &chan(),
+        &genesis,
+        &created.sealed_seed,
+        SECRET,
+        zoe.did(),
+        0,
+        FAR_FUTURE,
+    )
+    .unwrap();
+    let proof = zoe
+        .redeem_capability(&cap, &genesis, &[am.clone(), bm.clone(), zm.clone()])
+        .unwrap();
+    accept(&mut bob, &genesis, vec![reading_of(&alice, &am)]).unwrap();
+    let by_bob = carry(mints_only, &mut bob, &genesis, proof).unwrap();
+    let mut reader = engine("did:plc:dora", 6);
+    accept(
+        &mut reader,
+        &genesis,
+        vec![reading_of(&alice, &am), reading_of(&bob, &bm)],
+    )
+    .unwrap();
+    let head = reader.channel_head(&chan()).unwrap();
+    assert_eq!(
+        accept(
+            &mut reader,
+            &by_bob,
+            vec![
+                reading_of(&alice, &am),
+                reading_of(&bob, &bm),
+                reading_of(&zoe, &zm)
+            ]
+        )
+        .err(),
+        Some(EngineError::Invalid(
+            "its minter is not allowed to admit anybody here"
+        ))
+    );
+    assert_eq!(reader.channel_head(&chan()).unwrap(), head);
+
+    // 2 · **The mirror**, and it is the direction nothing asserted. May admit, may not mint: the grant
+    // on carrying somebody in is not a grant on minting, and the refusal arrives before the door is
+    // consulted at all.
+    let admits_only = EnginePolicy {
+        may_mint: Authority::Creator.as_wire().to_string(),
+        ..gated.clone()
+    };
+    let mut alice2 = engine("did:plc:alice", 1);
+    let genesis2 = start(admits_only.clone(), &mut alice2);
+    let cap2 = issue_gate_capability(
+        &chan(),
+        &genesis2,
+        &created.sealed_seed,
+        SECRET,
+        zoe.did(),
+        0,
+        FAR_FUTURE,
+    )
+    .unwrap();
+    let mut zoe2 = engine("did:plc:zoe", 7);
+    let zm2 = member_of(&mut zoe2, false);
+    let proof2 = zoe2
+        .redeem_capability(&cap2, &genesis2, &[am.clone(), bm.clone(), zm2.clone()])
+        .unwrap();
+    let mut bob2 = engine("did:plc:bob", 2);
+    accept(&mut bob2, &genesis2, vec![reading_of(&alice, &am)]).unwrap();
+    let by_bob2 = provision_admitting(
+        &mut bob2,
+        2,
+        Some(&genesis2),
+        admits_only,
+        vec![am.clone(), bm.clone(), zm2.clone()],
+        vec![proof2],
+    )
+    .unwrap();
+    let mut reader2 = engine("did:plc:dora", 6);
+    accept(
+        &mut reader2,
+        &genesis2,
+        vec![reading_of(&alice, &am), reading_of(&bob, &bm)],
+    )
+    .unwrap();
+    let head2 = reader2.channel_head(&chan()).unwrap();
+    assert_eq!(
+        accept(
+            &mut reader2,
+            &by_bob2,
+            vec![
+                reading_of(&alice, &am),
+                reading_of(&bob, &bm),
+                reading_of(&zoe2, &zm2)
+            ]
+        )
+        .err(),
+        Some(EngineError::Invalid(
+            "its minter is not allowed to mint in this channel"
+        ))
+    );
+    assert_eq!(reader2.channel_head(&chan()).unwrap(), head2);
 }
 
 #[test]
