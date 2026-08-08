@@ -582,10 +582,13 @@ pub fn verify_epoch_bundle(bundle: JsValue) -> Result<(), JsError> {
 /// What the chain rule alone says about `next` following `previous` — structure, and **not a security
 /// verdict**. Returns `{ added, removed }`, both DID-sorted; throws the objection otherwise.
 ///
-/// ⛔ **It was called `verifyEpochTransition`, and the name promised more than it does.** It holds no
-/// identity records, so it verifies **no signature on an admission exhibit**: under `gated` a forged
-/// capability whose every structural field is right passes here. `Engine.acceptEpoch` is the only
-/// complete acceptance verdict, and a caller deciding whether to trust an epoch wants that one.
+/// ⛔ **It was called `verifyEpochTransition`, and the name promised more than it does.** It
+/// **authenticates no admission exhibit**: under `gated` a forged capability whose every structural
+/// field is right passes here. ⚠ Not for want of the gate key — the predecessor's signed policy carries
+/// it. What this form has no route to is the **joiner's** identity, and the redemption is signed by the
+/// joiner, so the pair can never both be checked; a half-checked exhibit reads like a checked one, so it
+/// claims none of it. `Engine.acceptEpoch` is the only complete acceptance verdict, and a caller
+/// deciding whether to trust an epoch wants that one.
 ///
 /// What this does establish: both bundles verify against their own signatures and digests, the height
 /// follows, the minter is somebody the predecessor's signed member set names, no role was restated,

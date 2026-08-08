@@ -504,13 +504,17 @@ pub(super) fn head_of(channel: &EngineChannelIdentity, state: &ChannelState) -> 
 /// What the chain rule alone says about `next` following `previous` — **structure, and not a verdict**.
 ///
 /// ⛔⛔ **This was called `verifyEpochTransition`, and the name was the defect.** It reads like the whole
-/// security answer for a pair of records and it is not one: it holds no identities, so it verifies **no
-/// signature on an admission exhibit**. Under `gated` every structural field of a forgery can be right —
-/// the mode matches the door, the issuer *is* the verify key the predecessor's policy names, the
-/// redemption binds this predecessor, this height and this exact membership — and the only thing wrong
-/// with it is the one thing this form cannot look at. ⇒ it returned `Ok`, which is [[D64.1]]'s rule
-/// arriving one level up: **an unchecked field is one a reader eventually mistakes for a checked one,
-/// and so is an unchecked half of a verdict.**
+/// security answer for a pair of records and it is not one: it **authenticates no admission exhibit**.
+/// Under `gated` every structural field of a forgery can be right — the mode matches the door, the
+/// issuer *is* the verify key the predecessor's policy names, the redemption binds this predecessor,
+/// this height and this exact membership — and the only thing wrong with it is the pair of signatures.
+/// ⇒ it returned `Ok`, which is [[D64.1]]'s rule arriving one level up: **an unchecked field is one a
+/// reader eventually mistakes for a checked one, and so is an unchecked half of a verdict.**
+///
+/// ⚠⚠ **And not for want of the gate key.** The predecessor's signed policy carries the capability's
+/// verify key, in an argument this form already has. What it has no route to is the **joiner's**
+/// identity, and the redemption is signed by the joiner ⇒ the pair can never both be checked here, and
+/// a half-authenticated exhibit reads exactly like a checked one. So it claims none of it.
 ///
 /// ⚡⚡ **[`Engine::accept_epoch`] is the only complete acceptance verdict, and nothing else claims to
 /// be.** What this is for is inspection — *what would this record change, and does it hold together as

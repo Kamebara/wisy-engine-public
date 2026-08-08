@@ -179,8 +179,8 @@ impl Engine {
     ///
     /// ⚡⚡ **And it is the only complete acceptance verdict this crate has.** Everything else exported
     /// answers a narrower question and now says so in its name: [`verify_epoch_bundle`] is a record
-    /// against itself, [`inspect_epoch_transition`] is the chain rule with no identities and therefore
-    /// no admission signatures. ⓘ A caller deciding whether to *trust* an epoch calls this one; the
+    /// against itself, [`inspect_epoch_transition`] is the chain rule and authenticates no admission
+    /// exhibit. ⓘ A caller deciding whether to *trust* an epoch calls this one; the
     /// others are for inspecting a record it has not decided about.
     ///
     /// What it establishes, in order:

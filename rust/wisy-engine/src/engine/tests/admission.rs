@@ -358,11 +358,18 @@ fn an_invitation_naming_a_key_its_issuer_does_not_publish_is_refused() {
 #[test]
 fn the_public_transition_check_is_structural_and_says_so() {
     // ⛔⛔ **A verdict that stops one step short of the thing it is named for.** The public check reads
-    // two bundles and applies the chain rule to them — heights, minter, roles, the door — and it holds
-    // no identities, so it can verify **no signature on an admission exhibit**. Under `gated` every
-    // structural field of a forgery can be right: the mode matches the door, the issuer *is* the verify
-    // key the predecessor's policy names, the redemption binds this predecessor, this height and this
-    // exact membership. What is wrong is the only thing this form cannot look at.
+    // two bundles and applies the chain rule to them — heights, minter, roles, the door. Under `gated`
+    // every structural field of a forgery can be right: the mode matches the door, the issuer *is* the
+    // verify key the predecessor's policy names, the redemption binds this predecessor, this height and
+    // this exact membership. What is wrong is the pair of signatures, and this form **authenticates no
+    // admission exhibit at all**.
+    //
+    // ⚠⚠ **And not for want of the gate key.** The predecessor's signed policy hands over the
+    // capability's verify key, right here, in the argument this function already has. What it is handed
+    // no route to is the **joiner's** identity, and a redemption is signed by the joiner — so the pair
+    // can never both be checked here. A half-authenticated exhibit is worse than an unauthenticated
+    // one, because it reads as a checked one ⇒ this form claims **no** admission authentication, and
+    // the name now says so.
     let mut w = waiting_under(gated_policy());
     let impostor = Ed25519KeyPair::from_seed(&[8u8; 32]);
     let hash = resulting_hash(&w.with_bob);
@@ -379,11 +386,11 @@ fn the_public_transition_check_is_structural_and_says_so() {
     .unwrap();
 
     // ⓘ Asserted as `Ok`, deliberately. This is not the function's bug being tolerated — it is the
-    // function's **scope**, written down where a reader will meet it: the chain rule cannot check a
-    // signature it has no key for, and pretending otherwise is what the old name did.
+    // function's **scope**, written down where a reader will meet it: it declares no admission
+    // authentication, and pretending otherwise is what the old name did.
     assert!(
         inspect_epoch_transition(&w.genesis, &second, "did:plc:alice").is_ok(),
-        "the structural rule has no key to check a gate signature against"
+        "the structural rule authenticates no admission exhibit, gate key in hand or not"
     );
 
     // ⚡⚡ **And the complete verdict refuses it.** One acceptance boundary, and it is this one.
