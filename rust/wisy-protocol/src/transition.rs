@@ -251,6 +251,25 @@ pub enum Refusal {
         /// The signing-key fingerprint the capability names.
         named: String,
     },
+    /// The capability's issuer is removed by the very transition their invitation is spent on.
+    ///
+    /// ⚡⚡ **An authority that is gone by the end of the epoch it authorised never authorised it.**
+    /// The issuer is checked against the **predecessor's** set, which is right — that is the set the
+    /// policy's `mayAdmit` is a predicate over — but nothing said they had to still be there
+    /// afterwards, so one mint could remove the inviter and admit their invitee in a single record.
+    ///
+    /// ⚠⚠ **And this is deliberately not left to the fingerprint lookup**, which would have refused it
+    /// anyway: a reader resolves identities for the members the epoch *names*, so a removed issuer has
+    /// no entry and the answer would come back
+    /// [`Refusal::AdmissionIssuerIdentityUnresolved`] — *the reader could not reach them*, when the
+    /// truth is *this record threw them out*. A refusal that is right by accident is one a later change
+    /// to where the reader looks turns into an acceptance without a word.
+    AdmissionIssuerRemovedInThisTransition {
+        /// The DID being admitted by it.
+        did: String,
+        /// The issuer this transition removes.
+        issuer: String,
+    },
     /// The reader resolved no current identity for the capability's issuer.
     ///
     /// ⚠⚠ **Refused, and this is where [`crate::coverage::ResolvedIdentity::Unverifiable`]'s doctrine
@@ -391,6 +410,10 @@ impl core::fmt::Display for Refusal {
             Refusal::AdmissionIssuerKeyIsNotCurrent { did, named } => write!(
                 f,
                 "{did}'s proof was signed under key {named}, which its issuer no longer publishes"
+            ),
+            Refusal::AdmissionIssuerRemovedInThisTransition { did, issuer } => write!(
+                f,
+                "{did}'s proof was issued by {issuer}, whom this same transition removes"
             ),
             Refusal::AdmissionIssuerIdentityUnresolved(did) => write!(
                 f,
@@ -613,15 +636,32 @@ pub fn verify_epoch_transition(
         policy,
         next,
         previous_branch_id,
-        &added,
+        &Membership {
+            before: &before,
+            after: &after,
+            added: &added,
+        },
         creator_did,
-        &before,
         issuer_signing_fps,
     )?;
 
     // `BTreeMap` iterates in key order, so both lists are already DID-sorted and two clients that
     // agree on the sets agree on the delta byte for byte.
     Ok(TransitionDelta { added, removed })
+}
+
+/// The membership this transition starts from, arrives at, and the newcomers between them.
+///
+/// ⓘ One value rather than three arguments because it is one fact read three ways, and `added` is
+/// derived from the other two — recomputing it inside the door would be the same formula written
+/// twice, with the role rules that produced it left behind.
+struct Membership<'a> {
+    /// The predecessor's signed set, which every authority in a policy is a predicate over.
+    before: &'a BTreeMap<String, Role>,
+    /// The set this transition results in. ⚠ An invite's issuer has to still be in it.
+    after: &'a BTreeMap<String, Role>,
+    /// Exactly who this transition adds, each of whom owes a proof.
+    added: &'a [String],
 }
 
 /// Every newcomer shows a proof the predecessor's own signed rules authorise — D32.1a's half of the
@@ -634,19 +674,24 @@ pub fn verify_epoch_transition(
 /// `verify_minter_key` / [`verify_epoch_transition`] already uses — all of them, or none of them means
 /// anything.
 ///
-/// ⚡ For an invite that is **four obligations, and this function owns the first three**: the issuer is
-/// in the predecessor's signed set; the predecessor's `mayAdmit` permits them; the fingerprint the
-/// capability names is the one their current resolved identity publishes. The fourth — the signature,
-/// under that same key — is the caller's, and every one of them is needed.
+/// ⚡ For an invite that is **five obligations, and this function owns the first four**: the issuer is
+/// in the predecessor's signed set; the predecessor's `mayAdmit` permits them; they are still in the
+/// set this transition results in; the fingerprint the capability names is the one their current
+/// resolved identity publishes. The fifth — the signature, under that same key — is the caller's, and
+/// every one of them is needed.
 fn check_admissions(
     policy: &Policy,
     next: &EpochView,
     previous_branch_id: &str,
-    added: &[String],
+    membership: &Membership,
     creator_did: &str,
-    before: &BTreeMap<String, Role>,
     issuer_signing_fps: &BTreeMap<&str, &str>,
 ) -> Result<(), Refusal> {
+    let &Membership {
+        before,
+        after,
+        added,
+    } = membership;
     // ⛔ Checked before anybody is admitted **and before anybody is not**, because a door with no lock
     // reads as locked for exactly as long as nobody tries it. An epoch carrying this policy is refused
     // whether or not it adds a soul.
@@ -813,6 +858,18 @@ fn check_admissions(
                     || cap.issuer_signing_fp.is_empty()
                 {
                     return Err(Refusal::AdmissionIssuerNotAuthorised(did.clone()));
+                }
+                // ⚡⚡ **And they are still there when it is over.** The two checks above are about the
+                // *predecessor's* set, because that is the set `mayAdmit` is a predicate over — which
+                // left one record able to remove the inviter and admit their invitee at once. ⓘ Named
+                // rather than left to the lookup below, which would have refused it as *unresolved*:
+                // a reader resolves identities for the members the epoch names. Right for the wrong
+                // reason is one relocation of that fetch away from being wrong.
+                if !after.contains_key(cap.issuer) {
+                    return Err(Refusal::AdmissionIssuerRemovedInThisTransition {
+                        did: did.clone(),
+                        issuer: cap.issuer.to_string(),
+                    });
                 }
                 // ⚡⚡ **And then which of that member's keys**, so a verifier is never left choosing
                 // between *the current key* — a rotation kills every invitation outstanding — and *any
@@ -1679,7 +1736,7 @@ mod tests {
         // second is the one with two wrong answers behind it: *the issuer's current key* kills every
         // invitation outstanding the moment somebody rotates, and *any key the DID ever held* lets a
         // stolen retired key issue fresh invitations for as long as the window is open. ⇒ the
-        // capability says which record, and a verifier is never choosing.
+        // capability says **which signing key**, and a verifier is never choosing.
         let mut invite = open();
         invite.join = Join::Invite;
 
@@ -1852,6 +1909,89 @@ mod tests {
                 named: "fp-of-a-key-bob-retired-years-ago".into(),
             })
         );
+    }
+
+    #[test]
+    fn an_issuer_this_transition_removes_never_authorised_it() {
+        // ⛔ **Attack test · the inviter thrown out by the record their invitation is spent on.** The
+        // issuer is checked against the **predecessor's** set, which is correct — `mayAdmit` is a
+        // predicate over that set — and correct was not sufficient: one mint could remove Bob and
+        // admit Bob's invitee in the same record, so the authority the acceptance rests on is gone by
+        // the time the epoch it produced exists.
+        //
+        // ⚠⚠ **And the reader here resolved Bob's key**, on purpose. In the engine it would not have:
+        // identities are resolved for the members an epoch *names*, so a removed issuer has no entry
+        // and the answer comes back `AdmissionIssuerIdentityUnresolved` — a refusal that is right
+        // about the outcome and wrong about the reason, and one relocation of that fetch away from
+        // being an acceptance. ⇒ this test hands the rule the answer that would have let it through.
+        let mut invite = open();
+        invite.join = Join::Invite;
+
+        let before = [
+            entry(CREATOR, Role::Operator),
+            entry("did:plc:bbb", Role::Member),
+        ];
+        // Bob is gone and his invitee is in, in one transition. ⓘ Minted by the creator, who holds
+        // every authority here, so nothing but the issuer rule can be what speaks.
+        let after = [
+            entry(CREATOR, Role::Operator),
+            entry("did:plc:zzz", Role::Member),
+        ];
+
+        let cap = bobs_invite();
+        let cap_id = capability_id(&cap);
+        let mut redemption = spend_at_two(&cap, &cap_id);
+        // ⓘ The resulting set is a different one, and a redemption names it (D64) — so the test says
+        // which, rather than failing on `AdmissionNotForThisTransition` before reaching the rule.
+        redemption.next_member_set_hash = "hash-of-2";
+        let admissions = [Admission {
+            capability: cap,
+            capability_signature: &UNREAD,
+            redemption,
+            redemption_signature: &UNREAD,
+        }];
+        let mut next = view(2, Some("chan_epoch_1"), CREATOR, &after, &invite);
+        next.admissions = &admissions;
+
+        assert_eq!(
+            verify_epoch_transition(
+                &view(1, None, CREATOR, &before, &invite),
+                &next,
+                CREATOR,
+                PARENT,
+                &resolved(),
+            ),
+            Err(Refusal::AdmissionIssuerRemovedInThisTransition {
+                did: "did:plc:zzz".into(),
+                issuer: "did:plc:bbb".into(),
+            })
+        );
+
+        // ⚡ The positive control: the same proof, the same minter, the same everything — and Bob left
+        // where he was. A member may still be carried in by somebody who stays.
+        let kept = [
+            entry(CREATOR, Role::Operator),
+            entry("did:plc:bbb", Role::Member),
+            entry("did:plc:zzz", Role::Member),
+        ];
+        let cap = bobs_invite();
+        let cap_id = capability_id(&cap);
+        let admissions = [Admission {
+            capability: cap,
+            capability_signature: &UNREAD,
+            redemption: spend_at_two(&bobs_invite(), &cap_id),
+            redemption_signature: &UNREAD,
+        }];
+        let mut next = view(2, Some("chan_epoch_1"), CREATOR, &kept, &invite);
+        next.admissions = &admissions;
+        assert!(verify_epoch_transition(
+            &view(1, None, CREATOR, &before, &invite),
+            &next,
+            CREATOR,
+            PARENT,
+            &resolved(),
+        )
+        .is_ok());
     }
 
     #[test]
