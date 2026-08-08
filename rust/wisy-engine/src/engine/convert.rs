@@ -61,6 +61,11 @@ pub(super) fn refused(refusal: Refusal) -> EngineError {
         Refusal::GateKeyNotEd25519(_) => {
             "the channel's gate is not a gate this version can operate"
         }
+        // ⛔⛔ **A different sentence, because it is a different fault.** The key is the right shape and
+        // is not a key: either nothing can verify under it or **anything** can. ⓘ Kept apart from the
+        // line above so a caller cannot read *published a door that opens for everybody* as *wrote this
+        // channel with an older client*.
+        Refusal::GateKeyUnusable => "the channel's gate key is not a usable verify key",
         Refusal::AdmissionProofMissing(_) => "a newcomer arrives with no proof of admission",
         Refusal::AdmissionForANonNewcomer(_) => {
             "an admission proof is for somebody this epoch does not add"

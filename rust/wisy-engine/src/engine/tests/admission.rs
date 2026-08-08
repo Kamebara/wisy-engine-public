@@ -528,15 +528,18 @@ fn adding_a_device_leaves_an_outstanding_invitation_valid() {
 }
 
 #[test]
-fn a_v4_gate_reaching_this_engine_is_refused_for_being_one() {
+fn a_gate_key_this_engine_cannot_operate_is_refused_before_anybody_knocks() {
     // ⛔⛔ **The previous arrangement, offered to this one.** A v4 gate was an ECDH P-256
     // pseudo-member: a 65-byte uncompressed point on the record, and every epoch wrapped for it, so
     // whoever ground the answer read the history — permanently and invisibly. [[D32.1a]] reversed it:
     // a gate signs and holds no key, and the field is a 32-byte Ed25519 verify key.
     //
-    // ⚡⚡ **65 is not a near-miss, it is the other protocol** ⇒ answered by the length. Left to fall
+    // ⚠⚠ **Not a version check** — `protocolVersion: 4` is refused as `UnsupportedVersion(4)` before a
+    // policy is read at all. This is a record claiming to be **one of ours** with the old field in it.
+    //
+    // ⚡⚡ **65 is not a near-miss, it is the other arrangement** ⇒ answered by the length. Left to fall
     // through, this would have surfaced as a signature that would not verify — an objection naming a
-    // forged capability where the truth is a version this build cannot speak.
+    // forged capability where the truth is a gate this build cannot operate.
     let v4 = EnginePolicy {
         gate: Some(EngineGate {
             kind: "question".into(),
@@ -574,6 +577,41 @@ fn a_v4_gate_reaching_this_engine_is_refused_for_being_one() {
         ))
     );
     assert_eq!(reader.channel_head(&chan()).unwrap(), before);
+
+    // ⛔⛔ **And the right length is not a key.** The Ed25519 identity point is 32 bytes, decodes
+    // perfectly, and verifies almost any message under it ⇒ a gate published with one is a door that
+    // opens for **everybody**, and the forged admission it lets through is the thing nothing downstream
+    // could tell from a real one. ⓘ Its own sentence at this boundary, so a caller cannot read it as
+    // *this channel was written by an older client*.
+    let weak = EnginePolicy {
+        gate: Some(EngineGate {
+            kind: "question".into(),
+            verify_key: b64(&{
+                let mut p = [0u8; 32];
+                p[0] = 1;
+                p
+            }),
+        }),
+        ..gated_policy()
+    };
+    let mut w = waiting_under(weak.clone());
+    let second = provision_admitting(
+        &mut w.alice,
+        2,
+        Some(&w.genesis),
+        weak,
+        vec![w.am.clone()],
+        vec![],
+    )
+    .unwrap();
+    let mut reader = engine("did:plc:dora", 6);
+    accept(&mut reader, &w.genesis, vec![reading_of(&w.alice, &w.am)]).unwrap();
+    assert_eq!(
+        accept(&mut reader, &second, vec![reading_of(&w.alice, &w.am)]).err(),
+        Some(EngineError::Invalid(
+            "the channel's gate key is not a usable verify key"
+        ))
+    );
 
     // ⚡ The positive control: the same shape of transition, with a gate of the right length, is
     // accepted — so the refusal is about the key and not about carrying a gate at all.

@@ -48,6 +48,7 @@ use crate::member_set::{MemberSetEntry, Role};
 use crate::policy::{Join, Policy, RULES_VERSION_CEILING, RULES_VERSION_FLOOR};
 use std::collections::BTreeMap;
 use wisy_crypto::encoding::b64_decode;
+use wisy_crypto::sign;
 
 /// The parts of a signed epoch bundle the acceptance rule reads. Everything here is already covered
 /// by the bundle signature, so a caller must verify the bundle before asking these questions of it.
@@ -229,22 +230,38 @@ pub enum Refusal {
     /// that newcomers are expected. ⓘ Refused wherever it appears, not only where somebody is added,
     /// because a door with no lock reads as locked for as long as nobody tries it.
     GatedWithoutAGate,
-    /// The policy's gate key is not a gate key of this protocol — carrying the length found, or `None`
-    /// when the field is not Base64 at all.
+    /// The policy's gate key is not the length of an Ed25519 verify key — carrying the length found,
+    /// or `None` when the field is not Base64 at all.
     ///
-    /// ⛔⛔ **A v4 gate, refused by its shape and not by a signature that will not verify.** In v4 a
-    /// gate was an ECDH P-256 pseudo-member: the key on the record was a 65-byte uncompressed point,
-    /// and passing the gate delivered the epoch key. Under D32.1a a gate signs and holds no key, so
-    /// this field is a 32-byte Ed25519 **verify** key and 65 is not a near-miss — it is the other
-    /// arrangement, on a record this build must not read as an unlucky one of its own.
+    /// ⛔⛔ **A v4-shaped gate smuggled into a v5 policy.** ⚠⚠ *Not a version check* — a record that
+    /// says `protocolVersion: 4` never reaches here, it is refused as `UnsupportedVersion(4)` in
+    /// `wisy_engine`'s acceptance step, before its policy is read at all. What this catches is a
+    /// record that claims to be **one of ours** and
+    /// carries the old arrangement in the field: in v4 a gate was an ECDH P-256 pseudo-member whose
+    /// key was a 65-byte uncompressed point, because passing the gate *delivered the epoch key*. Under
+    /// D32.1a a gate signs and holds nothing, so the field is a 32-byte Ed25519 **verify** key.
     ///
-    /// ⚡⚡ **Refused where the length is read, before any exhibit is opened.** Letting it fall through
-    /// to the signature check would be right for the wrong reason twice over: the objection would name
-    /// a forged capability where the truth is a version this build cannot speak, and it would arrive
-    /// only when somebody tried the door — so a channel whose gate no current client can operate would
-    /// look healthy until the first joiner. ⓘ The same shape as D55's archive rule: *cannot read* is a
-    /// number's answer, and is not a verdict on anybody's bytes.
+    /// ⚡⚡ **65 is not a near-miss, it is the other arrangement** — so the length answers it, and it
+    /// answers before any exhibit is opened. Falling through to the signature check would be right for
+    /// the wrong reason twice: the objection would name a **forged capability** where the truth is a
+    /// gate this build cannot operate, and it would arrive only when somebody first tried the door — so
+    /// a channel nobody can join would look healthy until its first joiner. ⓘ The same shape as D55's
+    /// archive rule: *cannot read* is a number's answer, and is not a verdict on anybody's bytes.
     GateKeyNotEd25519(Option<usize>),
+    /// The policy's gate key is 32 bytes that no signature can ever be checked against.
+    ///
+    /// ⚠⚠ **The right length is not a key**, and the two ways it fails are one finding. A value that
+    /// decompresses to no point means **nobody** can ever redeem a capability here; a **low-order**
+    /// value means anybody can forge one, because such a key verifies almost any message (see
+    /// [`wisy_crypto::sign::validate_public`]). Both end in the same sentence — *a signature under this
+    /// key proves nothing* — which is why they share one refusal rather than being told apart for the
+    /// benefit of whoever wrote it.
+    ///
+    /// ⚡ Refused where the policy is read, like the length above: a gate key nothing parses is a
+    /// channel that looks joinable and is not, and the low-order case is worse than useless — it is a
+    /// door that opens for everybody, published in a signed policy and discovered by the first forged
+    /// admission. ⓘ No seed-derived key is ever one, so an honest author pays nothing for this.
+    GateKeyUnusable,
     /// An admission proof does not match the door the predecessor's policy opens.
     AdmissionModeMismatch(String),
     /// An admission proof was issued under different admission arithmetic than it is redeemed under.
@@ -422,6 +439,10 @@ impl core::fmt::Display for Refusal {
             Refusal::GateKeyNotEd25519(None) => {
                 write!(f, "the rules carry a gate key that is not Base64 at all")
             }
+            Refusal::GateKeyUnusable => write!(
+                f,
+                "the rules carry a gate key no signature can be checked against"
+            ),
             Refusal::AdmissionModeMismatch(did) => write!(
                 f,
                 "{did}'s proof opens a different door than this channel's rules"
@@ -735,21 +756,28 @@ fn check_admissions(
         return Err(Refusal::GatedWithoutAGate);
     }
 
-    // ⛔⛔ **A v4 gate, refused for being one.** Its key was a 65-byte uncompressed ECDH point, because
-    // in v4 a gate *received* the epoch key; here the field is a 32-byte Ed25519 verify key, because a
-    // gate signs and holds nothing (D32.1a). ⇒ the length answers it, and it answers before any exhibit
-    // is opened — a signature failure would name a forged capability where the truth is a version this
-    // build cannot speak.
+    // ⛔⛔ **A gate key is parsed here, not measured.** Three things can be wrong with it and all three
+    // are answered where the policy is read:
+    //
+    // - **Not Base64.** No length to report, and it says so rather than inventing one.
+    // - **65 bytes.** ⚠⚠ *Not a version check* — `protocolVersion: 4` is refused long before this. This
+    //   is the **v4 arrangement smuggled into a v5 policy**: there a gate was an ECDH pseudo-member and
+    //   passing it *delivered the epoch key*, so the field held a 65-byte uncompressed point. Under
+    //   D32.1a a gate signs and holds nothing ⇒ 65 is not a near-miss, it is the other arrangement.
+    // - **32 bytes that are not a key.** A value that decompresses to no point can never be redeemed
+    //   against; a **low-order** one verifies almost any message, so a gate published with one opens
+    //   for everybody. ⓘ `validate_public` refuses both, and no seed-derived key is ever either.
     //
     // ⚡ Checked whenever a gate is *present*, and not only under `Join::Gated`, for the reason the rule
     // above is: a field nothing reads until somebody tries the door is a channel that looks healthy
     // until its first joiner. ⓘ Flipping an `open` policy to `gated` must not be what discovers it.
     if let Some(gate) = policy.gate.as_ref() {
-        match b64_decode(&gate.verify_key) {
-            Ok(raw) if raw.len() == 32 => {}
-            Ok(raw) => return Err(Refusal::GateKeyNotEd25519(Some(raw.len()))),
-            Err(_) => return Err(Refusal::GateKeyNotEd25519(None)),
-        }
+        let raw = b64_decode(&gate.verify_key).map_err(|_| Refusal::GateKeyNotEd25519(None))?;
+        let key: [u8; sign::KEY_LEN] = raw
+            .as_slice()
+            .try_into()
+            .map_err(|_| Refusal::GateKeyNotEd25519(Some(raw.len())))?;
+        sign::validate_public(&key).map_err(|_| Refusal::GateKeyUnusable)?;
     }
 
     // ⚠ An exhibit for somebody this epoch does not add. The `verify_recipients` shape and the same
@@ -1046,6 +1074,7 @@ fn indexed(entries: &[MemberSetEntry]) -> Result<BTreeMap<String, Role>, Refusal
 mod tests {
     use super::*;
     use crate::policy::{Authority, Gate, GateKind};
+    use wisy_crypto::encoding::b64;
 
     /// The channel's creator in every test below, and the DID `Authority::Creator` names.
     const CREATOR: &str = "did:plc:aaa";
@@ -1607,7 +1636,7 @@ mod tests {
         gated.join = Join::Gated;
         gated.gate = Some(Gate {
             kind: GateKind::Question,
-            verify_key: GATE_KEY.into(),
+            verify_key: gate_key(),
         });
         let before = [entry(CREATOR, Role::Operator)];
         let after = [
@@ -1637,12 +1666,16 @@ mod tests {
     /// every test in this module is about the **documents**, and a real signature would be decoration.
     const UNREAD: [u8; 64] = [0u8; 64];
 
-    /// A gate verify key of the right **shape**, which is all these tests need it to be.
+    /// A gate verify key derived from a seed, the way an honest gate's is.
     ///
-    /// ⓘ It has to be a real 32 bytes even where no signature is checked, because the policy is now
-    /// refused for its gate's length before anything else about the transition is read — a placeholder
-    /// string would make every gated test refuse for the wrong reason.
-    const GATE_KEY: &str = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=";
+    /// ⚠⚠ **It cannot be an arbitrary 32 bytes, and the correction is the point of the rule.** This
+    /// was `[7u8; 32]` — the right length, and a value that decompresses to no Ed25519 point at all.
+    /// Now that the policy is *parsed* rather than measured, a fixture like that would make every
+    /// gated test in this module refuse for the wrong reason. ⓘ No signature of the gate's is checked
+    /// here; what the tests need is a key a verifier accepts as one.
+    fn gate_key() -> String {
+        b64(&sign::Ed25519KeyPair::from_seed(&[7u8; sign::KEY_LEN]).public_bytes())
+    }
 
     /// The fingerprint of the signing key Bob's identity currently publishes.
     const BOBS_KEY: &str = "fp-of-bobs-signing-key";
@@ -2197,14 +2230,16 @@ mod tests {
 
     #[test]
     fn a_v4_gate_is_refused_by_its_shape_and_not_by_a_signature() {
-        // ⛔⛔ **Attack test, phase 5.2 · the previous arrangement, offered to this one.** A v4 gate was
-        // an ECDH P-256 pseudo-member: 65 bytes, uncompressed, and passing the gate delivered the epoch
-        // key — which is what bought a grinder the whole history. Under D32.1a a gate signs and holds
-        // nothing, so the field is a 32-byte Ed25519 verify key.
+        // ⛔⛔ **Attack test, phase 5.2 · the previous arrangement, smuggled into this one.** ⚠⚠ *This
+        // is not a version check.* A record that says `protocolVersion: 4` never gets this far — the
+        // engine refuses it as `UnsupportedVersion(4)` before a policy is read. What is built here is a
+        // record claiming to be **one of ours**, carrying the old field: in v4 a gate was an ECDH P-256
+        // pseudo-member, 65 bytes uncompressed, and passing it *delivered the epoch key* — which is
+        // what bought a grinder the whole history. Under D32.1a a gate signs and holds nothing.
         //
-        // ⚡⚡ **65 is not a near-miss, it is the other protocol**, so the length answers it. Falling
+        // ⚡⚡ **65 is not a near-miss, it is the other arrangement**, so the length answers it. Falling
         // through to a signature check would have been right for the wrong reason twice: the objection
-        // would name a forged capability where the truth is a version this build cannot speak, and it
+        // would name a forged capability where the truth is a gate this build cannot operate, and it
         // would arrive only when somebody first tried the door.
         let mut v4 = open();
         v4.join = Join::Gated;
@@ -2238,15 +2273,67 @@ mod tests {
             Err(Refusal::GateKeyNotEd25519(None))
         );
 
-        // ⚡ The positive control: the same policy with a gate of the right shape passes this rule, so
-        // the refusals above are about the key and not about carrying a gate.
+        // ⚡ The positive control: the same policy with an ordinary seed-derived gate key passes this
+        // rule, so the refusals above are about the key and not about carrying a gate.
         let mut ok = v4.clone();
-        ok.gate.as_mut().unwrap().verify_key = GATE_KEY.into();
+        ok.gate.as_mut().unwrap().verify_key = gate_key();
         assert!(step(
             &view(1, None, CREATOR, &before, &ok),
             &view(2, Some("chan_epoch_1"), CREATOR, &before, &ok)
         )
         .is_ok());
+    }
+
+    #[test]
+    fn thirty_two_bytes_that_are_not_a_key_are_refused_where_the_policy_is_read() {
+        // ⛔⛔ **Attack test, phase 5.2 · the right length, and not a key.** The length rule above is
+        // necessary and is not sufficient — a gate key is *parsed*, and there are two ways 32 bytes
+        // fail that a measurement cannot see. ⚠ Both are refused **when the policy is read**, on a
+        // rotation that adds nobody, because a gate is a standing statement about who may enter and not
+        // a field that starts existing when somebody knocks.
+        let before = [entry(CREATOR, Role::Operator)];
+        let gated_with = |key: String| {
+            let mut p = open();
+            p.join = Join::Gated;
+            p.gate = Some(Gate {
+                kind: GateKind::Question,
+                verify_key: key,
+            });
+            p
+        };
+        let refusal = |p: &Policy| {
+            step(
+                &view(1, None, CREATOR, &before, p),
+                &view(2, Some("chan_epoch_1"), CREATOR, &before, p),
+            )
+        };
+
+        // ⓘ **Not a point.** 32 bytes of `0x02` decompress to nothing on Curve25519 — the y-coordinate
+        // has no matching x. Nobody could ever redeem a capability against this, so a channel published
+        // with it announces a door that opens for **no one**, and does it in a signed policy.
+        assert_eq!(
+            refusal(&gated_with(b64(&[2u8; sign::KEY_LEN]))),
+            Err(Refusal::GateKeyUnusable)
+        );
+
+        // ⛔⛔ **Low-order, and this is the one that matters.** The Ed25519 identity point decodes
+        // perfectly and then verifies almost any message under it, so a gate published with this one
+        // opens for **everybody** — an admission signature that proves nothing, indistinguishable from
+        // one that does, in the field a verifier is told to trust. ⓘ No seed-derived key is ever one:
+        // it takes a hostile author, on purpose.
+        let identity_point = {
+            let mut b = [0u8; sign::KEY_LEN];
+            b[0] = 1;
+            b
+        };
+        assert_eq!(
+            refusal(&gated_with(b64(&identity_point))),
+            Err(Refusal::GateKeyUnusable)
+        );
+
+        // ⚡ The positive control, and the reason the two above have to be about the *key*: the same
+        // policy carrying an ordinary seed-derived gate key passes.
+        assert!(refusal(&gated_with(gate_key())).is_ok());
     }
 
     #[test]
