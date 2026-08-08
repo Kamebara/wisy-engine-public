@@ -293,7 +293,7 @@ pub enum Refusal {
     ///
     /// ⚡ Checked before the window itself, because comparing an instant against a bound that cannot be
     /// carried is arithmetic on a number that was never going to arrive. ⓘ See
-    /// [`crate::capability::MAX_INSTANT`] for why the answer is a bound and not a wider wire.
+    /// [`crate::instant::MAX_INSTANT`] for why the answer is a bound and not a wider wire.
     AdmissionWindowUnrepresentable {
         /// The DID being admitted by it.
         did: String,
@@ -379,6 +379,129 @@ pub enum Refusal {
         /// The version the document claims.
         claimed: u16,
     },
+}
+
+impl Refusal {
+    /// The same objection with **no data in it** — the sentence a binding hands a host.
+    ///
+    /// ⚡⚡ **It lives here, beside the variant, because that is the only place a new variant can be
+    /// added.** A binding that mapped these in its own crate had to end in a wildcard: [`Refusal`] is
+    /// `#[non_exhaustive]`, so nothing downstream can match it completely, and the wildcard turned
+    /// *this rule refused you* into the same sentence as *this build has no idea what happened*. The
+    /// match below has no wildcard, so a variant added without a sentence is a compile error in the
+    /// commit that adds it, rather than a generic refusal discovered by somebody reading a log.
+    ///
+    /// ⓘ Not [`core::fmt::Display`], and the difference is the point. Display interpolates the DID,
+    /// the height and the hash a refusal names, which is what a person debugging their own chain
+    /// wants; this is what crosses a binding, where the error type is `&'static str` **by design** so
+    /// that nothing a refusal returns can be a channel for data.
+    pub fn reason(&self) -> &'static str {
+        match self {
+            Refusal::NotThisChannel => "the two epochs are not about the same channel",
+            Refusal::NotTheNextNumber { .. } => "it is not the next epoch number",
+            Refusal::DoesNotFollowThePredecessor => "it does not name the epoch before it",
+            Refusal::MinterNotNamed => "it was minted by somebody the previous epoch did not name",
+            Refusal::GenesisNotByTheCreator => {
+                "the first epoch was not minted by the channel's creator"
+            }
+            Refusal::CreatorNotInGenesis => "the first epoch does not name its own creator",
+            Refusal::GenesisCarriesAdmissions => {
+                "the first epoch carries proofs of admission, which it cannot have"
+            }
+            Refusal::MintedBeforeItsPredecessor { .. } => "it is dated before the epoch it follows",
+            // ⚠ Kept apart from the line above, because *dated too early* and *dated at an instant
+            // nobody can read back* send a caller to different places: one is a chain to re-walk, the
+            // other is a record that has to be minted again.
+            Refusal::MintedAtAnUnrepresentableInstant { .. } => {
+                "it is dated past the last instant this protocol carries"
+            }
+            Refusal::BuiltOnADifferentPredecessor { .. } => {
+                "it was built on a different member set from the epoch before it"
+            }
+            Refusal::RulesVersionUnsupported { .. } => {
+                "it is judged by a rules version this build does not implement"
+            }
+            Refusal::RulesVersionWentBackwards { .. } => "it moves the channel's rules backwards",
+            Refusal::NotPermittedToMint(_) => "its minter is not allowed to mint in this channel",
+            Refusal::NotPermittedToChangeTheRules(_) => {
+                "its minter is not allowed to change this channel's rules"
+            }
+            Refusal::NotPermittedToAdmit(_) => "its minter is not allowed to admit anybody here",
+            Refusal::ChannelIsClosed => "the channel is closed and this epoch adds someone",
+            Refusal::SelfAdmissionIsNotJustThemselves(_) => {
+                "a newcomer's own admission changed something besides admitting them"
+            }
+            Refusal::DuplicateMember(_) => "a member set names somebody twice",
+            Refusal::RoleChanged(_) => "a member's role changed in a mint",
+            Refusal::NewcomerIsOperator(_) => "a newcomer arrived as an operator",
+            Refusal::RecipientNotNamed(_) => {
+                "a key is wrapped for somebody the member set does not name"
+            }
+            Refusal::MemberNotWrappedFor(_) => "a named member has no wrapped key",
+            Refusal::DuplicateRecipient(_) => "somebody is wrapped for more than once",
+            // ⚡ Named one by one rather than sharing a sentence, because these are the refusals a
+            // caller acts on: *reissue the invitation*, *ask the issuer to re-sign*, *this door is
+            // shut*. ⓘ One sentence for all of them is how a rule that stopped running becomes
+            // indistinguishable from one that refused.
+            Refusal::GatedWithoutAGate => "the channel is gated and its rules name no gate",
+            // ⛔ Its own sentence, because it is not an objection to anybody's bytes: the channel's
+            // gate is the previous protocol's, and this build cannot operate one. A caller acts on it
+            // by saying so, not by asking for another signature.
+            Refusal::GateKeyNotEd25519(_) => {
+                "the channel's gate is not a gate this version can operate"
+            }
+            // ⛔⛔ **A different sentence, because it is a different fault.** The key is the right
+            // shape and is not a key: either nothing can verify under it or **anything** can. ⓘ Kept
+            // apart from the line above so a caller cannot read *published a door that opens for
+            // everybody* as *wrote this channel with an older client*.
+            Refusal::GateKeyUnusable => "the channel's gate key is not a usable verify key",
+            Refusal::AdmissionProofMissing(_) => "a newcomer arrives with no proof of admission",
+            Refusal::AdmissionForANonNewcomer(_) => {
+                "an admission proof is for somebody this epoch does not add"
+            }
+            Refusal::DuplicateAdmission(_) => "a newcomer carries more than one proof",
+            Refusal::AdmissionVersionUnsupported { .. } => {
+                "an admission proof is written in a format this build does not read"
+            }
+            Refusal::AdmissionModeMismatch(_) => {
+                "an admission proof is for a different kind of door"
+            }
+            Refusal::AdmissionRulesVersionMismatch(_) => {
+                "an admission proof was issued under different rules than it is redeemed under"
+            }
+            Refusal::AdmissionOutsideItsWindow(_) => {
+                "an admission proof has expired or is not yet valid"
+            }
+            // ⚠ Its own sentence, and kept apart from the one above. *Expired* is a fact about a clock
+            // and a person can act on it; this is a document that cannot be carried at all, and
+            // telling a caller their invitation ran out when the truth is that it can never be read
+            // back is a refusal that sends them to reissue the same thing.
+            Refusal::AdmissionWindowUnrepresentable { .. } => {
+                "an admission proof names an instant this protocol cannot carry"
+            }
+            Refusal::AdmissionForADifferentChannel(_) => {
+                "an admission proof is about a different channel"
+            }
+            Refusal::AdmissionNamesSomebodyElse(_) => {
+                "an admission proof authorises or was signed by somebody else"
+            }
+            Refusal::AdmissionNotForThisTransition(_) => {
+                "an admission proof was not spent on this transition"
+            }
+            Refusal::AdmissionIssuerNotAuthorised(_) => {
+                "an admission proof names an issuer this channel's rules do not authorise"
+            }
+            Refusal::AdmissionIssuerRemovedInThisTransition { .. } => {
+                "an admission proof was issued by somebody this same epoch removes"
+            }
+            Refusal::AdmissionIssuerKeyIsNotCurrent { .. } => {
+                "an admission proof was signed under a key its issuer no longer publishes"
+            }
+            Refusal::AdmissionIssuerIdentityUnresolved(_) => {
+                "the issuer of an admission proof has no identity this reader could resolve"
+            }
+        }
+    }
 }
 
 impl core::fmt::Display for Refusal {
@@ -911,7 +1034,7 @@ fn check_admissions(
         // serialised to a browser: above 2⁵³ a JavaScript number is no longer exact, so the document
         // dies at the boundary rather than at a rule. ⇒ refused by name here, where there is something
         // to say about it. ⓘ Both ends, because the objection is that an **instant** is unrepresentable
-        // and not that a window ends late — see [`crate::capability::MAX_INSTANT`].
+        // and not that a window ends late — see [`crate::instant::MAX_INSTANT`].
         for claimed in [cap.not_before, cap.not_after] {
             if !representable(claimed) {
                 return Err(Refusal::AdmissionWindowUnrepresentable {

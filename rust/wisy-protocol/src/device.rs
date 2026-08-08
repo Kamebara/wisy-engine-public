@@ -428,6 +428,37 @@ pub enum DeviceRefusal {
     InstantUnrepresentable(String),
 }
 
+impl DeviceRefusal {
+    /// The same objection with no key id in it — the sentence a binding hands a host. See
+    /// [`crate::transition::Refusal::reason`] for why it lives beside the variant and not in the
+    /// binding that maps it.
+    pub fn reason(&self) -> &'static str {
+        match self {
+            DeviceRefusal::NotSignedByTheIdentity(_) => {
+                "a device key is not signed by this identity"
+            }
+            DeviceRefusal::KeyIdIsNotItsContents { .. } => "a device key does not match its own id",
+            DeviceRefusal::WrongSubject(_) => "a device key belongs to a different account",
+            DeviceRefusal::ImpossibleWindow(_) => "a device key expires no later than it begins",
+            DeviceRefusal::LifetimeTooLong { .. } => {
+                "a device key claims a longer life than the protocol allows"
+            }
+            DeviceRefusal::BackdatedWindow(_) => "a device key is valid from before it was made",
+            DeviceRefusal::MalformedPublicKey(_) => {
+                "a device key carries a public key nobody can wrap to"
+            }
+            DeviceRefusal::TooManyDeviceKeys { .. } => {
+                "this identity lists more device keys than the protocol allows"
+            }
+            DeviceRefusal::DuplicateKeyId(_) => "a device key is listed twice",
+            DeviceRefusal::RevokedBeforeIssued(_) => "a device key was revoked before it was made",
+            DeviceRefusal::InstantUnrepresentable(_) => {
+                "a device key is dated past the last instant this protocol carries"
+            }
+        }
+    }
+}
+
 impl core::fmt::Display for DeviceRefusal {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {

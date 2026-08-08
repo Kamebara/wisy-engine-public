@@ -9,137 +9,24 @@ use super::*;
 
 /// A refusal as an engine error.
 ///
-/// ⓘ The DID inside a refusal is dropped here on purpose: [`EngineError`] carries `&'static str` by
-/// design, so nothing it returns can be a channel for data. The message names *what* was wrong, and a
-/// caller that needs *who* has both member sets in hand already.
+/// ⚡⚡ **The forty-one sentences that stood here are beside the variants they describe now, and the
+/// wildcard that had to end them is gone with them.** [`Refusal`] is `#[non_exhaustive]`, so a match
+/// written in *this* crate could never be complete: it ended in `_ => "the epoch was refused"`, the
+/// one sentence a caller can do nothing with, and every variant somebody forgot to name landed on it
+/// silently. Twice in one phase a refusal named carefully at the protocol layer reached a host
+/// anonymous, and both times this file compiled without a warning. It cannot now — a variant added
+/// without a sentence fails the build in `wisy-protocol`, in the commit that adds it.
+///
+/// ⓘ The DID inside a refusal is still dropped: [`EngineError`] carries `&'static str` by design, so
+/// nothing it returns can be a channel for data. The message names *what* was wrong, and a caller
+/// that needs *who* has both member sets in hand already.
 pub(super) fn refused(refusal: Refusal) -> EngineError {
-    EngineError::Invalid(match refusal {
-        Refusal::NotThisChannel => "the two epochs are not about the same channel",
-        Refusal::NotTheNextNumber { .. } => "it is not the next epoch number",
-        Refusal::DoesNotFollowThePredecessor => "it does not name the epoch before it",
-        Refusal::MinterNotNamed => "it was minted by somebody the previous epoch did not name",
-        Refusal::GenesisNotByTheCreator => {
-            "the first epoch was not minted by the channel's creator"
-        }
-        Refusal::CreatorNotInGenesis => "the first epoch does not name its own creator",
-        Refusal::GenesisCarriesAdmissions => {
-            "the first epoch carries proofs of admission, which it cannot have"
-        }
-        Refusal::MintedBeforeItsPredecessor { .. } => "it is dated before the epoch it follows",
-        // ⚠ Kept apart from the line above, because *dated too early* and *dated at an instant nobody
-        // can read back* send a caller to different places: one is a chain to re-walk, the other is a
-        // record that has to be minted again.
-        Refusal::MintedAtAnUnrepresentableInstant { .. } => {
-            "it is dated past the last instant this protocol carries"
-        }
-        Refusal::BuiltOnADifferentPredecessor { .. } => {
-            "it was built on a different member set from the epoch before it"
-        }
-        Refusal::RulesVersionUnsupported { .. } => {
-            "it is judged by a rules version this build does not implement"
-        }
-        Refusal::RulesVersionWentBackwards { .. } => "it moves the channel's rules backwards",
-        Refusal::NotPermittedToMint(_) => "its minter is not allowed to mint in this channel",
-        Refusal::NotPermittedToChangeTheRules(_) => {
-            "its minter is not allowed to change this channel's rules"
-        }
-        Refusal::NotPermittedToAdmit(_) => "its minter is not allowed to admit anybody here",
-        Refusal::ChannelIsClosed => "the channel is closed and this epoch adds someone",
-        Refusal::SelfAdmissionIsNotJustThemselves(_) => {
-            "a newcomer's own admission changed something besides admitting them"
-        }
-        Refusal::DuplicateMember(_) => "a member set names somebody twice",
-        Refusal::RoleChanged(_) => "a member's role changed in a mint",
-        Refusal::NewcomerIsOperator(_) => "a newcomer arrived as an operator",
-        Refusal::RecipientNotNamed(_) => {
-            "a key is wrapped for somebody the member set does not name"
-        }
-        Refusal::MemberNotWrappedFor(_) => "a named member has no wrapped key",
-        Refusal::DuplicateRecipient(_) => "somebody is wrapped for more than once",
-        // ⚡ Named one by one rather than falling to the line below, because these are the refusals a
-        // caller acts on: *reissue the invitation*, *ask the issuer to re-sign*, *this door is shut*.
-        // ⓘ A catch-all here would have made every admission failure the same sentence, which is how a
-        // rule that stopped running becomes indistinguishable from one that refused.
-        Refusal::GatedWithoutAGate => "the channel is gated and its rules name no gate",
-        // ⛔ Its own sentence, because it is not an objection to anybody's bytes: the channel's gate is
-        // the previous protocol's, and this build cannot operate one. A caller acts on it by saying so,
-        // not by asking for another signature.
-        Refusal::GateKeyNotEd25519(_) => {
-            "the channel's gate is not a gate this version can operate"
-        }
-        // ⛔⛔ **A different sentence, because it is a different fault.** The key is the right shape and
-        // is not a key: either nothing can verify under it or **anything** can. ⓘ Kept apart from the
-        // line above so a caller cannot read *published a door that opens for everybody* as *wrote this
-        // channel with an older client*.
-        Refusal::GateKeyUnusable => "the channel's gate key is not a usable verify key",
-        Refusal::AdmissionProofMissing(_) => "a newcomer arrives with no proof of admission",
-        Refusal::AdmissionForANonNewcomer(_) => {
-            "an admission proof is for somebody this epoch does not add"
-        }
-        Refusal::DuplicateAdmission(_) => "a newcomer carries more than one proof",
-        Refusal::AdmissionVersionUnsupported { .. } => {
-            "an admission proof is written in a format this build does not read"
-        }
-        Refusal::AdmissionModeMismatch(_) => "an admission proof is for a different kind of door",
-        Refusal::AdmissionRulesVersionMismatch(_) => {
-            "an admission proof was issued under different rules than it is redeemed under"
-        }
-        Refusal::AdmissionOutsideItsWindow(_) => {
-            "an admission proof has expired or is not yet valid"
-        }
-        // ⚠ Its own sentence, and kept apart from the one above. *Expired* is a fact about a clock and
-        // a person can act on it; this is a document that cannot be carried at all, and telling a
-        // caller their invitation ran out when the truth is that it can never be read back is a
-        // refusal that sends them to reissue the same thing.
-        Refusal::AdmissionWindowUnrepresentable { .. } => {
-            "an admission proof names an instant this protocol cannot carry"
-        }
-        Refusal::AdmissionForADifferentChannel(_) => {
-            "an admission proof is about a different channel"
-        }
-        Refusal::AdmissionNamesSomebodyElse(_) => {
-            "an admission proof authorises or was signed by somebody else"
-        }
-        Refusal::AdmissionNotForThisTransition(_) => {
-            "an admission proof was not spent on this transition"
-        }
-        Refusal::AdmissionIssuerNotAuthorised(_) => {
-            "an admission proof names an issuer this channel's rules do not authorise"
-        }
-        Refusal::AdmissionIssuerRemovedInThisTransition { .. } => {
-            "an admission proof was issued by somebody this same epoch removes"
-        }
-        Refusal::AdmissionIssuerKeyIsNotCurrent { .. } => {
-            "an admission proof was signed under a key its issuer no longer publishes"
-        }
-        Refusal::AdmissionIssuerIdentityUnresolved(_) => {
-            "the issuer of an admission proof has no identity this reader could resolve"
-        }
-        _ => "the epoch was refused",
-    })
+    EngineError::Invalid(refusal.reason())
 }
 
 /// A device refusal as an engine error. The key id is dropped for the same reason a DID is above.
 pub(super) fn device_refused(refusal: device::DeviceRefusal) -> EngineError {
-    use device::DeviceRefusal as D;
-    EngineError::Invalid(match refusal {
-        D::NotSignedByTheIdentity(_) => "a device key is not signed by this identity",
-        D::KeyIdIsNotItsContents { .. } => "a device key does not match its own id",
-        D::WrongSubject(_) => "a device key belongs to a different account",
-        D::ImpossibleWindow(_) => "a device key expires no later than it begins",
-        D::LifetimeTooLong { .. } => "a device key claims a longer life than the protocol allows",
-        D::BackdatedWindow(_) => "a device key is valid from before it was made",
-        D::MalformedPublicKey(_) => "a device key carries a public key nobody can wrap to",
-        D::TooManyDeviceKeys { .. } => {
-            "this identity lists more device keys than the protocol allows"
-        }
-        D::DuplicateKeyId(_) => "a device key is listed twice",
-        D::RevokedBeforeIssued(_) => "a device key was revoked before it was made",
-        D::InstantUnrepresentable(_) => {
-            "a device key is dated past the last instant this protocol carries"
-        }
-        _ => "a device key was refused",
-    })
+    EngineError::Invalid(refusal.reason())
 }
 
 /// Rebuild the protocol-layer packages from the record's own device list.
@@ -422,33 +309,7 @@ pub fn default_policy() -> EnginePolicy {
 /// A coverage refusal as an engine error. The DID and key id are dropped for the reason [`refused`]
 /// gives: [`EngineError`] carries `&'static str` so nothing it returns can be a channel for data.
 pub(super) fn coverage_refused(refusal: CoverageRefusal) -> EngineError {
-    use CoverageRefusal as C;
-    EngineError::Invalid(match refusal {
-        C::RecipientDeviceNotNamed { .. } => {
-            "a key is wrapped for a device this epoch does not list"
-        }
-        C::DeviceNotWrappedFor { .. } => "a device this epoch lists as live has no wrapped key",
-        C::DuplicateDeviceRecipient { .. } => "a device key is wrapped for more than once",
-        C::ContradictoryDeviceClaim { .. } => "a member is claimed about twice",
-        C::ClaimAboutANonMember { .. } => "the epoch claims something about a non-member",
-        C::IncompleteDeviceCoverage { .. } => {
-            "a member of the epoch is claimed about in neither list"
-        }
-        C::RevokedDeviceWrapped { .. } => "a key is wrapped for a device that was not live",
-        C::UnjustifiedNotWrapped { .. } => {
-            "a member was called unaddressable while their record had a live key"
-        }
-        C::SequenceIsNotTheRecords { .. } => {
-            "a cited identity sequence is not the one that record carries"
-        }
-        C::StaleIdentitySnapshot { .. } => {
-            "it cites an identity record older than one the chain already cited"
-        }
-        C::MinterKeyIsNotTheirs { .. } => {
-            "the bundle's signing key is not the one its minter publishes"
-        }
-        _ => "the epoch's device coverage was refused",
-    })
+    EngineError::Invalid(refusal.reason())
 }
 
 pub(super) fn to_wrapped_epoch_key(w: EngineWrappedKey) -> Result<WrappedEpochKey> {

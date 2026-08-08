@@ -226,6 +226,46 @@ pub enum CoverageRefusal {
     },
 }
 
+impl CoverageRefusal {
+    /// The same objection with no DID or key id in it — the sentence a binding hands a host. See
+    /// [`crate::transition::Refusal::reason`] for why it lives beside the variant.
+    pub fn reason(&self) -> &'static str {
+        match self {
+            CoverageRefusal::RecipientDeviceNotNamed { .. } => {
+                "a key is wrapped for a device this epoch does not list"
+            }
+            CoverageRefusal::DeviceNotWrappedFor { .. } => {
+                "a device this epoch lists as live has no wrapped key"
+            }
+            CoverageRefusal::DuplicateDeviceRecipient { .. } => {
+                "a device key is wrapped for more than once"
+            }
+            CoverageRefusal::ContradictoryDeviceClaim { .. } => "a member is claimed about twice",
+            CoverageRefusal::ClaimAboutANonMember { .. } => {
+                "the epoch claims something about a non-member"
+            }
+            CoverageRefusal::IncompleteDeviceCoverage { .. } => {
+                "a member of the epoch is claimed about in neither list"
+            }
+            CoverageRefusal::RevokedDeviceWrapped { .. } => {
+                "a key is wrapped for a device that was not live"
+            }
+            CoverageRefusal::UnjustifiedNotWrapped { .. } => {
+                "a member was called unaddressable while their record had a live key"
+            }
+            CoverageRefusal::SequenceIsNotTheRecords { .. } => {
+                "a cited identity sequence is not the one that record carries"
+            }
+            CoverageRefusal::StaleIdentitySnapshot { .. } => {
+                "it cites an identity record older than one the chain already cited"
+            }
+            CoverageRefusal::MinterKeyIsNotTheirs { .. } => {
+                "the bundle's signing key is not the one its minter publishes"
+            }
+        }
+    }
+}
+
 impl core::fmt::Display for CoverageRefusal {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
