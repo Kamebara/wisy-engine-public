@@ -46,6 +46,7 @@
 //! otherwise have to provide identically in wasm, node and uniffi.
 
 use crate::info::{device_ecdh_scalar_info, device_mlkem_seed_info, device_signing_seed_info};
+use crate::instant::representable;
 use crate::wire::{
     device_key_id, sign_device_key, verify_device_key, DeviceKeyHeader, DeviceListEntry,
 };
@@ -417,6 +418,14 @@ pub enum DeviceRefusal {
     DuplicateKeyId(String),
     /// The package claims to have been revoked before it existed.
     RevokedBeforeIssued(String),
+    /// One of the package's instants is past the last one this protocol carries.
+    ///
+    /// ⛔⛔ **The same rule as an admission window and an epoch's own date**, on the third structure
+    /// that dates itself — see [`crate::instant`]. ⚠ It runs **before** the window rules below it: with
+    /// `createdAt: u64::MAX` the derived `notAfter` saturates to `u64::MAX` too, so
+    /// [`DeviceRefusal::ImpossibleWindow`] answers *this ends no later than it begins* — true, and an
+    /// account of the arithmetic rather than of the fault.
+    InstantUnrepresentable(String),
 }
 
 impl core::fmt::Display for DeviceRefusal {
@@ -454,6 +463,10 @@ impl core::fmt::Display for DeviceRefusal {
             DeviceRefusal::RevokedBeforeIssued(id) => {
                 write!(f, "device key {id} was revoked before it was made")
             }
+            DeviceRefusal::InstantUnrepresentable(id) => write!(
+                f,
+                "device key {id} is dated past the last instant this protocol carries"
+            ),
         }
     }
 }
@@ -494,6 +507,22 @@ pub fn verify_device_set(
             || sign::validate_public(&pkg.signing_public).is_err()
         {
             return Err(DeviceRefusal::MalformedPublicKey(id));
+        }
+        // ⛔⛔ **Every instant this package names, before any arithmetic is done on them.** All four
+        // cross to a client as numbers, and above 2⁵³ they come back as different numbers — at which
+        // point `pending`, `live` and `expired` are verdicts about a window nobody wrote. ⓘ First,
+        // because the rules below would otherwise answer the sentinel with a true statement about its
+        // saturated arithmetic instead of with what is wrong with it.
+        if [
+            pkg.created_at,
+            pkg.not_before,
+            pkg.not_after,
+            pkg.revoked_at.unwrap_or_default(),
+        ]
+        .iter()
+        .any(|ms| !representable(*ms))
+        {
+            return Err(DeviceRefusal::InstantUnrepresentable(id));
         }
         if pkg.not_after <= pkg.not_before {
             return Err(DeviceRefusal::ImpossibleWindow(id));
@@ -582,6 +611,7 @@ pub fn live_key_ids_at(packages: &[DeviceKeyPackage], now_ms: u64) -> Vec<String
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::instant::MAX_INSTANT;
 
     const T0: u64 = 1_721_800_000_000;
 
@@ -694,6 +724,54 @@ mod tests {
         assert_eq!(
             verify_device_set(one(&pkg), "did:plc:aaa", &stranger.public_bytes()),
             Err(DeviceRefusal::NotSignedByTheIdentity(pkg.key_id))
+        );
+    }
+
+    #[test]
+    fn a_device_key_names_only_instants_this_protocol_can_carry() {
+        // ⛔⛔ **The same rule as an admission window, on the other structure that dates itself.** A
+        // package carries four instants, crosses to a client as four numbers, and above 2⁵³ comes back
+        // as different ones — at which point `pending`, `live` and `expired` are verdicts about a
+        // window nobody wrote.
+        //
+        // ⚡⚡ **The last instant a device key can be *minted* at is the bound minus its own lifetime**,
+        // and that is the substance of this rather than an off-by-one: `notAfter` is derived here rather
+        // than accepted, so a `createdAt` well inside the bound still pushes the end of the window past
+        // it.
+        let public = identity().public_bytes();
+        let last = MAX_INSTANT - DEVICE_KEY_LIFETIME_MS;
+        let ok = package("phone", last);
+        assert_eq!(ok.not_after, MAX_INSTANT);
+        assert!(verify_device_set(one(&ok), "did:plc:aaa", &public).is_ok());
+
+        let over = package("phone", last + 1);
+        assert_eq!(
+            verify_device_set(one(&over), "did:plc:aaa", &public),
+            Err(DeviceRefusal::InstantUnrepresentable(over.key_id.clone()))
+        );
+
+        // ⚠⚠ **And the sentinel is refused for what is actually wrong with it.** `u64::MAX` saturates
+        // the derived `notAfter` to `u64::MAX` too, so the old rules answered *this window ends no later
+        // than it begins* — true, and an account of the arithmetic rather than of the fault. ⇒ this
+        // check runs before them.
+        let sentinel = package("phone", u64::MAX);
+        assert_eq!(
+            verify_device_set(one(&sentinel), "did:plc:aaa", &public),
+            Err(DeviceRefusal::InstantUnrepresentable(
+                sentinel.key_id.clone()
+            ))
+        );
+
+        // ⚡ And revocation, which is **not** in the signed transcript — so unlike the three above it is
+        // written by whoever serves the record, and is the one of the four an attacker can choose
+        // freely on a package they did not mint.
+        let mut revoked = package("phone", T0);
+        revoked.revoked_at = Some(u64::MAX);
+        assert_eq!(
+            verify_device_set(one(&revoked), "did:plc:aaa", &public),
+            Err(DeviceRefusal::InstantUnrepresentable(
+                revoked.key_id.clone()
+            ))
         );
     }
 

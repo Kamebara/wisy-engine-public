@@ -587,4 +587,35 @@ test('a gate is created, issued under and spent through the binding', () => {
       /instants this protocol can carry/,
     );
   }
+
+  // ⛔⛔ **And the same bound on the two instants a *clock* writes, which is where it was missing.** A
+  // window is a literal somebody chose; `createdAt` is whatever `Date.now()` returned, so it goes past
+  // the bound by a wrong clock rather than by a hostile caller — and the record it lands on is signed.
+  // ⓘ A second engine of Alice's, because the first has spent height 1 of this channel — an epoch has
+  // exactly one root, and that rule is why a refusal here has to arrive before one is drawn.
+  const alice2 = Engine.fromIdentitySeed('did:plc:alice', identitySeed(21));
+  const dated = (createdAt) => () =>
+    alice2.provisionEpoch({
+      channel: CHAN,
+      epochId: 'chan_epoch_dated',
+      epochNumber: 1,
+      previousEpochId: null,
+      previousMemberSetHash: null,
+      previousBranchId: null,
+      createdAt,
+      policy,
+      members: [aliceMember],
+      admissions: [],
+    });
+  for (const claimed of [LAST + BigInt(1), BigInt('18446744073709551615')]) {
+    assert.throws(dated(claimed), /instant this protocol can carry/);
+  }
+  // ⓘ The positive control is the bound itself, so what is refused is being **past** it.
+  assert.equal(dated(LAST)().createdAt, LAST);
+
+  // ⚡ A device key names four instants and the caller chooses one — `notAfter` is derived from it. So
+  // the last instant a device key can be minted at is the bound minus its own lifetime, and
+  // `MAX_SAFE_INTEGER` is refused here even though it is perfectly representable.
+  assert.throws(() => bob.mintDeviceKey('phone', LAST), /instant this protocol can carry/);
+  assert.equal(typeof bob.mintDeviceKey('phone', LAST - BigInt(30 * 24 * 60 * 60 * 1000)).seed, 'string');
 });

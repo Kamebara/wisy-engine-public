@@ -26,6 +26,12 @@ pub(super) fn refused(refusal: Refusal) -> EngineError {
             "the first epoch carries proofs of admission, which it cannot have"
         }
         Refusal::MintedBeforeItsPredecessor { .. } => "it is dated before the epoch it follows",
+        // ⚠ Kept apart from the line above, because *dated too early* and *dated at an instant nobody
+        // can read back* send a caller to different places: one is a chain to re-walk, the other is a
+        // record that has to be minted again.
+        Refusal::MintedAtAnUnrepresentableInstant { .. } => {
+            "it is dated past the last instant this protocol carries"
+        }
         Refusal::BuiltOnADifferentPredecessor { .. } => {
             "it was built on a different member set from the epoch before it"
         }
@@ -129,6 +135,9 @@ pub(super) fn device_refused(refusal: device::DeviceRefusal) -> EngineError {
         }
         D::DuplicateKeyId(_) => "a device key is listed twice",
         D::RevokedBeforeIssued(_) => "a device key was revoked before it was made",
+        D::InstantUnrepresentable(_) => {
+            "a device key is dated past the last instant this protocol carries"
+        }
         _ => "a device key was refused",
     })
 }

@@ -27,8 +27,7 @@ use super::*;
 use wisy_crypto::random;
 use wisy_crypto::sign::{Ed25519KeyPair, KEY_LEN as SIGN_SEED_LEN};
 use wisy_protocol::capability::{
-    capability_id, sign_capability, sign_redemption, CAPABILITY_VERSION, MAX_INSTANT,
-    REDEMPTION_VERSION,
+    capability_id, sign_capability, sign_redemption, CAPABILITY_VERSION, REDEMPTION_VERSION,
 };
 use wisy_protocol::passphrase::{self, PassphraseEnvelope};
 
@@ -236,13 +235,13 @@ impl Engine {
 /// ⚡ The engine's own message, not the acceptance rule's: here the fault is a caller's argument and
 /// there it is a document somebody published, and a refusal that reads the same in both places is one
 /// nobody can act on.
+///
+/// ⓘ The bound itself is [`wisy_protocol::instant`]'s and is not restated here — this is the sentence,
+/// not the rule.
 fn representable(not_before: u64, not_after: u64) -> Result<()> {
-    if not_before > MAX_INSTANT || not_after > MAX_INSTANT {
-        return Err(EngineError::Invalid(
-            "an admission window must name instants this protocol can carry",
-        ));
-    }
-    Ok(())
+    const REFUSAL: &str = "an admission window must name instants this protocol can carry";
+    writes_a_readable_instant(not_before, REFUSAL)?;
+    writes_a_readable_instant(not_after, REFUSAL)
 }
 
 /// The record an issuer is reading and the channel it says it is in have to be the same channel.

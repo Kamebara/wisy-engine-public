@@ -57,6 +57,14 @@ impl Engine {
         device_id: &str,
         created_at: u64,
     ) -> Result<EngineDeviceKeyMint> {
+        // ⚠⚠ **Before the pair is generated, because minting *installs*.** A refusal arriving after the
+        // insert would leave this device holding the private half of a package no reader accepts.
+        // ⓘ The whole window is measured, not just this argument: `notAfter` is derived from it, so a
+        // `createdAt` inside the bound can still end the window past it.
+        writes_a_readable_instant(
+            created_at.saturating_add(device::DEVICE_KEY_LIFETIME_MS),
+            "a device key is minted at an instant this protocol can carry",
+        )?;
         let (pair, seed) = DeviceKeyPair::generate()?;
         let package = pair.package(self.identity.signing(), &self.did, device_id, created_at);
         let key = to_engine_device_key(&package);

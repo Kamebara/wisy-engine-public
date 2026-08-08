@@ -40,6 +40,12 @@ impl Engine {
                 "a genesis epoch is founded by whoever mints it",
             ));
         }
+        // ⚠⚠ **Before a root is drawn.** An epoch has exactly one, so answering a bad argument after
+        // generating one would spend this height on a bundle nobody will ever see.
+        writes_a_readable_instant(
+            params.created_at,
+            "an epoch is dated at an instant this protocol can carry",
+        )?;
         names_its_predecessor(
             params.epoch_number,
             params.previous_member_set_hash.as_deref(),

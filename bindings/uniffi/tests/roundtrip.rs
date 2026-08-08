@@ -615,6 +615,29 @@ fn a_gate_is_created_issued_under_and_spent_across_the_bridge() {
             )
             .is_err());
     }
+
+    // ⛔⛔ **And the same bound on the instants a clock writes**, which is where it was missing. ⓘ A
+    // mobile caller crosses these as JSON, so an unrepresentable one is a `Long` on one side and a
+    // number a JavaScript peer in the same channel cannot read back on the other — the disagreement is
+    // between clients, which is exactly what a protocol bound is for.
+    let mut dated = params.clone();
+    dated.epoch_id = "chan_epoch_dated".to_string();
+    let mint = |created_at| {
+        Engine::from_identity_seed(ALICE.to_string(), identity_seed(11))
+            .unwrap()
+            .provision_epoch(
+                serde_json::to_string(&EngineProvisionParams {
+                    created_at,
+                    ..dated.clone()
+                })
+                .unwrap(),
+            )
+    };
+    assert!(mint(wisy_engine::MAX_INSTANT).is_ok());
+    for claimed in [wisy_engine::MAX_INSTANT + 1, u64::MAX] {
+        assert!(mint(claimed).is_err());
+        assert!(bob.mint_device_key("dev".to_string(), claimed).is_err());
+    }
 }
 
 // Malformed JSON is rejected with a generic, secret-free message — the offending input is not echoed.

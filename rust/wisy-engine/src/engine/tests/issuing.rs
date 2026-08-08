@@ -18,7 +18,7 @@
 use super::*;
 use crate::types::{EngineAdmitCapability, EngineSignedCapability, EngineWrappedKey};
 use crate::{create_gate, issue_gate_capability};
-use wisy_protocol::capability::MAX_INSTANT;
+use wisy_protocol::instant::MAX_INSTANT;
 
 const SECRET: &str = "the answer is a password and is described as one";
 
@@ -385,6 +385,186 @@ fn a_redemption_names_the_membership_the_mint_produces_and_cannot_name_another()
     .unwrap()
     .delta;
     assert_eq!(delta.added, vec!["did:plc:bob".to_string()]);
+}
+
+#[test]
+fn the_same_admission_intent_is_rebased_onto_the_settled_head_and_still_admits_only_forward() {
+    // ⛔⛔ **The positive half of the replay rule, and the one claim phase 5.2 left unwritten.** A
+    // redemption names the transition it is spent on — predecessor, height, resulting membership — so a
+    // proof signed for height 2 is refused at height 3. That is the rule; the question it leaves open is
+    // whether an honest joiner whose height was taken by somebody else can still get in.
+    //
+    // ⚡⚡ **They can, and the capability is never reissued.** The *intent* — who may enter, through
+    // which door, inside which window — is one signed document with a life of its own; only the
+    // **spending** of it is bound to a transition. ⇒ a rebase is the joiner re-signing a redemption
+    // against the head that settled, and the inviter is still offline. Without this the replay rule
+    // would mean *lose a race, ask for a new invitation*, and a channel where two people join at once
+    // would be one where somebody is quietly told to go away.
+    let mut w = outside(default_policy());
+    let ar = reading_of(&w.alice, &w.am);
+    let br = reading_of(&w.bob, &w.bm);
+
+    // Alice signs one capability, and does not sign another for the rest of this test.
+    let cap = w
+        .alice
+        .issue_invite_capability(&chan(), &w.genesis, w.bob.did(), 0, FAR_FUTURE)
+        .unwrap();
+    let stale = w
+        .bob
+        .redeem_capability(&cap, &w.genesis, &w.with_bob)
+        .unwrap();
+
+    // Something is said under epoch 1, before Bob has any claim at all.
+    sending(&mut w.alice, &w.genesis, std::slice::from_ref(&ar));
+    let dev = device_of(&w.genesis, "did:plc:alice");
+    let under_one = w
+        .alice
+        .seal_message(&chan(), &dev, b"said under epoch one")
+        .unwrap();
+
+    // ⚡⚡ **The race, in its real shape: two rivals at height 2.** Both add nobody, both are honest, and
+    // both name genesis — so they carry the *same* epoch id and the same member set, and differ only in
+    // the root each minter drew. One of them settles. ⓘ Which is why a rebase is onto **this** head and
+    // not merely onto one at the right height.
+    let settled = provision_admitting(
+        &mut engine("did:plc:alice", 1),
+        2,
+        Some(&w.genesis),
+        default_policy(),
+        vec![w.am.clone()],
+        vec![],
+    )
+    .unwrap();
+    let rival = provision_admitting(
+        &mut engine("did:plc:alice", 1),
+        2,
+        Some(&w.genesis),
+        default_policy(),
+        vec![w.am.clone()],
+        vec![],
+    )
+    .unwrap();
+    assert_eq!(settled.epoch_id, rival.epoch_id);
+    assert_eq!(settled.member_set_hash, rival.member_set_hash);
+    assert_ne!(bid(&settled), bid(&rival));
+
+    sending(&mut w.alice, &settled, std::slice::from_ref(&ar));
+    let dev = device_of(&settled, "did:plc:alice");
+    let under_two = w
+        .alice
+        .seal_message(&chan(), &dev, b"said under epoch two")
+        .unwrap();
+
+    // Bob spends the same capability against each — the rival he happened to fetch, and the head that
+    // settled. ⓘ Same capability object both times: the *intent* is one signed document with a life of
+    // its own, and only the **spending** of it is bound to a transition.
+    let on_rival = w.bob.redeem_capability(&cap, &rival, &w.with_bob).unwrap();
+    let rebased = w
+        .bob
+        .redeem_capability(&cap, &settled, &w.with_bob)
+        .unwrap();
+    assert_eq!(
+        rebased.capability, stale.capability,
+        "the intent is unchanged and Alice signed nothing new"
+    );
+    assert_eq!(rebased.redemption.previous_branch_id, bid(&settled));
+    assert_eq!(rebased.redemption.epoch_number, 3);
+
+    // ⚡⚡ **And these two differ in exactly one field.** Same height, same resulting membership, same
+    // capability — so the refusal below is the predecessor binding on its own, with no other rule able
+    // to answer for it.
+    assert_eq!(
+        rebased.redemption.epoch_number,
+        on_rival.redemption.epoch_number
+    );
+    assert_eq!(
+        rebased.redemption.next_member_set_hash,
+        on_rival.redemption.next_member_set_hash
+    );
+    assert_ne!(
+        rebased.redemption.previous_branch_id,
+        on_rival.redemption.previous_branch_id
+    );
+
+    let mut reader = engine("did:plc:dora", 6);
+    accept(&mut reader, &w.genesis, vec![ar.clone()]).unwrap();
+    accept(&mut reader, &settled, vec![ar.clone()]).unwrap();
+    let head = reader.channel_head(&chan()).unwrap();
+
+    // ⚡ Two negative controls, and they are the rule this test is the other side of. First the stale
+    // one: signed for height 2, carried at height 3.
+    let mut refused = |proof| {
+        let mint = provision_admitting(
+            &mut engine("did:plc:alice", 1),
+            3,
+            Some(&settled),
+            default_policy(),
+            w.with_bob.clone(),
+            vec![proof],
+        )
+        .unwrap();
+        accept(&mut reader, &mint, vec![ar.clone(), br.clone()]).err()
+    };
+    let not_here = Some(EngineError::Invalid(
+        "an admission proof was not spent on this transition",
+    ));
+    assert_eq!(refused(stale), not_here);
+    // ⛔⛔ **And the one nothing in this suite asserted: right height, wrong predecessor.** An epoch id
+    // is the channel and the height, so without the branch binding these two rivals are indistinguishable
+    // to a redemption — and a proof spent on a branch that lost would be spendable again on the one that
+    // won, which is a replay wearing the right number.
+    assert_eq!(refused(on_rival), not_here);
+    assert_eq!(reader.channel_head(&chan()).unwrap(), head);
+
+    // ⇒ And the rebased one is accepted. ⓘ Minted by Alice this time, so what Bob receives arrives as a
+    // wrap addressed to his device rather than as a root he drew himself — which is what makes the two
+    // refusals below statements about **delivery** and not about who happened to hold a key.
+    let third = provision_admitting(
+        &mut engine("did:plc:alice", 1),
+        3,
+        Some(&settled),
+        default_policy(),
+        w.with_bob.clone(),
+        vec![rebased],
+    )
+    .unwrap();
+    let delta = accept(&mut reader, &third, vec![ar.clone(), br.clone()])
+        .unwrap()
+        .delta;
+    assert_eq!(delta.added, vec!["did:plc:bob".to_string()]);
+    assert!(delta.removed.is_empty());
+
+    // ⛔⛔ **And the whole of forward secrecy, on the joiner who got in the second time.** Bob walks the
+    // chain from genesis, which is what any new member does, and every epoch he passes hands him
+    // exactly what it was addressed to him — nothing, until the one that admits him.
+    accept(&mut w.bob, &w.genesis, vec![ar.clone()]).unwrap();
+    accept(&mut w.bob, &settled, vec![ar.clone()]).unwrap();
+    accept(&mut w.bob, &third, vec![ar.clone(), br.clone()]).unwrap();
+    let shut = Some(EngineError::Invalid(
+        "no epoch key this engine holds for that channel answers the tag this message was filed under",
+    ));
+    assert_eq!(
+        w.bob.open_message(&chan(), &under_one).err(),
+        shut,
+        "the epoch Bob's capability was issued under stays shut"
+    );
+    assert_eq!(
+        w.bob.open_message(&chan(), &under_two).err(),
+        shut,
+        "and so does the epoch that took the height he was joining at"
+    );
+
+    // ⚡ The positive control for the pair above: from epoch 3 on, he reads everything.
+    sending(&mut w.alice, &third, &[ar.clone(), br]);
+    let dev = device_of(&third, "did:plc:alice");
+    let after = w
+        .alice
+        .seal_message(&chan(), &dev, b"and everything from here")
+        .unwrap();
+    assert_eq!(
+        w.bob.open_message(&chan(), &after).unwrap(),
+        b"and everything from here"
+    );
 }
 
 #[test]

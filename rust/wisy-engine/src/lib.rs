@@ -41,7 +41,7 @@ pub use wisy_protocol::PROTOCOL_VERSION;
 ///
 /// ⓘ Exported because a host builds the picker: an interface offering *never expires* has to know what
 /// the engine will mint. ⚠ 2⁵³ ms is the year 287396; nothing honest is near it.
-pub use wisy_protocol::capability::MAX_INSTANT;
+pub use wisy_protocol::instant::MAX_INSTANT;
 
 /// Every domain-separating string in the protocol, rendered over fixed inputs.
 ///

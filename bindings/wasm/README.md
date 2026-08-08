@@ -32,6 +32,10 @@ build configuration at all. The API is identical either way.
   drops it and zeroizes the held keys.
 - Compound values cross as plain JS objects via `serde-wasm-bindgen`: keys are `camelCase`, byte fields
   are `Uint8Array`, and numbers (`epochNumber`, `pos`, `createdAt`) are plain JS `number`s.
+- **Every instant is a millisecond timestamp bounded by `MAX_INSTANT`, which is exactly
+  `Number.MAX_SAFE_INTEGER`.** `createdAt`, `notBefore` and `notAfter` all carry it: what the protocol
+  accepts and what a JS number holds exactly are one value rather than two that drift. A larger one is
+  refused by name; here it does not even cross, because `serde-wasm-bindgen` cannot represent it.
 - Every fallible call throws a JS `Error` on failure, carrying the engine's fixed, secret-free message.
 
 Compound params/returns are typed `any` in the generated `.d.ts` for now; the web client layers its own

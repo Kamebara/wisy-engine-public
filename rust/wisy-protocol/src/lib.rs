@@ -24,6 +24,7 @@ pub mod fork;
 mod framing;
 pub mod identity;
 pub mod info;
+pub mod instant;
 pub mod member_set;
 pub mod message;
 pub mod passphrase;

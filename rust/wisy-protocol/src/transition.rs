@@ -42,9 +42,9 @@
 //! that can read.
 
 use crate::capability::{
-    capability_id, AdmitCapability, AdmitMode, Redemption, CAPABILITY_VERSION, MAX_INSTANT,
-    REDEMPTION_VERSION,
+    capability_id, AdmitCapability, AdmitMode, Redemption, CAPABILITY_VERSION, REDEMPTION_VERSION,
 };
+use crate::instant::representable;
 use crate::member_set::{MemberSetEntry, Role};
 use crate::policy::{Join, Policy, RULES_VERSION_CEILING, RULES_VERSION_FLOOR};
 use std::collections::BTreeMap;
@@ -168,6 +168,20 @@ pub enum Refusal {
     /// membership is the record's own first statement. Every obligation the door imposes is vacuous
     /// here, which makes a carried exhibit a document nothing reads.
     GenesisCarriesAdmissions,
+    /// The epoch is dated at an instant this protocol will not carry.
+    ///
+    /// ⛔⛔ **The same objection as [`Refusal::AdmissionWindowUnrepresentable`], on the field a clock
+    /// actually writes.** An epoch's `createdAt` is signed, it is the instant every device-liveness
+    /// verdict is relative to (D43), and it crosses to a client as a **number** — so past
+    /// [`crate::instant::MAX_INSTANT`] the bundle a reader holds is dated differently from the one its
+    /// minter signed, and `pending` / `expired` become verdicts at an instant nobody chose.
+    ///
+    /// ⚠ [`Refusal::MintedBeforeItsPredecessor`] bounds it downwards and bounds nothing upwards; at
+    /// genesis there is no predecessor, so this is the only thing said about the date at all.
+    MintedAtAnUnrepresentableInstant {
+        /// The instant the epoch claims.
+        claimed: u64,
+    },
     /// The epoch claims to have been minted before the one it follows.
     MintedBeforeItsPredecessor {
         /// The predecessor's signed instant.
@@ -393,6 +407,10 @@ impl core::fmt::Display for Refusal {
                 f,
                 "the first epoch carries proofs of admission, which it cannot have"
             ),
+            Refusal::MintedAtAnUnrepresentableInstant { claimed } => write!(
+                f,
+                "it is dated {claimed}, past the last instant this protocol carries"
+            ),
             Refusal::MintedBeforeItsPredecessor {
                 predecessor,
                 claimed,
@@ -566,6 +584,8 @@ pub fn verify_epoch_transition(
     if next.previous_epoch_id != Some(previous.epoch_id) {
         return Err(Refusal::DoesNotFollowThePredecessor);
     }
+
+    dated_readably(next)?;
 
     // ⚠⚠ Time only moves one way along a chain. Under D43 the signed instant decides which device keys
     // were live, so backdating an epoch is how a minter excludes a recipient whose key had not begun
@@ -893,7 +913,7 @@ fn check_admissions(
         // to say about it. ⓘ Both ends, because the objection is that an **instant** is unrepresentable
         // and not that a window ends late — see [`crate::capability::MAX_INSTANT`].
         for claimed in [cap.not_before, cap.not_after] {
-            if claimed > MAX_INSTANT {
+            if !representable(claimed) {
                 return Err(Refusal::AdmissionWindowUnrepresentable {
                     did: did.clone(),
                     claimed,
@@ -1010,6 +1030,20 @@ fn check_admissions(
     Ok(())
 }
 
+/// Whether an epoch's own date is an instant a client can read back.
+///
+/// ⚡ One function called from both entry points rather than the comparison written twice — the
+/// predecessor rule applies only to a transition and this one applies to *every* epoch, so genesis is
+/// exactly where a second copy would have been forgotten.
+fn dated_readably(epoch: &EpochView) -> Result<(), Refusal> {
+    if !representable(epoch.created_at) {
+        return Err(Refusal::MintedAtAnUnrepresentableInstant {
+            claimed: epoch.created_at,
+        });
+    }
+    Ok(())
+}
+
 /// Whether a channel's first epoch is one this chain may start from.
 ///
 /// A channel's identifier is the rkey of a record in its creator's own repository, so *who the
@@ -1022,6 +1056,7 @@ fn check_admissions(
 /// lowest epoch it *found*, and refusing that turns one unreachable repository into a channel
 /// nobody can open. The gap is bounded: the record is still the creator's own.
 pub fn verify_epoch_genesis(first: &EpochView, creator_did: &str) -> Result<(), Refusal> {
+    dated_readably(first)?;
     // ⚡ The genesis policy has no predecessor to be authorised by and nothing to be compared with —
     // it is the creator's, anchored in the same rkey the channel is. The one question left is whether
     // this build implements the arithmetic it names. ⓘ Here that is the record's *own* version rather
@@ -1110,6 +1145,7 @@ fn indexed(entries: &[MemberSetEntry]) -> Result<BTreeMap<String, Role>, Refusal
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::instant::MAX_INSTANT;
     use crate::policy::{Authority, Gate, GateKind};
     use wisy_crypto::encoding::b64;
 
@@ -1194,6 +1230,44 @@ mod tests {
         // ⓘ Equal is fine: two epochs inside one millisecond is a clock's resolution, not a claim.
         next.created_at = previous.created_at;
         assert!(step(&previous, &next).is_ok());
+    }
+
+    #[test]
+    fn an_epoch_is_dated_at_an_instant_this_protocol_can_carry() {
+        // ⛔⛔ **The same objection as a capability's window, on the field a clock actually writes.** An
+        // epoch's `createdAt` is signed, is the instant every device-liveness verdict is relative to,
+        // and crosses to a client as a **number** — so past 2⁵³ the bundle comes back dated differently
+        // than it was signed, and every recipient's liveness is judged at an instant nobody chose.
+        //
+        // ⚠ The chain rule below bounds it *downwards* against the predecessor and nothing bounded it
+        // upwards. At genesis nothing bounded it at all.
+        let policy = open();
+        let members = [entry(CREATOR, Role::Operator)];
+        let previous = view(1, None, CREATOR, &members, &policy);
+        let mut next = view(2, Some("chan_epoch_1"), CREATOR, &members, &policy);
+
+        // ⚡ The positive control is the bound itself, so what is refused below is being **past** it.
+        next.created_at = MAX_INSTANT;
+        assert!(step(&previous, &next).is_ok());
+
+        for claimed in [MAX_INSTANT + 1, u64::MAX] {
+            next.created_at = claimed;
+            assert_eq!(
+                step(&previous, &next),
+                Err(Refusal::MintedAtAnUnrepresentableInstant { claimed })
+            );
+        }
+
+        // ⚡⚡ And at genesis, which is where it matters most: a founding record has no predecessor, so
+        // the downward rule has nothing to compare against and this is the *only* thing said about its
+        // date.
+        let mut first = view(1, None, CREATOR, &members, &policy);
+        assert!(verify_epoch_genesis(&first, CREATOR).is_ok());
+        first.created_at = u64::MAX;
+        assert_eq!(
+            verify_epoch_genesis(&first, CREATOR),
+            Err(Refusal::MintedAtAnUnrepresentableInstant { claimed: u64::MAX })
+        );
     }
 
     #[test]

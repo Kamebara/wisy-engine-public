@@ -45,6 +45,7 @@ use wisy_protocol::identity::{
     CRYPTO_SUITE,
 };
 use wisy_protocol::info::EpochKeyCommitCtx;
+use wisy_protocol::instant;
 use wisy_protocol::member_set::{
     compute_member_set, is_canonical, member_set_hash, MemberSetEntry, Role,
 };
@@ -480,6 +481,24 @@ impl Engine {
             .map(|s| (s.chains.recv_chains(), s.chains.derivations()))
             .unwrap_or((0, 0))
     }
+}
+
+/// One instant this engine is about to write onto a record, measured against the protocol's bound.
+///
+/// ⛔⛔ **Refused at the source, and not only where a reader would meet it.** A timestamp past
+/// [`wisy_protocol::instant::MAX_INSTANT`] cannot be serialised to a client exactly, so a record
+/// carrying one dies at the boundary rather than at a rule — with no name, and at the far end of
+/// somebody else's session. ⇒ the engine will not write one, and every reading rule refuses one by
+/// name.
+///
+/// ⚡ The **bound** is the protocol's and the **sentence** is the caller's: here the fault is an
+/// argument somebody passed, and at the reading side it is a document somebody published. A refusal
+/// that reads the same in both places is one nobody can act on.
+fn writes_a_readable_instant(ms: u64, refusal: &'static str) -> Result<()> {
+    if !instant::representable(ms) {
+        return Err(EngineError::Invalid(refusal));
+    }
+    Ok(())
 }
 
 // ⚡ **One import surface, and the submodules take it whole.** Each file below opens with

@@ -18,11 +18,30 @@ use wisy_engine::{
     self as engine, EngineAcceptParams, EngineBundle, EngineChannelIdentity, EngineDeviceList,
     EngineEncryptedRef, EngineEpochRef, EngineForkStatement, EngineIdentityRecord, EngineMember,
     EngineProvisionParams, EngineRotationProof, EngineSealedField, EngineSealedGateSeed,
-    EngineSealedMessage, EngineSignedCapability,
+    EngineSealedMessage, EngineSignedCapability, MAX_INSTANT,
 };
 
 fn to_js<T: serde::Serialize>(value: &T) -> Result<JsValue, JsError> {
     serde_wasm_bindgen::to_value(value).map_err(JsError::from)
+}
+
+/// A JavaScript number arriving as an instant, or a refusal.
+///
+/// ⛔⛔ **`as u64` is not a conversion, it is a saturation** — and it is the only place in this binding
+/// where a timestamp crosses as an `f64` rather than through serde. `NaN` and any negative both become
+/// `0`, so `Date.parse` of something unparseable silently mints a device key dated 1970; anything past
+/// the range clamps. Neither is visible to the engine afterwards, because by the time it sees the value
+/// it is an ordinary integer that says something false.
+///
+/// ⚡ The bound it is measured against is [`wisy_engine::MAX_INSTANT`], the same one every reading rule
+/// uses — this adds *whole, finite and not negative*, which are questions only an `f64` raises.
+fn instant(ms: f64) -> Result<u64, JsError> {
+    if !(0.0..=MAX_INSTANT as f64).contains(&ms) || ms.fract() != 0.0 {
+        return Err(JsError::new(
+            "an instant must be a whole number of milliseconds this protocol can carry",
+        ));
+    }
+    Ok(ms as u64)
 }
 
 fn from_js<T: serde::de::DeserializeOwned>(value: JsValue) -> Result<T, JsError> {
@@ -91,7 +110,11 @@ impl WasmEngine {
         device_id: String,
         created_at: f64,
     ) -> Result<JsValue, JsError> {
-        to_js(&self.inner.mint_device_key(&device_id, created_at as u64)?)
+        to_js(
+            &self
+                .inner
+                .mint_device_key(&device_id, instant(created_at)?)?,
+        )
     }
 
     /// Reproduce a device key from the seed the host stored, and hold it under `keyId`.
@@ -708,7 +731,7 @@ mod tests {
     use wasm_bindgen_test::wasm_bindgen_test;
     use wisy_engine::{
         EngineAdmission, EngineChannelIdentity, EngineCreatedGate, EngineDeviceKeyMint,
-        EngineMember, EnginePolicy, EngineProvisionParams, EngineResolvedIdentity, MAX_INSTANT,
+        EngineMember, EnginePolicy, EngineProvisionParams, EngineResolvedIdentity,
     };
 
     /// The channel these tests are about: Alice's, at rkey `chan`. ⓘ A channel is the pair, so it
@@ -1377,6 +1400,54 @@ mod tests {
                 MAX_INSTANT + 1,
             )
             .is_err());
+    }
+
+    #[wasm_bindgen_test]
+    fn an_instant_this_browser_cannot_hold_never_reaches_a_record() {
+        // ⛔⛔ **The same bound, on the two instants a client actually chooses.** A window is a caller's
+        // literal; `createdAt` comes off `Date.now()` — which is exactly why it was the one left
+        // unbounded, and exactly why a *wrong* clock is how it goes past the bound rather than a
+        // hostile one.
+        let mut alice =
+            WasmEngine::from_identity_seed("did:plc:alice".into(), &identity_seed(1)).unwrap();
+        let am = member(&mut alice, true);
+
+        // ⛔⛔ **The fault itself, caught in the act, on the field that had no rule.** An epoch's date
+        // past the bound does not reach a rule *here at all*: `serde_wasm_bindgen` cannot put the value
+        // in a JS object, so the call dies in the **marshaller** — with no name, nothing a person can
+        // act on, and no way for a caller to tell it from a bug in their own params.
+        //
+        // ⚡⚡ **Which is the whole argument for the bound living in the protocol.** This runtime cannot
+        // even express the bad record, so it can never be the one that refuses it by name; the runtimes
+        // that carry `u64` exactly (N-API, uniffi) hand it straight to the engine, and *that* is where
+        // the named refusal has to be — and is.
+        let dated = |created_at: u64| {
+            let mut p = params(1, None, vec![am.clone()]);
+            p.created_at = created_at;
+            to_js(&p)
+        };
+        for claimed in [MAX_INSTANT + 1, u64::MAX] {
+            assert!(
+                dated(claimed).is_err(),
+                "{claimed} cannot cross this boundary at all"
+            );
+        }
+        // ⓘ The positive control is the bound itself: it crosses, and the engine mints at it. ⇒ what
+        // fails above is being **past** the last instant a JavaScript number holds exactly.
+        assert!(alice.provision_epoch(dated(MAX_INSTANT).unwrap()).is_ok());
+
+        // ⛔⛔ **And the one argument in this whole binding that crosses as an `f64`.** `as u64` is a
+        // saturation, not a conversion: without the check, `NaN` and `-1` both mint a device key dated
+        // 1970 and nothing downstream can tell. ⓘ `MAX_SAFE_INTEGER` itself is refused here for the
+        // *engine's* reason — a device key's `notAfter` is derived, so its window would end past the
+        // bound even though its `createdAt` does not.
+        assert!(alice.mint_device_key("dev".into(), NOW).is_ok());
+        for bad in [f64::NAN, -1.0, 0.5, f64::INFINITY, MAX_INSTANT as f64 + 2.0] {
+            assert!(
+                alice.mint_device_key("dev".into(), bad).is_err(),
+                "{bad} is not an instant"
+            );
+        }
     }
 
     fn chan_identity() -> EngineChannelIdentity {

@@ -12,6 +12,11 @@ marshalling.
 - Compound values cross as plain JS objects via `serde` (`Env::to_js_value` / `from_js_value`): keys are
   `camelCase`, byte fields are Node `Buffer`s, and numbers (`epochNumber`, `pos`, `createdAt`) are plain
   JS `number`s.
+- **Every instant is a millisecond timestamp bounded by `MAX_INSTANT`, which is exactly
+  `Number.MAX_SAFE_INTEGER`.** `createdAt`, `notBefore` and `notAfter` all carry it, so a record this
+  binding accepts is one a browser peer can read back unchanged. ⚠ N-API carries `u64` exactly and hands
+  these back as `BigInt`s — which is why the bound belongs to the protocol rather than to whichever
+  runtime would have noticed.
 - Every fallible call throws a JS `Error` on failure, carrying the engine's fixed, secret-free message.
 
 Compound params/returns are typed `unknown` in the generated `.d.ts` for now; the consumers layer their
