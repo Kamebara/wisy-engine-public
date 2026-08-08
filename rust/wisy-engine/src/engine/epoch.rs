@@ -177,6 +177,12 @@ impl Engine {
     /// through this function, or through a gate redemption it has already vouched for
     /// ([`Engine::hold_redeemed`]), and never otherwise.
     ///
+    /// ⚡⚡ **And it is the only complete acceptance verdict this crate has.** Everything else exported
+    /// answers a narrower question and now says so in its name: [`verify_epoch_bundle`] is a record
+    /// against itself, [`inspect_epoch_transition`] is the chain rule with no identities and therefore
+    /// no admission signatures. ⓘ A caller deciding whether to *trust* an epoch calls this one; the
+    /// others are for inspecting a record it has not decided about.
+    ///
     /// What it establishes, in order:
     ///
     /// 1. **Where this epoch stands is the engine's own state, never the caller's account of it.** A
@@ -186,7 +192,7 @@ impl Engine {
     ///    delivery is not a fault.
     /// 2. The bundle is intact and self-consistent, and the chain rule accepts it: the right height, a
     ///    minter the previous signed set names, roles nobody restated
-    ///    ([`verify_epoch_transition`] / [`verify_epoch_genesis`]).
+    ///    ([`check_transition_rule`] / [`verify_epoch_genesis`]).
     /// 3. **Every resolved identity record is verified here, and every fact is derived from what
     ///    survived.** The signing key, the sequence, and which device keys were live at the epoch's
     ///    signed instant are read off the verified record, never off an argument — and one DID
@@ -412,9 +418,7 @@ impl Engine {
             // ⓘ The founder is the policy authority `mayMint: creator` reads. They are the same DID
             // until D6's transfer separates governing a channel from having founded it; the chain rule
             // will read the founder either way, which is why the state keys on it.
-            Some(previous) => {
-                verify_epoch_transition_with(previous, bundle, &founded_by, &issuer_fps)?
-            }
+            Some(previous) => check_transition_rule(previous, bundle, &founded_by, &issuer_fps)?,
         };
 
         // 7b · ⚡⚡ **And the bytes were made by the parties the rule just said they had to be.** The

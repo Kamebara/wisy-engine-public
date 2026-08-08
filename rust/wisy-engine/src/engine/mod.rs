@@ -517,7 +517,7 @@ mod session;
 #[cfg(test)]
 mod tests;
 
-pub use acceptance::{verify_epoch_bundle, verify_epoch_genesis, verify_epoch_transition};
+pub use acceptance::{inspect_epoch_transition, verify_epoch_bundle, verify_epoch_genesis};
 pub use convert::{branch_id, default_policy};
 pub use dna_code::{create_dna, decode_dna, encode_dna};
 pub use gates::create_question_gate;

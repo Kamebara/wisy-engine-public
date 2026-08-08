@@ -253,6 +253,162 @@
       "signatureHex": "d07c79f17824f4f17ffd67f093a52707f27b997a8d864eeea026b175f04dc03ad646bb4d751560e697b45907f1d2952eac0cca2c1ed0883e91e85bea2c10a20f"
     }
   ],
+  "admissionCapability": [
+    {
+      "note": "an invite from a member, named by the very bytes its signature covers",
+      "issuerSeedHex": "5151515151515151515151515151515151515151515151515151515151515151",
+      "issuerPublicHex": "c050c5637a44fa8629fff3cccce2300cb362a63d99d95fc54145266f4332445a",
+      "capability": {
+        "v": 1,
+        "foundedBy": "did:plc:alice",
+        "channelId": "chan",
+        "joinerDid": "did:plc:zzz",
+        "mode": "invite",
+        "issuer": "did:plc:bbb",
+        "issuerSigningFp": "miv/GExEPG/GKJ+h2l+4p0QqxQEZIH3Of4RFE5aVEgQ=",
+        "rulesVersion": 1,
+        "notBefore": 1721800000000,
+        "notAfter": 4102444800000
+      },
+      "transcriptHex": "11000000776973797c76357c61646d69742d63617001000000000000000d0000006469643a706c633a616c696365040000006368616e0b0000006469643a706c633a7a7a7a06000000696e766974650b0000006469643a706c633a6262622c0000006d69762f4745784550472f474b4a2b68326c2b34703051717851455a4948334f66345246453561564567513d0100000000000000000247e39001000000d8c32cbb030000",
+      "capabilityId": "3AWe/PA5w0169nwrolgW3D7KHhc6p6j6qY3jf2J8HBY=",
+      "signatureHex": "a668e1e779bc53cdcc8a10806a0bbf0e44fcc90ab2f41f5d23661d0d3d5d4364f274619d3f1f5c70c3504b9a027a5665c7d7fb51559aea31bf833de51eee5c07"
+    },
+    {
+      "note": "a gate capability: the issuer IS a key, no signing fingerprint, and a channel id carrying the old separator",
+      "issuerSeedHex": "5454545454545454545454545454545454545454545454545454545454545454",
+      "issuerPublicHex": "9f49439e9db095bc4111ed25d35795d831bc55a047f4b1d7f6aee3777bb41220",
+      "capability": {
+        "v": 1,
+        "foundedBy": "did:plc:alice",
+        "channelId": "chan|other",
+        "joinerDid": "did:web:example.com",
+        "mode": "gate",
+        "issuer": "n0lDnp2wlbxBEe0l01eV2DG8VaBH9LHX9q7jd3u0EiA=",
+        "issuerSigningFp": "",
+        "rulesVersion": 1,
+        "notBefore": 0,
+        "notAfter": 0
+      },
+      "transcriptHex": "11000000776973797c76357c61646d69742d63617001000000000000000d0000006469643a706c633a616c6963650a0000006368616e7c6f74686572130000006469643a7765623a6578616d706c652e636f6d04000000676174652c0000006e306c446e7032776c6278424565306c303165563244473856614248394c48583971376a643375304569413d00000000010000000000000000000000000000000000000000000000",
+      "capabilityId": "BICVEawF0xXLN3m6Qn81LtUu5WC3jEgvBHYMFl3iktQ=",
+      "signatureHex": "9f4c44bca3804cdd53b2ad5fd7b5a1a8f435a6faf14aee5e8d28fa4ea0aac67bd439366c0f135a2a6b701db8ebd6eaeaaba5228ec64864255bc22f1404119a04"
+    }
+  ],
+  "admissionRedemption": [
+    {
+      "note": "spent at one height, on one predecessor, into one exact membership",
+      "joinerSeedHex": "5252525252525252525252525252525252525252525252525252525252525252",
+      "joinerPublicHex": "2012cb90ca60e8e5d8daf66e2272d2233e0486d557e8c66141ed8920177d7eb7",
+      "redemption": {
+        "v": 1,
+        "foundedBy": "did:plc:alice",
+        "channelId": "chan",
+        "joinerDid": "did:plc:zzz",
+        "capabilityId": "3AWe/PA5w0169nwrolgW3D7KHhc6p6j6qY3jf2J8HBY=",
+        "previousBranchId": "++MU9pn22+N4lvhlmKJhvtjZKPiBk/mhqEphjY/6/+Q=",
+        "epochNumber": 2,
+        "nextMemberSetHash": "KWnR0h2je1RsaDdBXcqNLD7AWxkcXCHZKYlW6DOMXkA="
+      },
+      "transcriptHex": "14000000776973797c76357c61646d69742d72656465656d01000000000000000d0000006469643a706c633a616c696365040000006368616e0b0000006469643a706c633a7a7a7a2c000000334157652f50413577303136396e77726f6c67573344374b4868633670366a367159336a66324a384842593d2c0000002b2b4d5539706e32322b4e346c76686c6d4b4a6876746a5a4b5069426b2f6d68714570686a592f362f2b513d02000000000000002c0000004b576e523068326a65315273614464425863714e4c44374157786b635843485a4b596c5736444f4d586b413d",
+      "signatureHex": "ffcbab5981b4301ffefcd114dfdc0c9c6ffd7bee2c06a180d54ba9a3537ce1e7929be8034163e1bc7f36c5a81207d3754ff0e1e21476609520c77121c98f7801"
+    },
+    {
+      "note": "the gate capability's joiner, spending it at the same height",
+      "joinerSeedHex": "5555555555555555555555555555555555555555555555555555555555555555",
+      "joinerPublicHex": "c6822637c7d310ec57627be00ba259d253749f4aaf644470cffbe53a35f73242",
+      "redemption": {
+        "v": 1,
+        "foundedBy": "did:plc:alice",
+        "channelId": "chan|other",
+        "joinerDid": "did:web:example.com",
+        "capabilityId": "BICVEawF0xXLN3m6Qn81LtUu5WC3jEgvBHYMFl3iktQ=",
+        "previousBranchId": "++MU9pn22+N4lvhlmKJhvtjZKPiBk/mhqEphjY/6/+Q=",
+        "epochNumber": 2,
+        "nextMemberSetHash": "KWnR0h2je1RsaDdBXcqNLD7AWxkcXCHZKYlW6DOMXkA="
+      },
+      "transcriptHex": "14000000776973797c76357c61646d69742d72656465656d01000000000000000d0000006469643a706c633a616c6963650a0000006368616e7c6f74686572130000006469643a7765623a6578616d706c652e636f6d2c00000042494356456177463078584c4e336d36516e38314c745575355743336a4567764248594d466c33696b74513d2c0000002b2b4d5539706e32322b4e346c76686c6d4b4a6876746a5a4b5069426b2f6d68714570686a592f362f2b513d02000000000000002c0000004b576e523068326a65315273614464425863714e4c44374157786b635843485a4b596c5736444f4d586b413d",
+      "signatureHex": "6bcad82df03ca42fc2eedaedbb5cbb2e073497f86ae5b82bbb63accb36c279576ca5e08f1a9ee235377b3cb7c70fb9b905f90227bd04ad54091e669d05dce70e"
+    }
+  ],
+  "admissionsDigest": [
+    {
+      "note": "two exhibits given in the WRONG order, so the joiner sort has work to do; the reversed input must hash the same",
+      "exhibits": [1, 0],
+      "digest": "JgIq1rTBemt52dTNebpTAaNbBY4YhleK59NXzy6kMhY="
+    },
+    {
+      "note": "the empty list - an epoch that admits nobody digests THIS, and absent is not none",
+      "exhibits": [],
+      "digest": "azAtDM85sQ+6kXqHGmr8PSCZTIq19/cDt3XkYCUpVjk="
+    }
+  ],
+  "epochBundle": [
+    {
+      "note": "a height-2 bundle under a gate, carrying the two exhibits above",
+      "minterSeedHex": "5353535353535353535353535353535353535353535353535353535353535353",
+      "minterPublicHex": "f80cccdce4ae1c07ae208a2adf99a310ae4207e0306fa0236110b06827bbb8d0",
+      "header": {
+        "protocolVersion": 5,
+        "channelId": "chan",
+        "epochId": "chan_epoch_2",
+        "epochNumber": 2,
+        "previousEpochId": "chan_epoch_1",
+        "createdBy": "did:plc:alice",
+        "createdAt": 1721800000001,
+        "memberSetHash": "KWnR0h2je1RsaDdBXcqNLD7AWxkcXCHZKYlW6DOMXkA=",
+        "previousMemberSetHash": "hash-of-1",
+        "previousBranchId": "++MU9pn22+N4lvhlmKJhvtjZKPiBk/mhqEphjY/6/+Q=",
+        "epochKeyCommitment": "iFNR3KV58XXr7OD2fYTiJY74psOPS6erwP+VPiF60OQ=",
+        "policy": {
+          "rulesVersion": 1,
+          "join": "gated",
+          "gate": { "kind": "epoch-code", "verifyKey": "n0lDnp2wlbxBEe0l01eV2DG8VaBH9LHX9q7jd3u0EiA=" },
+          "mayMint": "any-member",
+          "mayAdmit": "operators",
+          "mayChangePolicy": "creator"
+        },
+        "deviceWrapsDigest": "u6Xv91FEBUYKJqOZwdm/MlRBkMHTpcP3stEvQdhpl4U=",
+        "deviceClaimsDigest": "XkmBgMN3bIVt6gwymVckKE1y/bmmO9em26R0onighYY=",
+        "admissionsDigest": "JgIq1rTBemt52dTNebpTAaNbBY4YhleK59NXzy6kMhY="
+      },
+      "transcriptHex": "14000000776973797c76357c65706f63682d62756e646c650500000000000000040000006368616e0c0000006368616e5f65706f63685f320200000000000000010c0000006368616e5f65706f63685f310d0000006469643a706c633a616c696365010247e3900100002c0000004b576e523068326a65315273614464425863714e4c44374157786b635843485a4b596c5736444f4d586b413d0109000000686173682d6f662d31012c0000002b2b4d5539706e32322b4e346c76686c6d4b4a6876746a5a4b5069426b2f6d68714570686a592f362f2b513d2c00000069464e52334b563538585872374f4432665954694a59373470734f505336657277502b5650694636304f513d0100000000000000050000006761746564010a00000065706f63682d636f6465012c0000006e306c446e7032776c6278424565306c303165563244473856614248394c48583971376a643375304569413d0a000000616e792d6d656d626572090000006f70657261746f72730700000063726561746f722c00000075365876393146454255594b4a714f5a77646d2f4d6c52426b4d48547063503373744576516468706c34553d2c000000586b6d42674d4e3362495674366777796d56636b4b4531792f626d6d4f39656d323652306f6e69676859593d2c0000004a67497131725442656d74353264544e6562705441614e6242593459686c654b35394e587a79366b4d68593d",
+      "branchId": "kI+RMo9TUN71aK4vVJjX+5dIFeZ+oz+aBqxiU8t3hvQ=",
+      "signatureHex": "6f2ff59092391a60f9e04b5380999f88470589abe2162dbe68d6d56c9abd04e4f52e86db9d199885db703b43d0e063afaeb110008da5aafb5ecc9cb0e11fc707"
+    },
+    {
+      "note": "a genesis-shaped bundle: no predecessor, no gate, and the EMPTY admissions digest rather than an omitted field",
+      "minterSeedHex": "5353535353535353535353535353535353535353535353535353535353535353",
+      "minterPublicHex": "f80cccdce4ae1c07ae208a2adf99a310ae4207e0306fa0236110b06827bbb8d0",
+      "header": {
+        "protocolVersion": 5,
+        "channelId": "chan",
+        "epochId": "chan_epoch_1",
+        "epochNumber": 1,
+        "previousEpochId": null,
+        "createdBy": "did:plc:alice",
+        "createdAt": 1721800000000,
+        "memberSetHash": "hash-of-1",
+        "previousMemberSetHash": null,
+        "previousBranchId": null,
+        "epochKeyCommitment": "iFNR3KV58XXr7OD2fYTiJY74psOPS6erwP+VPiF60OQ=",
+        "policy": {
+          "rulesVersion": 1,
+          "join": "invite",
+          "gate": null,
+          "mayMint": "any-member",
+          "mayAdmit": "any-member",
+          "mayChangePolicy": "operators"
+        },
+        "deviceWrapsDigest": "u6Xv91FEBUYKJqOZwdm/MlRBkMHTpcP3stEvQdhpl4U=",
+        "deviceClaimsDigest": "XkmBgMN3bIVt6gwymVckKE1y/bmmO9em26R0onighYY=",
+        "admissionsDigest": "azAtDM85sQ+6kXqHGmr8PSCZTIq19/cDt3XkYCUpVjk="
+      },
+      "transcriptHex": "14000000776973797c76357c65706f63682d62756e646c650500000000000000040000006368616e0c0000006368616e5f65706f63685f310100000000000000000d0000006469643a706c633a616c696365000247e39001000009000000686173682d6f662d3100002c00000069464e52334b563538585872374f4432665954694a59373470734f505336657277502b5650694636304f513d010000000000000006000000696e7669746500000a000000616e792d6d656d6265720a000000616e792d6d656d626572090000006f70657261746f72732c00000075365876393146454255594b4a714f5a77646d2f4d6c52426b4d48547063503373744576516468706c34553d2c000000586b6d42674d4e3362495674366777796d56636b4b4531792f626d6d4f39656d323652306f6e69676859593d2c000000617a4174444d383573512b366b587148476d72385053435a54497131392f63447433586b59435570566a6b3d",
+      "branchId": "l7rrjuEfUeu0p4P9r4kSH6pdmDIbx9SatvGJFeaYhTQ=",
+      "signatureHex": "a07af0aaae9a8d3194ca83018497d2638884ce1b9c03074d4f7f42527491cf1782dd23fc8b91b41e9ed0b5b304df92911bed4546817b895ffeed7467bba2ea03"
+    }
+  ],
   "sealedField": [
     {
       "purpose": "channel-name",

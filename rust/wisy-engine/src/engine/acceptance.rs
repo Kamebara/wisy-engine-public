@@ -501,37 +501,42 @@ pub(super) fn head_of(channel: &EngineChannelIdentity, state: &ChannelState) -> 
     }
 }
 
-/// Whether `next` is the chain's height after `previous`, and what it changed.
+/// What the chain rule alone says about `next` following `previous` — **structure, and not a verdict**.
 ///
-/// ⚡ **The other half of [`verify_epoch_bundle`], and neither is the other.** That one proves a
-/// bundle is intact and self-consistent; a stranger can produce one of those for a channel they have
-/// never been in, because an ECDH wrap is addressed to a *published* public key. This one says
-/// whether the chain accepts it: the right height, a minter the previous signed set names, and roles
-/// nobody restated on the way through.
+/// ⛔⛔ **This was called `verifyEpochTransition`, and the name was the defect.** It reads like the whole
+/// security answer for a pair of records and it is not one: it holds no identities, so it verifies **no
+/// signature on an admission exhibit**. Under `gated` every structural field of a forgery can be right —
+/// the mode matches the door, the issuer *is* the verify key the predecessor's policy names, the
+/// redemption binds this predecessor, this height and this exact membership — and the only thing wrong
+/// with it is the one thing this form cannot look at. ⇒ it returned `Ok`, which is [[D64.1]]'s rule
+/// arriving one level up: **an unchecked field is one a reader eventually mistakes for a checked one,
+/// and so is an unchecked half of a verdict.**
 ///
-/// ⚡⚡ **It verifies both bundles itself, and that is the point.** This reads two member sets, and a
-/// member set nobody checked is a list its own author chose — so an earlier draft asked the caller to
-/// verify first. A rule whose safety depends on four callers each remembering a second call is the
-/// same divergence this function exists to end, one indirection further along. The cost is one extra
-/// signature check per step of a sweep, which is nothing beside the fetch that produced the record.
+/// ⚡⚡ **[`Engine::accept_epoch`] is the only complete acceptance verdict, and nothing else claims to
+/// be.** What this is for is inspection — *what would this record change, and does it hold together as
+/// a step* — which is a real question with a display behind it, and it keeps its answer. What it stops
+/// doing is answering it under a name that promises more.
 ///
-/// ⚠ It is not an identity check. That the signing key belongs to `createdBy` is the identity
+/// What it does establish: both bundles verify against their own signatures and digests, the height
+/// follows, the minter is somebody the predecessor's signed set names, roles were not restated, and the
+/// door's *structural* obligations are met. ⚡ It verifies both bundles itself rather than asking the
+/// caller to — a member set nobody checked is a list its own author chose, and that includes the
+/// predecessor's.
+///
+/// ⚠ It is not an identity check either. That the signing key belongs to `createdBy` is the identity
 /// record's job and is out of band by design.
 ///
 /// `creator_did` is the channel's creator, which a caller walking a chain already established with
 /// [`verify_epoch_genesis`]. It is what `mayMint`/`mayAdmit: creator` are measured against.
-/// ⚠⚠ **This form knows no identities, so it can credit no invite.** An invite's issuer is checked
-/// against the signing-key fingerprint their identity record publishes, and that is a fact about
-/// records this function is never handed — so it passes an empty set, and an issuer nothing resolved is
-/// a **refusal** rather than a skip. ⇒ a channel using `invite` is verified through
-/// [`Engine::accept_epoch`], which derives those fingerprints from evidence it has verified itself.
-/// ⓘ Fail-closed by construction: an empty map can only ever refuse.
-pub fn verify_epoch_transition(
+/// ⓘ Knowing no identities, it can credit no invite: an issuer nothing resolved is a **refusal** rather
+/// than a skip, so an `invite` channel is refused here rather than half-checked. Fail-closed by
+/// construction — an empty map can only ever refuse. `gated` is the case that reaches the end.
+pub fn inspect_epoch_transition(
     previous: &EngineBundle,
     next: &EngineBundle,
     creator_did: &str,
 ) -> Result<EngineTransitionDelta> {
-    verify_epoch_transition_with(previous, next, creator_did, &BTreeMap::new())
+    check_transition_rule(previous, next, creator_did, &BTreeMap::new())
 }
 
 /// The same rule, judged against the issuer signing-key fingerprints a caller **verified for itself**.
@@ -541,7 +546,11 @@ pub fn verify_epoch_transition(
 /// state the fingerprint of a key it holds, with every other check still passing. The only caller is
 /// [`Engine::accept_epoch`], which derives them from records it verified, continued from the anchor,
 /// and that the coverage rule confirmed this epoch cites.
-pub(super) fn verify_epoch_transition_with(
+///
+/// ⚠ And it is still only the rule. The exhibits' signatures are checked by
+/// [`verify_admission_signatures`], **after** this, because this is what establishes whose key they had
+/// to be signed under — see [`Engine::accept_epoch`], which is where the two are put together.
+pub(super) fn check_transition_rule(
     previous: &EngineBundle,
     next: &EngineBundle,
     creator_did: &str,
@@ -580,7 +589,12 @@ pub(super) fn verify_epoch_transition_with(
 /// A channel's identifier is the rkey of a record in its creator's own repository, so who the creator
 /// is cannot be moved by an index. That anchor is the whole of the genesis rule.
 ///
-/// Verifies the bundle itself first, for the reason given on [`verify_epoch_transition`].
+/// Verifies the bundle itself first, for the reason given on [`inspect_epoch_transition`].
+///
+/// ⚡⚡ **And it is a whole answer where that one is a half, because a genesis record carries no
+/// exhibits.** An admission proof names a predecessor, and genesis has none — so an epoch that starts
+/// a chain and carries one is refused rather than read, and there is no unchecked document left for
+/// this to be silent about. ⓘ Still not an identity check, for the reason above.
 pub fn verify_epoch_genesis(first: &EngineBundle, creator_did: &str) -> Result<()> {
     verify_epoch_bundle(first)?;
     let entries = entries_of(first);

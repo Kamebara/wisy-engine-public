@@ -70,6 +70,17 @@ Increment 2 — identity keygen + the compositions and AEAD:
   value, so the reference client cannot express it at all.
 - **Message ratchet** — chain keys at positions 0–2 and a full `seal_v2` ciphertext. Both derive from
   the `msg-chain` label, which takes three segments.
+- **The door, end to end** — a capability's signing transcript, its **derived** id and its signature,
+  for both an invite and a gate; a redemption's transcript and signature under the joiner's own key;
+  the `admissionsDigest` over both exhibits **and over the empty list**; and a full epoch-bundle
+  transcript, branch id and signature carrying that digest. ⚠⚠ A registry head added to `catalog.json`
+  pins the *name and its framing* and nothing else — it says nothing about which fields go into the
+  document under that head, or in what order. These are the vectors that do.
+  - The digest is asserted over the exhibits **reversed**, which is what makes the joiner sort a rule
+    rather than a habit of whoever built the list.
+  - The genesis-shaped bundle carries the **empty** digest rather than omitting the field: *absent* and
+    *none* must be different bytes, or a stripped list reads as an epoch that honestly admitted nobody.
+  - ⓘ Computed by `reference.mts` first and pinned from there, so the engine is the party agreeing.
 
 ## Regenerate
 

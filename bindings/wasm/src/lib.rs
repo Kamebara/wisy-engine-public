@@ -579,26 +579,32 @@ pub fn verify_epoch_bundle(bundle: JsValue) -> Result<(), JsError> {
     Ok(())
 }
 
-/// Whether `next` is the chain's height after `previous`, and what it changed — `{ added, removed }`,
-/// both DID-sorted. Throws when it is not the next height, when the minter is not named by the
-/// previous signed member set, or when a role was restated on the way through.
+/// What the chain rule alone says about `next` following `previous` — structure, and **not a security
+/// verdict**. Returns `{ added, removed }`, both DID-sorted; throws the objection otherwise.
 ///
-/// Both bundles must have passed `verifyEpochBundle` first: this reads their member sets, and a
-/// member set nobody checked is a list its own author chose.
+/// ⛔ **It was called `verifyEpochTransition`, and the name promised more than it does.** It holds no
+/// identity records, so it verifies **no signature on an admission exhibit**: under `gated` a forged
+/// capability whose every structural field is right passes here. `Engine.acceptEpoch` is the only
+/// complete acceptance verdict, and a caller deciding whether to trust an epoch wants that one.
+///
+/// What this does establish: both bundles verify against their own signatures and digests, the height
+/// follows, the minter is somebody the predecessor's signed member set names, no role was restated,
+/// and the door's structural obligations are met. It verifies both bundles itself, so a caller cannot
+/// forget to.
 ///
 /// ⚠ `removed` is reported, never validated — this layer cannot tell a departure from an outage.
 ///
 /// `creatorDid` is the channel's creator — the DID `mayMint`/`mayAdmit: creator` are measured
 /// against. A caller walking a chain already holds it from `verifyEpochGenesis`.
-#[wasm_bindgen(js_name = verifyEpochTransition)]
-pub fn verify_epoch_transition(
+#[wasm_bindgen(js_name = inspectEpochTransition)]
+pub fn inspect_epoch_transition(
     previous: JsValue,
     next: JsValue,
     creator_did: String,
 ) -> Result<JsValue, JsError> {
     let previous: EngineBundle = from_js(previous)?;
     let next: EngineBundle = from_js(next)?;
-    to_js(&engine::verify_epoch_transition(
+    to_js(&engine::inspect_epoch_transition(
         &previous,
         &next,
         &creator_did,
@@ -1066,7 +1072,7 @@ mod tests {
 
         verify_epoch_genesis(first.clone(), "did:plc:alice".into()).unwrap();
         let delta: wisy_engine::EngineTransitionDelta = serde_wasm_bindgen::from_value(
-            verify_epoch_transition(first.clone(), second, "did:plc:alice".into()).unwrap(),
+            inspect_epoch_transition(first.clone(), second, "did:plc:alice".into()).unwrap(),
         )
         .unwrap();
         assert_eq!(delta.added, vec!["did:plc:bob".to_string()]);
@@ -1076,7 +1082,7 @@ mod tests {
         // verifies. What refuses it is that he arrived at that height as an operator.
         let bobs = bob.provision_epoch(at(2, Some(&head), promoted)).unwrap();
         verify_epoch_bundle(bobs.clone()).unwrap();
-        assert!(verify_epoch_transition(first, bobs, "did:plc:alice".into()).is_err());
+        assert!(inspect_epoch_transition(first, bobs, "did:plc:alice".into()).is_err());
     }
 
     // ⚡ The catalog crossing to JS unchanged. What this adds over the Rust test is exactly that — the

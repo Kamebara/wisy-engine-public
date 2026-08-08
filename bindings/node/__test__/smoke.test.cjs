@@ -10,7 +10,7 @@ const {
   verifyIdentityRecord,
   verifyIdentitySuccessor,
   verifyEpochBundle,
-  verifyEpochTransition,
+  inspectEpochTransition,
   verifyEpochGenesis,
   deriveChannelRef,
   sealChannelField,
@@ -382,7 +382,7 @@ test('the transition rule crosses N-API and still refuses a self-promotion', () 
   const second = at(alice, 2, first, [member(alice, true), member(bob, false)]);
 
   verifyEpochGenesis(first, 'did:plc:alice');
-  const delta = verifyEpochTransition(first, second, 'did:plc:alice');
+  const delta = inspectEpochTransition(first, second, 'did:plc:alice');
   assert.deepEqual(delta.added, ['did:plc:bob']);
   assert.deepEqual(delta.removed, []);
 
@@ -390,13 +390,13 @@ test('the transition rule crosses N-API and still refuses a self-promotion', () 
   // What refuses it is that he is an operator at a height where nobody made him one.
   const bobs = at(bob, 2, first, [member(alice, true), member(bob, true)]);
   verifyEpochBundle(bobs);
-  assert.throws(() => verifyEpochTransition(first, bobs, 'did:plc:alice'));
+  assert.throws(() => inspectEpochTransition(first, bobs, 'did:plc:alice'));
 });
 
-// The transition verifier checks its own inputs, so a caller that forgets to verify the previous
-// epoch is not the thing standing between a forged member set and an accepted chain. Writing yourself
-// into the PREVIOUS set is how a stranger becomes somebody it named.
-test('the transition verifier does not take the previous epoch on trust', () => {
+// The structural check reads its own inputs, so a caller that forgets to verify the previous epoch is
+// not the thing standing between a forged member set and an accepted chain. Writing yourself into the
+// PREVIOUS set is how a stranger becomes somebody it named.
+test('the structural check does not take the previous epoch on trust', () => {
   const alice = Engine.fromIdentitySeed('did:plc:alice', identitySeed(8));
   const mallory = Engine.fromIdentitySeed('did:plc:mallory', identitySeed(9));
 
@@ -404,7 +404,7 @@ test('the transition verifier does not take the previous epoch on trust', () => 
   const hers = at(mallory, 2, first, [member(alice, true), member(mallory, false)]);
 
   first.memberSet.push({ did: 'did:plc:mallory', isOperator: false });
-  assert.throws(() => verifyEpochTransition(first, hers, 'did:plc:alice'));
+  assert.throws(() => inspectEpochTransition(first, hers, 'did:plc:alice'));
 });
 
 // Wrong key fails closed: a second identity cannot open a message of Alice's channel, because no root

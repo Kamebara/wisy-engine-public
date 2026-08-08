@@ -139,6 +139,89 @@ const messageSignatureTranscript = (
     field(ciphertext),
   );
 
+// The door's two documents, and the epoch's commitment to them.
+//
+// ⚡⚡ A capability says WHO MAY ENTER and a redemption says I AM ENTERING HERE, under two different
+// heads — one head would let a document signed as permission be spent as an entry. Written out field by
+// field, because the field order is the only thing a second author can disagree about.
+type CapabilityFields = {
+  v: number; foundedBy: string; channelId: string; joinerDid: string; mode: string;
+  issuer: string; issuerSigningFp: string;
+  rulesVersion: number; notBefore: number; notAfter: number;
+};
+type RedemptionFields = {
+  v: number; foundedBy: string; channelId: string; joinerDid: string; capabilityId: string;
+  previousBranchId: string; epochNumber: number; nextMemberSetHash: string;
+};
+
+const admitCapTranscript = (c: CapabilityFields): Uint8Array =>
+  concat(
+    text('wisy|v5|admit-cap'),
+    u64(c.v), text(c.foundedBy), text(c.channelId), text(c.joinerDid),
+    text(c.mode), text(c.issuer), text(c.issuerSigningFp),
+    u64(c.rulesVersion), u64(c.notBefore), u64(c.notAfter),
+  );
+
+const admitRedeemTranscript = (r: RedemptionFields): Uint8Array =>
+  concat(
+    text('wisy|v5|admit-redeem'),
+    u64(r.v), text(r.foundedBy), text(r.channelId), text(r.joinerDid),
+    text(r.capabilityId), text(r.previousBranchId), u64(r.epochNumber), text(r.nextMemberSetHash),
+  );
+
+// ⚡⚡ EACH EXHIBIT AS THE EXACT BYTES ITS OWN SIGNATURE COVERS, and the signatures are inside the
+// digest. Re-listing a capability's fields here would be a second place these two implementations can
+// disagree about what the document IS — and the one place they must not, since then the digest and the
+// signature would be talking about different records while both verifying.
+//
+// ⓘ Sorted by joiner DID, which is unique across a bundle by rule, so the order the exhibits ARRIVE in
+// cannot change the answer. The vectors hand them over reversed for exactly that reason.
+type Exhibit = { c: CapabilityFields; cSig: Uint8Array; r: RedemptionFields; rSig: Uint8Array };
+
+async function admissionsDigest(exhibits: Exhibit[]): Promise<string> {
+  const sorted = [...exhibits].sort((a, b) =>
+    a.c.joinerDid < b.c.joinerDid ? -1 : a.c.joinerDid > b.c.joinerDid ? 1 : 0);
+  return b64(await sha256(concat(
+    text('wisy|v5|admissions'),
+    u64(sorted.length),
+    ...sorted.flatMap((e) => [
+      field(admitCapTranscript(e.c)), field(e.cSig),
+      field(admitRedeemTranscript(e.r)), field(e.rSig),
+    ]),
+  )));
+}
+
+// The epoch bundle's own signed header. ⓘ The policy goes in INLINE rather than as a digest: six small
+// fixed fields, so a digest would be an indirection with nothing behind it. ⚠ The gate is written as two
+// separate optionals, which is why a channel with no gate and a channel whose gate has an empty verify
+// key are different bytes.
+type PolicyFields = {
+  rulesVersion: number; join: string;
+  gate: { kind: string; verifyKey: string } | null;
+  mayMint: string; mayAdmit: string; mayChangePolicy: string;
+};
+type HeaderFields = {
+  protocolVersion: number; channelId: string; epochId: string; epochNumber: number;
+  previousEpochId: string | null; createdBy: string; createdAt: number;
+  memberSetHash: string; previousMemberSetHash: string | null; previousBranchId: string | null;
+  epochKeyCommitment: string; policy: PolicyFields;
+  deviceWrapsDigest: string; deviceClaimsDigest: string; admissionsDigest: string;
+};
+
+const epochBundleTranscript = (h: HeaderFields): Uint8Array =>
+  concat(
+    text('wisy|v5|epoch-bundle'),
+    u64(h.protocolVersion), text(h.channelId), text(h.epochId), u64(h.epochNumber),
+    optText(h.previousEpochId), text(h.createdBy), u64(h.createdAt),
+    text(h.memberSetHash), optText(h.previousMemberSetHash), optText(h.previousBranchId),
+    text(h.epochKeyCommitment),
+    u64(h.policy.rulesVersion), text(h.policy.join),
+    optText(h.policy.gate ? h.policy.gate.kind : null),
+    optText(h.policy.gate ? h.policy.gate.verifyKey : null),
+    text(h.policy.mayMint), text(h.policy.mayAdmit), text(h.policy.mayChangePolicy),
+    text(h.deviceWrapsDigest), text(h.deviceClaimsDigest), text(h.admissionsDigest),
+  );
+
 // The member-set snapshot is not a label either — it is a signing transcript, hashed rather than fed to
 // a KDF — but it is built with the same encoder: the domain, the count, then a did and a role per entry.
 const memberSetTranscript = (entries: { did: string; role: string }[]): Uint8Array =>
@@ -298,6 +381,19 @@ type MessageSignatureVec = {
 type DeviceSignatureVec = MessageSignatureVec & {
   deviceSeedHex: string; signingPublicHex: string; signatureHex: string;
 };
+type CapabilityVec = {
+  note: string; issuerSeedHex: string; issuerPublicHex: string; capability: CapabilityFields;
+  transcriptHex: string; capabilityId: string; signatureHex: string;
+};
+type RedemptionVec = {
+  note: string; joinerSeedHex: string; joinerPublicHex: string; redemption: RedemptionFields;
+  transcriptHex: string; signatureHex: string;
+};
+type AdmissionsDigestVec = { note: string; exhibits: number[]; digest: string };
+type EpochBundleVec = {
+  note: string; minterSeedHex: string; minterPublicHex: string; header: HeaderFields;
+  transcriptHex: string; branchId: string; signatureHex: string;
+};
 
 const here = dirname(fileURLToPath(import.meta.url));
 const vectors = JSON.parse(readFileSync(join(here, 'protocol5.json'), 'utf8')) as {
@@ -307,6 +403,10 @@ const vectors = JSON.parse(readFileSync(join(here, 'protocol5.json'), 'utf8')) a
   identity: IdentityVec[];
   messageSignature: MessageSignatureVec[];
   deviceSignature: DeviceSignatureVec[];
+  admissionCapability: CapabilityVec[];
+  admissionRedemption: RedemptionVec[];
+  admissionsDigest: AdmissionsDigestVec[];
+  epochBundle: EpochBundleVec[];
   sealedField: SealedFieldVec[];
   forkEvidence: {
     foundedBy: string; channelId: string; height: number; parent: string | null;
@@ -394,6 +494,77 @@ for (const c of vectors.deviceSignature) {
   expect(`deviceSignature signature ${c.senderKeyId}`,
     toHex(ed25519Sign(seed, transcript)), c.signatureHex);
 }
+
+// --- the door, end to end ---------------------------------------------------------------------------
+//
+// ⚡⚡ **Four claims, and each one is a place a second implementation could quietly differ.** What a
+// capability's signature covers; what a redemption's does; what an epoch's header commits to about both,
+// including the signatures themselves; and the whole bundle transcript with that commitment in it. ⓘ The
+// cross-links are asserted rather than assumed: the gate capability's issuer IS the gate key, each
+// redemption spends the capability beside it, and the bundle's digest IS the two exhibits' digest — so
+// the fixture cannot drift into being internally false while every individual vector still matches.
+const exhibits: Exhibit[] = [];
+
+for (const [i, c] of vectors.admissionCapability.entries()) {
+  const seed = fromHex(c.issuerSeedHex);
+  const transcript = admitCapTranscript(c.capability);
+  expect(`capability[${i}] issuer public`, toHex(ed25519Public(seed)), c.issuerPublicHex);
+  expect(`capability[${i}] transcript`, toHex(transcript), c.transcriptHex);
+  // ⚡ Derived from the bytes the issuer signed and from nothing else — a name a caller can choose is
+  // not a name (D64). ⓘ Same construction as `branchId` and `identityRecordId`: the transcript as ONE
+  // length-prefixed field under its own head.
+  expect(`capability[${i}] id`,
+    b64(await sha256(concat(text('wisy|v5|capability-id'), field(transcript)))), c.capabilityId);
+  expect(`capability[${i}] signature`, toHex(ed25519Sign(seed, transcript)), c.signatureHex);
+
+  const r = vectors.admissionRedemption[i]!;
+  const rSeed = fromHex(r.joinerSeedHex);
+  const rTranscript = admitRedeemTranscript(r.redemption);
+  expect(`redemption[${i}] joiner public`, toHex(ed25519Public(rSeed)), r.joinerPublicHex);
+  expect(`redemption[${i}] transcript`, toHex(rTranscript), r.transcriptHex);
+  expect(`redemption[${i}] signature`, toHex(ed25519Sign(rSeed, rTranscript)), r.signatureHex);
+  // The fixture's own coherence: this redemption spends this capability, and nothing else.
+  expect(`redemption[${i}] spends capability[${i}]`, c.capabilityId, r.redemption.capabilityId);
+
+  exhibits.push({
+    c: c.capability, cSig: ed25519Sign(seed, transcript),
+    r: r.redemption, rSig: ed25519Sign(rSeed, rTranscript),
+  });
+}
+
+// ⓘ A gate publishes no identity record, so its issuer is the verify key itself.
+expect('the gate capability names the gate key',
+  b64(ed25519Public(fromHex(vectors.admissionCapability[1]!.issuerSeedHex))),
+  vectors.admissionCapability[1]!.capability.issuer);
+
+for (const d of vectors.admissionsDigest) {
+  const chosen = d.exhibits.map((i) => exhibits[i]!);
+  expect(`admissionsDigest [${d.exhibits.join(',')}]`, await admissionsDigest(chosen), d.digest);
+  // ⚡⚡ **The same set in the other order is the same digest**, which is what makes the sort a rule
+  // rather than a habit of whoever built the list.
+  expect(`admissionsDigest [${d.exhibits.join(',')}] reversed`,
+    await admissionsDigest([...chosen].reverse()), d.digest);
+}
+
+for (const [i, b] of vectors.epochBundle.entries()) {
+  const seed = fromHex(b.minterSeedHex);
+  const transcript = epochBundleTranscript(b.header);
+  expect(`epochBundle[${i}] minter public`, toHex(ed25519Public(seed)), b.minterPublicHex);
+  expect(`epochBundle[${i}] transcript`, toHex(transcript), b.transcriptHex);
+  expect(`epochBundle[${i}] branchId`,
+    b64(await sha256(concat(text('wisy|v5|branch-id'), field(transcript)))), b.branchId);
+  expect(`epochBundle[${i}] signature`, toHex(ed25519Sign(seed, transcript)), b.signatureHex);
+}
+
+// ⓘ The height-2 bundle commits to the two exhibits, and the genesis-shaped one to the EMPTY list —
+// which is a digest and not an omission, so a stripped list cannot read as an honest rotation.
+expect('the bundle commits to the exhibits it carries',
+  await admissionsDigest(exhibits), vectors.epochBundle[0]!.header.admissionsDigest);
+expect('a bundle admitting nobody commits to the empty list',
+  await admissionsDigest([]), vectors.epochBundle[1]!.header.admissionsDigest);
+expect('the gate the policy names is the gate the capability was issued by',
+  vectors.epochBundle[0]!.header.policy.gate!.verifyKey,
+  vectors.admissionCapability[1]!.capability.issuer);
 
 // --- the transcript heads, against the catalog ------------------------------------------------------
 //

@@ -22,6 +22,9 @@ pub(super) fn refused(refusal: Refusal) -> EngineError {
             "the first epoch was not minted by the channel's creator"
         }
         Refusal::CreatorNotInGenesis => "the first epoch does not name its own creator",
+        Refusal::GenesisCarriesAdmissions => {
+            "the first epoch carries proofs of admission, which it cannot have"
+        }
         Refusal::MintedBeforeItsPredecessor { .. } => "it is dated before the epoch it follows",
         Refusal::BuiltOnADifferentPredecessor { .. } => {
             "it was built on a different member set from the epoch before it"

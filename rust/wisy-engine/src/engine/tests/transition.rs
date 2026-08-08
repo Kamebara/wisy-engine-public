@@ -1,10 +1,13 @@
 use super::*;
 
-// --- verify_epoch_transition --------------------------------------------
+// --- inspect_epoch_transition --------------------------------------------
 //
 // Every bundle in this section is intact: each one passes `verify_epoch_bundle` before the
 // transition is asked about, which is the point. A stranger's epoch is not malformed — it is
 // perfectly well-formed and simply not this chain's next height.
+//
+// ⚠ These are the **chain rule's** tests and nothing more. What the exhibits an epoch carries were
+// signed by is `accept_epoch`'s, and the boundary between the two is asserted in `admission.rs`.
 
 #[test]
 fn a_real_chain_of_two_epochs_is_accepted_and_names_the_newcomer() {
@@ -20,7 +23,7 @@ fn a_real_chain_of_two_epochs_is_accepted_and_names_the_newcomer() {
     verify_epoch_bundle(&second).unwrap();
 
     verify_epoch_genesis(&first, "did:plc:alice").unwrap();
-    let delta = verify_epoch_transition(&first, &second, "did:plc:alice").unwrap();
+    let delta = inspect_epoch_transition(&first, &second, "did:plc:alice").unwrap();
     assert_eq!(delta.added, vec!["did:plc:bob".to_string()]);
     assert!(delta.removed.is_empty());
 }
@@ -46,7 +49,7 @@ fn a_stranger_mints_a_valid_bundle_and_what_stops_them_is_the_door() {
     let hers = provision_at(&mut mallory, 2, Some(&first), with_her);
 
     verify_epoch_bundle(&hers).unwrap();
-    assert!(verify_epoch_transition(&first, &hers, "did:plc:alice").is_ok());
+    assert!(inspect_epoch_transition(&first, &hers, "did:plc:alice").is_ok());
 
     // ⛔ And bringing anybody but herself is refused whatever the door says — a stranger has no
     // standing to report another person's arrival or departure.
@@ -61,7 +64,7 @@ fn a_stranger_mints_a_valid_bundle_and_what_stops_them_is_the_door() {
     mallory.forget_epoch(&chan(), "chan_epoch_2").unwrap();
     let greedy = provision_at(&mut mallory, 2, Some(&first), with_a_friend);
     assert_eq!(
-        verify_epoch_transition(&first, &greedy, "did:plc:alice").err(),
+        inspect_epoch_transition(&first, &greedy, "did:plc:alice").err(),
         Some(EngineError::Invalid(
             "a newcomer's own admission changed something besides admitting them"
         ))
@@ -81,7 +84,7 @@ fn a_member_cannot_promote_themselves_in_the_epoch_they_mint() {
 
     verify_epoch_bundle(&bobs).unwrap();
     assert_eq!(
-        verify_epoch_transition(&first, &bobs, "did:plc:alice").err(),
+        inspect_epoch_transition(&first, &bobs, "did:plc:alice").err(),
         Some(EngineError::Invalid("a member's role changed in a mint"))
     );
 }
@@ -97,7 +100,7 @@ fn a_departure_is_reported_rather_than_refused() {
     let first = provision_at(&mut alice, 1, None, both);
     let second = provision_at(&mut alice, 2, Some(&first), alone);
 
-    let delta = verify_epoch_transition(&first, &second, "did:plc:alice").unwrap();
+    let delta = inspect_epoch_transition(&first, &second, "did:plc:alice").unwrap();
     assert_eq!(delta.removed, vec!["did:plc:bob".to_string()]);
 }
 
@@ -121,7 +124,7 @@ fn the_previous_epoch_is_verified_here_and_not_taken_on_trust() {
     });
 
     assert_eq!(
-        verify_epoch_transition(&first, &hers, "did:plc:alice").err(),
+        inspect_epoch_transition(&first, &hers, "did:plc:alice").err(),
         Some(EngineError::Invalid(
             "member set does not hash to the signed memberSetHash"
         ))

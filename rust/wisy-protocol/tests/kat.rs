@@ -28,6 +28,10 @@ use wisy_crypto::ecdh::EcdhKeyPair;
 use wisy_crypto::encoding::base32_crockford;
 use wisy_crypto::mlkem::MlKemKeyPair;
 use wisy_crypto::sign::Ed25519KeyPair;
+use wisy_protocol::capability::{
+    capability_id, capability_signing_transcript, redemption_signing_transcript, sign_capability,
+    sign_redemption, verify_capability, verify_redemption, AdmitCapability, AdmitMode, Redemption,
+};
 use wisy_protocol::channel::ChannelIdentity;
 use wisy_protocol::conformance::{catalog, CatalogEntry};
 use wisy_protocol::identity::{fingerprints_from_public, Identity};
@@ -36,9 +40,15 @@ use wisy_protocol::message::{
     advance_chain_key, derive_chain_root, message_key_at, message_signing_transcript, seal_v2,
     RatchetPos, SealedMessage,
 };
+use wisy_protocol::policy::{Authority, Gate, GateKind, Join, Policy};
 use wisy_protocol::refs::{derive_channel_ref, derive_channel_tag, derive_invitee_ref};
 use wisy_protocol::sealing::{open_channel_field, SealedField};
 use wisy_protocol::self_index::open_self_index;
+use wisy_protocol::transition::Admission;
+use wisy_protocol::wire::{
+    admissions_digest, branch_id, device_bundle_signing_transcript, sign_device_bundle,
+    DeviceBundleHeader,
+};
 
 const VECTORS_JSON: &str = include_str!("../../../tests/kat/vectors.json");
 const PROTOCOL5_JSON: &str = include_str!("../../../tests/kat/protocol5.json");
@@ -102,6 +112,14 @@ struct Protocol5 {
     device_signature: Vec<DeviceSignatureVec>,
     #[serde(rename = "sealedField")]
     sealed_field: Vec<SealedFieldVec>,
+    #[serde(rename = "admissionCapability")]
+    admission_capability: Vec<CapabilityVec>,
+    #[serde(rename = "admissionRedemption")]
+    admission_redemption: Vec<RedemptionVec>,
+    #[serde(rename = "admissionsDigest")]
+    admissions_digest: Vec<AdmissionsDigestVec>,
+    #[serde(rename = "epochBundle")]
+    epoch_bundle: Vec<EpochBundleVec>,
 }
 
 #[derive(Deserialize)]
@@ -342,6 +360,159 @@ struct RatchetSealVec {
     plaintext_hex: String,
     #[serde(rename = "ciphertextHex")]
     ciphertext_hex: String,
+}
+
+// --- the door's documents ---------------------------------------------------------------------
+//
+// ⚡⚡ **Four claims, and each is a place two implementations could quietly differ**: what a
+// capability's signature covers, what a redemption's does, what an epoch's header commits to about
+// both — signatures included — and the bundle transcript carrying that commitment. ⓘ Every value
+// below was **computed by `reference.mts` first** and pinned from there, so the engine is the party
+// agreeing rather than the party being agreed with.
+
+#[derive(Deserialize)]
+struct CapabilityFieldsVec {
+    v: u16,
+    #[serde(rename = "foundedBy")]
+    founded_by: String,
+    #[serde(rename = "channelId")]
+    channel_id: String,
+    #[serde(rename = "joinerDid")]
+    joiner_did: String,
+    mode: String,
+    issuer: String,
+    #[serde(rename = "issuerSigningFp")]
+    issuer_signing_fp: String,
+    #[serde(rename = "rulesVersion")]
+    rules_version: u16,
+    #[serde(rename = "notBefore")]
+    not_before: u64,
+    #[serde(rename = "notAfter")]
+    not_after: u64,
+}
+
+#[derive(Deserialize)]
+struct CapabilityVec {
+    #[serde(rename = "issuerSeedHex")]
+    issuer_seed_hex: String,
+    #[serde(rename = "issuerPublicHex")]
+    issuer_public_hex: String,
+    capability: CapabilityFieldsVec,
+    #[serde(rename = "transcriptHex")]
+    transcript_hex: String,
+    #[serde(rename = "capabilityId")]
+    capability_id: String,
+    #[serde(rename = "signatureHex")]
+    signature_hex: String,
+}
+
+#[derive(Deserialize)]
+struct RedemptionFieldsVec {
+    v: u16,
+    #[serde(rename = "foundedBy")]
+    founded_by: String,
+    #[serde(rename = "channelId")]
+    channel_id: String,
+    #[serde(rename = "joinerDid")]
+    joiner_did: String,
+    #[serde(rename = "capabilityId")]
+    capability_id: String,
+    #[serde(rename = "previousBranchId")]
+    previous_branch_id: String,
+    #[serde(rename = "epochNumber")]
+    epoch_number: u64,
+    #[serde(rename = "nextMemberSetHash")]
+    next_member_set_hash: String,
+}
+
+#[derive(Deserialize)]
+struct RedemptionVec {
+    #[serde(rename = "joinerSeedHex")]
+    joiner_seed_hex: String,
+    #[serde(rename = "joinerPublicHex")]
+    joiner_public_hex: String,
+    redemption: RedemptionFieldsVec,
+    #[serde(rename = "transcriptHex")]
+    transcript_hex: String,
+    #[serde(rename = "signatureHex")]
+    signature_hex: String,
+}
+
+/// Which of the exhibits above this digest is over, by index — and the vectors hand them over in the
+/// **wrong** order on purpose, so the joiner sort has work to do.
+#[derive(Deserialize)]
+struct AdmissionsDigestVec {
+    exhibits: Vec<usize>,
+    digest: String,
+}
+
+#[derive(Deserialize)]
+struct GateVec {
+    kind: String,
+    #[serde(rename = "verifyKey")]
+    verify_key: String,
+}
+
+#[derive(Deserialize)]
+struct PolicyVec {
+    #[serde(rename = "rulesVersion")]
+    rules_version: u16,
+    join: String,
+    gate: Option<GateVec>,
+    #[serde(rename = "mayMint")]
+    may_mint: String,
+    #[serde(rename = "mayAdmit")]
+    may_admit: String,
+    #[serde(rename = "mayChangePolicy")]
+    may_change_policy: String,
+}
+
+#[derive(Deserialize)]
+struct BundleHeaderVec {
+    #[serde(rename = "protocolVersion")]
+    protocol_version: u16,
+    #[serde(rename = "channelId")]
+    channel_id: String,
+    #[serde(rename = "epochId")]
+    epoch_id: String,
+    #[serde(rename = "epochNumber")]
+    epoch_number: u64,
+    #[serde(rename = "previousEpochId")]
+    previous_epoch_id: Option<String>,
+    #[serde(rename = "createdBy")]
+    created_by: String,
+    #[serde(rename = "createdAt")]
+    created_at: u64,
+    #[serde(rename = "memberSetHash")]
+    member_set_hash: String,
+    #[serde(rename = "previousMemberSetHash")]
+    previous_member_set_hash: Option<String>,
+    #[serde(rename = "previousBranchId")]
+    previous_branch_id: Option<String>,
+    #[serde(rename = "epochKeyCommitment")]
+    epoch_key_commitment: String,
+    policy: PolicyVec,
+    #[serde(rename = "deviceWrapsDigest")]
+    device_wraps_digest: String,
+    #[serde(rename = "deviceClaimsDigest")]
+    device_claims_digest: String,
+    #[serde(rename = "admissionsDigest")]
+    admissions_digest: String,
+}
+
+#[derive(Deserialize)]
+struct EpochBundleVec {
+    #[serde(rename = "minterSeedHex")]
+    minter_seed_hex: String,
+    #[serde(rename = "minterPublicHex")]
+    minter_public_hex: String,
+    header: BundleHeaderVec,
+    #[serde(rename = "transcriptHex")]
+    transcript_hex: String,
+    #[serde(rename = "branchId")]
+    branch_id: String,
+    #[serde(rename = "signatureHex")]
+    signature_hex: String,
 }
 
 /// Decode a lowercase-hex string into bytes (test-local, no hex crate dependency).
@@ -822,6 +993,258 @@ fn a_records_derived_name_is_pinned() {
     assert_ne!(
         derived_id(branch_id_domain(), &same),
         derived_id(identity_record_id_domain(), &same)
+    );
+}
+
+fn mode_of(s: &str) -> AdmitMode {
+    match s {
+        "gate" => AdmitMode::Gate,
+        "invite" => AdmitMode::Invite,
+        other => panic!("unknown admit mode {other}"),
+    }
+}
+
+fn cap_of(c: &CapabilityFieldsVec) -> AdmitCapability<'_> {
+    AdmitCapability {
+        v: c.v,
+        founded_by: &c.founded_by,
+        channel_id: &c.channel_id,
+        joiner_did: &c.joiner_did,
+        mode: mode_of(&c.mode),
+        issuer: &c.issuer,
+        issuer_signing_fp: &c.issuer_signing_fp,
+        rules_version: c.rules_version,
+        not_before: c.not_before,
+        not_after: c.not_after,
+    }
+}
+
+fn redeem_of(r: &RedemptionFieldsVec) -> Redemption<'_> {
+    Redemption {
+        v: r.v,
+        founded_by: &r.founded_by,
+        channel_id: &r.channel_id,
+        joiner_did: &r.joiner_did,
+        capability_id: &r.capability_id,
+        previous_branch_id: &r.previous_branch_id,
+        epoch_number: r.epoch_number,
+        next_member_set_hash: &r.next_member_set_hash,
+    }
+}
+
+fn join_of(s: &str) -> Join {
+    match s {
+        "open" => Join::Open,
+        "invite" => Join::Invite,
+        "gated" => Join::Gated,
+        "closed" => Join::Closed,
+        other => panic!("unknown join mode {other}"),
+    }
+}
+
+fn authority_of(s: &str) -> Authority {
+    match s {
+        "any-member" => Authority::AnyMember,
+        "operators" => Authority::Operators,
+        "creator" => Authority::Creator,
+        other => panic!("unknown authority {other}"),
+    }
+}
+
+fn policy_of(p: &PolicyVec) -> Policy {
+    Policy {
+        rules_version: p.rules_version,
+        join: join_of(&p.join),
+        gate: p.gate.as_ref().map(|g| Gate {
+            kind: match g.kind.as_str() {
+                "epoch-code" => GateKind::EpochCode,
+                "question" => GateKind::Question,
+                other => panic!("unknown gate kind {other}"),
+            },
+            verify_key: g.verify_key.clone(),
+        }),
+        may_mint: authority_of(&p.may_mint),
+        may_admit: authority_of(&p.may_admit),
+        may_change_policy: authority_of(&p.may_change_policy),
+    }
+}
+
+/// Seed → issuer key → transcript → derived id → signature, for both doors.
+///
+/// ⚡⚡ **The id is derived from the very bytes the signature covers**, so this vector is what catches an
+/// implementation that hashed a re-listing of the fields instead: every field-by-field value would still
+/// agree and the name would not.
+#[test]
+fn an_admission_capability_is_pinned_end_to_end() {
+    let v = protocol5();
+    assert!(!v.admission_capability.is_empty());
+    for c in &v.admission_capability {
+        let key = Ed25519KeyPair::from_seed(&arr::<32>(&c.issuer_seed_hex));
+        assert_eq!(
+            key.public_bytes().as_slice(),
+            from_hex(&c.issuer_public_hex).as_slice(),
+            "issuer public key"
+        );
+        let cap = cap_of(&c.capability);
+        assert_eq!(
+            capability_signing_transcript(&cap).as_slice(),
+            from_hex(&c.transcript_hex).as_slice(),
+            "capability transcript for {}",
+            c.capability.joiner_did
+        );
+        assert_eq!(capability_id(&cap), c.capability_id);
+        let signature = sign_capability(&key, &cap);
+        assert_eq!(
+            signature.as_slice(),
+            from_hex(&c.signature_hex).as_slice(),
+            "capability signature for {}",
+            c.capability.joiner_did
+        );
+        // ⓘ And the engine's own verifier accepts what the oracle's signer produced, which is the two
+        // RFC 8032 implementations meeting rather than each agreeing with itself.
+        verify_capability(&key.public_bytes(), &cap, &arr::<64>(&c.signature_hex)).unwrap();
+    }
+}
+
+/// The same for the document the **joiner** signs, and the fixture's own coherence with it.
+#[test]
+fn an_admission_redemption_is_pinned_end_to_end() {
+    let v = protocol5();
+    assert_eq!(v.admission_redemption.len(), v.admission_capability.len());
+    for (i, r) in v.admission_redemption.iter().enumerate() {
+        let key = Ed25519KeyPair::from_seed(&arr::<32>(&r.joiner_seed_hex));
+        assert_eq!(
+            key.public_bytes().as_slice(),
+            from_hex(&r.joiner_public_hex).as_slice(),
+            "joiner public key"
+        );
+        let redeem = redeem_of(&r.redemption);
+        assert_eq!(
+            redemption_signing_transcript(&redeem).as_slice(),
+            from_hex(&r.transcript_hex).as_slice(),
+            "redemption transcript for {}",
+            r.redemption.joiner_did
+        );
+        assert_eq!(
+            sign_redemption(&key, &redeem).as_slice(),
+            from_hex(&r.signature_hex).as_slice(),
+            "redemption signature for {}",
+            r.redemption.joiner_did
+        );
+        verify_redemption(&key.public_bytes(), &redeem, &arr::<64>(&r.signature_hex)).unwrap();
+        // ⚡ Each redemption spends the capability beside it — asserted, so the fixture cannot drift
+        // into being internally false while every individual vector still matches.
+        assert_eq!(
+            r.redemption.capability_id, v.admission_capability[i].capability_id,
+            "redemption {i} spends capability {i}"
+        );
+    }
+}
+
+/// What an epoch's header commits to about the exhibits it carries — **including their signatures**.
+///
+/// ⚠⚠ **And the same set in the other order is the same digest.** The vectors hand the exhibits over
+/// reversed, which is what makes the joiner sort a rule rather than a habit of whoever built the list.
+#[test]
+fn the_admissions_digest_is_pinned_and_does_not_depend_on_arrival_order() {
+    let v = protocol5();
+    assert!(!v.admissions_digest.is_empty());
+
+    let cap_sigs: Vec<[u8; 64]> = v
+        .admission_capability
+        .iter()
+        .map(|c| arr::<64>(&c.signature_hex))
+        .collect();
+    let redeem_sigs: Vec<[u8; 64]> = v
+        .admission_redemption
+        .iter()
+        .map(|r| arr::<64>(&r.signature_hex))
+        .collect();
+
+    for d in &v.admissions_digest {
+        let mut exhibits: Vec<Admission> = d
+            .exhibits
+            .iter()
+            .map(|&i| Admission {
+                capability: cap_of(&v.admission_capability[i].capability),
+                capability_signature: &cap_sigs[i],
+                redemption: redeem_of(&v.admission_redemption[i].redemption),
+                redemption_signature: &redeem_sigs[i],
+            })
+            .collect();
+        assert_eq!(
+            admissions_digest(&exhibits),
+            d.digest,
+            "digest over exhibits {:?}",
+            d.exhibits
+        );
+        exhibits.reverse();
+        assert_eq!(
+            admissions_digest(&exhibits),
+            d.digest,
+            "the arrival order changed the digest for exhibits {:?}",
+            d.exhibits
+        );
+    }
+}
+
+/// The whole signed header, with the new `admissionsDigest` field in it — transcript, derived name and
+/// signature, against a second implementation.
+///
+/// ⓘ Two shapes: a height-2 bundle under a gate that carries both exhibits, and a genesis-shaped one
+/// with no predecessor, no gate and the digest of the **empty list** — which is a value and not an
+/// omission, so stripping the exhibits cannot read as an epoch that honestly admitted nobody.
+#[test]
+fn an_epoch_bundle_transcript_is_pinned_with_its_admissions() {
+    let v = protocol5();
+    assert!(!v.epoch_bundle.is_empty());
+    for (i, b) in v.epoch_bundle.iter().enumerate() {
+        let key = Ed25519KeyPair::from_seed(&arr::<32>(&b.minter_seed_hex));
+        assert_eq!(
+            key.public_bytes().as_slice(),
+            from_hex(&b.minter_public_hex).as_slice(),
+            "minter public key"
+        );
+        let policy = policy_of(&b.header.policy);
+        let header = DeviceBundleHeader {
+            protocol_version: b.header.protocol_version,
+            channel_id: &b.header.channel_id,
+            epoch_id: &b.header.epoch_id,
+            epoch_number: b.header.epoch_number,
+            previous_epoch_id: b.header.previous_epoch_id.as_deref(),
+            created_by: &b.header.created_by,
+            created_at: b.header.created_at,
+            member_set_hash: &b.header.member_set_hash,
+            previous_member_set_hash: b.header.previous_member_set_hash.as_deref(),
+            previous_branch_id: b.header.previous_branch_id.as_deref(),
+            epoch_key_commitment: &b.header.epoch_key_commitment,
+            policy: &policy,
+            device_wraps_digest: &b.header.device_wraps_digest,
+            device_claims_digest: &b.header.device_claims_digest,
+            admissions_digest: &b.header.admissions_digest,
+        };
+        assert_eq!(
+            device_bundle_signing_transcript(&header).as_slice(),
+            from_hex(&b.transcript_hex).as_slice(),
+            "epoch bundle transcript {i}"
+        );
+        assert_eq!(branch_id(&header), b.branch_id, "branch id {i}");
+        assert_eq!(
+            sign_device_bundle(&key, &header).as_slice(),
+            from_hex(&b.signature_hex).as_slice(),
+            "epoch bundle signature {i}"
+        );
+    }
+
+    // ⚡ The fixture's coherence again: the bundle that carries the exhibits commits to exactly their
+    // digest, and the one that carries none commits to the empty list's.
+    assert_eq!(
+        v.epoch_bundle[0].header.admissions_digest, v.admissions_digest[0].digest,
+        "the carried exhibits are the ones the header names"
+    );
+    assert_eq!(
+        v.epoch_bundle[1].header.admissions_digest, v.admissions_digest[1].digest,
+        "a bundle admitting nobody commits to the empty list"
     );
 }
 

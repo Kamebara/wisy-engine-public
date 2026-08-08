@@ -8,13 +8,31 @@
 //! forger would actually meet it.
 
 use super::*;
-use crate::types::{EngineAdmitCapability, EngineRedemption};
+use crate::types::{EngineAdmitCapability, EngineGate, EngineRedemption};
+use wisy_crypto::encoding::b64;
 use wisy_protocol::capability::{capability_id, sign_capability, sign_redemption};
 
 /// The channel these tests run in. ⓘ `default_policy()` outright: the default **is** `invite` now, and
 /// stating it as anything else here would test a door this suite is specifically about.
 fn invite_policy() -> EnginePolicy {
     default_policy()
+}
+
+/// The gate's key, held by nobody in this file. ⓘ A gate is a key and not a person, which is why it is
+/// a keypair here rather than an [`Engine`].
+fn gate_key() -> Ed25519KeyPair {
+    Ed25519KeyPair::from_seed(&[7u8; 32])
+}
+
+fn gated_policy() -> EnginePolicy {
+    EnginePolicy {
+        join: Join::Gated.as_wire().to_string(),
+        gate: Some(EngineGate {
+            kind: "epoch-code".into(),
+            verify_key: b64(&gate_key().public_bytes()),
+        }),
+        ..default_policy()
+    }
 }
 
 /// An exhibit built the way the engine will read it: the documents go through `to_admissions` first,
@@ -55,10 +73,61 @@ fn invite(
     signed(issuer, joiner, capability, redemption)
 }
 
+/// A capability from the channel's gate, spent by the joiner.
+///
+/// ⓘ `issuerSigningFp` is empty and the issuer **is** the verify key: a gate publishes no identity
+/// record, so there is no second key to name.
+fn gate_admission(
+    gate: &Ed25519KeyPair,
+    joiner: &Engine,
+    previous: &EngineBundle,
+    number: u64,
+    next_member_set_hash: &str,
+) -> EngineAdmission {
+    let capability = EngineAdmitCapability {
+        v: 1,
+        founded_by: chan().founded_by,
+        channel_id: chan().channel_id,
+        joiner_did: joiner.did().to_string(),
+        mode: "gate".into(),
+        issuer: b64(&gate_key().public_bytes()),
+        issuer_signing_fp: String::new(),
+        rules_version: wisy_protocol::policy::RULES_VERSION_FLOOR,
+        not_before: 0,
+        not_after: u64::MAX,
+    };
+    let redemption = EngineRedemption {
+        v: 1,
+        founded_by: chan().founded_by,
+        channel_id: chan().channel_id,
+        joiner_did: joiner.did().to_string(),
+        capability_id: String::new(),
+        previous_branch_id: bid(previous),
+        epoch_number: number,
+        next_member_set_hash: next_member_set_hash.to_string(),
+    };
+    signed_by(gate, joiner.identity.signing(), capability, redemption)
+}
+
 /// Sign an exhibit's two documents with the two keys the engine will check them against.
 fn signed(
     issuer: &Engine,
     joiner: &Engine,
+    capability: EngineAdmitCapability,
+    redemption: EngineRedemption,
+) -> EngineAdmission {
+    signed_by(
+        issuer.identity.signing(),
+        joiner.identity.signing(),
+        capability,
+        redemption,
+    )
+}
+
+/// The same, by key rather than by member — a gate has no DID to be named by.
+fn signed_by(
+    capability_key: &Ed25519KeyPair,
+    redemption_key: &Ed25519KeyPair,
     capability: EngineAdmitCapability,
     mut redemption: EngineRedemption,
 ) -> EngineAdmission {
@@ -78,10 +147,8 @@ fn signed(
     };
     let view = to_admissions(std::slice::from_ref(&with_id)).unwrap();
     EngineAdmission {
-        capability_signature: sign_capability(issuer.identity.signing(), &view[0].capability)
-            .to_vec(),
-        redemption_signature: sign_redemption(joiner.identity.signing(), &view[0].redemption)
-            .to_vec(),
+        capability_signature: sign_capability(capability_key, &view[0].capability).to_vec(),
+        redemption_signature: sign_redemption(redemption_key, &view[0].redemption).to_vec(),
         ..with_id
     }
 }
@@ -101,18 +168,15 @@ struct Waiting {
 }
 
 fn waiting() -> Waiting {
+    waiting_under(invite_policy())
+}
+
+fn waiting_under(policy: EnginePolicy) -> Waiting {
     let mut alice = engine("did:plc:alice", 1);
     let mut bob = engine("did:plc:bob", 2);
     let (am, bm) = (member_of(&mut alice, true), member_of(&mut bob, false));
-    let genesis = provision_admitting(
-        &mut alice,
-        1,
-        None,
-        invite_policy(),
-        vec![am.clone()],
-        vec![],
-    )
-    .unwrap();
+    let genesis =
+        provision_admitting(&mut alice, 1, None, policy, vec![am.clone()], vec![]).unwrap();
     Waiting {
         with_bob: vec![am.clone(), bm.clone()],
         alice,
@@ -289,6 +353,121 @@ fn an_invitation_naming_a_key_its_issuer_does_not_publish_is_refused() {
         ))
     );
     assert_eq!(reader.channel_head(&chan()).unwrap(), before);
+}
+
+#[test]
+fn the_public_transition_check_is_structural_and_says_so() {
+    // ⛔⛔ **A verdict that stops one step short of the thing it is named for.** The public check reads
+    // two bundles and applies the chain rule to them — heights, minter, roles, the door — and it holds
+    // no identities, so it can verify **no signature on an admission exhibit**. Under `gated` every
+    // structural field of a forgery can be right: the mode matches the door, the issuer *is* the verify
+    // key the predecessor's policy names, the redemption binds this predecessor, this height and this
+    // exact membership. What is wrong is the only thing this form cannot look at.
+    let mut w = waiting_under(gated_policy());
+    let impostor = Ed25519KeyPair::from_seed(&[8u8; 32]);
+    let hash = resulting_hash(&w.with_bob);
+    let forged = gate_admission(&impostor, &w.bob, &w.genesis, 2, &hash);
+
+    let second = provision_admitting(
+        &mut w.alice,
+        2,
+        Some(&w.genesis),
+        gated_policy(),
+        w.with_bob.clone(),
+        vec![forged],
+    )
+    .unwrap();
+
+    // ⓘ Asserted as `Ok`, deliberately. This is not the function's bug being tolerated — it is the
+    // function's **scope**, written down where a reader will meet it: the chain rule cannot check a
+    // signature it has no key for, and pretending otherwise is what the old name did.
+    assert!(
+        inspect_epoch_transition(&w.genesis, &second, "did:plc:alice").is_ok(),
+        "the structural rule has no key to check a gate signature against"
+    );
+
+    // ⚡⚡ **And the complete verdict refuses it.** One acceptance boundary, and it is this one.
+    let mut reader = engine("did:plc:dora", 6);
+    accept(&mut reader, &w.genesis, vec![reading_of(&w.alice, &w.am)]).unwrap();
+    let before = reader.channel_head(&chan()).unwrap();
+    assert_eq!(
+        accept(
+            &mut reader,
+            &second,
+            vec![reading_of(&w.alice, &w.am), reading_of(&w.bob, &w.bm)]
+        )
+        .err(),
+        Some(EngineError::Invalid(
+            "an admission capability's signature does not verify"
+        ))
+    );
+    assert_eq!(reader.channel_head(&chan()).unwrap(), before);
+}
+
+#[test]
+fn a_founding_record_may_not_carry_a_proof_of_admission() {
+    // ⛔⛔ **The exhibit no rule would have read.** Genesis has no predecessor, so every obligation
+    // `check_admissions` imposes is vacuous: nothing to compare a branch id against, no previous policy
+    // to name a door, and no newcomer, because the founding membership is the record's own first
+    // statement.
+    //
+    // ⚠⚠ **And the bundle is otherwise flawless.** The digest is recomputed over the forgery, so the
+    // minter's own signature covers it and `verify_epoch_bundle` is perfectly happy — which is the
+    // point: a signature is a statement about bytes and never about whether anything read them.
+    let mut alice = engine("did:plc:alice", 1);
+    let mut bob = engine("did:plc:bob", 2);
+    let (am, _) = (member_of(&mut alice, true), member_of(&mut bob, false));
+    let impostor = Ed25519KeyPair::from_seed(&[8u8; 32]);
+
+    // ⓘ A capability that names nothing real, which is exactly what is available at genesis: there is
+    // no predecessor to name and no membership yet to have resulted.
+    let stowaway = signed_by(
+        &impostor,
+        &impostor,
+        EngineAdmitCapability {
+            v: 1,
+            founded_by: chan().founded_by,
+            channel_id: chan().channel_id,
+            joiner_did: bob.did().to_string(),
+            mode: "gate".into(),
+            issuer: b64(&gate_key().public_bytes()),
+            issuer_signing_fp: String::new(),
+            rules_version: wisy_protocol::policy::RULES_VERSION_FLOOR,
+            not_before: 0,
+            not_after: u64::MAX,
+        },
+        EngineRedemption {
+            v: 1,
+            founded_by: chan().founded_by,
+            channel_id: chan().channel_id,
+            joiner_did: bob.did().to_string(),
+            capability_id: String::new(),
+            previous_branch_id: String::new(),
+            epoch_number: 1,
+            next_member_set_hash: String::new(),
+        },
+    );
+
+    let forged = provision_admitting(
+        &mut alice,
+        1,
+        None,
+        gated_policy(),
+        vec![am.clone()],
+        vec![stowaway],
+    )
+    .unwrap();
+    // ⚡ The premise, asserted rather than assumed: as a *record* it holds together completely.
+    verify_epoch_bundle(&forged).unwrap();
+
+    let mut reader = engine("did:plc:dora", 6);
+    assert_eq!(
+        accept(&mut reader, &forged, vec![reading_of(&alice, &am)]).err(),
+        Some(EngineError::Invalid(
+            "the first epoch carries proofs of admission, which it cannot have"
+        ))
+    );
+    assert!(reader.channel_head(&chan()).is_none());
 }
 
 #[test]

@@ -157,6 +157,14 @@ pub enum Refusal {
     GenesisNotByTheCreator,
     /// The genesis epoch does not name its own creator as a member.
     CreatorNotInGenesis,
+    /// The genesis epoch carries admission exhibits, which it may not.
+    ///
+    /// ⚡⚡ **A proof of admission is a statement about a transition, and genesis is not one.** It names
+    /// the predecessor it is spent on and genesis has none, so there is no branch id to compare it
+    /// against, no previous policy to say which door was open, and no newcomer — the founding
+    /// membership is the record's own first statement. Every obligation the door imposes is vacuous
+    /// here, which makes a carried exhibit a document nothing reads.
+    GenesisCarriesAdmissions,
     /// The epoch claims to have been minted before the one it follows.
     MintedBeforeItsPredecessor {
         /// The predecessor's signed instant.
@@ -329,6 +337,10 @@ impl core::fmt::Display for Refusal {
             Refusal::CreatorNotInGenesis => {
                 write!(f, "the first epoch does not name its own creator")
             }
+            Refusal::GenesisCarriesAdmissions => write!(
+                f,
+                "the first epoch carries proofs of admission, which it cannot have"
+            ),
             Refusal::MintedBeforeItsPredecessor {
                 predecessor,
                 claimed,
@@ -918,6 +930,21 @@ pub fn verify_epoch_genesis(first: &EpochView, creator_did: &str) -> Result<(), 
     }
     if first.created_by != creator_did {
         return Err(Refusal::GenesisNotByTheCreator);
+    }
+    // ⚡⚡ **An exhibit genesis never checks is one genesis may not carry.** A redemption names the
+    // predecessor it is spent on, and genesis has no predecessor: there is no branch id to compare
+    // against, no previous policy to say which door was open, and nobody was *added* — the founding
+    // membership is the record's own first statement. ⇒ every obligation `check_admissions` enforces is
+    // vacuous here, so a forged capability could ride in a valid founding record and be read by whoever
+    // displays what a channel carries.
+    //
+    // ⚠⚠ **And this is the refusal, rather than digesting the list and moving on.** The header commits
+    // to whatever is there, so a minter who recomputes `admissionsDigest` over their forgery signs a
+    // bundle that verifies perfectly — a signature is a statement about *bytes*, never about whether
+    // anything read them. The only thing that makes a document unforgeable is a rule that reads it, and
+    // the honest rule at genesis is *there is nothing here to read*.
+    if !first.admissions.is_empty() {
+        return Err(Refusal::GenesisCarriesAdmissions);
     }
     let members = indexed(first.member_set)?;
     if !members.contains_key(creator_did) {
@@ -2334,6 +2361,35 @@ mod tests {
             ),
             Err(Refusal::CreatorNotInGenesis)
         );
+    }
+
+    #[test]
+    fn a_founding_epoch_carries_no_proofs_because_it_could_check_none() {
+        // ⛔ **A document nothing reads.** Every obligation `check_admissions` imposes needs a
+        // predecessor: a branch id to compare the redemption against, a previous policy to say which
+        // door was open, a set to have been added to. Genesis has none of them, so a capability here
+        // would sit in a valid founding record with no rule able to say a word about it.
+        let policy = open();
+        let members = [entry("did:plc:aaa", Role::Operator)];
+        let cap = invite_cap("did:plc:aaa", "did:plc:zzz");
+        let id = capability_id(&cap);
+        let stowaway = [Admission {
+            capability: invite_cap("did:plc:aaa", "did:plc:zzz"),
+            capability_signature: &[0u8; 64],
+            redemption: spend_at_two(&cap, &id),
+            redemption_signature: &[0u8; 64],
+        }];
+        let mut first = view(1, None, "did:plc:aaa", &members, &policy);
+        first.admissions = &stowaway;
+        assert_eq!(
+            verify_epoch_genesis(&first, "did:plc:aaa"),
+            Err(Refusal::GenesisCarriesAdmissions)
+        );
+
+        // ⓘ The control: the same record without the exhibit is a perfectly good genesis, so what the
+        // rule refuses is the document and not the channel.
+        first.admissions = &[];
+        assert!(verify_epoch_genesis(&first, "did:plc:aaa").is_ok());
     }
 
     #[test]

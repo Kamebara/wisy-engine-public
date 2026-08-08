@@ -647,16 +647,22 @@ pub fn verify_epoch_bundle(env: Env, bundle: JsUnknown) -> Result<()> {
     engine::verify_epoch_bundle(&bundle).map_err(to_napi)
 }
 
-/// Whether `next` is the chain's height after `previous`, and what it changed — `{ added, removed }`,
-/// both DID-sorted. Throws when it is not the next height, when the minter is not named by the
-/// previous signed member set, or when a role was restated on the way through.
+/// What the chain rule alone says about `next` following `previous` — structure, and **not a security
+/// verdict**. Returns `{ added, removed }`, both DID-sorted; throws the objection otherwise.
 ///
-/// Both bundles must have passed `verifyEpochBundle` first: this reads their member sets, and a
-/// member set nobody checked is a list its own author chose.
+/// ⛔ **It was called `verifyEpochTransition`, and the name promised more than it does.** It holds no
+/// identity records, so it verifies **no signature on an admission exhibit**: under `gated` a forged
+/// capability whose every structural field is right passes here. `Engine.acceptEpoch` is the only
+/// complete acceptance verdict, and a caller deciding whether to trust an epoch wants that one.
+///
+/// What this does establish: both bundles verify against their own signatures and digests, the height
+/// follows, the minter is somebody the predecessor's signed member set names, no role was restated,
+/// and the door's structural obligations are met. It verifies both bundles itself, so a caller cannot
+/// forget to.
 ///
 /// ⚠ `removed` is reported, never validated — this layer cannot tell a departure from an outage.
-#[napi(js_name = "verifyEpochTransition")]
-pub fn verify_epoch_transition(
+#[napi(js_name = "inspectEpochTransition")]
+pub fn inspect_epoch_transition(
     env: Env,
     previous: JsUnknown,
     next: JsUnknown,
@@ -664,7 +670,8 @@ pub fn verify_epoch_transition(
 ) -> Result<JsUnknown> {
     let previous: engine::EngineBundle = env.from_js_value(previous)?;
     let next: engine::EngineBundle = env.from_js_value(next)?;
-    let delta = engine::verify_epoch_transition(&previous, &next, &creator_did).map_err(to_napi)?;
+    let delta =
+        engine::inspect_epoch_transition(&previous, &next, &creator_did).map_err(to_napi)?;
     env.to_js_value(&delta)
 }
 
