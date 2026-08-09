@@ -411,6 +411,17 @@ impl WasmEngine {
         Ok(self.inner.channel_tag(&channel, &epoch_id)?)
     }
 
+    /// Every branch of this channel the engine can read, as `{ branchId, epochId, epochNumber,
+    /// channelTag, branchTag }` — what to ask an index for, and what its answers will be filed under.
+    ///
+    /// ⚠ Read-only in both directions: no call takes a tag or a branch id back. Sealing reads the
+    /// canonical tip and opening selects by matching, exactly as before.
+    #[wasm_bindgen(js_name = readableBranchRoutes)]
+    pub fn readable_branch_routes(&self, channel: JsValue) -> Result<JsValue, JsError> {
+        let channel: EngineChannelIdentity = from_js(channel)?;
+        to_js(&self.inner.readable_branch_routes(&channel))
+    }
+
     /// Encrypt a channel reference under a held epoch key → opaque blob for a public record.
     #[wasm_bindgen(js_name = encryptEpochRef)]
     pub fn encrypt_epoch_ref(
@@ -929,6 +940,16 @@ mod tests {
             "the sending device signs every message it writes"
         );
         assert_eq!(next.open_message(chan(), msg).unwrap(), b"through wasm");
+
+        // ⓘ And the branch that message went out on is one the host can now name. The route is the
+        // pair of tags a browser files and finds a conversation under; before it, a host could open a
+        // message it had no way of having asked an index for.
+        let routes: Vec<wisy_engine::EngineBranchRoute> =
+            serde_wasm_bindgen::from_value(next.readable_branch_routes(chan()).unwrap()).unwrap();
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].branch_id, engine::branch_id(&bundle).unwrap());
+        assert_eq!(routes[0].branch_tag, sealed.branch_tag);
+        assert_ne!(routes[0].channel_tag, routes[0].branch_tag);
 
         // ⚡ Authentication before anything is remembered, across the wasm boundary: a tampered
         // ciphertext is refused and the real message behind it still opens.

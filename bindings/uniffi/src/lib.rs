@@ -479,6 +479,20 @@ impl Engine {
         Ok(self.inner.lock().channel_tag(&channel, &epoch_id)?)
     }
 
+    /// Every branch of this channel the engine can read, as a JSON array of `{ branchId, epochId,
+    /// epochNumber, channelTag, branchTag }` — what to ask an index for, and what its answers will
+    /// be filed under.
+    ///
+    /// ⚠ Read-only in both directions: no call takes a tag or a branch id back.
+    pub fn readable_branch_routes(
+        &self,
+        founded_by: String,
+        channel_id: String,
+    ) -> Result<String, WisyError> {
+        let channel = channel_of(founded_by, channel_id);
+        dump(&self.inner.lock().readable_branch_routes(&channel))
+    }
+
     /// Encrypt a channel reference under a held epoch key → opaque blob for a public record.
     /// `reference_json` is an `EngineEpochRef`; returns an `EngineEncryptedRef` (JSON).
     pub fn encrypt_epoch_ref(

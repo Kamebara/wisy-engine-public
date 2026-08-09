@@ -16,6 +16,48 @@ impl Engine {
         Ok(derive_channel_tag(key.as_slice(), &channel_of(channel)))
     }
 
+    /// Every branch of one channel this engine can read, and the two names its messages travel under.
+    ///
+    /// ⚡⚡ **Read-only, derived, and it hands nothing back that could be handed in.** A route is
+    /// computed from a root this engine holds; there is no call anywhere that accepts a tag or a
+    /// branch id and seals or opens under it. What this closes is a hole on the *host's* side: an
+    /// index is asked by `channelTag`, and a host could only obtain one by naming an `epochId` —
+    /// which two rivals share, so [`Engine::channel_tag`] refuses at precisely the height where a
+    /// second branch exists to be asked about.
+    ///
+    /// ⚠⚠ **A branch nothing has been sent on is listed like any other**, which is the requirement
+    /// that makes this a routing call rather than a report on traffic: a member's own history on a
+    /// branch they never wrote to is still theirs to find.
+    ///
+    /// ⓘ Pending roots are skipped — a root minted and not yet read back has no record, so it has no
+    /// branch id and nothing to file under. Ordering is the key store's: by slot, so by branch id.
+    pub fn readable_branch_routes(
+        &self,
+        channel: &EngineChannelIdentity,
+    ) -> Vec<EngineBranchRoute> {
+        self.epoch_keys
+            .iter()
+            .filter(|((c, _), _)| c == channel)
+            .filter_map(|(_, held)| {
+                let branch = held.branch.as_ref()?;
+                // ⓘ The bundle is looked up rather than copied onto the held root: `epochId` and the
+                // height are the record's, and one copy of a fact is one answer to it.
+                let record = self
+                    .channels
+                    .get(channel)?
+                    .branches
+                    .get(&branch.branch_id)?;
+                Some(EngineBranchRoute {
+                    branch_id: branch.branch_id.clone(),
+                    epoch_id: record.bundle.epoch_id.clone(),
+                    epoch_number: record.bundle.epoch_number,
+                    channel_tag: derive_channel_tag(held.root.as_slice(), &channel_of(channel)),
+                    branch_tag: branch.tag.clone(),
+                })
+            })
+            .collect()
+    }
+
     /// Encrypt the channel reference under a held epoch key → opaque blob for a public record.
     pub fn encrypt_epoch_ref(
         &self,

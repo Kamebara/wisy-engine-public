@@ -376,6 +376,18 @@ fn an_epoch_is_accepted_through_the_bridge_and_refused_when_the_minter_key_is_no
         b"through uniffi"
     );
 
+    // ⓘ And the branch it went out on is one a phone can name: the pair of tags a host asks an index
+    // for and files the answers under, as JSON like everything else on this bridge.
+    let routes: serde_json::Value = serde_json::from_str(
+        &bob.readable_branch_routes(ALICE.to_string(), "chan".to_string())
+            .unwrap(),
+    )
+    .unwrap();
+    let routes = routes.as_array().unwrap();
+    assert_eq!(routes.len(), 1);
+    assert_eq!(routes[0]["branchTag"], sealed["branchTag"]);
+    assert_ne!(routes[0]["channelTag"], routes[0]["branchTag"]);
+
     // The chain's head crosses a restart through the sealed checkpoint, and only for this identity.
     let sealed = bob
         .export_channel_checkpoint(ALICE.to_string(), "chan".to_string())

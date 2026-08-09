@@ -441,6 +441,16 @@ impl NodeEngine {
         self.inner.channel_tag(&channel, &epoch_id).map_err(to_napi)
     }
 
+    /// Every branch of this channel the engine can read, as `{ branchId, epochId, epochNumber,
+    /// channelTag, branchTag }` — what to ask an index for, and what its answers will be filed under.
+    ///
+    /// ⚠ Read-only in both directions: no call takes a tag or a branch id back.
+    #[napi(js_name = "readableBranchRoutes")]
+    pub fn readable_branch_routes(&self, env: Env, channel: JsUnknown) -> Result<JsUnknown> {
+        let channel: engine::EngineChannelIdentity = env.from_js_value(channel)?;
+        env.to_js_value(&self.inner.readable_branch_routes(&channel))
+    }
+
     /// Encrypt a channel reference under a held epoch key → opaque blob for a public record.
     #[napi(js_name = "encryptEpochRef")]
     pub fn encrypt_epoch_ref(

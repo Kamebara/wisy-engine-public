@@ -140,7 +140,7 @@ test('provision and message through the binding', () => {
   );
 });
 
-// The device half of the lifecycle across N-API: the host stores one Base64 seed, hands it back on a
+// The device half of the lifecycle across N-API: the host stores one 32-byte seed, hands it back on a
 // fresh engine, and accepting the epoch — the only route by which a root is ever held — opens it.
 test('a device key loaded from its stored seed opens the wrap', () => {
   const alice = Engine.fromIdentitySeed('did:plc:alice', identitySeed(11));
@@ -202,6 +202,16 @@ test('a device key loaded from its stored seed opens the wrap', () => {
   const head = next.channelHead(CHAN);
   assert.equal(head.epochNumber, 1);
   assert.equal(head.branchId, branchId(bundle));
+  // ⓘ And the branch it is reading is routable: the two names a host files and finds messages under,
+  // for a root the engine holds. The tag the message went out under is one of them, which is the
+  // whole point — before this, a host could open a message it had no way to have asked for.
+  const routes = next.readableBranchRoutes(CHAN);
+  assert.equal(routes.length, 1);
+  assert.equal(routes[0].branchId, branchId(bundle));
+  assert.equal(routes[0].branchTag, msg.branchTag);
+  assert.ok(routes[0].channelTag && routes[0].channelTag !== routes[0].branchTag);
+  assert.deepEqual(next.readableBranchRoutes({ foundedBy: 'did:plc:mallory', channelId: 'hers' }), []);
+
   const sealed = next.exportChannelCheckpoint(CHAN);
   const restarted = Engine.fromIdentitySeed('did:plc:bob', identitySeed(12));
   assert.deepEqual(restarted.importChannelCheckpoint(sealed), head);
@@ -316,8 +326,11 @@ test('identity record signs and verifies through the binding', () => {
   const alice = Engine.fromIdentitySeed('did:plc:alice', identitySeed(2));
   // A minted device key crosses into JS and comes back inside the record that lists it. The seed is
   // the one secret the engine hands out, and it is the host's job to store it.
+  //
+  // ⚡ Bytes rather than a Base64 string, and that is what makes the host's copy erasable: a string
+  // is immutable, so every copy of it lives in the heap until a collector happens to run.
   const mint = alice.mintDeviceKey('phone', 1721800000000n);
-  assert.ok(typeof mint.seed === 'string' && mint.seed.length > 0);
+  assert.ok(mint.seed instanceof Uint8Array && mint.seed.length === 32);
   const record = alice.signIdentityRecord('2026-07-25T00:00:00.000Z', 'alice', {
     identitySeq: 1,
     keys: [mint.key],
@@ -617,5 +630,5 @@ test('a gate is created, issued under and spent through the binding', () => {
   // the last instant a device key can be minted at is the bound minus its own lifetime, and
   // `MAX_SAFE_INTEGER` is refused here even though it is perfectly representable.
   assert.throws(() => bob.mintDeviceKey('phone', LAST), /instant this protocol can carry/);
-  assert.equal(typeof bob.mintDeviceKey('phone', LAST - BigInt(30 * 24 * 60 * 60 * 1000)).seed, 'string');
+  assert.equal(bob.mintDeviceKey('phone', LAST - BigInt(30 * 24 * 60 * 60 * 1000)).seed.length, 32);
 });

@@ -85,7 +85,18 @@ fn founded(founder: &str, id: &str) -> EngineChannelIdentity {
 /// ⓘ `&mut` because minting installs: the engine that owns the key is the engine that can open a
 /// wrap addressed to it, and a test that had to hand the seed back would be testing the host.
 fn member_of(e: &mut Engine, operator: bool) -> EngineMember {
+    member_and_seed(e, operator).0
+}
+
+/// The same, and the device seed with it.
+///
+/// ⚠⚠ **Only a test that restarts needs this.** A device key is deliberately unreachable from the
+/// identity seed, so a second session of the same identity is a *different device* until it loads the
+/// one secret a real host stored — and a restart test that skipped that would be asserting about an
+/// engine which could no longer open any wrap addressed to it.
+fn member_and_seed(e: &mut Engine, operator: bool) -> (EngineMember, Vec<u8>) {
     let mint = e.mint_device_key("dev", NOW).unwrap();
+    let seed = mint.seed.clone();
     let mut m = EngineMember {
         did: e.did().to_string(),
         is_operator: operator,
@@ -97,7 +108,7 @@ fn member_of(e: &mut Engine, operator: bool) -> EngineMember {
         device_keys: vec![mint.key.clone()],
     };
     m.identity_record_id = verified_record_id(&reading_of(e, &m).record).unwrap();
-    m
+    (m, seed)
 }
 
 fn provision(alice: &mut Engine, members: Vec<EngineMember>) -> EngineBundle {

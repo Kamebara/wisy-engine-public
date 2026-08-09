@@ -8,6 +8,9 @@ bindings/wasm/pkg
 # The two wasm-pack targets that make up the published package.
 bindings/wasm/bundler
 bindings/wasm/web
+# The packed tarball `npm pack` writes. A local consumer pins it by path while the version is
+# unpublished; it is a build output either way and never a source file.
+bindings/wasm/*.tgz
 bindings/node/*.node
 bindings/node/index.js
 bindings/node/index.d.ts

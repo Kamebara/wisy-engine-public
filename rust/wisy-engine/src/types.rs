@@ -652,6 +652,40 @@ pub struct EngineChannelHead {
     pub rebase: Vec<EngineRebase>,
 }
 
+/// One branch this engine can read, and the two names a host files and finds its messages under.
+///
+/// ⚡⚡ **The routing half of a held root, and nothing else.** A host has to ask an index for a
+/// conversation and then hand what comes back to the engine, and until this existed it could do
+/// neither honestly: `channelTag` was reachable only by naming an `epochId`, which two rivals share
+/// and which therefore *refuses* at exactly the height a fork makes interesting, and `branchTag` was
+/// reachable by nothing at all — [`crate::Engine::open_message`] matched it internally against the
+/// roots it holds, so a host could file a message it had sent but could not name a branch to ask
+/// about. ⇒ one call, listing what this engine can actually read.
+///
+/// ⚠⚠ **Both names are derived from a root this engine holds, and no call takes one back.** A tag is
+/// proof of possession of the root; handing one *in* would be a caller choosing the key schedule its
+/// message is judged under, which is the input D57 deleted. Sealing still reads the canonical tip and
+/// opening still selects by matching. Nothing here widens either.
+///
+/// ⓘ Two rivals at one height appear as two entries, which is the point: they share an `epochId` and
+/// have distinct branch ids, so a member's own history on the branch that lost is still findable.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineBranchRoute {
+    /// The record this root was accepted at — a hash of the bytes its minter signed (D64).
+    pub branch_id: String,
+    /// The record's own `epochId`. ⓘ Reported for display and correlation only; it is a string its
+    /// minter chose and rivals share it, which is why it is not the key of anything here.
+    pub epoch_id: String,
+    /// The record's height.
+    pub epoch_number: u64,
+    /// What an index is asked for: the per-epoch channel pseudonym, `HKDF(root, channel)`.
+    pub channel_tag: String,
+    /// What a message is filed under and what the reader's engine matches it against:
+    /// `HKDF(root, channel, branchId)`.
+    pub branch_tag: String,
+}
+
 /// Inputs to provision a new epoch. The provisioner is always the engine's own identity.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

@@ -861,3 +861,110 @@ fn a_withdrawal_that_names_a_record_is_not_one_this_engine_made() {
     alice.accept_withdrawal(&honest).unwrap();
     assert!(!alice.channel_head(&chan()).unwrap().contested);
 }
+
+#[test]
+fn every_readable_branch_is_routable_including_the_rival_that_lost() {
+    // ⚡⚡ **The hole this closes is on the host's side, not the engine's.** A host has to ask an
+    // index for a conversation and then hand back what it gets, and it could do neither at a
+    // contested height: `channelTag` is only reachable by naming an `epochId`, which two rivals
+    // share — so the one call that produced the name an index is asked by *refuses* at exactly the
+    // height where a second branch exists to be asked about. And `branchTag` was reachable by
+    // nothing at all: `open_message` matches it internally, so a host held two branches it could
+    // read and could name neither.
+    // ⓘ Built out rather than taken from [`forked`], for one reason: this test restarts Alice, and a
+    // second session is only her *device* if it loads the seed her first one minted.
+    let mut alice = engine("did:plc:alice", 1);
+    let mut bob = engine("did:plc:bob", 2);
+    let (am, alice_seed) = member_and_seed(&mut alice, true);
+    let bm = member_of(&mut bob, false);
+    let readings = vec![reading_of(&alice, &am), reading_of(&bob, &bm)];
+    let members = vec![am, bm];
+    let first = provision(&mut alice, members.clone());
+    accept(&mut alice, &first, readings.clone()).unwrap();
+    accept(&mut bob, &first, readings.clone()).unwrap();
+
+    let head = bid(&first);
+    let a2 = rival(
+        &mut alice,
+        "chan_epoch_2",
+        2,
+        &first,
+        &head,
+        open_policy(),
+        members.clone(),
+    );
+    let b2 = rival(
+        &mut bob,
+        "chan_epoch_2",
+        2,
+        &first,
+        &head,
+        open_policy(),
+        members,
+    );
+    // ⓘ Each minter accepts only their own, so each has an uncontested tip and can send on it. The
+    // messages exist before anybody holds both, which is the honest order: a fork is discovered
+    // after it has been written into, never before.
+    sending(&mut alice, &a2, &readings);
+    sending(&mut bob, &b2, &readings);
+    let from_alice = alice
+        .seal_message(&chan(), &device_of(&a2, "did:plc:alice"), b"on mine")
+        .unwrap();
+    let from_bob = bob
+        .seal_message(&chan(), &device_of(&b2, "did:plc:bob"), b"on mine")
+        .unwrap();
+
+    // Now Alice hears the rival, and holds both roots.
+    accept(&mut alice, &b2, readings.clone()).unwrap();
+    assert!(alice.channel_head(&chan()).unwrap().contested);
+
+    let routes = alice.readable_branch_routes(&chan());
+    let at_two: Vec<&EngineBranchRoute> = routes.iter().filter(|r| r.epoch_number == 2).collect();
+    // ⚠⚠ **Two routes at one height, under one `epochId`.** Which is the requirement stated as an
+    // assertion: the branch ids differ, the tags differ, and the minter-chosen name does not
+    // distinguish them — so a routing table keyed on `epochId` would have held one row here and
+    // lost half the channel's history.
+    assert_eq!(at_two.len(), 2);
+    assert_eq!(at_two[0].epoch_id, at_two[1].epoch_id);
+    assert_ne!(at_two[0].branch_id, at_two[1].branch_id);
+    assert_ne!(at_two[0].channel_tag, at_two[1].channel_tag);
+    assert_ne!(at_two[0].branch_tag, at_two[1].branch_tag);
+    // ⓘ Genesis is listed too — three roots held, three ways to reach the records under them.
+    assert_eq!(routes.len(), 3);
+
+    // ⇒ Both messages are findable by a name the host now has, and both open. The route is what a
+    // host would have filed them under; the engine still selects the key schedule itself.
+    for msg in [&from_alice, &from_bob] {
+        assert!(
+            routes.iter().any(|r| r.branch_tag == msg.branch_tag),
+            "a message on a branch this engine reads is filed under a route it can name"
+        );
+        assert_eq!(alice.open_message(&chan(), msg).unwrap(), b"on mine");
+    }
+
+    // ⚠ **The same answer after a restart, because a route is derived and never stored.** Nothing
+    // was added to the checkpoint for this: the roots and the records are already in it, and a
+    // route is a function of the two. A stored copy would be a second answer able to disagree.
+    let sealed = alice.export_channel_checkpoint(&chan()).unwrap();
+    let mut next_session = engine("did:plc:alice", 1);
+    next_session
+        .load_device_key(&device_of(&a2, "did:plc:alice"), &alice_seed)
+        .unwrap();
+    next_session.import_channel_checkpoint(&sealed).unwrap();
+    assert_eq!(next_session.readable_branch_routes(&chan()), routes);
+    // ⓘ And the rival's route still reaches its root, asserted by the refusal rather than by a
+    // second open: the position was spent before the checkpoint, so *already consumed* is the reply
+    // that proves both halves came back — the root that answers the tag, and the chain over it.
+    assert_eq!(
+        next_session.open_message(&chan(), &from_bob).err(),
+        Some(EngineError::Invalid(
+            "this position has already been consumed"
+        ))
+    );
+
+    // ⓘ And a channel this engine reads nothing of is an empty list rather than a refusal: there is
+    // no secret in *how many branches somebody else's channel has*, and nothing to report about one.
+    assert!(alice
+        .readable_branch_routes(&founded("did:plc:mallory", "hers"))
+        .is_empty());
+}
