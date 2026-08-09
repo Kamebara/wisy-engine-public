@@ -39,7 +39,7 @@
     "node": ">= 18"
   },
   "scripts": {
-    "build": "wasm-pack build --release --target bundler --out-dir bundler && wasm-pack build --release --target web --out-dir web",
+    "build": "wasm-pack build --release --target bundler --out-dir bundler && wasm-pack build --release --target web --out-dir web && node -e \"for (const d of ['bundler','web']) require('node:fs').rmSync(d + '/.gitignore', { force: true })\"",
     "test": "wasm-pack test --node"
   }
 }
