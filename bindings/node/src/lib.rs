@@ -123,11 +123,16 @@ impl NodeEngine {
     /// minter who wrote this device a ciphertext that decrypts to nothing looks exactly like one who
     /// never addressed it. Each entry is `{ channel, epochId, reason }`; an empty array is ordinary.
     #[napi(js_name = "loadDeviceKey")]
-    pub fn load_device_key(&mut self, env: Env, key_id: String, seed: String) -> Result<JsUnknown> {
+    pub fn load_device_key(
+        &mut self,
+        env: Env,
+        key_id: String,
+        seed: Uint8Array,
+    ) -> Result<JsUnknown> {
         env.to_js_value(
             &self
                 .inner
-                .load_device_key(&key_id, &seed)
+                .load_device_key(&key_id, seed.as_ref())
                 .map_err(to_napi)?,
         )
     }

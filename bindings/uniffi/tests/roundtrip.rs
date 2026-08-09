@@ -139,7 +139,11 @@ fn identity_record_signs_and_verifies() {
         .mint_device_key("phone".to_string(), 1_721_800_000_000)
         .unwrap();
     let mint: serde_json::Value = serde_json::from_str(&mint_json).unwrap();
-    assert!(mint["seed"].as_str().is_some_and(|s| !s.is_empty()));
+    // ⓘ An array of 32 numbers, not a string. This binding hands the seed over as JSON, so
+    // `serde_bytes` has no `Uint8Array` to become here and renders a sequence — which is the same
+    // 32 bytes a Swift host decodes into `Data`, and the reason to assert the length rather than
+    // merely that something is there.
+    assert_eq!(mint["seed"].as_array().map(Vec::len), Some(32));
     let devices_json = serde_json::json!({ "identitySeq": 1, "keys": [mint["key"].clone()] });
 
     let record_json = alice

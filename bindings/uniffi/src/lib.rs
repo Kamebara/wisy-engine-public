@@ -164,7 +164,7 @@ impl Engine {
     /// call of its own to fail, so a minter who wrote this device a ciphertext that decrypts to nothing
     /// looks exactly like one who never addressed it. Each entry is `{ channel, epochId, reason }`; an
     /// empty array is the ordinary case.
-    pub fn load_device_key(&self, key_id: String, seed: String) -> Result<String, WisyError> {
+    pub fn load_device_key(&self, key_id: String, seed: Vec<u8>) -> Result<String, WisyError> {
         dump(&self.inner.lock().load_device_key(&key_id, &seed)?)
     }
 

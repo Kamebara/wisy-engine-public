@@ -82,7 +82,17 @@ fn the_two_secret_bearing_types_never_print_what_they_carry() {
     let mint = alice.mint_device_key("phone", NOW).unwrap();
     let shown = format!("{mint:?}");
     assert!(shown.contains(&mint.key.key_id), "the public half prints");
-    assert!(!shown.contains(&mint.seed), "{shown}");
+    // ⚠ The whole sequence, not each byte on its own. This value renders its public halves as byte
+    // arrays, so *some* byte of the seed appears in that rendering by coincidence every single run —
+    // a per-byte assertion here fails on a type that is behaving correctly, which is worse than no
+    // assertion at all. What would be a leak is the seed appearing **in order**.
+    let rendered = mint
+        .seed
+        .iter()
+        .map(|byte| byte.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    assert!(!shown.contains(&rendered), "{shown}");
 }
 
 #[test]

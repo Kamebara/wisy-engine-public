@@ -961,11 +961,19 @@ pub struct EngineDeviceList {
 ///
 /// ⚠⚠ **No derived `Debug`, and the seed is wiped on drop** — for the same reason as [`EngineDna`],
 /// and with the same honest limit: the copy the host now owns is beyond this type's reach.
+///
+/// ⚡⚡ **Bytes, not base64, and that is what makes the host's copy erasable.** A base64 seed reached
+/// a JavaScript host as a `String`, which is immutable: every copy of it — the one the boundary made,
+/// the one a `JSON.stringify` made on the way into storage, the one `JSON.parse` made coming back —
+/// lived in the heap until a collector felt like it, and none could be overwritten. A `Uint8Array`
+/// can be. The DNA seeds beside it were already `Vec<u8>` for exactly this reason; this field was
+/// the one that was not.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EngineDeviceKeyMint {
-    /// Base64 device seed. Store it secretly; it is not recoverable from the DNA backup.
-    pub seed: String,
+    /// The 32-byte device seed. Store it secretly; it is not recoverable from the DNA backup.
+    #[serde(with = "serde_bytes")]
+    pub seed: Vec<u8>,
     /// The public, identity-signed package to publish in the identity record.
     pub key: EngineDeviceKey,
 }

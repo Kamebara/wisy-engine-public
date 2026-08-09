@@ -70,7 +70,7 @@ impl Engine {
         let key = to_engine_device_key(&package);
         self.device_keys.insert(package.key_id.clone(), pair);
         Ok(EngineDeviceKeyMint {
-            seed: b64(seed.as_slice()),
+            seed: seed.as_slice().to_vec(),
             key,
         })
     }
@@ -106,10 +106,9 @@ impl Engine {
     pub fn load_device_key(
         &mut self,
         key_id: &str,
-        seed: &str,
+        seed: &[u8],
     ) -> Result<Vec<EngineRecoveryFault>> {
-        let raw = b64_decode(seed).map_err(EngineError::from)?;
-        let seed = to_array::<{ device::DEVICE_SEED_LEN }>(&raw, "device seed must be 32 bytes")?;
+        let seed = to_array::<{ device::DEVICE_SEED_LEN }>(seed, "device seed must be 32 bytes")?;
         let pair = DeviceKeyPair::from_seed(&seed)?;
         match self.device_keys.get(key_id) {
             // ⚡ **Every half a device key has**, and the comparison is one value rather than a list of

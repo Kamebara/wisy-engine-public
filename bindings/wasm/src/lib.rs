@@ -104,6 +104,11 @@ impl WasmEngine {
     ///
     /// ⚠⚠ `seed` is the one secret this engine hands out and the host must store it secretly — a
     /// device key is deliberately not reachable from the DNA backup, so nothing else can reproduce it.
+    ///
+    /// ⚡ It crosses as a `Uint8Array` rather than a base64 string, so the host's copy is one it can
+    /// overwrite. A JavaScript string cannot be: every copy of a base64 seed — the boundary's, and
+    /// each one a serializer made on the way to storage — stays in the heap until a collector
+    /// happens to run.
     #[wasm_bindgen(js_name = mintDeviceKey)]
     pub fn mint_device_key(
         &mut self,
@@ -124,7 +129,7 @@ impl WasmEngine {
     /// minter who wrote this device a ciphertext that decrypts to nothing looks exactly like one who
     /// never addressed it. Each entry is `{ channel, epochId, reason }`; an empty array is ordinary.
     #[wasm_bindgen(js_name = loadDeviceKey)]
-    pub fn load_device_key(&mut self, key_id: String, seed: String) -> Result<JsValue, JsError> {
+    pub fn load_device_key(&mut self, key_id: String, seed: Vec<u8>) -> Result<JsValue, JsError> {
         to_js(&self.inner.load_device_key(&key_id, &seed)?)
     }
 
