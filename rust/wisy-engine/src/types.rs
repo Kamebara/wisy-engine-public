@@ -652,6 +652,47 @@ pub struct EngineChannelHead {
     pub rebase: Vec<EngineRebase>,
 }
 
+/// One quoted fragment, sealed under the epoch its parent was written in.
+///
+/// ⚡⚡ **It travels inside a reply that is sealed on the current tip, and that split is the whole
+/// design.** The reply body is readable by the channel as it stands now, newcomers included; the
+/// fragment of the old message it answers is not, because printing it on the tip would republish, in
+/// the clear, exactly the history a newcomer was excluded from. ⇒ a newcomer reads the answer and sees
+/// the quotation locked — which is the honest picture rather than a hole in the conversation.
+///
+/// ⚠⚠ **No branch id, no epoch id and no root travel with it.** The only name here is the parent's
+/// `branchTag`, which is proof of holding that epoch's root rather than a fact about it, and the
+/// engine selects the key by matching it against the roots it holds — the same rule as
+/// [`crate::Engine::open_message`], for the same reason: a caller naming the branch would be a caller
+/// choosing the key schedule its own quotation is judged under.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineSealedQuote {
+    /// The `branchTag` the quoted message itself was filed under.
+    pub parent_branch_tag: String,
+    /// The quoted message's sender.
+    pub parent_sender_did: String,
+    /// The device key the quoted message was sent from.
+    pub parent_sender_key_id: String,
+    /// The quoted message's position on its chain.
+    pub parent_pos: u64,
+    /// Who wrote the quotation.
+    pub author_did: String,
+    /// The device key that signed it.
+    pub author_key_id: String,
+    /// Base64 salt this fragment's one-off key was derived with.
+    pub salt: String,
+    /// The AES-GCM nonce.
+    #[serde(with = "serde_bytes")]
+    pub iv: Vec<u8>,
+    /// The AES-GCM `ciphertext || tag`.
+    #[serde(with = "serde_bytes")]
+    pub ciphertext: Vec<u8>,
+    /// The author device's Ed25519 signature over the whole of the above, 64 bytes.
+    #[serde(with = "serde_bytes")]
+    pub signature: Vec<u8>,
+}
+
 /// One branch this engine can read, and the two names a host files and finds its messages under.
 ///
 /// ⚡⚡ **The routing half of a held root, and nothing else.** A host has to ask an index for a

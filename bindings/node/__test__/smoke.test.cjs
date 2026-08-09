@@ -212,6 +212,14 @@ test('a device key loaded from its stored seed opens the wrap', () => {
   assert.ok(routes[0].channelTag && routes[0].channelTag !== routes[0].branchTag);
   assert.deepEqual(next.readableBranchRoutes({ foundedBy: 'did:plc:mallory', channelId: 'hers' }), []);
 
+  // ⓘ A quotation across the epoch boundary, through N-API. The interesting half — that a member who
+  // joined later cannot open it — needs a third member and lives in the Rust suite; what crosses here
+  // is that the shape survives JS and that a torn fragment is refused rather than opened.
+  const quoted = next.sealQuote(CHAN, mint.key.keyId, msg, Buffer.from('the old line'));
+  assert.equal(Buffer.from(next.openQuote(CHAN, quoted)).toString('utf8'), 'the old line');
+  const tornQuote = { ...quoted, ciphertext: Buffer.from([...quoted.ciphertext.subarray(0, quoted.ciphertext.length - 1), quoted.ciphertext[quoted.ciphertext.length - 1] ^ 1]) };
+  assert.throws(() => next.openQuote(CHAN, tornQuote));
+
   const sealed = next.exportChannelCheckpoint(CHAN);
   const restarted = Engine.fromIdentitySeed('did:plc:bob', identitySeed(12));
   assert.deepEqual(restarted.importChannelCheckpoint(sealed), head);

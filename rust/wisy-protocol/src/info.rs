@@ -654,6 +654,42 @@ pub const LABELS: &[Label] = &[
         introduced_in: 5,
         retired_in: None,
     },
+    // ⚡⚡ **The three rows a quote adds, and why a quote is not a message.** A reply lives on the
+    // chain's current tip, where a newcomer can read it; the fragment of the old message it quotes has
+    // to stay under the epoch that old message was written in, or quoting is a way of republishing
+    // history to people the forward secrecy rule had excluded. So a snippet is sealed under the
+    // *parent's* branch — and it deliberately does not travel on that branch's ratchet: a ratchet
+    // position is a place in a conversation, and writing one into an epoch the chain has left is the
+    // one thing [`crate::message`]'s send rule refuses. ⇒ a snippet draws a salt, derives its own key
+    // from the historical root, and spends nothing.
+    Label {
+        name: "quote-key",
+        head: "wisy|v5|quote-key",
+        feeds: Feeds::Hkdf,
+        purpose: "the one-off key sealing a quoted fragment under the epoch it was written in \
+                  (crate::quote)",
+        inputs: &[text("branchId"), text("salt")],
+        introduced_in: 5,
+        retired_in: None,
+    },
+    Label {
+        name: "quote-aad",
+        head: "wisy|v5|quote-aad",
+        feeds: Feeds::Transcript,
+        purpose: "the parent coordinate and author AES-GCM binds to a quoted fragment (crate::quote)",
+        inputs: &[],
+        introduced_in: 5,
+        retired_in: None,
+    },
+    Label {
+        name: "quote-sig",
+        head: "wisy|v5|quote-sig",
+        feeds: Feeds::Transcript,
+        purpose: "the whole sealed quote its author's device signature covers (crate::quote)",
+        inputs: &[],
+        introduced_in: 5,
+        retired_in: None,
+    },
 ];
 
 /// Look a row up by [`Label::name`]. Panics if the name is not registered, or is registered for the
@@ -947,6 +983,17 @@ pub fn message_next_info() -> Vec<u8> {
     label("msg-next").render(&[])
 }
 
+/// The one-off key sealing one quoted fragment, from the historical epoch root.
+///
+/// ⚠⚠ **The salt is what keeps the key one-off, and it is not decoration.** Several people may quote
+/// one message, and one person may quote it twice; under a key that was a function of the coordinate
+/// alone those would be AES-GCM encryptions under one key with independently drawn nonces, which is
+/// the one arrangement this protocol never wants to be counting collisions in. A fresh 16-byte salt
+/// per snippet makes each key its own.
+pub fn quote_key_info(branch_id: &str, salt: &str) -> Vec<u8> {
+    label("quote-key").render(&[Seg::Text(branch_id), Seg::Text(salt)])
+}
+
 // --- transcript heads -------------------------------------------------------
 //
 // ⓘ One accessor per row, exactly as above. The registry publishes the string; these are how it is
@@ -1119,6 +1166,16 @@ pub fn message_aad_domain() -> &'static str {
 /// distinct.
 pub fn message_signature_domain() -> &'static str {
     domain("msg-sig")
+}
+
+/// Head of the transcript AES-GCM binds to a quoted fragment.
+pub fn quote_aad_domain() -> &'static str {
+    domain("quote-aad")
+}
+
+/// Head of the transcript a quote's author device signature covers.
+pub fn quote_signature_domain() -> &'static str {
+    domain("quote-sig")
 }
 
 #[cfg(test)]

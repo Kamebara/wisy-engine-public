@@ -21,6 +21,7 @@ mod identity;
 mod instants;
 mod issuing;
 mod messages;
+mod quotes;
 mod recovery;
 mod restart;
 mod self_index;

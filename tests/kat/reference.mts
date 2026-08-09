@@ -115,6 +115,30 @@ const identityFpTranscript = (did: string, ecdhPublic: Uint8Array, signingPublic
 const ratchetAad = (branchId: string, senderDid: string, keyId: string, pos: number) =>
   concat(text('wisy|v5|msg-aad'), text(branchId), text(senderDid), text(keyId), u64(pos));
 
+// A quoted fragment: its own key off the historical epoch root, and an AAD naming the parent it is
+// quoted from. ⚡ The salt is what makes the key one-off — several people may quote one message, so a
+// key that was a function of the coordinate alone would be one AES-GCM key under many nonces.
+const quoteKeyInfo = (branchId: string, salt: string) =>
+  parameterised('wisy|v5|quote-key', text(branchId), text(salt));
+const quoteAad = (
+  protocolVersion: number,
+  parent: { branchTag: string; senderDid: string; senderKeyId: string; pos: number },
+  authorDid: string,
+  authorKeyId: string,
+  salt: string,
+) =>
+  concat(
+    text('wisy|v5|quote-aad'),
+    u64(protocolVersion),
+    text(parent.branchTag),
+    text(parent.senderDid),
+    text(parent.senderKeyId),
+    u64(parent.pos),
+    text(authorDid),
+    text(authorKeyId),
+    text(salt),
+  );
+
 // The bytes a sending device's Ed25519 key signs. ⚡ Not the AAD under another head: the AAD binds the
 // branch the message KEY was derived from and this binds the branch the WIRE claims, so the two cover
 // different values on purpose. Written out here field by field, because the field order is the only
@@ -374,6 +398,12 @@ type RatchetChainVec = {
 type RatchetSealVec = RatchetChainVec & {
   pos: number; nonceHex: string; plaintextHex: string; ciphertextHex: string;
 };
+type QuoteSealVec = {
+  rawEpochKeyHex: string; branchId: string; salt: string; protocolVersion: number;
+  parent: { branchTag: string; senderDid: string; senderKeyId: string; pos: number };
+  authorDid: string; authorKeyId: string;
+  nonceHex: string; plaintextHex: string; quoteKeyHex: string; ciphertextHex: string;
+};
 type MessageSignatureVec = {
   protocolVersion: number; branchTag: string; senderDid: string; senderKeyId: string;
   pos: number; ivHex: string; ciphertextHex: string; transcriptHex: string;
@@ -400,6 +430,7 @@ const vectors = JSON.parse(readFileSync(join(here, 'protocol5.json'), 'utf8')) a
   channelRef: ChannelRefVec[]; inviteeRef: InviteeRefVec[];
   channelTag: ChannelTagVec[]; memberSet: MemberSetVec;
   ratchetChain: RatchetChainVec[]; ratchetSeal: RatchetSealVec[];
+  quoteSeal: QuoteSealVec[];
   identity: IdentityVec[];
   messageSignature: MessageSignatureVec[];
   deviceSignature: DeviceSignatureVec[];
@@ -596,6 +627,8 @@ const TRANSCRIPT_HEADS: Record<string, string> = {
   'archive-body': 'wisy|v5|archive-body',
   'msg-aad': 'wisy|v5|msg-aad',
   'msg-sig': 'wisy|v5|msg-sig',
+  'quote-aad': 'wisy|v5|quote-aad',
+  'quote-sig': 'wisy|v5|quote-sig',
 };
 
 const catalog = JSON.parse(readFileSync(join(here, 'catalog.json'), 'utf8')) as {
@@ -678,6 +711,19 @@ for (const c of vectors.ratchetSeal) {
   const aad = ratchetAad(c.branchId, c.senderDid, c.keyId, c.pos);
   const ct = await aesGcmSeal(key, fromHex(c.nonceHex), aad, fromHex(c.plaintextHex));
   expect(`seal ${c.branchId} pos ${c.pos}`, toHex(ct), c.ciphertextHex);
+}
+
+// ⚡⚡ A quoted fragment, and the reason it has vectors of its own: it is the one ciphertext in the
+// protocol deliberately sealed under an epoch the conversation has LEFT. A second author getting the
+// key derivation or the AAD wrong here does not break a conversation — it breaks the one case where
+// old members can read something new members cannot, which is the whole point of the shape.
+for (const c of vectors.quoteSeal) {
+  const key = await hkdf(
+    fromHex(c.rawEpochKeyHex), new Uint8Array(), quoteKeyInfo(c.branchId, c.salt), 32);
+  expect(`quote key for ${c.branchId}/${c.salt}`, toHex(key), c.quoteKeyHex);
+  const aad = quoteAad(c.protocolVersion, c.parent, c.authorDid, c.authorKeyId, c.salt);
+  const ct = await aesGcmSeal(key, fromHex(c.nonceHex), aad, fromHex(c.plaintextHex));
+  expect(`quote seal for ${c.branchId}/${c.salt}`, toHex(ct), c.ciphertextHex);
 }
 
 if (!checked) {

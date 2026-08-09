@@ -432,6 +432,44 @@ impl NodeEngine {
             .into())
     }
 
+    // --- quoting across an epoch boundary ---------------------------------
+
+    /// Seal a fragment of `parent` under the epoch `parent` itself was written in.
+    ///
+    /// ⚠⚠ The reply carrying it is an ordinary `sealMessage` on the current tip; this is only the
+    /// quotation inside it. No epoch, branch or root is named.
+    #[napi(js_name = "sealQuote")]
+    pub fn seal_quote(
+        &self,
+        env: Env,
+        channel: JsUnknown,
+        key_id: String,
+        parent: JsUnknown,
+        fragment: Uint8Array,
+    ) -> Result<JsUnknown> {
+        let channel: engine::EngineChannelIdentity = env.from_js_value(channel)?;
+        let parent: engine::EngineSealedMessage = env.from_js_value(parent)?;
+        env.to_js_value(
+            &self
+                .inner
+                .seal_quote(&channel, &key_id, &parent, fragment.as_ref())
+                .map_err(to_napi)?,
+        )
+    }
+
+    /// Open a quoted fragment. Throws `encrypted history: …` when this device holds no key of the
+    /// epoch it was written under — a lock rather than a failure.
+    #[napi(js_name = "openQuote")]
+    pub fn open_quote(&self, env: Env, channel: JsUnknown, quote: JsUnknown) -> Result<Buffer> {
+        let channel: engine::EngineChannelIdentity = env.from_js_value(channel)?;
+        let quote: engine::EngineSealedQuote = env.from_js_value(quote)?;
+        Ok(self
+            .inner
+            .open_quote(&channel, &quote)
+            .map_err(to_napi)?
+            .into())
+    }
+
     // --- metadata-privacy references --------------------------------------
 
     /// The per-epoch members-only channel pseudonym for a held epoch. Throws if the key is not held.

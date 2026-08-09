@@ -161,6 +161,26 @@
       "ciphertextHex": "1ae01a31cb26e03a76b3a5d2566682d6cdd649d72e091827d9d6ac66b456"
     }
   ],
+  "quoteSeal": [
+    {
+      "rawEpochKeyHex": "0808080808080808080808080808080808080808080808080808080808080808",
+      "branchId": "bafy-parent-branch",
+      "salt": "AAECAwQFBgcICQoLDA0ODw==",
+      "protocolVersion": 5,
+      "parent": {
+        "branchTag": "cGFyZW50LXRhZw",
+        "senderDid": "did:plc:alice",
+        "senderKeyId": "kA",
+        "pos": 7
+      },
+      "authorDid": "did:plc:bob",
+      "authorKeyId": "kB",
+      "nonceHex": "000102030405060708090a0b",
+      "plaintextHex": "746865206f6c64206c696e65",
+      "quoteKeyHex": "55c3aeefafd76159d354cf7b82f66d2d3bce962590fb6819fc8cee6e103c4c38",
+      "ciphertextHex": "92b00e59bac42ceb9faf1befba9052e2644f20bbe3f0be67a2aca07b"
+    }
+  ],
   "messageSignature": [
     {
       "protocolVersion": 5,

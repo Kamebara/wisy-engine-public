@@ -29,6 +29,7 @@ pub mod member_set;
 pub mod message;
 pub mod passphrase;
 pub mod policy;
+pub mod quote;
 pub mod refs;
 pub mod sealing;
 pub mod self_index;

@@ -402,6 +402,39 @@ impl WasmEngine {
         Ok(self.inner.open_message(&channel, &msg)?)
     }
 
+    // --- quoting across an epoch boundary ---------------------------------
+
+    /// Seal a fragment of `parent` under the epoch `parent` itself was written in.
+    ///
+    /// ⚠⚠ The reply carrying it is an ordinary `sealMessage` on the current tip; this is only the
+    /// quotation inside it, which stays unreadable to anybody that epoch excluded. No epoch, branch
+    /// or root is named — the caller hands in the message being quoted and the engine finds the rest.
+    #[wasm_bindgen(js_name = sealQuote)]
+    pub fn seal_quote(
+        &self,
+        channel: JsValue,
+        key_id: String,
+        parent: JsValue,
+        fragment: &[u8],
+    ) -> Result<JsValue, JsError> {
+        let channel: EngineChannelIdentity = from_js(channel)?;
+        let parent: EngineSealedMessage = from_js(parent)?;
+        to_js(
+            &self
+                .inner
+                .seal_quote(&channel, &key_id, &parent, fragment)?,
+        )
+    }
+
+    /// Open a quoted fragment. Throws `encrypted history: …` when this device holds no key of the
+    /// epoch it was written under — which a client renders as a lock rather than as a failure.
+    #[wasm_bindgen(js_name = openQuote)]
+    pub fn open_quote(&self, channel: JsValue, quote: JsValue) -> Result<Vec<u8>, JsError> {
+        let channel: EngineChannelIdentity = from_js(channel)?;
+        let quote: wisy_engine::EngineSealedQuote = from_js(quote)?;
+        Ok(self.inner.open_quote(&channel, &quote)?)
+    }
+
     // --- metadata-privacy references --------------------------------------
 
     /// The per-epoch members-only channel pseudonym for a held epoch. Throws if the key is not held.
@@ -950,6 +983,26 @@ mod tests {
         assert_eq!(routes[0].branch_id, engine::branch_id(&bundle).unwrap());
         assert_eq!(routes[0].branch_tag, sealed.branch_tag);
         assert_ne!(routes[0].channel_tag, routes[0].branch_tag);
+
+        // ⚡ A quotation across the boundary, through the marshalling. The interesting half — that a
+        // newcomer cannot open it — needs a third member and lives in the Rust suite; what crosses
+        // here is that the shape survives JS, and that a torn one is refused rather than opened.
+        let quoted = next
+            .seal_quote(
+                chan(),
+                mint.key.key_id.clone(),
+                to_js(&sealed).unwrap(),
+                b"the old line",
+            )
+            .unwrap();
+        assert_eq!(
+            next.open_quote(chan(), quoted.clone()).unwrap(),
+            b"the old line"
+        );
+        let mut torn: wisy_engine::EngineSealedQuote =
+            serde_wasm_bindgen::from_value(quoted).unwrap();
+        *torn.ciphertext.last_mut().unwrap() ^= 1;
+        assert!(next.open_quote(chan(), to_js(&torn).unwrap()).is_err());
 
         // ⚡ Authentication before anything is remembered, across the wasm boundary: a tampered
         // ciphertext is refused and the real message behind it still opens.

@@ -53,6 +53,18 @@ pub enum EngineError {
     /// ever holds; answered as this, the caller fetches what is named and hands the same statement in
     /// again, and it is accepted.
     MissingDependency(&'static str),
+    /// This is history sealed under an epoch this device holds no key of, so it was not opened.
+    ///
+    /// ⚡⚡ **Its own variant, because it is the one refusal that is the system working.** Every other
+    /// answer here says something went wrong — the input was malformed, the signature did not check,
+    /// the machine ran out. This one says the forward-secrecy rule did exactly what it exists to do:
+    /// a member who joined after a message was written cannot read a fragment of it, and there is
+    /// nothing to fix, retry or report. ⇒ a client shows a lock, not an error — and a client that
+    /// could not tell this apart from a tampered ciphertext would have to show one of them wrongly.
+    ///
+    /// ⚠ It is never returned for a fragment that *failed to authenticate*. Not holding the key and
+    /// holding it while the bytes do not verify are opposite facts, and only the first is ordinary.
+    EncryptedHistory(&'static str),
     /// The platform could not supply randomness, so nothing was generated, sealed or minted.
     ///
     /// ⚡⚡ **Its own variant rather than a `Crypto` message, because a caller acts on it differently.**
@@ -90,6 +102,7 @@ impl core::fmt::Display for EngineError {
                 write!(f, "this channel must be started again: {m}")
             }
             EngineError::MissingDependency(m) => write!(f, "not established yet: {m}"),
+            EngineError::EncryptedHistory(m) => write!(f, "encrypted history: {m}"),
             EngineError::UnsupportedVersion(v) => write!(f, "unsupported protocol version: {v}"),
             EngineError::RandomnessUnavailable => {
                 write!(f, "operating-system randomness is unavailable")

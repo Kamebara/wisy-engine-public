@@ -281,5 +281,23 @@
     "feeds": "transcript",
     "introducedIn": 5,
     "bytesHex": "0f000000776973797c76357c6d73672d736967"
+  },
+  {
+    "name": "quote-key",
+    "feeds": "hkdf",
+    "introducedIn": 5,
+    "bytesHex": "11000000776973797c76357c71756f74652d6b6579080000006272616e636849640400000073616c74"
+  },
+  {
+    "name": "quote-aad",
+    "feeds": "transcript",
+    "introducedIn": 5,
+    "bytesHex": "11000000776973797c76357c71756f74652d616164"
+  },
+  {
+    "name": "quote-sig",
+    "feeds": "transcript",
+    "introducedIn": 5,
+    "bytesHex": "11000000776973797c76357c71756f74652d736967"
   }
 ]

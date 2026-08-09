@@ -8,7 +8,7 @@
 use wisy_engine::{
     EngineAcceptParams, EngineAcceptedEpoch, EngineBundle, EngineChannelHead,
     EngineChannelIdentity, EngineDeviceKey, EngineDeviceKeyMint, EngineFingerprints, EngineMember,
-    EngineProvisionParams, EngineRecoveryFault, EngineResolvedIdentity,
+    EngineProvisionParams, EngineRecoveryFault, EngineResolvedIdentity, EngineSealedQuote,
 };
 use wisy_uniffi::{
     derive_channel_ref, verify_epoch_bundle, verify_identity_record, verify_identity_successor,
@@ -371,7 +371,7 @@ fn an_epoch_is_accepted_through_the_bridge_and_refused_when_the_minter_key_is_no
     );
     assert!(sealed.get("epochId").is_none(), "no epoch id on the wire");
     assert_eq!(
-        bob.open_message(ALICE.to_string(), "chan".to_string(), sealed_json)
+        bob.open_message(ALICE.to_string(), "chan".to_string(), sealed_json.clone())
             .unwrap(),
         b"through uniffi"
     );
@@ -387,6 +387,33 @@ fn an_epoch_is_accepted_through_the_bridge_and_refused_when_the_minter_key_is_no
     assert_eq!(routes.len(), 1);
     assert_eq!(routes[0]["branchTag"], sealed["branchTag"]);
     assert_ne!(routes[0]["channelTag"], routes[0]["branchTag"]);
+
+    // ⓘ A quotation across the epoch boundary, over the bridge. The interesting half — a later joiner
+    // being locked out of it — needs a third member and lives in the Rust suite; what crosses here is
+    // the shape, and that a torn fragment is refused rather than opened.
+    let quote_json = bob
+        .seal_quote(
+            ALICE.to_string(),
+            "chan".to_string(),
+            params.members[1].device_keys[0].key_id.clone(),
+            sealed_json.clone(),
+            b"the old line".to_vec(),
+        )
+        .unwrap();
+    assert_eq!(
+        bob.open_quote(ALICE.to_string(), "chan".to_string(), quote_json.clone())
+            .unwrap(),
+        b"the old line"
+    );
+    let mut torn: EngineSealedQuote = serde_json::from_str(&quote_json).unwrap();
+    *torn.ciphertext.last_mut().unwrap() ^= 1;
+    assert!(bob
+        .open_quote(
+            ALICE.to_string(),
+            "chan".to_string(),
+            serde_json::to_string(&torn).unwrap()
+        )
+        .is_err());
 
     // The chain's head crosses a restart through the sealed checkpoint, and only for this identity.
     let sealed = bob

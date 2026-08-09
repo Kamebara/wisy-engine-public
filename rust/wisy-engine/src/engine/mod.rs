@@ -69,8 +69,8 @@ use crate::types::{
     EngineEpochRef, EngineFingerprints, EngineForkStatement, EngineGate, EngineIdentityRecord,
     EngineMember, EngineMemberSetEntry, EngineNotWrapped, EnginePolicy, EngineProvisionParams,
     EngineRebase, EngineRecoveryFault, EngineRedemption, EngineResolvedIdentity,
-    EngineRotationProof, EngineSealedField, EngineSealedMessage, EngineSeqFloor, EngineShadowSeal,
-    EngineTransitionDelta, EngineWrappedKey,
+    EngineRotationProof, EngineSealedField, EngineSealedMessage, EngineSealedQuote, EngineSeqFloor,
+    EngineShadowSeal, EngineTransitionDelta, EngineWrappedKey,
 };
 
 /// A session identity, the device keys it can open wraps with, and the epoch keys it holds.
@@ -530,6 +530,7 @@ mod fork;
 mod identity;
 mod messaging;
 mod naming;
+mod quoting;
 mod session;
 
 #[cfg(test)]

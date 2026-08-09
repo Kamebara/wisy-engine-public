@@ -466,6 +466,44 @@ impl Engine {
         Ok(self.inner.lock().open_message(&channel, &msg)?)
     }
 
+    // --- quoting across an epoch boundary ---------------------------------
+
+    /// Seal a fragment of `parent_json` (an `EngineSealedMessage`) under the epoch that message was
+    /// written in. Returns an `EngineSealedQuote` as JSON.
+    ///
+    /// ⚠⚠ The reply carrying it is an ordinary `seal_message` on the current tip; this is only the
+    /// quotation inside it. No epoch, branch or root is named.
+    pub fn seal_quote(
+        &self,
+        founded_by: String,
+        channel_id: String,
+        key_id: String,
+        parent_json: String,
+        fragment: Vec<u8>,
+    ) -> Result<String, WisyError> {
+        let channel = channel_of(founded_by, channel_id);
+        let parent: engine::EngineSealedMessage = parse(&parent_json)?;
+        dump(
+            &self
+                .inner
+                .lock()
+                .seal_quote(&channel, &key_id, &parent, &fragment)?,
+        )
+    }
+
+    /// Open a quoted fragment. Fails with `encrypted history: …` when this device holds no key of the
+    /// epoch it was written under — a lock rather than a failure.
+    pub fn open_quote(
+        &self,
+        founded_by: String,
+        channel_id: String,
+        quote_json: String,
+    ) -> Result<Vec<u8>, WisyError> {
+        let channel = channel_of(founded_by, channel_id);
+        let quote: engine::EngineSealedQuote = parse(&quote_json)?;
+        Ok(self.inner.lock().open_quote(&channel, &quote)?)
+    }
+
     // --- metadata-privacy references --------------------------------------
 
     /// The per-epoch members-only channel pseudonym for a held epoch. Fails if the key is not held.

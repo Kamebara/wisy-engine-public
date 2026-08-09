@@ -41,6 +41,7 @@ use wisy_protocol::message::{
     RatchetPos, SealedMessage,
 };
 use wisy_protocol::policy::{Authority, Gate, GateKind, Join, Policy};
+use wisy_protocol::quote::{open_quote, quote_key, seal_quote, QuotedParent, SealedQuote};
 use wisy_protocol::refs::{derive_channel_ref, derive_channel_tag, derive_invitee_ref};
 use wisy_protocol::sealing::{open_channel_field, SealedField};
 use wisy_protocol::self_index::open_self_index;
@@ -101,6 +102,8 @@ struct Protocol5 {
     ratchet_chain: Vec<RatchetChainVec>,
     #[serde(rename = "ratchetSeal")]
     ratchet_seal: Vec<RatchetSealVec>,
+    #[serde(rename = "quoteSeal")]
+    quote_seal: Vec<QuoteSealVec>,
     identity: Vec<IdentityVec>,
     #[serde(rename = "messageSignature")]
     message_signature: Vec<MessageSignatureVec>,
@@ -344,6 +347,41 @@ struct RatchetChainVec {
 }
 
 #[derive(Deserialize)]
+struct QuoteParentVec {
+    #[serde(rename = "branchTag")]
+    branch_tag: String,
+    #[serde(rename = "senderDid")]
+    sender_did: String,
+    #[serde(rename = "senderKeyId")]
+    sender_key_id: String,
+    pos: u64,
+}
+
+#[derive(Deserialize)]
+struct QuoteSealVec {
+    #[serde(rename = "rawEpochKeyHex")]
+    raw_epoch_key_hex: String,
+    #[serde(rename = "branchId")]
+    branch_id: String,
+    salt: String,
+    #[serde(rename = "protocolVersion")]
+    protocol_version: u16,
+    parent: QuoteParentVec,
+    #[serde(rename = "authorDid")]
+    author_did: String,
+    #[serde(rename = "authorKeyId")]
+    author_key_id: String,
+    #[serde(rename = "nonceHex")]
+    nonce_hex: String,
+    #[serde(rename = "plaintextHex")]
+    plaintext_hex: String,
+    #[serde(rename = "quoteKeyHex")]
+    quote_key_hex: String,
+    #[serde(rename = "ciphertextHex")]
+    ciphertext_hex: String,
+}
+
+#[derive(Deserialize)]
 struct RatchetSealVec {
     #[serde(rename = "rawEpochKeyHex")]
     raw_epoch_key_hex: String,
@@ -526,6 +564,11 @@ fn from_hex(h: &str) -> Vec<u8> {
 
 fn arr<const N: usize>(h: &str) -> [u8; N] {
     from_hex(h).try_into().expect("hex decodes to fixed length")
+}
+
+/// The other direction, for a vector that pins a derived key as well as a ciphertext.
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn role_of(s: &str) -> Role {
@@ -951,6 +994,60 @@ fn ratchet_seal_is_pinned() {
             "ratchet seal ct for {} pos {}",
             c.branch_id,
             c.pos
+        );
+    }
+}
+
+/// The one ciphertext in this protocol sealed under an epoch the conversation has **left**.
+///
+/// ⚡⚡ **Which is why it is pinned separately from a message seal, although both are AES-GCM under a
+/// key off the same root.** Getting a message's derivation wrong breaks a conversation and is noticed
+/// in a second; getting *this* one wrong breaks only the case where old members can read something new
+/// members cannot — the entire reason the shape exists — and a reader would see a quotation appear or
+/// stay locked without ever being told which was meant.
+///
+/// ⓘ Computed by `reference.mts` first and pinned from there, like the door's documents above.
+#[test]
+fn quote_seal_is_pinned() {
+    let v = protocol5();
+    assert!(!v.quote_seal.is_empty());
+    for c in &v.quote_seal {
+        let key = quote_key(&from_hex(&c.raw_epoch_key_hex), &c.branch_id, &c.salt);
+        assert_eq!(
+            hex(key.as_slice()),
+            c.quote_key_hex,
+            "quote key for {}/{}",
+            c.branch_id,
+            c.salt
+        );
+        let ciphertext = from_hex(&c.ciphertext_hex);
+        let q = SealedQuote {
+            protocol_version: c.protocol_version,
+            parent: QuotedParent {
+                branch_tag: &c.parent.branch_tag,
+                sender_did: &c.parent.sender_did,
+                sender_key_id: &c.parent.sender_key_id,
+                pos: c.parent.pos,
+            },
+            author_did: &c.author_did,
+            author_key_id: &c.author_key_id,
+            salt: &c.salt,
+            iv: &from_hex(&c.nonce_hex),
+            ciphertext: &ciphertext,
+        };
+        let nonce = arr::<12>(&c.nonce_hex);
+        assert_eq!(
+            hex(&seal_quote(&key, &q, &nonce, &from_hex(&c.plaintext_hex))),
+            c.ciphertext_hex,
+            "quote seal for {}/{}",
+            c.branch_id,
+            c.salt
+        );
+        // ⓘ And it opens back to the fragment, so the vector pins a shape that round-trips rather
+        // than a ciphertext nobody has read.
+        assert_eq!(
+            open_quote(&key, &q, &nonce).unwrap(),
+            from_hex(&c.plaintext_hex)
         );
     }
 }
