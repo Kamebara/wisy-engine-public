@@ -113,6 +113,70 @@ fn proof_hash(bundle: &EngineBundle) -> String {
 }
 
 #[test]
+fn a_member_who_founded_nothing_invites_and_is_then_irrelevant() {
+    // ⚡⚡ **`mayAdmit` says *any member*, so it has to mean any member.** The chain here is two
+    // delegations deep and the founder appears in neither of the second one's halves: Bob, who was
+    // himself let in at height 2 and who owns no channel, signs a capability for Carol — and Carol
+    // spends it, mints height 3 with a root she drew herself, and a stranger walks the whole chain
+    // and sees her added. Alice signed nothing after height 1 and Bob signed nothing after the
+    // capability.
+    //
+    // ⓘ The client-side counterpart is the locator: an invitation lives in the repository of
+    // whoever wrote it, so a reader that only asked the founder's could never find this one. The rule
+    // was enforced here and unreachable there, which is the worst arrangement of the two.
+    let mut w = outside(default_policy());
+    let cap = w
+        .alice
+        .issue_invite_capability(&chan(), &w.genesis, w.bob.did(), 0, FAR_FUTURE)
+        .unwrap();
+    let proof = w
+        .bob
+        .redeem_capability(&cap, &w.genesis, &w.with_bob)
+        .unwrap();
+    let second = bob_arrives(&mut w, default_policy(), proof);
+
+    let mut carol = engine("did:plc:carol", 5);
+    let cm = member_of(&mut carol, false);
+    let with_carol = vec![w.am.clone(), w.bm.clone(), cm.clone()];
+
+    // ⛔ Bob's key, not Alice's — and he is neither the founder nor an operator.
+    let from_bob = w
+        .bob
+        .issue_invite_capability(&chan(), &second, carol.did(), 0, FAR_FUTURE)
+        .unwrap();
+    assert_eq!(from_bob.capability.issuer, "did:plc:bob");
+    let hers = carol
+        .redeem_capability(&from_bob, &second, &with_carol)
+        .unwrap();
+
+    let third = provision_admitting(
+        &mut carol,
+        3,
+        Some(&second),
+        default_policy(),
+        with_carol.clone(),
+        vec![hers],
+    )
+    .unwrap();
+
+    let readings = vec![
+        reading_of(&w.alice, &w.am),
+        reading_of(&w.bob, &w.bm),
+        reading_of(&carol, &cm),
+    ];
+    let mut stranger = engine("did:plc:dave", 6);
+    accept(&mut stranger, &w.genesis, vec![reading_of(&w.alice, &w.am)]).unwrap();
+    accept(
+        &mut stranger,
+        &second,
+        vec![reading_of(&w.alice, &w.am), reading_of(&w.bob, &w.bm)],
+    )
+    .unwrap();
+    let delta = accept(&mut stranger, &third, readings).unwrap().delta;
+    assert_eq!(delta.added, vec!["did:plc:carol".to_string()]);
+}
+
+#[test]
 fn a_gate_is_created_signed_and_spent_and_no_call_touches_an_epoch_key() {
     // ⚡ The whole gate lifecycle through the public API: mint a seed, publish the verify key in a
     // signed policy, seal the seed under the secret, and later open it only long enough to sign.
