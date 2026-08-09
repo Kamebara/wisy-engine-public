@@ -17,7 +17,7 @@
 
 use super::*;
 use crate::types::{EngineAdmitCapability, EngineSignedCapability, EngineWrappedKey};
-use crate::{create_gate, issue_gate_capability};
+use crate::{capability_refusal, create_gate, issue_gate_capability};
 use wisy_protocol::instant::MAX_INSTANT;
 
 const SECRET: &str = "the answer is a password and is described as one";
@@ -174,6 +174,230 @@ fn a_member_who_founded_nothing_invites_and_is_then_irrelevant() {
     .unwrap();
     let delta = accept(&mut stranger, &third, readings).unwrap().delta;
     assert_eq!(delta.added, vec!["did:plc:carol".to_string()]);
+}
+
+#[test]
+fn the_capability_worth_spending_is_the_one_the_predecessor_would_accept() {
+    // ⚡⚡ **A joiner can be holding two invitations and only one of them works.** Both are genuine
+    // signatures over the same sentence, written by two members into two repositories; what tells
+    // them apart is a rule the joiner cannot see by looking at either — `mayAdmit` in the
+    // predecessor's *signed* policy. ⇒ picking the first one found is picking at random, and the
+    // person who picks wrong is told they were invited, mints an epoch every reader refuses, and
+    // learns nothing about why.
+    //
+    // ⓘ Issuing is deliberately not where this is caught: a member with no `mayAdmit` can sign
+    // whatever they like, because a signature is a claim and not an authority. The rule lives in the
+    // channel's rules, and this is that rule asked before anything is minted rather than after.
+    let admits_only_the_creator = EnginePolicy {
+        may_admit: Authority::Creator.as_wire().to_string(),
+        ..default_policy()
+    };
+    let mut w = outside(admits_only_the_creator.clone());
+    let cap = w
+        .alice
+        .issue_invite_capability(&chan(), &w.genesis, w.bob.did(), 0, FAR_FUTURE)
+        .unwrap();
+    let proof = w
+        .bob
+        .redeem_capability(&cap, &w.genesis, &w.with_bob)
+        .unwrap();
+    let second = bob_arrives(&mut w, admits_only_the_creator.clone(), proof);
+
+    let mut carol = engine("did:plc:carol", 5);
+    let cm = member_of(&mut carol, false);
+    let with_carol = vec![w.am.clone(), w.bm.clone(), cm.clone()];
+
+    // Two invitations for Carol, both real, both signed by a member of this channel.
+    let from_bob = w
+        .bob
+        .issue_invite_capability(&chan(), &second, carol.did(), 0, FAR_FUTURE)
+        .unwrap();
+    let from_alice = w
+        .alice
+        .issue_invite_capability(&chan(), &second, carol.did(), 0, FAR_FUTURE)
+        .unwrap();
+    let bob_record = reading_of(&w.bob, &w.bm).record;
+    let alice_record = reading_of(&w.alice, &w.am).record;
+
+    // ⛔ Bob's is refused, by name and before anything exists to refuse it in.
+    assert_eq!(
+        capability_refusal(&chan(), &second, &from_bob, Some(&bob_record), 1_000).unwrap(),
+        Some(
+            "an admission proof names an issuer this channel's rules do not authorise".to_string()
+        )
+    );
+    // ⇒ and Alice's is the one to spend.
+    assert_eq!(
+        capability_refusal(&chan(), &second, &from_alice, Some(&alice_record), 1_000).unwrap(),
+        None
+    );
+
+    // ⚡⚡ **And the answer is the channel's, not this function's.** Carol spends the one she was told
+    // to and a stranger walking the chain admits her — which is what makes the refusal above a
+    // prediction that came true rather than an opinion.
+    let hers = carol
+        .redeem_capability(&from_alice, &second, &with_carol)
+        .unwrap();
+    let third = provision_admitting(
+        &mut carol,
+        3,
+        Some(&second),
+        admits_only_the_creator.clone(),
+        with_carol.clone(),
+        vec![hers],
+    )
+    .unwrap();
+    let readings = vec![
+        reading_of(&w.alice, &w.am),
+        reading_of(&w.bob, &w.bm),
+        reading_of(&carol, &cm),
+    ];
+    let mut stranger = engine("did:plc:dave", 6);
+    accept(&mut stranger, &w.genesis, vec![reading_of(&w.alice, &w.am)]).unwrap();
+    accept(
+        &mut stranger,
+        &second,
+        vec![reading_of(&w.alice, &w.am), reading_of(&w.bob, &w.bm)],
+    )
+    .unwrap();
+    let head = stranger.channel_head(&chan()).unwrap();
+    let delta = accept(&mut stranger, &third, readings.clone())
+        .unwrap()
+        .delta;
+    assert_eq!(delta.added, vec!["did:plc:carol".to_string()]);
+
+    // ⛔ The negative control, and it is the whole reason the choice matters: had Carol spent Bob's,
+    // the mint would have been refused and the channel would have moved nowhere.
+    let mut carol_again = engine("did:plc:carol", 5);
+    let cm2 = member_of(&mut carol_again, false);
+    let with_carol2 = vec![w.am.clone(), w.bm.clone(), cm2.clone()];
+    let wasted = carol_again
+        .redeem_capability(&from_bob, &second, &with_carol2)
+        .unwrap();
+    let doomed = provision_admitting(
+        &mut carol_again,
+        3,
+        Some(&second),
+        admits_only_the_creator,
+        with_carol2,
+        vec![wasted],
+    )
+    .unwrap();
+    let mut reader = engine("did:plc:erin", 8);
+    accept(&mut reader, &w.genesis, vec![reading_of(&w.alice, &w.am)]).unwrap();
+    accept(
+        &mut reader,
+        &second,
+        vec![reading_of(&w.alice, &w.am), reading_of(&w.bob, &w.bm)],
+    )
+    .unwrap();
+    let before = reader.channel_head(&chan()).unwrap();
+    assert_eq!(
+        accept(
+            &mut reader,
+            &doomed,
+            vec![
+                reading_of(&w.alice, &w.am),
+                reading_of(&w.bob, &w.bm),
+                reading_of(&carol_again, &cm2)
+            ]
+        )
+        .err(),
+        Some(EngineError::Invalid(
+            "an admission proof names an issuer this channel's rules do not authorise"
+        ))
+    );
+    assert_eq!(reader.channel_head(&chan()).unwrap(), before);
+    assert_ne!(head, stranger.channel_head(&chan()).unwrap());
+}
+
+#[test]
+fn what_a_capability_cannot_answer_for_is_named_before_anything_is_minted() {
+    // ⚡ Every way one of two invitations can be the wrong one to reach for, asked of the same
+    // predecessor so that exactly one thing differs each time.
+    //
+    // ⛔⛔ **And none of these is an acceptance verdict.** What is being answered is *which document
+    // in hand is worth spending*; the epoch minted on the survivor is judged in full, by every
+    // reader, afterwards — which is what the test above asserts and this one relies on.
+    let w = outside(default_policy());
+    let good = w
+        .alice
+        .issue_invite_capability(&chan(), &w.genesis, w.bob.did(), 1_000, 2_000)
+        .unwrap();
+    let record = reading_of(&w.alice, &w.am).record;
+    let asked = |cap: &EngineSignedCapability, issuer, at| {
+        capability_refusal(&chan(), &w.genesis, cap, issuer, at).unwrap()
+    };
+
+    // ⚡ The positive control first, and every case below moves one thing away from it.
+    assert_eq!(asked(&good, Some(&record), 1_500), None);
+
+    // 1 · The window, judged against the instant the mint would carry — the only clock in the rule.
+    assert_eq!(
+        asked(&good, Some(&record), 2_001),
+        Some("an admission proof has expired or is not yet valid".to_string())
+    );
+    assert!(asked(&good, Some(&record), 999).is_some());
+
+    // 2 · ⚠⚠ **The issuer's keys could not be read, which is *not knowing* and must not read as
+    // fine.** A caller with no identity record in hand has established nothing about which key signed
+    // this, and a pass here would be a client admitting itself on a document it never checked.
+    assert_eq!(
+        asked(&good, None, 1_500),
+        Some(
+            "the issuer of an admission proof has no identity this reader could resolve"
+                .to_string()
+        )
+    );
+    // ⓘ And somebody else's record is the same absence, not a different rule: it establishes the
+    // wrong person's key, so this issuer's is still unknown.
+    let bobs = reading_of(&w.bob, &w.bm).record;
+    assert!(asked(&good, Some(&bobs), 1_500).is_some());
+
+    // 3 · ⛔ The bytes. A capability whose fields were moved after signing is refused for the
+    // signature and not for the field, because the field is what somebody chose to write.
+    let tampered = EngineSignedCapability {
+        capability: EngineAdmitCapability {
+            joiner_did: "did:plc:mallory".into(),
+            ..good.capability.clone()
+        },
+        ..good.clone()
+    };
+    assert_eq!(
+        asked(&tampered, Some(&record), 1_500),
+        Some("this permission is not signed by the authority it names".to_string())
+    );
+
+    // 4 · ⚡⚡ **A different channel, by the founder half.** An rkey is unique inside one repository,
+    // so a capability for somebody else's channel of the same name is a real signature about a real
+    // channel — and spending it here would be the confusion D10 exists to end.
+    let elsewhere = EngineChannelIdentity {
+        founded_by: "did:plc:mallory".into(),
+        ..chan()
+    };
+    assert_eq!(
+        capability_refusal(&elsewhere, &w.genesis, &good, Some(&record), 1_500).unwrap(),
+        Some("an admission proof is about a different channel".to_string()),
+        "the founder half is compared to the anchor, never to the other half of the same document"
+    );
+
+    // 5 · ⓘ A door that admits nobody. The capability is untouched and the rules changed under it.
+    let closed = provision_admitting(
+        &mut engine("did:plc:alice", 1),
+        1,
+        None,
+        EnginePolicy {
+            join: Join::Closed.as_wire().to_string(),
+            ..default_policy()
+        },
+        vec![w.am.clone()],
+        vec![],
+    )
+    .unwrap();
+    assert_eq!(
+        capability_refusal(&chan(), &closed, &good, Some(&record), 1_500).unwrap(),
+        Some("the channel is closed and this epoch adds someone".to_string())
+    );
 }
 
 #[test]

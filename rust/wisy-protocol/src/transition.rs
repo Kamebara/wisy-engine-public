@@ -901,6 +901,11 @@ struct Membership<'a> {
 /// set this transition results in; the fingerprint the capability names is the one their current
 /// resolved identity publishes. The fifth — the signature, under that same key — is the caller's, and
 /// every one of them is needed.
+///
+/// ⓘ Three of those four are [`capability_stands`]'s, which this calls rather than restates: they are
+/// facts about the **capability**, and a client deciding which of several invitations to spend asks
+/// exactly them. The one that stays here — *still in the resulting set* — is a fact about a
+/// **transition**, and there is no transition in that client's question yet.
 fn check_admissions(
     policy: &Policy,
     next: &EpochView,
@@ -914,36 +919,7 @@ fn check_admissions(
         after,
         added,
     } = membership;
-    // ⛔ Checked before anybody is admitted **and before anybody is not**, because a door with no lock
-    // reads as locked for exactly as long as nobody tries it. An epoch carrying this policy is refused
-    // whether or not it adds a soul.
-    if policy.join == Join::Gated && policy.gate.is_none() {
-        return Err(Refusal::GatedWithoutAGate);
-    }
-
-    // ⛔⛔ **A gate key is parsed here, not measured.** Three things can be wrong with it and all three
-    // are answered where the policy is read:
-    //
-    // - **Not Base64.** No length to report, and it says so rather than inventing one.
-    // - **65 bytes.** ⚠⚠ *Not a version check* — `protocolVersion: 4` is refused long before this. This
-    //   is the **v4 arrangement smuggled into a v5 policy**: there a gate was an ECDH pseudo-member and
-    //   passing it *delivered the epoch key*, so the field held a 65-byte uncompressed point. Under
-    //   D32.1a a gate signs and holds nothing ⇒ 65 is not a near-miss, it is the other arrangement.
-    // - **32 bytes that are not a key.** A value that decompresses to no point can never be redeemed
-    //   against; a **low-order** one verifies almost any message, so a gate published with one opens
-    //   for everybody. ⓘ `validate_public` refuses both, and no seed-derived key is ever either.
-    //
-    // ⚡ Checked whenever a gate is *present*, and not only under `Join::Gated`, for the reason the rule
-    // above is: a field nothing reads until somebody tries the door is a channel that looks healthy
-    // until its first joiner. ⓘ Flipping an `open` policy to `gated` must not be what discovers it.
-    if let Some(gate) = policy.gate.as_ref() {
-        let raw = b64_decode(&gate.verify_key).map_err(|_| Refusal::GateKeyNotEd25519(None))?;
-        let key: [u8; sign::KEY_LEN] = raw
-            .as_slice()
-            .try_into()
-            .map_err(|_| Refusal::GateKeyNotEd25519(Some(raw.len())))?;
-        sign::validate_public(&key).map_err(|_| Refusal::GateKeyUnusable)?;
-    }
+    the_door_is_a_door(policy)?;
 
     // ⚠ An exhibit for somebody this epoch does not add. The `verify_recipients` shape and the same
     // reason: ignoring it is how a proof for the wrong person becomes the one somebody checks.
@@ -993,76 +969,35 @@ fn check_admissions(
         };
         let (cap, redeem) = (&a.capability, &a.redemption);
 
-        // 0 · ⚡ **The format, before anything is read out of it.** Not a formality and not `rulesVersion`
-        // over again: that one says which admission *arithmetic* the channel is judged by, this one says
-        // which document this is. A version field nothing compares is a field a reader eventually
-        // mistakes for a checked one (D64.1), and reading version 2 under version 1's rules is exactly
-        // the approximation `rulesVersion` exists to refuse elsewhere.
-        if cap.v != CAPABILITY_VERSION || redeem.v != REDEMPTION_VERSION {
+        // ⚡⚡ **Everything the capability alone has to say, asked through the one function that says
+        // it.** A client choosing which of the capabilities in hand is worth spending asks exactly
+        // this, and a second copy of it would be two clients disagreeing about which document a
+        // channel accepts — see [`capability_stands`].
+        capability_stands(
+            &Standing {
+                policy,
+                creator_did,
+                channel_id: next.channel_id,
+                before,
+                at: next.created_at,
+                issuer_signing_fp: issuer_signing_fps.get(cap.issuer).copied(),
+            },
+            cap,
+        )?;
+
+        // 0b · The **redemption's** format. ⓘ Separately revisable from the capability's, so the two
+        // are separately compared — and this half has no meaning to a caller holding no redemption.
+        if redeem.v != REDEMPTION_VERSION {
             return Err(Refusal::AdmissionVersionUnsupported {
                 did: did.clone(),
-                claimed: if cap.v != CAPABILITY_VERSION {
-                    cap.v
-                } else {
-                    redeem.v
-                },
+                claimed: redeem.v,
             });
         }
 
-        // 1 · The door.
-        let expected = match policy.join {
-            Join::Gated => AdmitMode::Gate,
-            Join::Invite => AdmitMode::Invite,
-            // ⓘ Under `open` either kind is honest: a capability issued while the channel was gated
-            // still says something true about the person, and refusing it would make opening a
-            // channel invalidate every invitation outstanding.
-            Join::Open => cap.mode,
-            Join::Closed => unreachable!("refused above"),
-        };
-        if cap.mode != expected {
-            return Err(Refusal::AdmissionModeMismatch(did.clone()));
-        }
-
-        // 2 · The arithmetic it was issued under. ⇒ a capability issued under one `rulesVersion` is
-        // never redeemed under another.
-        if cap.rules_version != policy.rules_version {
-            return Err(Refusal::AdmissionRulesVersionMismatch(did.clone()));
-        }
-
-        // 2b · ⛔⛔ **An instant this protocol can carry, before it is compared to anything.** `notAfter:
-        // u64::MAX` is how *never expires* gets written, and it is a capability that cannot be
-        // serialised to a browser: above 2⁵³ a JavaScript number is no longer exact, so the document
-        // dies at the boundary rather than at a rule. ⇒ refused by name here, where there is something
-        // to say about it. ⓘ Both ends, because the objection is that an **instant** is unrepresentable
-        // and not that a window ends late — see [`crate::instant::MAX_INSTANT`].
-        for claimed in [cap.not_before, cap.not_after] {
-            if !representable(claimed) {
-                return Err(Refusal::AdmissionWindowUnrepresentable {
-                    did: did.clone(),
-                    claimed,
-                });
-            }
-        }
-
-        // 3 · The window, judged against the **bundle's signed instant** — the clock D43 already uses,
-        // so a verifier needs none of its own.
-        if next.created_at < cap.not_before || next.created_at > cap.not_after {
-            return Err(Refusal::AdmissionOutsideItsWindow(did.clone()));
-        }
-
-        // 4 · ⚡⚡ **Which channel, by both halves** (D10) — and both halves against the **chain**, not
-        // against each other. Comparing `redeem.foundedBy` to `cap.foundedBy` establishes that two
-        // documents agree, which they always will: one party wrote both. What an rkey cannot carry is
-        // uniqueness — anybody may found a channel under the `channelId` somebody else chose — so a
-        // capability for Alice's `chan` was a capability for Mallory's `chan`, and `mayAdmit` in
-        // Mallory's channel was all it took to spend it there. ⇒ the founder half is compared to
-        // `creator_did`, which the walker established at genesis from an rkey in the creator's own
-        // repository and which no record under test supplied.
-        if cap.founded_by != creator_did
-            || redeem.founded_by != creator_did
-            || cap.channel_id != next.channel_id
-            || redeem.channel_id != next.channel_id
-        {
+        // 4 · ⚡⚡ **Which channel, by both halves** (D10) — the redemption's half. The capability's is
+        // [`capability_stands`]'s, and both are compared to `creator_did` rather than to each other:
+        // one party wrote both documents, so their agreeing establishes nothing.
+        if redeem.founded_by != creator_did || redeem.channel_id != next.channel_id {
             return Err(Refusal::AdmissionForADifferentChannel(did.clone()));
         }
 
@@ -1087,66 +1022,208 @@ fn check_admissions(
             return Err(Refusal::AdmissionNotForThisTransition(did.clone()));
         }
 
-        // 6 · The issuer, which is **mandatory and never inferred**. ⓘ An optional issuer would mean
-        // *if absent, assume the gate* — a verifier reading an authority off a missing field, which is
-        // the shape of every downgrade in this protocol. It can be mandatory because a gate has an
-        // issuer: the gate.
-        match cap.mode {
-            AdmitMode::Gate => {
-                let gate_fp = policy
-                    .gate
-                    .as_ref()
-                    .map(|g| g.verify_key.as_str())
-                    .ok_or_else(|| Refusal::AdmissionIssuerNotAuthorised(did.clone()))?;
-                // ⓘ And a gate carries no identity record, because a gate **is** a key: the policy
-                // states it and the predecessor's signature covers it, so naming a record to look it
-                // up in would be a second, weaker statement of the same thing. ⚠ Required empty rather
-                // than ignored — a field a verifier skips for one mode is a field a forger fills.
-                if cap.issuer != gate_fp || !cap.issuer_signing_fp.is_empty() {
-                    return Err(Refusal::AdmissionIssuerNotAuthorised(did.clone()));
-                }
+        // 6b · ⚡⚡ **And the inviter is still there when it is over.** [`capability_stands`] asks
+        // whether `mayAdmit` permitted them, which is a predicate over the *predecessor's* set — and
+        // that alone left one record able to remove the inviter and admit their invitee at once. ⓘ A
+        // fact about a transition rather than about a capability, so it stays here: a client weighing
+        // an invitation it has not spent yet is minting `before ∪ {itself}`, where an issuer in the
+        // predecessor's set is in the successor's by construction.
+        if cap.mode == AdmitMode::Invite && !after.contains_key(cap.issuer) {
+            return Err(Refusal::AdmissionIssuerRemovedInThisTransition {
+                did: did.clone(),
+                issuer: cap.issuer.to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// What a channel a capability is being weighed against has to be, before any capability is read.
+///
+/// ⛔ Checked before anybody is admitted **and before anybody is not**, because a door with no lock
+/// reads as locked for exactly as long as nobody tries it. An epoch carrying this policy is refused
+/// whether or not it adds a soul.
+///
+/// ⛔⛔ **A gate key is parsed here, not measured.** Three things can be wrong with it and all three
+/// are answered where the policy is read:
+///
+/// - **Not Base64.** No length to report, and it says so rather than inventing one.
+/// - **65 bytes.** ⚠⚠ *Not a version check* — `protocolVersion: 4` is refused long before this. This
+///   is the **v4 arrangement smuggled into a v5 policy**: there a gate was an ECDH pseudo-member and
+///   passing it *delivered the epoch key*, so the field held a 65-byte uncompressed point. Under
+///   D32.1a a gate signs and holds nothing ⇒ 65 is not a near-miss, it is the other arrangement.
+/// - **32 bytes that are not a key.** A value that decompresses to no point can never be redeemed
+///   against; a **low-order** one verifies almost any message, so a gate published with one opens
+///   for everybody. ⓘ `validate_public` refuses both, and no seed-derived key is ever either.
+///
+/// ⚡ Checked whenever a gate is *present*, and not only under [`Join::Gated`], for the reason the
+/// rule above is: a field nothing reads until somebody tries the door is a channel that looks healthy
+/// until its first joiner. ⓘ Flipping an `open` policy to `gated` must not be what discovers it.
+pub fn the_door_is_a_door(policy: &Policy) -> Result<(), Refusal> {
+    if policy.join == Join::Gated && policy.gate.is_none() {
+        return Err(Refusal::GatedWithoutAGate);
+    }
+    if let Some(gate) = policy.gate.as_ref() {
+        let raw = b64_decode(&gate.verify_key).map_err(|_| Refusal::GateKeyNotEd25519(None))?;
+        let key: [u8; sign::KEY_LEN] = raw
+            .as_slice()
+            .try_into()
+            .map_err(|_| Refusal::GateKeyNotEd25519(Some(raw.len())))?;
+        sign::validate_public(&key).map_err(|_| Refusal::GateKeyUnusable)?;
+    }
+    Ok(())
+}
+
+/// The channel a capability is weighed against, as the party weighing it already holds it.
+///
+/// ⓘ One value rather than six arguments for the reason [`Membership`] is one: they are read
+/// together, and a caller assembling them separately is a caller who can pair one channel's policy
+/// with another's member set.
+pub struct Standing<'a> {
+    /// The **predecessor's** signed rules. Every authority in a policy is a predicate over the set
+    /// that signed it, which is why this is never the successor's.
+    pub policy: &'a Policy,
+    /// The founder half of the channel identity, anchored at genesis in an rkey in the creator's own
+    /// repository — never taken from a record under test.
+    pub creator_did: &'a str,
+    /// The channel half.
+    pub channel_id: &'a str,
+    /// The predecessor's signed member set.
+    pub before: &'a BTreeMap<String, Role>,
+    /// The instant the epoch carrying this capability bears, which is the only clock in the rule.
+    pub at: u64,
+    /// The signing-key fingerprint the issuer's **current, verified** identity publishes, when one
+    /// was resolved. ⚠ `None` is *unresolved*, which is a refusal and never a pass.
+    pub issuer_signing_fp: Option<&'a str>,
+}
+
+/// Everything a capability has to say for itself, with no redemption in the question.
+///
+/// ⚡⚡ **Two callers, one copy.** [`verify_epoch_transition`] asks it of an epoch somebody minted;
+/// a client holding several invitations asks it of each to find the one worth spending. Written twice
+/// it would be two answers to *which document does this channel accept* — the divergence this crate
+/// exists to prevent, in the structure whose whole job is to be checked against somebody else's copy.
+///
+/// ⚠⚠ **This is not an acceptance verdict and must never be named as one.** It says nothing about a
+/// redemption, a predecessor's branch id, a height, a resulting membership or a signature — all of
+/// which [`verify_epoch_transition`] and its caller establish, and every one of which is needed. What
+/// it answers completely is the narrower question it is asked: *does this capability stand against
+/// these rules and this member set, at this instant?*
+pub fn capability_stands(s: &Standing, cap: &AdmitCapability) -> Result<(), Refusal> {
+    let did = || cap.joiner_did.to_string();
+
+    // 0 · ⚡ **The format, before anything is read out of it.** Not a formality and not `rulesVersion`
+    // over again: that one says which admission *arithmetic* the channel is judged by, this one says
+    // which document this is. A version field nothing compares is a field a reader eventually
+    // mistakes for a checked one (D64.1), and reading version 2 under version 1's rules is exactly
+    // the approximation `rulesVersion` exists to refuse elsewhere.
+    if cap.v != CAPABILITY_VERSION {
+        return Err(Refusal::AdmissionVersionUnsupported {
+            did: did(),
+            claimed: cap.v,
+        });
+    }
+
+    // 1 · The door.
+    let expected = match s.policy.join {
+        Join::Gated => AdmitMode::Gate,
+        Join::Invite => AdmitMode::Invite,
+        // ⓘ Under `open` either kind is honest: a capability issued while the channel was gated
+        // still says something true about the person, and refusing it would make opening a
+        // channel invalidate every invitation outstanding.
+        Join::Open => cap.mode,
+        // ⓘ A closed channel admits nobody, so a capability weighed against one stands for nothing.
+        // ⚠ Reached here rather than left unreachable: this function is also asked by a client that
+        // has not first established there is anybody to add.
+        Join::Closed => return Err(Refusal::ChannelIsClosed),
+    };
+    if cap.mode != expected {
+        return Err(Refusal::AdmissionModeMismatch(did()));
+    }
+
+    // 2 · The arithmetic it was issued under. ⇒ a capability issued under one `rulesVersion` is
+    // never redeemed under another.
+    if cap.rules_version != s.policy.rules_version {
+        return Err(Refusal::AdmissionRulesVersionMismatch(did()));
+    }
+
+    // 2b · ⛔⛔ **An instant this protocol can carry, before it is compared to anything.** `notAfter:
+    // u64::MAX` is how *never expires* gets written, and it is a capability that cannot be
+    // serialised to a browser: above 2⁵³ a JavaScript number is no longer exact, so the document
+    // dies at the boundary rather than at a rule. ⇒ refused by name here, where there is something
+    // to say about it. ⓘ Both ends, because the objection is that an **instant** is unrepresentable
+    // and not that a window ends late — see [`crate::instant::MAX_INSTANT`].
+    for claimed in [cap.not_before, cap.not_after] {
+        if !representable(claimed) {
+            return Err(Refusal::AdmissionWindowUnrepresentable {
+                did: did(),
+                claimed,
+            });
+        }
+    }
+
+    // 3 · The window, judged against the **bundle's signed instant** — the clock D43 already uses,
+    // so a verifier needs none of its own.
+    if s.at < cap.not_before || s.at > cap.not_after {
+        return Err(Refusal::AdmissionOutsideItsWindow(did()));
+    }
+
+    // 4 · ⚡⚡ **Which channel, by both halves** (D10) — and against the **chain**, not against the
+    // redemption beside it. What an rkey cannot carry is uniqueness: anybody may found a channel
+    // under the `channelId` somebody else chose, so a capability for Alice's `chan` was a capability
+    // for Mallory's `chan`, and `mayAdmit` in Mallory's channel was all it took to spend it there.
+    if cap.founded_by != s.creator_did || cap.channel_id != s.channel_id {
+        return Err(Refusal::AdmissionForADifferentChannel(did()));
+    }
+
+    // 6 · The issuer, which is **mandatory and never inferred**. ⓘ An optional issuer would mean
+    // *if absent, assume the gate* — a verifier reading an authority off a missing field, which is
+    // the shape of every downgrade in this protocol. It can be mandatory because a gate has an
+    // issuer: the gate.
+    match cap.mode {
+        AdmitMode::Gate => {
+            let gate_fp = s
+                .policy
+                .gate
+                .as_ref()
+                .map(|g| g.verify_key.as_str())
+                .ok_or_else(|| Refusal::AdmissionIssuerNotAuthorised(did()))?;
+            // ⓘ And a gate carries no identity record, because a gate **is** a key: the policy
+            // states it and the predecessor's signature covers it, so naming a record to look it
+            // up in would be a second, weaker statement of the same thing. ⚠ Required empty rather
+            // than ignored — a field a verifier skips for one mode is a field a forger fills.
+            if cap.issuer != gate_fp || !cap.issuer_signing_fp.is_empty() {
+                return Err(Refusal::AdmissionIssuerNotAuthorised(did()));
             }
-            // ⚡⚡ **An invite names a member, and a member is not a key.** Three things are checked
-            // here and the caller checks the fourth. First that the issuer was **in the predecessor's
-            // set** and that the predecessor's `mayAdmit` permits them — the same authority the
-            // *minter* is held to, because otherwise an invite is a way of admitting somebody that
-            // routes around the grant on admitting somebody.
-            AdmitMode::Invite => {
-                let role = before
-                    .get(cap.issuer)
-                    .ok_or_else(|| Refusal::AdmissionIssuerNotAuthorised(did.clone()))?;
-                if !policy.may_admit.permits(cap.issuer, *role, creator_did)
-                    || cap.issuer_signing_fp.is_empty()
-                {
-                    return Err(Refusal::AdmissionIssuerNotAuthorised(did.clone()));
-                }
-                // ⚡⚡ **And they are still there when it is over.** The two checks above are about the
-                // *predecessor's* set, because that is the set `mayAdmit` is a predicate over — which
-                // left one record able to remove the inviter and admit their invitee at once. ⓘ Named
-                // rather than left to the lookup below, which would have refused it as *unresolved*:
-                // a reader resolves identities for the members the epoch names. Right for the wrong
-                // reason is one relocation of that fetch away from being wrong.
-                if !after.contains_key(cap.issuer) {
-                    return Err(Refusal::AdmissionIssuerRemovedInThisTransition {
-                        did: did.clone(),
-                        issuer: cap.issuer.to_string(),
-                    });
-                }
-                // ⚡⚡ **And then which of that member's keys**, so a verifier is never left choosing
-                // between *the current key* — a rotation kills every invitation outstanding — and *any
-                // key the DID ever held*, where a stolen retired one writes fresh invitations for ever.
-                // ⓘ A **signing-key** fingerprint, not a record id: a device added or revoked mints a
-                // new identity record under an unchanged key, and an invitation that died of that would
-                // be answering an authority question with an inventory fact.
-                let current = issuer_signing_fps
-                    .get(cap.issuer)
-                    .ok_or_else(|| Refusal::AdmissionIssuerIdentityUnresolved(did.clone()))?;
-                if cap.issuer_signing_fp != *current {
-                    return Err(Refusal::AdmissionIssuerKeyIsNotCurrent {
-                        did: did.clone(),
-                        named: cap.issuer_signing_fp.to_string(),
-                    });
-                }
+        }
+        // ⚡⚡ **An invite names a member, and a member is not a key.** The issuer has to be **in the
+        // predecessor's set** and the predecessor's `mayAdmit` has to permit them — the same
+        // authority the *minter* is held to, because otherwise an invite is a way of admitting
+        // somebody that routes around the grant on admitting somebody.
+        AdmitMode::Invite => {
+            let role = s
+                .before
+                .get(cap.issuer)
+                .ok_or_else(|| Refusal::AdmissionIssuerNotAuthorised(did()))?;
+            if !s.policy.may_admit.permits(cap.issuer, *role, s.creator_did)
+                || cap.issuer_signing_fp.is_empty()
+            {
+                return Err(Refusal::AdmissionIssuerNotAuthorised(did()));
+            }
+            // ⚡⚡ **And then which of that member's keys**, so a verifier is never left choosing
+            // between *the current key* — a rotation kills every invitation outstanding — and *any
+            // key the DID ever held*, where a stolen retired one writes fresh invitations for ever.
+            // ⓘ A **signing-key** fingerprint, not a record id: a device added or revoked mints a
+            // new identity record under an unchanged key, and an invitation that died of that would
+            // be answering an authority question with an inventory fact.
+            let current = s
+                .issuer_signing_fp
+                .ok_or_else(|| Refusal::AdmissionIssuerIdentityUnresolved(did()))?;
+            if cap.issuer_signing_fp != current {
+                return Err(Refusal::AdmissionIssuerKeyIsNotCurrent {
+                    did: did(),
+                    named: cap.issuer_signing_fp.to_string(),
+                });
             }
         }
     }

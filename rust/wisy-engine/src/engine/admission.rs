@@ -133,6 +133,118 @@ pub fn issue_gate_capability(
     sign_with(&pair, capability)
 }
 
+/// Why this capability could not be carried into an epoch minted on `previous` at `at` — or `None`
+/// when nothing about the capability itself stands in the way.
+///
+/// ⚡⚡ **The question is *which of the invitations in hand is worth spending*, and this answers the
+/// whole of it.** A joiner can be holding several: one from a member who has since lost `mayAdmit`,
+/// one from a build that wrote no capability at all, one that expired, and one that works. Picking
+/// the first found makes a dud shadow a good one — and the person is then told they were invited,
+/// mints an epoch the channel refuses, and learns nothing about why. ⇒ the caller asks this of each
+/// and spends one it is not told a reason about.
+///
+/// ⛔⛔ **It is not an acceptance verdict, and no caller may treat it as one.** It sees no redemption,
+/// no predecessor branch id, no height and no resulting membership — because none of those exists yet
+/// at the moment the question is asked. [`Engine::accept_epoch`] is the whole verdict, it is applied
+/// by **every** reader afterwards, and an epoch minted on a capability this call liked is refused by
+/// all of them if anything else about the mint is wrong. ⓘ This is why the name says *refusal* rather
+/// than *valid*: what it produces is a reason to look elsewhere, never a licence.
+///
+/// ⚡ **Nothing here is a second copy of the rule.** The capability's own obligations are
+/// [`transition::capability_stands`] — the same function [`transition::verify_epoch_transition`]
+/// applies to a minted epoch — and the signature is [`verify_capability`]. What this adds is
+/// composition: the predecessor is verified before it is believed, and the key the signature is
+/// checked under is derived rather than stated.
+///
+/// ⚠⚠ **`issuer` is an identity record, not a fingerprint.** A caller that could state the
+/// fingerprint could state one belonging to a key it holds, with every other check still passing —
+/// the same reason `acceptEpoch` takes resolved records and derives what it compares. Absent is
+/// honest and is a refusal, not a pass: for an invite it means the issuer's keys could not be read,
+/// which is *not knowing* and is exactly the state that must not read as *fine*. ⓘ Ignored for a gate
+/// capability, where the issuer **is** a key the predecessor's signed policy already publishes.
+pub fn capability_refusal(
+    channel: &EngineChannelIdentity,
+    previous: &EngineBundle,
+    signed: &EngineSignedCapability,
+    issuer: Option<&EngineIdentityRecord>,
+    at: u64,
+) -> Result<Option<String>> {
+    // ⛔ Before anything is read out of it. A predecessor whose own signature does not hold is not a
+    // set of rules to weigh a document against, and answering from one would be this call inventing a
+    // channel's policy out of bytes anybody could have written.
+    verify_epoch_bundle(previous)?;
+    same_channel(channel, previous)?;
+
+    let policy = to_policy(&previous.policy)?;
+    if let Err(refusal) = transition::the_door_is_a_door(&policy) {
+        return Ok(Some(refusal.reason().to_string()));
+    }
+
+    let cap = to_capability(&signed.capability)?;
+    let signature = to_array::<64>(&signed.signature, "a signature is 64 bytes")?;
+
+    // The issuer's own current key, established here from the record rather than accepted as a claim.
+    // ⓘ `None` for a gate, where the mode's own branch reads the key out of the signed policy.
+    let resolved = match (cap.mode, issuer) {
+        (AdmitMode::Invite, Some(record)) if record.did == cap.issuer => {
+            match verify_identity_record(record) {
+                Ok(fps) => Some((fps.signing, record.signing_public.clone())),
+                Err(_) => None,
+            }
+        }
+        _ => None,
+    };
+
+    let before: BTreeMap<String, Role> = entries_of(previous)
+        .into_iter()
+        .map(|e| (e.did, e.role))
+        .collect();
+    if let Err(refusal) = transition::capability_stands(
+        &transition::Standing {
+            policy: &policy,
+            creator_did: &channel.founded_by,
+            channel_id: &previous.channel_id,
+            before: &before,
+            at,
+            issuer_signing_fp: resolved.as_ref().map(|(fp, _)| fp.as_str()),
+        },
+        &cap,
+    ) {
+        return Ok(Some(refusal.reason().to_string()));
+    }
+
+    // ⚡⚡ **And then the bytes.** Everything above establishes *whose key this had to be signed under*;
+    // this establishes that it was. Split for the reason the transition rule is split from its caller:
+    // all of them, or none of them means anything. ⓘ Unreachable-by-construction arms rather than an
+    // `unwrap`: the branch above refuses an invite whose issuer went unresolved.
+    let key = match cap.mode {
+        AdmitMode::Gate => {
+            let published = policy
+                .gate
+                .as_ref()
+                .map(|g| g.verify_key.as_str())
+                .unwrap_or_default();
+            match b64_decode(published)
+                .ok()
+                .and_then(|raw| to_array::<32>(&raw, "").ok())
+            {
+                Some(key) => key,
+                None => return Ok(Some("this channel publishes no gate key".into())),
+            }
+        }
+        AdmitMode::Invite => match resolved.as_ref() {
+            Some((_, public)) => to_array::<32>(public, "a signing key is 32 bytes")?,
+            None => return Ok(Some("the issuer's keys could not be read".into())),
+        },
+    };
+    if verify_capability(&key, &cap, &signature).is_err() {
+        return Ok(Some(
+            "this permission is not signed by the authority it names".into(),
+        ));
+    }
+    Ok(None)
+}
+
 impl Engine {
     /// Issue a capability as an inviting member, under this engine's **own** identity signing key.
     ///

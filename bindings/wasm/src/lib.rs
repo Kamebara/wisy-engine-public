@@ -604,6 +604,40 @@ pub fn issue_gate_capability(
     )?)
 }
 
+/// Why this capability could not be carried into an epoch minted on `previous` at `at`, or `null`
+/// when nothing about the capability itself stands in the way.
+///
+/// ⚡⚡ For choosing which of the invitations in hand is worth spending — a joiner can hold several,
+/// and picking the first found lets a dud shadow one that works.
+///
+/// ⛔⛔ **Not an acceptance verdict.** It sees no redemption, no predecessor branch id, no height and
+/// no resulting membership, because none of them exists yet when the question is asked.
+/// `acceptEpoch` is the whole verdict, and every reader applies it afterwards.
+///
+/// ⚠ `issuer` is the issuing member's identity record — absent, or one that does not verify, is a
+/// **refusal** for an invite capability. Ignored for a gate, whose issuer is a key the signed policy
+/// already publishes.
+#[wasm_bindgen(js_name = capabilityRefusal)]
+pub fn capability_refusal(
+    channel: JsValue,
+    previous: JsValue,
+    capability: JsValue,
+    issuer: JsValue,
+    at: u64,
+) -> Result<JsValue, JsError> {
+    let channel: EngineChannelIdentity = from_js(channel)?;
+    let previous: EngineBundle = from_js(previous)?;
+    let capability: EngineSignedCapability = from_js(capability)?;
+    let issuer: Option<EngineIdentityRecord> = from_js(issuer)?;
+    to_js(&engine::capability_refusal(
+        &channel,
+        &previous,
+        &capability,
+        issuer.as_ref(),
+        at,
+    )?)
+}
+
 /// Verify a public crypto-identity record end to end (fingerprint consistency, own signature, and the
 /// rotation proof if present). Returns the verified fingerprints; throws if verification fails.
 #[wasm_bindgen(js_name = verifyIdentityRecord)]
@@ -1367,6 +1401,77 @@ mod tests {
     // untouched, but the `channel-name` label moved from `shadowcaster|v1|` to `wisy|v5|`, so nothing
     // that client wrote opens under this key. What it proved is pinned in `tests/kat/protocol5.json`
     // now and reproduced by `tests/kat/reference.mts` — a second author rather than a frozen one.
+
+    /// ⚡⚡ **Choosing between invitations, across the ABI.** A joiner can be holding several and only
+    /// some of them open the door; what tells them apart is the channel's own signed policy, so the
+    /// question is asked of the engine rather than answered again in whichever client holds the
+    /// documents.
+    ///
+    /// ⛔⛔ It is **not** an acceptance verdict and its name says so: what crosses is a *refusal*, or
+    /// null. The epoch minted on the survivor is judged in full by `acceptEpoch`, by every reader.
+    #[wasm_bindgen_test]
+    fn which_capability_is_worth_spending_crosses_as_a_refusal_or_nothing() {
+        let mut alice =
+            WasmEngine::from_identity_seed("did:plc:alice".into(), &identity_seed(31)).unwrap();
+        let mut bob =
+            WasmEngine::from_identity_seed("did:plc:bob".into(), &identity_seed(32)).unwrap();
+        let (am, bm) = (member(&mut alice, true), member(&mut bob, false));
+        let genesis: EngineBundle = from_js(
+            alice
+                .provision_epoch(to_js(&params(1, None, vec![am.clone()])).unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        let record = to_js(&resolved(&alice, &am).record).unwrap();
+        let ask = |cap: &EngineSignedCapability, issuer: JsValue, at: u64| -> Option<String> {
+            from_js(
+                capability_refusal(
+                    to_js(&chan_identity()).unwrap(),
+                    to_js(&genesis).unwrap(),
+                    to_js(cap).unwrap(),
+                    issuer,
+                    at,
+                )
+                .unwrap(),
+            )
+            .unwrap()
+        };
+
+        let cap: EngineSignedCapability = from_js(
+            alice
+                .issue_invite_capability(
+                    to_js(&chan_identity()).unwrap(),
+                    to_js(&genesis).unwrap(),
+                    bm.did.clone(),
+                    0,
+                    NOW as u64,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+
+        // ⓘ Nothing about this document stands in the way — and the *absence* crosses as an absence.
+        assert_eq!(ask(&cap, record.clone(), NOW as u64), None);
+
+        // ⛔ And every way it can be the wrong one to reach for crosses as a sentence.
+        assert!(ask(&cap, JsValue::UNDEFINED, NOW as u64)
+            .unwrap()
+            .contains("no identity this reader could resolve"));
+        assert!(ask(&cap, record.clone(), NOW as u64 + 1)
+            .unwrap()
+            .contains("expired or is not yet valid"));
+        let moved = EngineSignedCapability {
+            capability: engine::EngineAdmitCapability {
+                joiner_did: "did:plc:mallory".into(),
+                ..cap.capability.clone()
+            },
+            ..cap.clone()
+        };
+        assert!(ask(&moved, record, NOW as u64)
+            .unwrap()
+            .contains("not signed by"));
+        drop(bob);
+    }
 
     // ⚡⚡ The admission lifecycle across the ABI — the half a browser could not perform before. ⛔ No
     // epoch key crosses in any of these calls, in either direction.

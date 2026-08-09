@@ -657,6 +657,44 @@ pub fn issue_gate_capability(
     )
 }
 
+/// Why this capability could not be carried into an epoch minted on `previous` at `at`, or `null`
+/// when nothing about the capability itself stands in the way.
+///
+/// ⚡⚡ For choosing which of the invitations in hand is worth spending — a joiner can hold several,
+/// and picking the first found lets a dud shadow one that works.
+///
+/// ⛔⛔ **Not an acceptance verdict.** It sees no redemption, no predecessor branch id, no height and
+/// no resulting membership, because none of them exists yet when the question is asked.
+/// `acceptEpoch` is the whole verdict, and every reader applies it afterwards.
+///
+/// ⚠ `issuer` is the issuing member's identity record — absent, or one that does not verify, is a
+/// **refusal** for an invite capability. Ignored for a gate, whose issuer is a key the signed policy
+/// already publishes.
+#[napi(js_name = "capabilityRefusal")]
+pub fn capability_refusal(
+    env: Env,
+    channel: JsUnknown,
+    previous: JsUnknown,
+    capability: JsUnknown,
+    issuer: JsUnknown,
+    at: BigInt,
+) -> Result<JsUnknown> {
+    let channel: engine::EngineChannelIdentity = env.from_js_value(channel)?;
+    let previous: engine::EngineBundle = env.from_js_value(previous)?;
+    let capability: engine::EngineSignedCapability = env.from_js_value(capability)?;
+    let issuer: Option<engine::EngineIdentityRecord> = env.from_js_value(issuer)?;
+    env.to_js_value(
+        &engine::capability_refusal(
+            &channel,
+            &previous,
+            &capability,
+            issuer.as_ref(),
+            at.get_u64().1,
+        )
+        .map_err(to_napi)?,
+    )
+}
+
 /// Verify a public crypto-identity record end to end (fingerprint consistency, own signature, and the
 /// rotation proof if present). Returns the verified fingerprints; throws if verification fails.
 #[napi(js_name = "verifyIdentityRecord")]

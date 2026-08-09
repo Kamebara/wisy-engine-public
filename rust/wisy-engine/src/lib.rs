@@ -21,10 +21,11 @@ mod error;
 pub mod types;
 
 pub use engine::{
-    branch_id, create_dna, create_gate, decode_dna, default_policy, derive_channel_ref,
-    derive_invitee_ref, encode_dna, inspect_epoch_transition, issue_gate_capability,
-    open_channel_field, seal_channel_field, verified_record_id, verify_epoch_bundle,
-    verify_epoch_genesis, verify_identity_record, verify_identity_successor, Engine,
+    branch_id, capability_refusal, create_dna, create_gate, decode_dna, default_policy,
+    derive_channel_ref, derive_invitee_ref, encode_dna, inspect_epoch_transition,
+    issue_gate_capability, open_channel_field, seal_channel_field, verified_record_id,
+    verify_epoch_bundle, verify_epoch_genesis, verify_identity_record, verify_identity_successor,
+    Engine,
 };
 pub use error::{EngineError, Result};
 pub use types::*;

@@ -537,7 +537,7 @@ mod session;
 mod tests;
 
 pub use acceptance::{inspect_epoch_transition, verify_epoch_bundle, verify_epoch_genesis};
-pub use admission::{create_gate, issue_gate_capability};
+pub use admission::{capability_refusal, create_gate, issue_gate_capability};
 pub use convert::{branch_id, default_policy};
 pub use dna_code::{create_dna, decode_dna, encode_dna};
 pub use identity::{verify_identity_record, verify_identity_successor};

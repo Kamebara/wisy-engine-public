@@ -690,6 +690,41 @@ pub fn issue_gate_capability(
     )?)
 }
 
+/// Why this capability could not be carried into an epoch minted on `previous` at `at`, or `None`
+/// when nothing about the capability itself stands in the way.
+///
+/// ⚡⚡ For choosing which of the invitations in hand is worth spending — a joiner can hold several,
+/// and picking the first found lets a dud shadow one that works.
+///
+/// ⛔⛔ **Not an acceptance verdict.** It sees no redemption, no predecessor branch id, no height and
+/// no resulting membership, because none of them exists yet when the question is asked.
+/// `accept_epoch` is the whole verdict, and every reader applies it afterwards.
+///
+/// ⚠ `issuer_json` is the issuing member's `EngineIdentityRecord` — absent, or one that does not
+/// verify, is a **refusal** for an invite capability. Ignored for a gate, whose issuer is a key the
+/// signed policy already publishes.
+#[uniffi::export]
+pub fn capability_refusal(
+    channel_json: String,
+    previous_json: String,
+    capability_json: String,
+    issuer_json: Option<String>,
+    at: u64,
+) -> Result<Option<String>, WisyError> {
+    let channel: engine::EngineChannelIdentity = parse(&channel_json)?;
+    let previous: engine::EngineBundle = parse(&previous_json)?;
+    let capability: engine::EngineSignedCapability = parse(&capability_json)?;
+    let issuer: Option<engine::EngineIdentityRecord> =
+        issuer_json.as_deref().map(parse).transpose()?;
+    Ok(engine::capability_refusal(
+        &channel,
+        &previous,
+        &capability,
+        issuer.as_ref(),
+        at,
+    )?)
+}
+
 /// Verify a public crypto-identity record end to end (fingerprint consistency, own signature, and the
 /// rotation proof if present). `record_json` is an `EngineIdentityRecord`; returns the verified
 /// `EngineFingerprints` (JSON). Fails if verification fails.

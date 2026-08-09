@@ -18,6 +18,7 @@ const {
   defaultPolicy,
   createGate,
   issueGateCapability,
+  capabilityRefusal,
   branchId,
   identityRecordId,
   createDna,
@@ -500,6 +501,59 @@ test('a self-index value seals to the identity and to nobody else', () => {
 // ⓘ This costs nothing that was not already decided. `WISY-KEY-1` codes are refused rather than
 // migrated, so a v1 account does not become a v5 one — a self-index it wrote is not a record this
 // engine will ever be handed.
+
+// ⚡⚡ **Choosing between invitations, across N-API.** A joiner can be holding several and only some
+// of them open the door; the rule that tells them apart is the channel's own signed policy, so it is
+// asked of the engine rather than reimplemented in whichever client is holding the documents.
+//
+// ⛔⛔ It is **not** an acceptance verdict and its name says so: what comes back is a *refusal*, or
+// null. The epoch minted on the survivor is judged in full by `acceptEpoch`, by every reader.
+test('which capability is worth spending is the engine’s answer, through the binding', () => {
+  const alice = Engine.fromIdentitySeed('did:plc:alice', identitySeed(31));
+  const bob = Engine.fromIdentitySeed('did:plc:bob', identitySeed(32));
+  const aliceMember = member(alice, true);
+  const policy = { ...defaultPolicy(), mayAdmit: 'creator' };
+  const genesis = alice.provisionEpoch({
+    channel: CHAN,
+    epochId: 'chan_epoch_1',
+    epochNumber: 1,
+    previousEpochId: null,
+    previousMemberSetHash: null,
+    previousBranchId: null,
+    createdAt: NOW,
+    policy,
+    members: [aliceMember],
+    admissions: [],
+  });
+  const record = resolved(alice, aliceMember).record;
+  const cap = alice.issueInviteCapability(
+    CHAN,
+    genesis,
+    bob.did,
+    BigInt(0),
+    BigInt(Number.MAX_SAFE_INTEGER),
+  );
+
+  // ⓘ null, not false: nothing about this document stands in the way.
+  assert.equal(capabilityRefusal(CHAN, genesis, cap, record, BigInt(NOW)), null);
+
+  // ⛔ And every way it can be the wrong one to reach for comes back as a sentence.
+  assert.match(
+    capabilityRefusal(CHAN, genesis, cap, null, BigInt(NOW)),
+    /no identity this reader could resolve/,
+    'not knowing which key signed this is not the same as this being fine',
+  );
+  const moved = { ...cap, capability: { ...cap.capability, joinerDid: 'did:plc:mallory' } };
+  assert.match(capabilityRefusal(CHAN, genesis, moved, record, BigInt(NOW)), /not signed by/);
+  // ⓘ Its own capability with a window that ends, because the one above is good until the last
+  // instant this protocol carries — there is no *after* it to ask about.
+  const brief = alice.issueInviteCapability(CHAN, genesis, bob.did, BigInt(0), BigInt(NOW));
+  assert.equal(capabilityRefusal(CHAN, genesis, brief, record, BigInt(NOW)), null);
+  assert.match(
+    capabilityRefusal(CHAN, genesis, brief, record, BigInt(NOW + 1)),
+    /expired or is not yet valid/,
+  );
+});
 
 // ⚡⚡ The whole admission lifecycle across N-API — and it is the half a client could not perform
 // before: creating a gate, issuing under it, and spending it. ⛔ No epoch key appears in any of these

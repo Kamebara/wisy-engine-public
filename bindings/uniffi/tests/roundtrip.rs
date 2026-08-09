@@ -561,6 +561,68 @@ fn an_epoch_is_accepted_through_the_bridge_and_refused_when_the_minter_key_is_no
 /// ⓘ The instants matter more here than in Rust: this bridge hands `u64` to Swift and Kotlin, which
 /// carry it fine — and then to a JSON document a browser may have to read back. The bound is the
 /// protocol's, so it is the same number on every surface rather than the one runtime that noticed.
+/// ⚡⚡ **Choosing between invitations, across the bridge.** A joiner can be holding several and only
+/// some open the door; what tells them apart is the channel's own signed policy, so the question is
+/// asked of the engine rather than answered again in whichever client holds the documents.
+///
+/// ⛔⛔ It is **not** an acceptance verdict and its name says so: what crosses is a *refusal*, or
+/// nothing. The epoch minted on the survivor is judged in full by `accept_epoch`, by every reader.
+///
+/// ⓘ `Option<String>` in both directions, which is what makes *no reason to look elsewhere* and
+/// *this issuer's keys could not be read* two different values rather than one empty string.
+#[test]
+fn which_capability_is_worth_spending_crosses_as_a_refusal_or_nothing() {
+    let alice = Engine::from_identity_seed(ALICE.to_string(), identity_seed(31)).unwrap();
+    let bob = Engine::from_identity_seed("did:plc:bob".to_string(), identity_seed(32)).unwrap();
+    let params: EngineProvisionParams = serde_json::from_str(&provision_json(&alice)).unwrap();
+    let genesis_json = alice
+        .provision_epoch(serde_json::to_string(&params).unwrap())
+        .unwrap();
+    let channel_json = serde_json::to_string(&EngineChannelIdentity {
+        founded_by: ALICE.to_string(),
+        channel_id: "chan".to_string(),
+    })
+    .unwrap();
+    let record = alice
+        .sign_identity_record(
+            "2026-07-25T00:00:00.000Z".to_string(),
+            None,
+            serde_json::to_string(&wisy_engine::EngineDeviceList {
+                identity_seq: 1,
+                keys: params.members[0].device_keys.clone(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    let cap = alice
+        .issue_invite_capability(
+            channel_json.clone(),
+            genesis_json.clone(),
+            bob.did(),
+            0,
+            NOW,
+        )
+        .unwrap();
+    let ask = |issuer: Option<String>, at| {
+        wisy_uniffi::capability_refusal(
+            channel_json.clone(),
+            genesis_json.clone(),
+            cap.clone(),
+            issuer,
+            at,
+        )
+        .unwrap()
+    };
+
+    assert_eq!(ask(Some(record.clone()), NOW), None);
+    assert!(ask(None, NOW)
+        .unwrap()
+        .contains("no identity this reader could resolve"));
+    assert!(ask(Some(record), NOW + 1)
+        .unwrap()
+        .contains("expired or is not yet valid"));
+}
+
 #[test]
 fn a_gate_is_created_issued_under_and_spent_across_the_bridge() {
     const SECRET: &str = "a generated code, not a chosen word";
