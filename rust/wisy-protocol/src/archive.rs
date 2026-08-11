@@ -66,8 +66,8 @@ use wisy_crypto::sign::Ed25519KeyPair;
 use zeroize::Zeroizing;
 
 /// NSID of the archive collection. The `engine.*` family, which is where key material lives — an
-/// archive entry is not a social record.
-pub const ARCHIVE_TYPE: &str = "network.wisy.engine.archive";
+/// archive entry is not a social record. The stage segment is [`crate::identity::CRYPTO_IDENTITY_TYPE`]'s.
+pub const ARCHIVE_TYPE: &str = "network.wisy.alpha.engine.archive";
 
 /// Length of the `vaultSeed` carried in the DNA.
 pub const VAULT_SEED_LEN: usize = wisy_crypto::hybrid::SEED_LEN;

@@ -6,7 +6,7 @@
  * requires a minter the previous epoch named and roles carried forward rather than restated. Both are
  * refusals, so both are measured here against real repositories first.
  *
- * What it does: every repository the PDS lists, every `network.wisy.engine.epoch` record in it,
+ * What it does: every repository the PDS lists, every `network.wisy.alpha.engine.epoch` record in it,
  * grouped network-wide by `channelRef` — which is a key-free tag, so chains reassemble without any
  * secret — sorted by height and walked pair by pair.
  *
@@ -30,7 +30,7 @@
  *       WISY_PDS_URL=https://your.pds node tools/probe-acceptance-rule.mjs
  */
 const PDS = process.env.WISY_PDS_URL ?? 'https://pds.wisy.network';
-const EPOCH = 'network.wisy.engine.epoch';
+const EPOCH = 'network.wisy.alpha.engine.epoch';
 
 async function get(path) {
   const response = await fetch(`${PDS}/xrpc/${path}`);
