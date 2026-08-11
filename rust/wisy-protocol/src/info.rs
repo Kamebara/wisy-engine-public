@@ -38,8 +38,11 @@
 //! `wisy|v5|` — the `shadowcaster|v1|`, `|v2|`, `|v3|`, `|v4|` and `shadowcaster-signing-seed-v1`
 //! spellings are gone, and with them the last case where a row carried protocol-5 *inputs* under a
 //! head that said `v1`. The registry is what made that a diff in one column instead of a search across
-//! six files. ⚠ It is the **protocol** token that moved: `ge.shadowcaster.*` NSIDs are published record
-//! names and are unchanged (see [`crate::identity::CRYPTO_IDENTITY_TYPE`]).
+//! six files. ⚠ It is the **protocol** token that moved, and it moved alone: an NSID is a published
+//! record *name* and never enters a label or a transcript. ⓘ The record names later made the same move
+//! — `ge.shadowcaster.*` to `network.wisy.*` (see [`crate::identity::CRYPTO_IDENTITY_TYPE`]) — and
+//! **that one did not touch a single byte in this file**, which is the check worth keeping: if a
+//! rename of an address had been able to move a derivation, the address would have been in the label.
 //!
 //! ## `introduced_in`, and the one row-set it does not license dropping
 //!
@@ -1245,7 +1248,8 @@ mod tests {
     #[test]
     fn no_head_carries_a_retired_brand_token() {
         // ⚠ The rename is a fact about every row, not about the ten that happened to move. ⓘ It is the
-        // PROTOCOL token: `ge.shadowcaster.*` NSIDs are published record names and are not in here.
+        // PROTOCOL token. NSIDs are published record names and are not in here — which is why moving
+        // the record authority to `network.wisy.*` left every head below untouched.
         for spec in LABELS {
             assert!(
                 spec.head.starts_with("wisy|v5|"),

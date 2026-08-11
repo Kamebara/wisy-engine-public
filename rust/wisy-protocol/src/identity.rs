@@ -34,10 +34,16 @@ use wisy_crypto::sign::Ed25519KeyPair;
 pub const CRYPTO_SUITE: &str = "wisy-identity-v2";
 /// NSID for the client-signed public crypto-identity record.
 ///
-/// ⚠ Deliberately still `ge.shadowcaster.*`. The record's *shape* changed with protocol 5; its
-/// authority did not, and an NSID is a published name rather than a brand token — see
-/// `[[versioning_release_and_nsid]]`.
-pub const CRYPTO_IDENTITY_TYPE: &str = "ge.shadowcaster.engine.identity";
+/// ⚡ The authority is `network.wisy` — the reversed form of `wisy.network`, the network's own domain.
+/// It moved off `ge.shadowcaster` in one clean cut, with no migration and no dual read: a collection
+/// name is an *address*, so renaming it does not make old records unreadable, it makes them
+/// unreachable, which is exactly what a break with no data to keep should look like.
+///
+/// ⚠⚠ **This is not a protocol version boundary.** No NSID appears in a signed transcript or an HKDF
+/// label — see [`crate::info`], where the protocol token is `wisy|v5|` and says so. What a version
+/// number buys is a reader able to *refuse by number*, and nothing here needs it: no reader will ever
+/// be handed one of the old names again.
+pub const CRYPTO_IDENTITY_TYPE: &str = "network.wisy.engine.identity";
 /// Identity record schema version (bumped only on a shape change, not a re-key).
 ///
 /// ⚡ `2` since protocol 5: the record lost its ML-KEM public key and one fingerprint, so a v1 reader

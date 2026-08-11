@@ -67,7 +67,7 @@ use zeroize::Zeroizing;
 
 /// NSID of the archive collection. The `engine.*` family, which is where key material lives — an
 /// archive entry is not a social record.
-pub const ARCHIVE_TYPE: &str = "ge.shadowcaster.engine.archive";
+pub const ARCHIVE_TYPE: &str = "network.wisy.engine.archive";
 
 /// Length of the `vaultSeed` carried in the DNA.
 pub const VAULT_SEED_LEN: usize = wisy_crypto::hybrid::SEED_LEN;

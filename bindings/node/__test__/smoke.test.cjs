@@ -480,7 +480,7 @@ test('a self-index value seals to the identity and to nobody else', () => {
   const restored = Engine.fromIdentitySeed('did:plc:alice', identitySeed(1));
   const bob = Engine.fromIdentitySeed('did:plc:bob', identitySeed(2));
 
-  const uri = 'at://did:plc:alice/ge.shadowcaster.wsync.channel/nyjbadqeeirow';
+  const uri = 'at://did:plc:alice/network.wisy.wsync.channel/nyjbadqeeirow';
   const sealed = alice.sealSelfIndex(uri);
   assert.equal(typeof sealed.iv, 'string');
   assert.equal(typeof sealed.ciphertext, 'string');
