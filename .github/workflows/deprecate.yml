@@ -1,0 +1,96 @@
+# Mark a published version deprecated, across the whole set of packages a release produces.
+#
+# A release is not one package. The Node binding publishes a loader plus one native package per
+# platform, and the WASM binding publishes its own — so deprecating "the release" by hand means
+# remembering six names, and the one forgotten is the one somebody's lockfile is pinned to.
+#
+# ⚡ The platform packages are therefore read back off the registry rather than listed here: the
+# published loader's `optionalDependencies` are, by construction, exactly the platform packages that
+# release produced. A list written in this file would be a second opinion about that, and would go
+# stale the first time the target matrix changes.
+#
+# Deprecating is reversible — `npm deprecate <pkg>@<version> ""` clears it — which is the one thing
+# that makes this safe to run and unlike publishing.
+name: Deprecate
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'The version to mark, e.g. 0.6.0.'
+        type: string
+        required: true
+      message:
+        description: 'Why. Shown on every install.'
+        type: string
+        required: true
+      dry_run:
+        description: 'Rehearse: print what would be marked, change nothing.'
+        type: boolean
+        default: true
+
+jobs:
+  deprecate:
+    name: deprecate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+
+      - name: Work out the full set
+        run: |
+          set -euo pipefail
+          V='${{ inputs.version }}'
+          platforms=$(npm view "@kamebara/wisy-engine-node@$V" optionalDependencies --json \
+            | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")||"{}");
+                       process.stdout.write(Object.keys(d).join("\n"))')
+          {
+            echo 'PACKAGES<<EOF'
+            echo '@kamebara/wisy-engine-node'
+            echo '@kamebara/wisy-engine-wasm'
+            echo "$platforms"
+            echo EOF
+          } >> "$GITHUB_ENV"
+          echo "the set at $V:"
+          printf '  %s\n' '@kamebara/wisy-engine-node' '@kamebara/wisy-engine-wasm' $platforms
+
+      # Proved before the first call rather than discovered partway through with half the set marked
+      # and half not — the same reason the publish workflows check it up front.
+      - name: Check the npm credential
+        if: inputs.dry_run == false
+        run: |
+          if [ -z "$NODE_AUTH_TOKEN" ]; then
+            echo "::error::NPM_TOKEN reached this job empty."
+            exit 1
+          fi
+          npm whoami
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
+      - name: Mark them
+        run: |
+          set -euo pipefail
+          V='${{ inputs.version }}'
+          while read -r pkg; do
+            [ -n "$pkg" ] || continue
+            if [ '${{ inputs.dry_run }}' = 'true' ]; then
+              echo "would deprecate $pkg@$V"
+            else
+              npm deprecate "$pkg@$V" '${{ inputs.message }}'
+              echo "deprecated $pkg@$V"
+            fi
+          done <<< "$PACKAGES"
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
+      - name: Read it back
+        if: inputs.dry_run == false
+        run: |
+          set -euo pipefail
+          V='${{ inputs.version }}'
+          while read -r pkg; do
+            [ -n "$pkg" ] || continue
+            printf '%s@%s -> %s\n' "$pkg" "$V" "$(npm view "$pkg@$V" deprecated || echo '(not marked)')"
+          done <<< "$PACKAGES"
