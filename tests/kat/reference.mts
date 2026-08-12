@@ -432,6 +432,10 @@ const vectors = JSON.parse(readFileSync(join(here, 'protocol5.json'), 'utf8')) a
   ratchetChain: RatchetChainVec[]; ratchetSeal: RatchetSealVec[];
   quoteSeal: QuoteSealVec[];
   identity: IdentityVec[];
+  spaceGenesis: {
+    version: number; founderDid: string; createdAt: string; nonceHex: string;
+    signingSeedHex: string; transcriptHex: string; signatureHex: string; spaceId: string;
+  }[];
   messageSignature: MessageSignatureVec[];
   deviceSignature: DeviceSignatureVec[];
   admissionCapability: CapabilityVec[];
@@ -629,6 +633,10 @@ const TRANSCRIPT_HEADS: Record<string, string> = {
   'msg-sig': 'wisy|v5|msg-sig',
   'quote-aad': 'wisy|v5|quote-aad',
   'quote-sig': 'wisy|v5|quote-sig',
+  'space-genesis': 'wisy|v5|space-genesis',
+  'space-id': 'wisy|v5|space-id',
+  'space-profile': 'wisy|v5|space-profile',
+  'space-policy': 'wisy|v5|space-policy',
 };
 
 const catalog = JSON.parse(readFileSync(join(here, 'catalog.json'), 'utf8')) as {
@@ -724,6 +732,28 @@ for (const c of vectors.quoteSeal) {
   const aad = quoteAad(c.protocolVersion, c.parent, c.authorDid, c.authorKeyId, c.salt);
   const ct = await aesGcmSeal(key, fromHex(c.nonceHex), aad, fromHex(c.plaintextHex));
   expect(`quote seal for ${c.branchId}/${c.salt}`, toHex(ct), c.ciphertextHex);
+}
+
+// ⚡⚡ A Space's genesis, and the reason it is worth an independent author at all: `spaceId` is not a
+// derived *name* the way a branch id is — it is the Space's whole identity, and every replica in every
+// other person's repository re-derives it from these bytes. Two implementations disagreeing by one
+// field would not produce a broken signature; they would produce two Spaces where the network has one,
+// and each would be internally consistent.
+for (const c of vectors.spaceGenesis) {
+  const signingPublic = ed25519Public(fromHex(c.signingSeedHex));
+  const transcript = concat(
+    text('wisy|v5|space-genesis'),
+    u64(c.version),
+    text(c.founderDid),
+    text(c.createdAt),
+    field(fromHex(c.nonceHex)),
+    field(signingPublic),
+  );
+  expect(`space genesis transcript for ${c.founderDid}`, toHex(transcript), c.transcriptHex);
+  expect(`space genesis signature for ${c.founderDid}`,
+    toHex(ed25519Sign(fromHex(c.signingSeedHex), transcript)), c.signatureHex);
+  const id = concat(text('wisy|v5|space-id'), field(transcript));
+  expect(`spaceId for ${c.founderDid}`, base32Crockford(await sha256(id)), c.spaceId);
 }
 
 if (!checked) {

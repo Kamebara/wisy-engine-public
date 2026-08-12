@@ -1,0 +1,239 @@
+//! Spaces: founding one, speaking for one, and deciding whether somebody else's copy is real.
+//!
+//! ⚡⚡ **Every verification here is offline.** No DID is resolved, no server is asked and no index is
+//! consulted, because a Space's identity is a hash of the bytes its founder signed. That is what lets
+//! a copy stand on its own — and it is the whole reason a Space can outlive the account that founded
+//! it, the server that hosted it, and any index that ever listed it.
+//!
+//! ⛔ Nothing here holds or derives a key. A Space admits nobody, so there is nothing to be let into.
+
+use super::*;
+
+use crate::types::{
+    EngineSpaceGenesis, EngineSpaceManager, EngineSpacePolicy, EngineSpacePolicyDraft,
+    EngineSpaceProfile, EngineSpaceProfileDraft,
+};
+use wisy_crypto::random;
+use wisy_protocol::space::{
+    self, SpaceGenesis, SpaceManager, SpacePolicy, SpaceProfile, SpaceRefusal, SPACE_NONCE_LEN,
+};
+
+impl Engine {
+    /// Found a Space: draw its entropy, sign its genesis, and hand back the record to publish.
+    ///
+    /// ⚡ **The nonce is the engine's, not the host's.** It is what separates two Spaces one account
+    /// founds in the same second, and a host that could supply it could supply a constant — which
+    /// would make those two Spaces one, silently, and only for that host's users.
+    ///
+    /// ⓘ The engine keeps nothing. A Space is not a session, and the returned record is the only
+    /// artefact; losing it before publication loses the Space, exactly as it should.
+    pub fn found_space(&self, created_at: &str) -> Result<EngineSpaceGenesis> {
+        let mut nonce = [0u8; SPACE_NONCE_LEN];
+        random::fill(&mut nonce)?;
+        let signature = space::sign_space_genesis(
+            self.identity.signing(),
+            space::SPACE_GENESIS_VERSION,
+            &self.did,
+            created_at,
+            &nonce,
+        );
+        Ok(EngineSpaceGenesis {
+            version: space::SPACE_GENESIS_VERSION,
+            founder_did: self.did.clone(),
+            created_at: created_at.to_string(),
+            nonce: nonce.to_vec(),
+            founder_signing_public: self.identity.signing_public().to_vec(),
+            signature: signature.to_vec(),
+        })
+    }
+
+    /// Sign a Space's display record under this identity's key.
+    ///
+    /// ⚠ It does not check that this identity is authorised — nothing here can, because the authority
+    /// lives in records this engine has not been handed. What decides is
+    /// [`verify_space_profile`], applied by every reader including the author's own next session.
+    pub fn sign_space_profile(&self, draft: &EngineSpaceProfileDraft) -> EngineSpaceProfile {
+        let mut profile = SpaceProfile {
+            version: space::SPACE_PROFILE_VERSION,
+            space_id: draft.space_id.clone(),
+            seq: draft.seq,
+            updated_at: draft.updated_at.clone(),
+            name: draft.name.clone(),
+            description: draft.description.clone(),
+            logo: draft.logo.clone(),
+            signer_did: self.did.clone(),
+            signer_signing_public: self.identity.signing_public(),
+            signature: [0u8; 64],
+        };
+        profile.signature = space::sign_space_profile(self.identity.signing(), &profile);
+        from_profile(&profile)
+    }
+
+    /// Sign a Space's authority record under this identity's key.
+    pub fn sign_space_policy(&self, draft: &EngineSpacePolicyDraft) -> Result<EngineSpacePolicy> {
+        let mut policy = SpacePolicy {
+            version: space::SPACE_POLICY_VERSION,
+            space_id: draft.space_id.clone(),
+            seq: draft.seq,
+            updated_at: draft.updated_at.clone(),
+            managers: to_managers(&draft.managers)?,
+            signer_did: self.did.clone(),
+            signer_signing_public: self.identity.signing_public(),
+            signature: [0u8; 64],
+        };
+        policy.signature = space::sign_space_policy(self.identity.signing(), &policy);
+        Ok(from_policy(&policy))
+    }
+}
+
+/// Verify a Space genesis and return the id it derives to.
+///
+/// ⚡⚡ **The whole of what a replica has to satisfy**, and the only call a reader needs to decide that
+/// a copy found in a stranger's repository names the Space it was looking for: derive the id and
+/// compare it with the one asked about. A copy that derives a different id is a different Space, not a
+/// tampered one — and one that derives the same id with a broken signature is refused outright.
+pub fn verify_space_genesis(genesis: &EngineSpaceGenesis) -> Result<String> {
+    space::verify_space_genesis(&to_genesis(genesis)?).map_err(space_refused)
+}
+
+/// Verify a Space profile against the Space's genesis, its current policy, and the revision held.
+///
+/// ⓘ The genesis is passed rather than a key list, so the authority cannot be assembled wrongly by a
+/// caller. `policy` is the currently accepted policy, if any; `held` the `seq` of the profile already
+/// accepted, if any.
+pub fn verify_space_profile(
+    profile: &EngineSpaceProfile,
+    genesis: &EngineSpaceGenesis,
+    policy: Option<&EngineSpacePolicy>,
+    held: Option<u64>,
+) -> Result<()> {
+    let genesis = to_genesis(genesis)?;
+    let space_id = space::verify_space_genesis(&genesis).map_err(space_refused)?;
+    let policy = policy.map(to_policy).transpose()?;
+    let authority = space::space_authority(&genesis.founder_signing_public, policy.as_ref());
+    space::verify_space_profile(&to_profile(profile)?, &space_id, &authority, held)
+        .map_err(space_refused)
+}
+
+/// Verify a Space policy against the Space's genesis and the policy currently held.
+///
+/// Authority is only ever handed on by somebody who already had it: the first policy is signed by the
+/// genesis key, and every later one by a key the previous policy authorised.
+pub fn verify_space_policy(
+    policy: &EngineSpacePolicy,
+    genesis: &EngineSpaceGenesis,
+    previous: Option<&EngineSpacePolicy>,
+) -> Result<()> {
+    let genesis = to_genesis(genesis)?;
+    let space_id = space::verify_space_genesis(&genesis).map_err(space_refused)?;
+    let previous = previous.map(to_policy).transpose()?;
+    space::verify_space_policy(
+        &to_policy(policy)?,
+        &space_id,
+        &genesis.founder_signing_public,
+        previous.as_ref(),
+    )
+    .map_err(space_refused)
+}
+
+fn space_refused(refusal: SpaceRefusal) -> EngineError {
+    EngineError::Invalid(refusal.reason())
+}
+
+fn to_genesis(g: &EngineSpaceGenesis) -> Result<SpaceGenesis> {
+    Ok(SpaceGenesis {
+        version: g.version,
+        founder_did: g.founder_did.clone(),
+        created_at: g.created_at.clone(),
+        nonce: to_array::<SPACE_NONCE_LEN>(&g.nonce, "a space nonce must be 16 bytes")?,
+        founder_signing_public: to_array::<32>(
+            &g.founder_signing_public,
+            "a space founder key must be 32 bytes",
+        )?,
+        signature: to_array::<64>(&g.signature, "a space signature must be 64 bytes")?,
+    })
+}
+
+fn to_profile(p: &EngineSpaceProfile) -> Result<SpaceProfile> {
+    Ok(SpaceProfile {
+        version: p.version,
+        space_id: p.space_id.clone(),
+        seq: p.seq,
+        updated_at: p.updated_at.clone(),
+        name: p.name.clone(),
+        description: p.description.clone(),
+        logo: p.logo.clone(),
+        signer_did: p.signer_did.clone(),
+        signer_signing_public: to_array::<32>(
+            &p.signer_signing_public,
+            "a space signer key must be 32 bytes",
+        )?,
+        signature: to_array::<64>(&p.signature, "a space signature must be 64 bytes")?,
+    })
+}
+
+fn from_profile(p: &SpaceProfile) -> EngineSpaceProfile {
+    EngineSpaceProfile {
+        version: p.version,
+        space_id: p.space_id.clone(),
+        seq: p.seq,
+        updated_at: p.updated_at.clone(),
+        name: p.name.clone(),
+        description: p.description.clone(),
+        logo: p.logo.clone(),
+        signer_did: p.signer_did.clone(),
+        signer_signing_public: p.signer_signing_public.to_vec(),
+        signature: p.signature.to_vec(),
+    }
+}
+
+fn to_policy(p: &EngineSpacePolicy) -> Result<SpacePolicy> {
+    Ok(SpacePolicy {
+        version: p.version,
+        space_id: p.space_id.clone(),
+        seq: p.seq,
+        updated_at: p.updated_at.clone(),
+        managers: to_managers(&p.managers)?,
+        signer_did: p.signer_did.clone(),
+        signer_signing_public: to_array::<32>(
+            &p.signer_signing_public,
+            "a space signer key must be 32 bytes",
+        )?,
+        signature: to_array::<64>(&p.signature, "a space signature must be 64 bytes")?,
+    })
+}
+
+fn from_policy(p: &SpacePolicy) -> EngineSpacePolicy {
+    EngineSpacePolicy {
+        version: p.version,
+        space_id: p.space_id.clone(),
+        seq: p.seq,
+        updated_at: p.updated_at.clone(),
+        managers: p
+            .managers
+            .iter()
+            .map(|m| EngineSpaceManager {
+                did: m.did.clone(),
+                signing_public: m.signing_public.to_vec(),
+            })
+            .collect(),
+        signer_did: p.signer_did.clone(),
+        signer_signing_public: p.signer_signing_public.to_vec(),
+        signature: p.signature.to_vec(),
+    }
+}
+
+fn to_managers(managers: &[EngineSpaceManager]) -> Result<Vec<SpaceManager>> {
+    managers
+        .iter()
+        .map(|m| {
+            Ok(SpaceManager {
+                did: m.did.clone(),
+                signing_public: to_array::<32>(
+                    &m.signing_public,
+                    "a space manager key must be 32 bytes",
+                )?,
+            })
+        })
+        .collect()
+}

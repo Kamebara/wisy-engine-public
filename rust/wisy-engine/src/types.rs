@@ -1067,3 +1067,124 @@ impl Drop for EngineDeviceKeyMint {
         self.seed.zeroize();
     }
 }
+
+/// A Space's founding record as it travels across the binding boundary.
+///
+/// ⚡⚡ **Freely copyable, and that is the point rather than a weakness.** These bytes are the whole of
+/// what a Space is: whoever holds them derives its id and checks its signature without asking anybody
+/// anything, so a copy in a participant's repository is evidence the Space exists rather than a claim
+/// that it does. A host writes exactly this record, unchanged, into its own repository.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineSpaceGenesis {
+    /// Record schema version.
+    pub version: u16,
+    /// The founder's DID, as they claimed it. ⚠ Display only — authority here is a key, never a DID.
+    pub founder_did: String,
+    /// When the founder says they founded it (ISO-8601).
+    pub created_at: String,
+    /// Founding entropy, drawn by the engine.
+    #[serde(with = "serde_bytes")]
+    pub nonce: Vec<u8>,
+    /// The raw Ed25519 key that signed this genesis — the root of the Space's authority.
+    #[serde(with = "serde_bytes")]
+    pub founder_signing_public: Vec<u8>,
+    /// Ed25519 signature over the genesis transcript (64 bytes).
+    #[serde(with = "serde_bytes")]
+    pub signature: Vec<u8>,
+}
+
+/// One key a Space policy authorises to speak for it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineSpaceManager {
+    /// The manager's DID. ⚠ Display only.
+    pub did: String,
+    /// The raw Ed25519 key that decides.
+    #[serde(with = "serde_bytes")]
+    pub signing_public: Vec<u8>,
+}
+
+/// A Space's mutable display record.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineSpaceProfile {
+    /// Record schema version.
+    pub version: u16,
+    /// Which Space this is about.
+    pub space_id: String,
+    /// Monotonic revision.
+    pub seq: u64,
+    /// When the signer says they wrote it (ISO-8601).
+    pub updated_at: String,
+    /// The Space's name.
+    pub name: String,
+    /// A short description.
+    pub description: Option<String>,
+    /// A logo reference (blob CID or URL), opaque to the engine.
+    pub logo: Option<String>,
+    /// Who signed it, as they claimed. Display only.
+    pub signer_did: String,
+    /// The raw Ed25519 key that signed it.
+    #[serde(with = "serde_bytes")]
+    pub signer_signing_public: Vec<u8>,
+    /// Ed25519 signature over the profile transcript (64 bytes).
+    #[serde(with = "serde_bytes")]
+    pub signature: Vec<u8>,
+}
+
+/// What a host supplies to sign a Space profile. The signer and its key are the engine's own.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineSpaceProfileDraft {
+    /// Which Space this is about.
+    pub space_id: String,
+    /// Monotonic revision — one past whatever this client last read.
+    pub seq: u64,
+    /// When it was written (ISO-8601).
+    pub updated_at: String,
+    /// The Space's name.
+    pub name: String,
+    /// A short description.
+    pub description: Option<String>,
+    /// A logo reference.
+    pub logo: Option<String>,
+}
+
+/// A Space's authority record: which keys may speak for it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineSpacePolicy {
+    /// Record schema version.
+    pub version: u16,
+    /// Which Space this is about.
+    pub space_id: String,
+    /// Monotonic revision, on its own ladder — a policy and a profile do not share a counter.
+    pub seq: u64,
+    /// When the signer says they wrote it (ISO-8601).
+    pub updated_at: String,
+    /// The keys this policy authorises besides the genesis key.
+    pub managers: Vec<EngineSpaceManager>,
+    /// Who signed it, as they claimed. Display only.
+    pub signer_did: String,
+    /// The raw Ed25519 key that signed it.
+    #[serde(with = "serde_bytes")]
+    pub signer_signing_public: Vec<u8>,
+    /// Ed25519 signature over the policy transcript (64 bytes).
+    #[serde(with = "serde_bytes")]
+    pub signature: Vec<u8>,
+}
+
+/// What a host supplies to sign a Space policy.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineSpacePolicyDraft {
+    /// Which Space this is about.
+    pub space_id: String,
+    /// Monotonic revision.
+    pub seq: u64,
+    /// When it was written (ISO-8601).
+    pub updated_at: String,
+    /// The keys to authorise. The genesis key is authorised by construction and need not be listed.
+    pub managers: Vec<EngineSpaceManager>,
+}

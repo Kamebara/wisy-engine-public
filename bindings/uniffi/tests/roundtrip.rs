@@ -10,9 +10,12 @@ use wisy_engine::{
     EngineChannelIdentity, EngineDeviceKey, EngineDeviceKeyMint, EngineFingerprints, EngineMember,
     EngineProvisionParams, EngineRecoveryFault, EngineResolvedIdentity, EngineSealedQuote,
 };
+use wisy_engine::{
+    EngineSpaceGenesis, EngineSpaceManager, EngineSpacePolicyDraft, EngineSpaceProfileDraft,
+};
 use wisy_uniffi::{
     derive_channel_ref, verify_epoch_bundle, verify_identity_record, verify_identity_successor,
-    Engine,
+    verify_space_genesis, verify_space_policy, verify_space_profile, Engine,
 };
 
 /// A deterministic 32-byte `identitySeed` (same helper shape as the Node smoke suite).
@@ -130,6 +133,67 @@ fn provision_and_message_round_trip() {
 }
 
 // The identity record round-trips through JSON and verifies; the returned fingerprints match the engine.
+/// ⚡⚡ A Space across the bridge: the founder's copy and a copy that has been through the wire encoding
+/// derive **one** id, and a single moved byte is refused rather than renamed.
+#[test]
+fn a_space_is_founded_and_replicated_across_the_bridge() {
+    let founder =
+        Engine::from_identity_seed("did:plc:founder".to_string(), identity_seed(21)).unwrap();
+    let manager =
+        Engine::from_identity_seed("did:plc:manager".to_string(), identity_seed(22)).unwrap();
+
+    let genesis_json = founder
+        .found_space("2026-08-13T00:00:00.000Z".to_string())
+        .unwrap();
+    let space_id = verify_space_genesis(genesis_json.clone()).unwrap();
+    assert_eq!(space_id.len(), 52);
+
+    // The copy a participant stores, after a JSON round trip.
+    let replica: EngineSpaceGenesis = serde_json::from_str(&genesis_json).unwrap();
+    let restored = serde_json::to_string(&replica).unwrap();
+    assert_eq!(verify_space_genesis(restored).unwrap(), space_id);
+
+    let mut tampered = replica.clone();
+    tampered.created_at = "2026-08-13T00:00:00.001Z".to_string();
+    assert!(verify_space_genesis(serde_json::to_string(&tampered).unwrap()).is_err());
+
+    let draft = |seq: u64| {
+        serde_json::to_string(&EngineSpaceProfileDraft {
+            space_id: space_id.clone(),
+            seq,
+            updated_at: "2026-08-13T00:00:01.000Z".to_string(),
+            name: "Kamebara".to_string(),
+            description: None,
+            logo: None,
+        })
+        .unwrap()
+    };
+
+    let mine = founder.sign_space_profile(draft(1)).unwrap();
+    verify_space_profile(mine, genesis_json.clone(), None, None).unwrap();
+
+    // A stranger cannot speak for the Space until the founder's policy names their key.
+    let theirs = manager.sign_space_profile(draft(2)).unwrap();
+    assert!(verify_space_profile(theirs.clone(), genesis_json.clone(), None, None).is_err());
+
+    let policy = founder
+        .sign_space_policy(
+            serde_json::to_string(&EngineSpacePolicyDraft {
+                space_id: space_id.clone(),
+                seq: 1,
+                updated_at: "2026-08-13T00:00:03.000Z".to_string(),
+                managers: vec![EngineSpaceManager {
+                    did: "did:plc:manager".to_string(),
+                    signing_public: manager.signing_public(),
+                }],
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    verify_space_policy(policy.clone(), genesis_json.clone(), None).unwrap();
+    verify_space_profile(theirs, genesis_json, Some(policy), None).unwrap();
+}
+
 #[test]
 fn identity_record_signs_and_verifies() {
     let alice = Engine::from_identity_seed("did:plc:alice".to_string(), identity_seed(2)).unwrap();

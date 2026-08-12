@@ -33,6 +33,7 @@ pub mod quote;
 pub mod refs;
 pub mod sealing;
 pub mod self_index;
+pub mod space;
 pub mod transition;
 pub mod wire;
 pub mod wrap;

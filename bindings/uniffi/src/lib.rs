@@ -517,6 +517,29 @@ impl Engine {
         Ok(self.inner.lock().channel_tag(&channel, &epoch_id)?)
     }
 
+    /// Found a Space: draw its entropy, sign its genesis, and return the record to publish (JSON).
+    ///
+    /// ⚡ The nonce is the engine's, not the caller's — it is what separates two Spaces one account
+    /// founds in the same second, and a host that could supply it could supply a constant.
+    pub fn found_space(&self, created_at: String) -> Result<String, WisyError> {
+        dump(&self.inner.lock().found_space(&created_at)?)
+    }
+
+    /// Sign a Space's display record (name, description, logo) under this identity's key.
+    ///
+    /// ⚠ Does not check that this identity is authorised — nothing here can. `verify_space_profile`
+    /// is what decides, and every reader applies it, including this author's own next session.
+    pub fn sign_space_profile(&self, draft_json: String) -> Result<String, WisyError> {
+        let draft: engine::EngineSpaceProfileDraft = parse(&draft_json)?;
+        dump(&self.inner.lock().sign_space_profile(&draft))
+    }
+
+    /// Sign a Space's authority record — which keys may speak for it — under this identity's key.
+    pub fn sign_space_policy(&self, draft_json: String) -> Result<String, WisyError> {
+        let draft: engine::EngineSpacePolicyDraft = parse(&draft_json)?;
+        dump(&self.inner.lock().sign_space_policy(&draft)?)
+    }
+
     /// Every branch of this channel the engine can read, as a JSON array of `{ branchId, epochId,
     /// epochNumber, channelTag, branchTag }` — what to ask an index for, and what its answers will
     /// be filed under.
@@ -892,4 +915,58 @@ pub fn encode_dna(dna_json: String) -> Result<String, WisyError> {
 #[uniffi::export]
 pub fn decode_dna(code: String) -> Result<String, WisyError> {
     dump(&engine::decode_dna(&code)?)
+}
+
+/// Verify a Space's genesis record and return the `spaceId` it derives to.
+///
+/// ⚡⚡ **The whole of what a replica has to satisfy, and it asks nobody anything.** A Space's id is a
+/// hash of the bytes its founder signed, so a copy found in a stranger's repository derives the same
+/// id as the founder's own — which is what lets a Space outlive the account that made it.
+#[uniffi::export]
+pub fn verify_space_genesis(genesis_json: String) -> Result<String, WisyError> {
+    let genesis: engine::EngineSpaceGenesis = parse(&genesis_json)?;
+    Ok(engine::verify_space_genesis(&genesis)?)
+}
+
+/// Verify a Space's display record against its genesis, its current policy and the revision held.
+///
+/// ⓘ The genesis is passed rather than a key list, so a caller cannot assemble the authority wrongly.
+#[uniffi::export]
+pub fn verify_space_profile(
+    profile_json: String,
+    genesis_json: String,
+    policy_json: Option<String>,
+    held: Option<u64>,
+) -> Result<(), WisyError> {
+    let profile: engine::EngineSpaceProfile = parse(&profile_json)?;
+    let genesis: engine::EngineSpaceGenesis = parse(&genesis_json)?;
+    let policy: Option<engine::EngineSpacePolicy> =
+        policy_json.as_deref().map(parse).transpose()?;
+    Ok(engine::verify_space_profile(
+        &profile,
+        &genesis,
+        policy.as_ref(),
+        held,
+    )?)
+}
+
+/// Verify a Space's authority record against its genesis and the policy currently held.
+///
+/// Authority is only ever handed on by somebody who already had it: the first policy is signed by the
+/// genesis key, and every later one by a key the previous policy authorised.
+#[uniffi::export]
+pub fn verify_space_policy(
+    policy_json: String,
+    genesis_json: String,
+    previous_json: Option<String>,
+) -> Result<(), WisyError> {
+    let policy: engine::EngineSpacePolicy = parse(&policy_json)?;
+    let genesis: engine::EngineSpaceGenesis = parse(&genesis_json)?;
+    let previous: Option<engine::EngineSpacePolicy> =
+        previous_json.as_deref().map(parse).transpose()?;
+    Ok(engine::verify_space_policy(
+        &policy,
+        &genesis,
+        previous.as_ref(),
+    )?)
 }

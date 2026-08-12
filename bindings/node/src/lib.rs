@@ -479,6 +479,32 @@ impl NodeEngine {
         self.inner.channel_tag(&channel, &epoch_id).map_err(to_napi)
     }
 
+    /// Found a Space: draw its entropy, sign its genesis, and return the record to publish.
+    ///
+    /// ⚡ The nonce is the engine's, not the caller's — it is what separates two Spaces one account
+    /// founds in the same second, and a host that could supply it could supply a constant.
+    #[napi(js_name = "foundSpace")]
+    pub fn found_space(&self, env: Env, created_at: String) -> Result<JsUnknown> {
+        env.to_js_value(&self.inner.found_space(&created_at).map_err(to_napi)?)
+    }
+
+    /// Sign a Space's display record (name, description, logo) under this identity's key.
+    ///
+    /// ⚠ Does not check that this identity is authorised — nothing here can. `verifySpaceProfile` is
+    /// what decides, and every reader applies it, including this author's own next session.
+    #[napi(js_name = "signSpaceProfile")]
+    pub fn sign_space_profile(&self, env: Env, draft: JsUnknown) -> Result<JsUnknown> {
+        let draft: engine::EngineSpaceProfileDraft = env.from_js_value(draft)?;
+        env.to_js_value(&self.inner.sign_space_profile(&draft))
+    }
+
+    /// Sign a Space's authority record — which keys may speak for it — under this identity's key.
+    #[napi(js_name = "signSpacePolicy")]
+    pub fn sign_space_policy(&self, env: Env, draft: JsUnknown) -> Result<JsUnknown> {
+        let draft: engine::EngineSpacePolicyDraft = env.from_js_value(draft)?;
+        env.to_js_value(&self.inner.sign_space_policy(&draft).map_err(to_napi)?)
+    }
+
     /// Every branch of this channel the engine can read, as `{ branchId, epochId, epochNumber,
     /// channelTag, branchTag }` — what to ask an index for, and what its answers will be filed under.
     ///
@@ -859,4 +885,54 @@ pub fn encode_dna(env: Env, dna: JsUnknown) -> Result<String> {
 #[napi(js_name = "decodeDna")]
 pub fn decode_dna(env: Env, code: String) -> Result<JsUnknown> {
     env.to_js_value(&engine::decode_dna(&code).map_err(to_napi)?)
+}
+
+/// Verify a Space's genesis record and return the `spaceId` it derives to.
+///
+/// ⚡⚡ **The whole of what a replica has to satisfy, and it asks nobody anything.** A Space's id is a
+/// hash of the bytes its founder signed, so a copy found in a stranger's repository derives the same
+/// id as the founder's own — which is what lets a Space outlive the account that made it. A copy that
+/// derives a *different* id is a different Space, not a tampered one; one that derives the same id
+/// with a broken signature throws.
+#[napi(js_name = "verifySpaceGenesis")]
+pub fn verify_space_genesis(env: Env, genesis: JsUnknown) -> Result<String> {
+    let genesis: engine::EngineSpaceGenesis = env.from_js_value(genesis)?;
+    engine::verify_space_genesis(&genesis).map_err(to_napi)
+}
+
+/// Verify a Space's display record against its genesis, its current policy and the revision held.
+///
+/// ⓘ The genesis is passed rather than a key list, so a caller cannot assemble the authority wrongly.
+/// `policy` is the accepted policy or `null`; `held` the `seq` already accepted, or `null`.
+#[napi(js_name = "verifySpaceProfile")]
+pub fn verify_space_profile(
+    env: Env,
+    profile: JsUnknown,
+    genesis: JsUnknown,
+    policy: JsUnknown,
+    held: JsUnknown,
+) -> Result<()> {
+    let profile: engine::EngineSpaceProfile = env.from_js_value(profile)?;
+    let genesis: engine::EngineSpaceGenesis = env.from_js_value(genesis)?;
+    let policy: Option<engine::EngineSpacePolicy> = env.from_js_value(policy)?;
+    let held: Option<u32> = env.from_js_value(held)?;
+    engine::verify_space_profile(&profile, &genesis, policy.as_ref(), held.map(u64::from))
+        .map_err(to_napi)
+}
+
+/// Verify a Space's authority record against its genesis and the policy currently held.
+///
+/// Authority is only ever handed on by somebody who already had it: the first policy is signed by the
+/// genesis key, and every later one by a key the previous policy authorised.
+#[napi(js_name = "verifySpacePolicy")]
+pub fn verify_space_policy(
+    env: Env,
+    policy: JsUnknown,
+    genesis: JsUnknown,
+    previous: JsUnknown,
+) -> Result<()> {
+    let policy: engine::EngineSpacePolicy = env.from_js_value(policy)?;
+    let genesis: engine::EngineSpaceGenesis = env.from_js_value(genesis)?;
+    let previous: Option<engine::EngineSpacePolicy> = env.from_js_value(previous)?;
+    engine::verify_space_policy(&policy, &genesis, previous.as_ref()).map_err(to_napi)
 }

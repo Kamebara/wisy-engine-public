@@ -694,6 +694,51 @@ pub const LABELS: &[Label] = &[
         introduced_in: 5,
         retired_in: None,
     },
+    // ⚡⚡ **The four rows a Space adds, and why a place needs any at all.** A Space carries no key and
+    // admits nobody, so nothing here derives a secret — all four are transcripts. What they buy is the
+    // one property a place made of other people's repositories has to have: **its name is computed
+    // from what its founder signed, so every copy of that signature recomputes the same name.** A
+    // Space whose identity were an address, a row or a live founder would stop existing when the
+    // address moved, the row was dropped or the founder left.
+    Label {
+        name: "space-genesis",
+        head: "wisy|v5|space-genesis",
+        feeds: Feeds::Transcript,
+        purpose: "the immutable bytes a Space's founding signature covers (crate::space)",
+        inputs: &[],
+        introduced_in: 5,
+        retired_in: None,
+    },
+    Label {
+        name: "space-id",
+        head: "wisy|v5|space-id",
+        feeds: Feeds::Transcript,
+        purpose: "derivation of a Space's durable id from its own signed genesis transcript \
+                  (crate::space)",
+        inputs: &[],
+        introduced_in: 5,
+        retired_in: None,
+    },
+    Label {
+        name: "space-profile",
+        head: "wisy|v5|space-profile",
+        feeds: Feeds::Transcript,
+        purpose: "the bytes a Space's mutable display record signs — name, description, logo \
+                  (crate::space)",
+        inputs: &[],
+        introduced_in: 5,
+        retired_in: None,
+    },
+    Label {
+        name: "space-policy",
+        head: "wisy|v5|space-policy",
+        feeds: Feeds::Transcript,
+        purpose: "the bytes a Space's authority record signs — which keys may speak for it \
+                  (crate::space)",
+        inputs: &[],
+        introduced_in: 5,
+        retired_in: None,
+    },
 ];
 
 /// Look a row up by [`Label::name`]. Panics if the name is not registered, or is registered for the
@@ -1180,6 +1225,33 @@ pub fn quote_aad_domain() -> &'static str {
 /// Head of the transcript a quote's author device signature covers.
 pub fn quote_signature_domain() -> &'static str {
     domain("quote-sig")
+}
+
+/// Head of the immutable transcript a Space's founding signature covers.
+pub fn space_genesis_domain() -> &'static str {
+    domain("space-genesis")
+}
+
+/// Head of the derivation of a Space's id from its own signed genesis transcript.
+///
+/// ⚡⚡ **The same construction as [`branch_id_domain`] and [`identity_record_id_domain`], and it is
+/// here for the third time because the alternative was tried and failed.** A Space used to be named
+/// `<founderDid>~<rkey>` — derived from *where its record sat*, which is a fact about a repository
+/// and an address rather than about anything its author signed. That name could not be recomputed
+/// from a copy, so a copy could not prove it was a copy, so nothing but the founder's own repository
+/// could ever attest that the Space existed.
+pub fn space_id_domain() -> &'static str {
+    domain("space-id")
+}
+
+/// Head of the transcript a Space's mutable display record signs.
+pub fn space_profile_domain() -> &'static str {
+    domain("space-profile")
+}
+
+/// Head of the transcript a Space's authority record signs.
+pub fn space_policy_domain() -> &'static str {
+    domain("space-policy")
 }
 
 #[cfg(test)]

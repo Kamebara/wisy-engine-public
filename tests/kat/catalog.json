@@ -299,5 +299,29 @@
     "feeds": "transcript",
     "introducedIn": 5,
     "bytesHex": "11000000776973797c76357c71756f74652d736967"
+  },
+  {
+    "name": "space-genesis",
+    "feeds": "transcript",
+    "introducedIn": 5,
+    "bytesHex": "15000000776973797c76357c73706163652d67656e65736973"
+  },
+  {
+    "name": "space-id",
+    "feeds": "transcript",
+    "introducedIn": 5,
+    "bytesHex": "10000000776973797c76357c73706163652d6964"
+  },
+  {
+    "name": "space-profile",
+    "feeds": "transcript",
+    "introducedIn": 5,
+    "bytesHex": "15000000776973797c76357c73706163652d70726f66696c65"
+  },
+  {
+    "name": "space-policy",
+    "feeds": "transcript",
+    "introducedIn": 5,
+    "bytesHex": "14000000776973797c76357c73706163652d706f6c696379"
   }
 ]

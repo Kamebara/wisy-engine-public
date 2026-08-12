@@ -25,7 +25,7 @@ pub use engine::{
     derive_channel_ref, derive_invitee_ref, encode_dna, inspect_epoch_transition,
     issue_gate_capability, open_channel_field, seal_channel_field, verified_record_id,
     verify_epoch_bundle, verify_epoch_genesis, verify_identity_record, verify_identity_successor,
-    Engine,
+    verify_space_genesis, verify_space_policy, verify_space_profile, Engine,
 };
 pub use error::{EngineError, Result};
 pub use types::*;

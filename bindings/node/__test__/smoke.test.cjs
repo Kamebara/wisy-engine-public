@@ -25,6 +25,9 @@ const {
   encodeDna,
   decodeDna,
   conformanceCatalog,
+  verifySpaceGenesis,
+  verifySpaceProfile,
+  verifySpacePolicy,
 } = require('../index.js');
 
 // ⚡ The catalog crossing to JS unchanged. What this adds over the Rust test is exactly that — the
@@ -37,6 +40,57 @@ test('the conformance catalog crosses to JS unchanged', () => {
 function identitySeed(seed) {
   return Buffer.from(Array.from({ length: 32 }, (_, i) => (i + seed) & 0xff));
 }
+
+// ⚡⚡ The Space property, through the binding: **the founder's copy and a participant's copy are the
+// same bytes and derive the same id.** That is what a replica is, and it is why losing the founder's
+// repository costs a Space nothing.
+test('a Space is founded, replicated and spoken for through the binding', () => {
+  const founder = Engine.fromIdentitySeed('did:plc:founder', identitySeed(1));
+  const manager = Engine.fromIdentitySeed('did:plc:manager', identitySeed(2));
+
+  const genesis = founder.foundSpace('2026-08-13T00:00:00.000Z');
+  const spaceId = verifySpaceGenesis(genesis);
+  assert.equal(spaceId.length, 52);
+
+  // A participant writes the record it was handed into its own repository — which means a round trip
+  // through a wire encoding. ⚡ The id has to survive that, or replication is a claim rather than a
+  // property.
+  const replica = {
+    ...genesis,
+    nonce: Buffer.from(Buffer.from(genesis.nonce).toString('base64'), 'base64'),
+    founderSigningPublic: Buffer.from(
+      Buffer.from(genesis.founderSigningPublic).toString('base64'), 'base64'),
+    signature: Buffer.from(Buffer.from(genesis.signature).toString('base64'), 'base64'),
+  };
+  assert.equal(verifySpaceGenesis(replica), spaceId);
+
+  // ⛔ One byte moved is refused, not renamed.
+  const tampered = { ...genesis, createdAt: '2026-08-13T00:00:00.001Z' };
+  assert.throws(() => verifySpaceGenesis(tampered), /not signed by its own key/);
+
+  const profile = founder.signSpaceProfile({
+    spaceId, seq: 1, updatedAt: '2026-08-13T00:00:01.000Z',
+    name: 'Kamebara', description: null, logo: null,
+  });
+  verifySpaceProfile(profile, genesis, null, null);
+
+  // A stranger's profile is refused until the founder's policy names their key.
+  const outsider = manager.signSpaceProfile({
+    spaceId, seq: 2, updatedAt: '2026-08-13T00:00:02.000Z',
+    name: 'Taken', description: null, logo: null,
+  });
+  assert.throws(() => verifySpaceProfile(outsider, genesis, null, null), /does not authorise/);
+
+  const policy = founder.signSpacePolicy({
+    spaceId, seq: 1, updatedAt: '2026-08-13T00:00:03.000Z',
+    managers: [{ did: 'did:plc:manager', signingPublic: manager.signingPublic() }],
+  });
+  verifySpacePolicy(policy, genesis, null);
+  verifySpaceProfile(outsider, genesis, policy, null);
+
+  // ⚠ And a revision that does not advance is refused, equal included.
+  assert.throws(() => verifySpaceProfile(outsider, genesis, policy, 2), /does not advance/);
+});
 
 const NOW = 1721800000000;
 

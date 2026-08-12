@@ -123,6 +123,28 @@ struct Protocol5 {
     admissions_digest: Vec<AdmissionsDigestVec>,
     #[serde(rename = "epochBundle")]
     epoch_bundle: Vec<EpochBundleVec>,
+    #[serde(rename = "spaceGenesis")]
+    space_genesis: Vec<SpaceGenesisVec>,
+}
+
+/// A Space's founding bytes, its signature, and the id every replica of it re-derives.
+#[derive(Deserialize)]
+struct SpaceGenesisVec {
+    version: u16,
+    #[serde(rename = "founderDid")]
+    founder_did: String,
+    #[serde(rename = "createdAt")]
+    created_at: String,
+    #[serde(rename = "nonceHex")]
+    nonce_hex: String,
+    #[serde(rename = "signingSeedHex")]
+    signing_seed_hex: String,
+    #[serde(rename = "transcriptHex")]
+    transcript_hex: String,
+    #[serde(rename = "signatureHex")]
+    signature_hex: String,
+    #[serde(rename = "spaceId")]
+    space_id: String,
 }
 
 #[derive(Deserialize)]
@@ -1091,6 +1113,52 @@ fn a_records_derived_name_is_pinned() {
         derived_id(branch_id_domain(), &same),
         derived_id(identity_record_id_domain(), &same)
     );
+}
+
+/// A Space's whole identity, pinned against a second author.
+///
+/// ⚡⚡ **The disagreement this catches does not look like a failure.** A wrong field order here still
+/// signs, still verifies and still yields a stable id — it simply yields a *different* Space, so two
+/// clients would each be internally consistent while the network held two places where it has one.
+/// Every other vector in this file pins a value; this one pins a name that nothing else can correct.
+#[test]
+fn a_spaces_genesis_transcript_signature_and_id_are_pinned() {
+    use wisy_crypto::sign::Ed25519KeyPair;
+    use wisy_protocol::space::{
+        sign_space_genesis, space_genesis_transcript, space_id, SPACE_NONCE_LEN,
+    };
+
+    let v = protocol5();
+    assert!(!v.space_genesis.is_empty());
+    for c in &v.space_genesis {
+        let seed: [u8; 32] = from_hex(&c.signing_seed_hex)
+            .try_into()
+            .expect("32-byte seed");
+        let signing = Ed25519KeyPair::from_seed(&seed);
+        let nonce: [u8; SPACE_NONCE_LEN] =
+            from_hex(&c.nonce_hex).try_into().expect("16-byte nonce");
+
+        let transcript = space_genesis_transcript(
+            c.version,
+            &c.founder_did,
+            &c.created_at,
+            &nonce,
+            &signing.public_bytes(),
+        );
+        assert_eq!(hex(&transcript), c.transcript_hex, "genesis transcript");
+        assert_eq!(
+            hex(&sign_space_genesis(
+                &signing,
+                c.version,
+                &c.founder_did,
+                &c.created_at,
+                &nonce
+            )),
+            c.signature_hex,
+            "genesis signature"
+        );
+        assert_eq!(space_id(&transcript), c.space_id, "spaceId");
+    }
 }
 
 fn mode_of(s: &str) -> AdmitMode {

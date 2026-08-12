@@ -18,7 +18,8 @@ use wisy_engine::{
     self as engine, EngineAcceptParams, EngineBundle, EngineChannelIdentity, EngineDeviceList,
     EngineEncryptedRef, EngineEpochRef, EngineForkStatement, EngineIdentityRecord, EngineMember,
     EngineProvisionParams, EngineRotationProof, EngineSealedField, EngineSealedGateSeed,
-    EngineSealedMessage, EngineSignedCapability, MAX_INSTANT,
+    EngineSealedMessage, EngineSignedCapability, EngineSpaceGenesis, EngineSpacePolicy,
+    EngineSpacePolicyDraft, EngineSpaceProfile, EngineSpaceProfileDraft, MAX_INSTANT,
 };
 
 fn to_js<T: serde::Serialize>(value: &T) -> Result<JsValue, JsError> {
@@ -444,6 +445,32 @@ impl WasmEngine {
         Ok(self.inner.channel_tag(&channel, &epoch_id)?)
     }
 
+    /// Found a Space: draw its entropy, sign its genesis, and return the record to publish.
+    ///
+    /// ⚡ The nonce is the engine's, not the caller's — it is what separates two Spaces one account
+    /// founds in the same second, and a host that could supply it could supply a constant.
+    #[wasm_bindgen(js_name = foundSpace)]
+    pub fn found_space(&self, created_at: String) -> Result<JsValue, JsError> {
+        to_js(&self.inner.found_space(&created_at)?)
+    }
+
+    /// Sign a Space's display record (name, description, logo) under this identity's key.
+    ///
+    /// ⚠ Does not check that this identity is authorised — nothing here can. `verifySpaceProfile` is
+    /// what decides, and every reader applies it, including this author's own next session.
+    #[wasm_bindgen(js_name = signSpaceProfile)]
+    pub fn sign_space_profile(&self, draft: JsValue) -> Result<JsValue, JsError> {
+        let draft: EngineSpaceProfileDraft = from_js(draft)?;
+        to_js(&self.inner.sign_space_profile(&draft))
+    }
+
+    /// Sign a Space's authority record — which keys may speak for it — under this identity's key.
+    #[wasm_bindgen(js_name = signSpacePolicy)]
+    pub fn sign_space_policy(&self, draft: JsValue) -> Result<JsValue, JsError> {
+        let draft: EngineSpacePolicyDraft = from_js(draft)?;
+        to_js(&self.inner.sign_space_policy(&draft)?)
+    }
+
     /// Every branch of this channel the engine can read, as `{ branchId, epochId, epochNumber,
     /// channelTag, branchTag }` — what to ask an index for, and what its answers will be filed under.
     ///
@@ -806,6 +833,58 @@ pub fn decode_dna(code: String) -> Result<JsValue, JsError> {
     to_js(&engine::decode_dna(&code)?)
 }
 
+/// Verify a Space's genesis record and return the `spaceId` it derives to.
+///
+/// ⚡⚡ **The whole of what a replica has to satisfy, and it asks nobody anything.** A Space's id is a
+/// hash of the bytes its founder signed, so a copy found in a stranger's repository derives the same
+/// id as the founder's own — which is what lets a Space outlive the account that made it.
+#[wasm_bindgen(js_name = verifySpaceGenesis)]
+pub fn verify_space_genesis(genesis: JsValue) -> Result<String, JsError> {
+    let genesis: EngineSpaceGenesis = from_js(genesis)?;
+    Ok(engine::verify_space_genesis(&genesis)?)
+}
+
+/// Verify a Space's display record against its genesis, its current policy and the revision held.
+///
+/// ⓘ The genesis is passed rather than a key list, so a caller cannot assemble the authority wrongly.
+#[wasm_bindgen(js_name = verifySpaceProfile)]
+pub fn verify_space_profile(
+    profile: JsValue,
+    genesis: JsValue,
+    policy: JsValue,
+    held: Option<u32>,
+) -> Result<(), JsError> {
+    let profile: EngineSpaceProfile = from_js(profile)?;
+    let genesis: EngineSpaceGenesis = from_js(genesis)?;
+    let policy: Option<EngineSpacePolicy> = from_js(policy)?;
+    Ok(engine::verify_space_profile(
+        &profile,
+        &genesis,
+        policy.as_ref(),
+        held.map(u64::from),
+    )?)
+}
+
+/// Verify a Space's authority record against its genesis and the policy currently held.
+///
+/// Authority is only ever handed on by somebody who already had it: the first policy is signed by the
+/// genesis key, and every later one by a key the previous policy authorised.
+#[wasm_bindgen(js_name = verifySpacePolicy)]
+pub fn verify_space_policy(
+    policy: JsValue,
+    genesis: JsValue,
+    previous: JsValue,
+) -> Result<(), JsError> {
+    let policy: EngineSpacePolicy = from_js(policy)?;
+    let genesis: EngineSpaceGenesis = from_js(genesis)?;
+    let previous: Option<EngineSpacePolicy> = from_js(previous)?;
+    Ok(engine::verify_space_policy(
+        &policy,
+        &genesis,
+        previous.as_ref(),
+    )?)
+}
+
 // The binding is exercised on its real target (wasm) via `wasm-pack test --node`; these tests are
 // gated off the native build so the workspace's native `cargo test` stays clean.
 #[cfg(all(test, target_arch = "wasm32"))]
@@ -815,6 +894,7 @@ mod tests {
     use wisy_engine::{
         EngineAdmission, EngineChannelIdentity, EngineCreatedGate, EngineDeviceKeyMint,
         EngineMember, EnginePolicy, EngineProvisionParams, EngineResolvedIdentity,
+        EngineSpaceManager,
     };
 
     /// The channel these tests are about: Alice's, at rkey `chan`. ⓘ A channel is the pair, so it
@@ -883,6 +963,71 @@ mod tests {
             members,
             admissions: vec![],
         }
+    }
+
+    /// ⚡⚡ A Space, through the binding: the founder's copy and a copy that has been through a wire
+    /// encoding derive **one** id, and a single moved byte is refused rather than renamed.
+    #[wasm_bindgen_test]
+    fn a_space_is_founded_and_replicated_through_the_binding() {
+        let founder =
+            WasmEngine::from_identity_seed("did:plc:founder".into(), &identity_seed(1)).unwrap();
+        let manager =
+            WasmEngine::from_identity_seed("did:plc:manager".into(), &identity_seed(2)).unwrap();
+
+        let genesis = founder
+            .found_space("2026-08-13T00:00:00.000Z".into())
+            .unwrap();
+        let space_id = verify_space_genesis(genesis.clone()).unwrap();
+        assert_eq!(space_id.len(), 52);
+
+        // The copy a participant stores: the same value, after a serde round trip.
+        let replica: EngineSpaceGenesis = from_js(genesis.clone()).unwrap();
+        assert_eq!(
+            verify_space_genesis(to_js(&replica).unwrap()).unwrap(),
+            space_id
+        );
+
+        let mut tampered = replica.clone();
+        tampered.created_at = "2026-08-13T00:00:00.001Z".into();
+        assert!(verify_space_genesis(to_js(&tampered).unwrap()).is_err());
+
+        // A stranger cannot speak for the Space until the founder's policy names their key.
+        let draft = |space_id: &str, seq: u64| EngineSpaceProfileDraft {
+            space_id: space_id.into(),
+            seq,
+            updated_at: "2026-08-13T00:00:01.000Z".into(),
+            name: "Kamebara".into(),
+            description: None,
+            logo: None,
+        };
+        let mine = founder
+            .sign_space_profile(to_js(&draft(&space_id, 1)).unwrap())
+            .unwrap();
+        verify_space_profile(mine, genesis.clone(), JsValue::NULL, None).unwrap();
+
+        let theirs = manager
+            .sign_space_profile(to_js(&draft(&space_id, 2)).unwrap())
+            .unwrap();
+        assert!(
+            verify_space_profile(theirs.clone(), genesis.clone(), JsValue::NULL, None).is_err()
+        );
+
+        let policy = founder
+            .sign_space_policy(
+                to_js(&EngineSpacePolicyDraft {
+                    space_id: space_id.clone(),
+                    seq: 1,
+                    updated_at: "2026-08-13T00:00:03.000Z".into(),
+                    managers: vec![EngineSpaceManager {
+                        did: "did:plc:manager".into(),
+                        signing_public: manager.signing_public(),
+                    }],
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        verify_space_policy(policy.clone(), genesis.clone(), JsValue::NULL).unwrap();
+        verify_space_profile(theirs, genesis, policy, None).unwrap();
     }
 
     // Exercises the full marshalling path AND getrandom-in-wasm (provision generates keys): build the
