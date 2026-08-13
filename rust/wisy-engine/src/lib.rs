@@ -26,7 +26,8 @@ pub use engine::{
     issue_gate_capability, open_channel_field, seal_channel_field, space_policy_head,
     space_policy_id, space_profile_current, verified_record_id, verify_epoch_bundle,
     verify_epoch_genesis, verify_identity_record, verify_identity_successor, verify_space_genesis,
-    verify_space_policy, verify_space_profile, Engine,
+    verify_space_policy, verify_space_policy_record, verify_space_profile,
+    verify_space_profile_record, Engine,
 };
 pub use error::{EngineError, Result};
 pub use types::*;

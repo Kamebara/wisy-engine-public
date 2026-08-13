@@ -866,6 +866,19 @@ pub fn verify_space_profile(
     )?)
 }
 
+/// Whether a display record is a well-formed profile signed by the key it carries, and which Space it
+/// names — with no genesis, no policy and nothing already held consulted.
+///
+/// ⚡⚡ **What lets a reader hold a record it cannot yet place.** A profile can arrive before its
+/// Space's genesis or before the policy authorising its signer, and refusing it then is permanent:
+/// nothing re-offers a record when the thing that would have placed it turns up. ⇒ keep on this,
+/// decide on `verifySpaceProfile`, every time it is read.
+#[wasm_bindgen(js_name = verifySpaceProfileRecord)]
+pub fn verify_space_profile_record(profile: JsValue) -> Result<String, JsError> {
+    let profile: EngineSpaceProfile = from_js(profile)?;
+    Ok(engine::verify_space_profile_record(&profile)?)
+}
+
 /// Which of the display records held is current: the highest `seq`, ties by lowest record id.
 #[wasm_bindgen(js_name = spaceProfileCurrent)]
 pub fn space_profile_current(held: JsValue) -> Result<JsValue, JsError> {
@@ -891,6 +904,19 @@ pub fn verify_space_policy(
         &genesis,
         parent.as_ref(),
     )?)
+}
+
+/// Whether an authority record is a well-formed policy signed by the key it carries, and which Space
+/// it names — with no genesis and no parent consulted.
+///
+/// ⚡⚡ **The link that lets a chain be assembled out of order.** A successor routinely arrives before
+/// the parent it names, the two having been written into different repositories. Kept on this, it
+/// authorises nobody until `spacePolicyHead` walks onto it, and the walk re-derives that from the
+/// whole set rather than remembering a verdict taken when the record was first seen.
+#[wasm_bindgen(js_name = verifySpacePolicyRecord)]
+pub fn verify_space_policy_record(policy: JsValue) -> Result<String, JsError> {
+    let policy: EngineSpacePolicy = from_js(policy)?;
+    Ok(engine::verify_space_policy_record(&policy)?)
 }
 
 /// A policy's own id — what its successor names as `prev`.

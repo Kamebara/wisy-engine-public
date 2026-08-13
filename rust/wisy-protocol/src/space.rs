@@ -383,6 +383,43 @@ pub fn space_profile_id(p: &SpaceProfile) -> [u8; 32] {
     )
 }
 
+/// Whether a display record is a well-formed profile signed by the key it itself carries — with no
+/// Space, no genesis and no authority consulted, and returning the Space it names.
+///
+/// ## ⚡⚡ What an index needs in order to *hold* a record without *honouring* it
+///
+/// Holding and honouring are two acts, and an implementation that cannot separate them is forced to
+/// decide a record's standing at the moment it arrives — which is arrival order deciding authority,
+/// the one thing this module exists to prevent. A profile can reach a reader before its Space's
+/// genesis, or before the policy that authorises its signer; both are ordinary on a network where
+/// three servers relay independently, and both are permanent losses if the record is refused on the
+/// spot, because nothing re-offers it later.
+///
+/// ⇒ **store on this, decide on [`verify_space_profile`].** What this proves is that the bytes are a
+/// profile and that whoever holds the named key wrote them, which is all a store needs and is a fact
+/// about the record alone. Whether the Space authorises that key is a fact about the *set*, and it is
+/// answered every time the record is read rather than once when it was filed.
+///
+/// ⚠ The honest residual: a store built on this holds records signed by keys no Space authorises, so
+/// anybody able to write into an observed repository can occupy space in it. That is a quota question.
+/// The alternative — refusing what cannot yet be placed — is a correctness question, and the two are
+/// not the same size.
+pub fn verify_space_profile_record(p: &SpaceProfile) -> Result<String> {
+    if p.version != SPACE_PROFILE_VERSION {
+        return Err(SpaceRefusal::UnsupportedVersion { claimed: p.version });
+    }
+    verify(
+        &p.signer_signing_public,
+        &space_profile_transcript(p),
+        &p.signature,
+    )
+    .map_err(|_| SpaceRefusal::NotSignedByItsOwnKey)?;
+    // ⓘ Returned rather than left for the caller to read off the struct: the field is inside the
+    // transcript, so it is only meaningful *after* the signature holds — and handing it back is what
+    // makes reading it before the check impossible rather than merely discouraged.
+    Ok(p.space_id.clone())
+}
+
 /// Verify a Space profile against a Space's id and its current authority.
 ///
 /// ⚡⚡ **Nothing is compared against a revision already held.** A record either is a validly signed
@@ -394,21 +431,13 @@ pub fn verify_space_profile(
     space_id: &str,
     authority: &[[u8; 32]],
 ) -> Result<()> {
-    if p.version != SPACE_PROFILE_VERSION {
-        return Err(SpaceRefusal::UnsupportedVersion { claimed: p.version });
-    }
-    if p.space_id != space_id {
+    let claimed = verify_space_profile_record(p)?;
+    if claimed != space_id {
         return Err(SpaceRefusal::WrongSpace {
-            claimed: p.space_id.clone(),
+            claimed,
             expected: space_id.to_string(),
         });
     }
-    verify(
-        &p.signer_signing_public,
-        &space_profile_transcript(p),
-        &p.signature,
-    )
-    .map_err(|_| SpaceRefusal::NotSignedByItsOwnKey)?;
     if !authority.contains(&p.signer_signing_public) {
         return Err(SpaceRefusal::NotAuthorised);
     }
@@ -496,26 +525,20 @@ pub fn space_policy_id(p: &SpacePolicy) -> String {
     ))
 }
 
-/// Verify a Space policy as the successor of the parent it names.
+/// Whether an authority record is a well-formed policy signed by the key it itself carries — with no
+/// Space, no genesis and no parent consulted, and returning the Space it names.
 ///
-/// A policy is admissible when it is signed by a key its **parent** authorised — which, at the root,
-/// is the genesis key alone — and when the parent it names is the one it is being checked against.
-/// That is the chain: authority is only ever handed on by somebody who already had it, to a record
-/// that says which hand it came from.
-pub fn verify_space_policy(
-    p: &SpacePolicy,
-    space_id: &str,
-    genesis_key: &[u8; 32],
-    parent: Option<&SpacePolicy>,
-) -> Result<()> {
+/// ⚡⚡ **The link that lets a chain be assembled out of order.** A successor routinely reaches a
+/// reader before the parent it names — the two were written into different repositories and relayed
+/// by different servers — and a reader that refuses what it cannot yet place loses it for good, since
+/// nothing offers it again when the parent turns up. On this, a store keeps every link it is shown and
+/// [`space_policy_head`] decides which of them are on the chain, every time it is asked.
+///
+/// ⇒ holding a link is not honouring it. A record kept here authorises nobody until the walk reaches
+/// it, and the walk re-derives that from the whole set rather than remembering a verdict.
+pub fn verify_space_policy_record(p: &SpacePolicy) -> Result<String> {
     if p.version != SPACE_POLICY_VERSION {
         return Err(SpaceRefusal::UnsupportedVersion { claimed: p.version });
-    }
-    if p.space_id != space_id {
-        return Err(SpaceRefusal::WrongSpace {
-            claimed: p.space_id.clone(),
-            expected: space_id.to_string(),
-        });
     }
     if p.managers.len() > MAX_SPACE_MANAGERS {
         return Err(SpaceRefusal::TooManyManagers {
@@ -528,6 +551,28 @@ pub fn verify_space_policy(
         &p.signature,
     )
     .map_err(|_| SpaceRefusal::NotSignedByItsOwnKey)?;
+    Ok(p.space_id.clone())
+}
+
+/// Verify a Space policy as the successor of the parent it names.
+///
+/// A policy is admissible when it is signed by a key its **parent** authorised — which, at the root,
+/// is the genesis key alone — and when the parent it names is the one it is being checked against.
+/// That is the chain: authority is only ever handed on by somebody who already had it, to a record
+/// that says which hand it came from.
+pub fn verify_space_policy(
+    p: &SpacePolicy,
+    space_id: &str,
+    genesis_key: &[u8; 32],
+    parent: Option<&SpacePolicy>,
+) -> Result<()> {
+    let claimed = verify_space_policy_record(p)?;
+    if claimed != space_id {
+        return Err(SpaceRefusal::WrongSpace {
+            claimed,
+            expected: space_id.to_string(),
+        });
+    }
 
     let expected = parent.map(space_policy_id);
     if p.prev != expected {
@@ -965,6 +1010,80 @@ mod tests {
             want
         );
         assert_eq!(space_id(&want).len(), 52);
+    }
+
+    #[test]
+    fn a_record_can_be_held_before_there_is_anything_to_place_it_against() {
+        // ⚡⚡ The whole reason the record-level check exists: a profile signed by a manager, and a
+        // policy naming a parent, are both *readable* long before the Space's genesis or that parent
+        // has been seen. A store that could not say "this is a real record, I do not yet know where it
+        // belongs" would have to throw them away, and nothing would ever hand them back.
+        let founder = key(1);
+        let manager_key = key(2);
+        let g = genesis_by(&founder, "did:plc:founder");
+        let id = verify_space_genesis(&g).unwrap();
+
+        let root = policy_for(
+            &founder,
+            &id,
+            None,
+            vec![manager(&manager_key, "did:plc:manager")],
+        );
+        let child = policy_at(
+            &manager_key,
+            &id,
+            Some(&root),
+            vec![],
+            "2026-08-13T04:00:00.000Z",
+        );
+        let by_manager = profile_for(&manager_key, &id, 1, "Kamebara");
+
+        // Placeable against nothing yet, and still admitted as records — each naming its own Space.
+        assert_eq!(verify_space_policy_record(&child), Ok(id.clone()));
+        assert_eq!(verify_space_profile_record(&by_manager), Ok(id.clone()));
+        // …while the placed checks, given the wrong context, still refuse. Holding is not honouring.
+        assert!(matches!(
+            verify_space_policy(&child, &id, &g.founder_signing_public, None),
+            Err(SpaceRefusal::ChainDidNotFollow { .. })
+        ));
+        assert_eq!(
+            verify_space_profile(
+                &by_manager,
+                &id,
+                &space_authority(&g.founder_signing_public, None)
+            ),
+            Err(SpaceRefusal::NotAuthorised)
+        );
+    }
+
+    #[test]
+    fn a_record_level_check_still_refuses_a_tampered_one() {
+        // ⚠ The cheap check must not be the weak one: what it drops is the *context*, never the
+        // signature. A store built on something that admitted these would be a store of forgeries.
+        let founder = key(1);
+        let g = genesis_by(&founder, "did:plc:founder");
+        let id = verify_space_genesis(&g).unwrap();
+
+        let mut edited = profile_for(&founder, &id, 1, "Kamebara");
+        edited.name = "Somebody Else".to_string();
+        assert_eq!(
+            verify_space_profile_record(&edited),
+            Err(SpaceRefusal::NotSignedByItsOwnKey)
+        );
+
+        let mut moved = policy_for(&founder, &id, None, vec![]);
+        moved.prev = Some("ZZZZ".to_string());
+        assert_eq!(
+            verify_space_policy_record(&moved),
+            Err(SpaceRefusal::NotSignedByItsOwnKey)
+        );
+
+        let mut wrong_version = profile_for(&founder, &id, 1, "Kamebara");
+        wrong_version.version = 9;
+        assert_eq!(
+            verify_space_profile_record(&wrong_version),
+            Err(SpaceRefusal::UnsupportedVersion { claimed: 9 })
+        );
     }
 
     #[test]

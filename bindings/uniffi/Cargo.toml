@@ -9,7 +9,7 @@ name = "wisy-uniffi"
 # One number, one surface: this binding is not published, but it exposes the same protocol as the
 # other two and a reader comparing a Swift build against an npm tarball has to be able to tell
 # whether they are the same engine. 0.0.0 answered "no idea".
-version = "0.10.0"
+version = "0.11.0"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true

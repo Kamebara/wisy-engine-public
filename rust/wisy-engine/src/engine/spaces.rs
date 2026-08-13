@@ -116,6 +116,17 @@ pub fn verify_space_profile(
     space::verify_space_profile(&to_profile(profile)?, &space_id, &authority).map_err(space_refused)
 }
 
+/// Whether a display record is a well-formed profile signed by the key it carries, and which Space it
+/// names — with nothing else consulted.
+///
+/// ⚡⚡ **What lets an index hold a record it cannot yet place.** A profile can arrive before its
+/// Space's genesis or before the policy authorising its signer; refusing it then is permanent, because
+/// nothing re-offers a record when the thing that would have placed it turns up. ⇒ store on this,
+/// decide on [`verify_space_profile`] — every time the record is read, from the set as it then stands.
+pub fn verify_space_profile_record(profile: &EngineSpaceProfile) -> Result<String> {
+    space::verify_space_profile_record(&to_profile(profile)?).map_err(space_refused)
+}
+
 /// Which of the display records held is current: the highest `seq`, ties by lowest record id.
 ///
 /// ⚠ Every entry is expected to have passed [`verify_space_profile`] already — this decides between
@@ -144,6 +155,17 @@ pub fn verify_space_policy(
         parent.as_ref(),
     )
     .map_err(space_refused)
+}
+
+/// Whether an authority record is a well-formed policy signed by the key it carries, and which Space
+/// it names — with no genesis and no parent consulted.
+///
+/// ⚡⚡ **The link that lets a chain be assembled out of order.** A successor routinely reaches a reader
+/// before the parent it names, the two having been written into different repositories. Held on this,
+/// it authorises nobody until [`space_policy_head`] walks onto it, and the walk re-derives that from
+/// the whole set rather than remembering a verdict taken when the record was filed.
+pub fn verify_space_policy_record(policy: &EngineSpacePolicy) -> Result<String> {
+    space::verify_space_policy_record(&to_policy(policy)?).map_err(space_refused)
 }
 
 /// A policy's own id — what its successor names as `prev`, and the rkey it is published at.

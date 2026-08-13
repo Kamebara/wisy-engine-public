@@ -920,6 +920,19 @@ pub fn verify_space_profile(
     engine::verify_space_profile(&profile, &genesis, policy.as_ref()).map_err(to_napi)
 }
 
+/// Whether a display record is a well-formed profile signed by the key it carries, and which Space it
+/// names — with no genesis, no policy and nothing already held consulted.
+///
+/// ⚡⚡ **What lets an index hold a record it cannot yet place.** A profile can reach a reader before
+/// its Space's genesis or before the policy authorising its signer, and refusing it then is permanent:
+/// nothing re-offers a record when the thing that would have placed it arrives. ⇒ store on this,
+/// decide on `verifySpaceProfile`, every time the record is read.
+#[napi(js_name = "verifySpaceProfileRecord")]
+pub fn verify_space_profile_record(env: Env, profile: JsUnknown) -> Result<String> {
+    let profile: engine::EngineSpaceProfile = env.from_js_value(profile)?;
+    engine::verify_space_profile_record(&profile).map_err(to_napi)
+}
+
 /// Which of the display records held is current: the highest `seq`, ties by lowest record id.
 #[napi(js_name = "spaceProfileCurrent")]
 pub fn space_profile_current(env: Env, held: JsUnknown) -> Result<JsUnknown> {
@@ -942,6 +955,19 @@ pub fn verify_space_policy(
     let genesis: engine::EngineSpaceGenesis = env.from_js_value(genesis)?;
     let parent: Option<engine::EngineSpacePolicy> = env.from_js_value(parent)?;
     engine::verify_space_policy(&policy, &genesis, parent.as_ref()).map_err(to_napi)
+}
+
+/// Whether an authority record is a well-formed policy signed by the key it carries, and which Space
+/// it names — with no genesis and no parent consulted.
+///
+/// ⚡⚡ **The link that lets a chain be assembled out of order.** A successor routinely arrives before
+/// the parent it names, the two having been written into different repositories. Held on this, it
+/// authorises nobody until `spacePolicyHead` walks onto it — and the walk re-derives that from the
+/// whole set rather than remembering a verdict taken when the record was filed.
+#[napi(js_name = "verifySpacePolicyRecord")]
+pub fn verify_space_policy_record(env: Env, policy: JsUnknown) -> Result<String> {
+    let policy: engine::EngineSpacePolicy = env.from_js_value(policy)?;
+    engine::verify_space_policy_record(&policy).map_err(to_napi)
 }
 
 /// A policy's own id — what its successor names as `prev`.
