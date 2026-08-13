@@ -1052,6 +1052,13 @@ mod tests {
             name: "Kamebara".into(),
             description: None,
             logo: None,
+            about: None,
+            cover: None,
+            accent: None,
+            tags: Vec::new(),
+            language: None,
+            listed: true,
+            filing: None,
         };
         let mine = founder
             .sign_space_profile(to_js(&draft(&space_id, 1)).unwrap())
