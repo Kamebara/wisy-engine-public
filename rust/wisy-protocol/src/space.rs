@@ -73,8 +73,66 @@ use wisy_crypto::sign::{verify, Ed25519KeyPair};
 /// Genesis record schema version. Bumped only on a shape change — and a shape change is a new id for
 /// every Space written under it, since the version is inside the transcript the id hashes.
 pub const SPACE_GENESIS_VERSION: u16 = 1;
-/// Profile record schema version.
-pub const SPACE_PROFILE_VERSION: u16 = 1;
+/// Profile record schema version this implementation **writes**.
+///
+/// ⓘ 2 because the display record gained the fields a Space is actually presented with — a long
+/// about, a cover, an accent, topics, a language, and the two statements a reader can act on:
+/// whether it may be listed, and who may file a channel under it.
+pub const SPACE_PROFILE_VERSION: u16 = 2;
+
+/// The oldest profile version still **read**.
+///
+/// ⚡⚡ **Old bytes are never reinterpreted, and that is what makes adding a field safe.** A version 1
+/// record's transcript is exactly the fields version 1 had, so a revision signed a month ago verifies
+/// under the same bytes it was signed over — and the fields it did not have are read as absent rather
+/// than as defaults that were never signed. ⇒ refusing it instead, the way the policy record refuses
+/// version 1, would take the name off every Space already on the network.
+pub const SPACE_PROFILE_VERSION_MIN: u16 = 1;
+
+/// Most topics a profile may carry. A bound so verifying one is work an implementation chose.
+pub const MAX_SPACE_TAGS: usize = 12;
+
+/// Who may file a channel under a Space and have a reader list it there.
+///
+/// ⚡⚡ **The only form of *entry* a Space can actually have.** A Space has no members and holds
+/// nothing — things declare they belong to it — so there is no door to admit anybody through. What
+/// there is, is a **listing**, and a listing can be declined: this says whose declarations a reader
+/// should honour. ⇒ `Managers` is moderation by delisting, which is the whole of the moderation this
+/// design has.
+///
+/// ⚠ **It authorises nothing and prevents nothing.** Anybody may still write a channel record naming
+/// this Space; what this decides is whether readers put it on the Space's own page. A field that
+/// claimed to stop the write would be a claim no signature can keep.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpaceFiling {
+    /// Anybody's channel is listed under it.
+    Open,
+    /// Only a channel whose creator is the founder or a manager the policy names.
+    Managers,
+}
+
+impl SpaceFiling {
+    /// The word that goes in the transcript and on the wire.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SpaceFiling::Open => "open",
+            SpaceFiling::Managers => "managers",
+        }
+    }
+
+    /// ⓘ Anything unrecognised reads as [`SpaceFiling::Open`] — a reader that cannot understand a
+    /// restriction must not invent a stricter one, or a future word would silently empty a Space.
+    ///
+    /// ⓘ Named `from_word` and not `from_str`: this cannot fail, and the standard trait it would
+    /// otherwise be mistaken for returns a `Result`.
+    pub fn from_word(word: &str) -> Self {
+        match word {
+            "managers" => SpaceFiling::Managers,
+            _ => SpaceFiling::Open,
+        }
+    }
+}
+
 /// Policy record schema version.
 ///
 /// ⓘ 2 because the record lost its `seq` and gained [`SpacePolicy::prev`]. A version 1 policy is
@@ -136,6 +194,35 @@ pub struct SpaceProfile {
     pub description: Option<String>,
     /// A logo reference (a blob CID or URL, opaque here).
     pub logo: Option<String>,
+    /// The long text: what this Space is, at length. Version 2 and later.
+    ///
+    /// ⓘ Separate from [`SpaceProfile::description`] rather than replacing it, because the two are
+    /// read in different places — one is the line under a name in a list, the other is a page.
+    pub about: Option<String>,
+    /// A cover image reference (a blob CID, opaque here). Version 2 and later.
+    ///
+    /// ⚡ A CID and not a `$link` object, for the same reason the logo is: a signed transcript can
+    /// carry text, and the reference is reassembled from this and the repository of whoever signed
+    /// the revision.
+    pub cover: Option<String>,
+    /// A colour, as the author wrote it (`#rrggbb`). Version 2 and later. Opaque here.
+    pub accent: Option<String>,
+    /// Topics, in the author's own order. Version 2 and later.
+    ///
+    /// ⚠ **Not sorted, unlike a policy's managers.** A manager list is a set two clients must agree
+    /// on; topics are a sequence somebody typed, and re-ordering them would sign something other than
+    /// what was written.
+    pub tags: Vec<String>,
+    /// The primary language, as a BCP-47 tag. Version 2 and later. Opaque here.
+    pub language: Option<String>,
+    /// Whether readers and indexes may offer this Space in a public listing. Version 2 and later.
+    ///
+    /// ⚠⚠ **`false` is *unlisted*, and never *private*.** Every record naming this Space is public,
+    /// signed and copyable; what this asks for is not to be advertised. A client rendering it as
+    /// privacy would be promising something no field here can deliver.
+    pub listed: bool,
+    /// Whose channels a reader should list under this Space. Version 2 and later.
+    pub filing: SpaceFiling,
     /// Who signed it, as they claimed. Display only.
     pub signer_did: String,
     /// The key that signed it. This is what is measured against the Space's authority.
@@ -197,6 +284,11 @@ pub enum SpaceRefusal {
     },
     /// The signing key is not one this Space's authority names.
     NotAuthorised,
+    /// The record carries more topics than [`MAX_SPACE_TAGS`].
+    TooManyTags {
+        /// How many it carries.
+        count: usize,
+    },
     /// The policy does not succeed the parent it was checked against.
     ///
     /// ⚠ Not a fork. A fork is two policies naming *the same* parent, which is admissible and is
@@ -233,6 +325,9 @@ impl SpaceRefusal {
             SpaceRefusal::TooManyManagers { .. } => {
                 "a space policy names more managers than the protocol allows"
             }
+            SpaceRefusal::TooManyTags { .. } => {
+                "a space profile names more topics than the protocol allows"
+            }
         }
     }
 }
@@ -259,6 +354,9 @@ impl core::fmt::Display for SpaceRefusal {
             }
             SpaceRefusal::TooManyManagers { count } => {
                 write!(f, "space policy names {count} managers")
+            }
+            SpaceRefusal::TooManyTags { count } => {
+                write!(f, "space profile names {count} topics")
             }
         }
     }
@@ -351,8 +449,14 @@ pub fn verify_space_genesis(g: &SpaceGenesis) -> Result<String> {
 // --- profile -----------------------------------------------------------------
 
 /// The canonical bytes a Space profile's signature covers.
+///
+/// ⚡⚡ **Version 1's bytes are version 1's bytes, for ever.** The fields added in version 2 are
+/// appended *after* the version 1 transcript and only when the record says version 2 — so a revision
+/// signed before they existed still hashes to what its author signed. A single transcript that always
+/// wrote the new fields would have invalidated every profile already published, which is a rename
+/// nobody asked for on every Space at once.
 pub fn space_profile_transcript(p: &SpaceProfile) -> Vec<u8> {
-    transcript(space_profile_domain())
+    let mut w = transcript(space_profile_domain())
         .u64(p.version as u64)
         .text(&p.space_id)
         .u64(p.seq)
@@ -361,8 +465,23 @@ pub fn space_profile_transcript(p: &SpaceProfile) -> Vec<u8> {
         .opt_text(p.description.as_deref())
         .opt_text(p.logo.as_deref())
         .text(&p.signer_did)
-        .field(&p.signer_signing_public)
-        .into_bytes()
+        .field(&p.signer_signing_public);
+
+    if p.version >= 2 {
+        w = w
+            .opt_text(p.about.as_deref())
+            .opt_text(p.cover.as_deref())
+            .opt_text(p.accent.as_deref())
+            .opt_text(p.language.as_deref())
+            .flag(p.listed)
+            .text(p.filing.as_str())
+            .u64(p.tags.len() as u64);
+        for tag in &p.tags {
+            w = w.text(tag);
+        }
+    }
+
+    w.into_bytes()
 }
 
 /// Sign a Space profile. The signer's own key is written into the transcript, so a record cannot be
@@ -405,8 +524,16 @@ pub fn space_profile_id(p: &SpaceProfile) -> [u8; 32] {
 /// The alternative — refusing what cannot yet be placed — is a correctness question, and the two are
 /// not the same size.
 pub fn verify_space_profile_record(p: &SpaceProfile) -> Result<String> {
-    if p.version != SPACE_PROFILE_VERSION {
+    if p.version < SPACE_PROFILE_VERSION_MIN || p.version > SPACE_PROFILE_VERSION {
         return Err(SpaceRefusal::UnsupportedVersion { claimed: p.version });
+    }
+    // ⚠ Refused before the signature is checked, because the bound is about work: a record naming
+    // ten thousand topics is signed perfectly well and is still somebody else deciding how much this
+    // implementation does.
+    if p.tags.len() > MAX_SPACE_TAGS {
+        return Err(SpaceRefusal::TooManyTags {
+            count: p.tags.len(),
+        });
     }
     verify(
         &p.signer_signing_public,
@@ -645,20 +772,38 @@ mod tests {
     }
 
     fn profile_for(k: &Ed25519KeyPair, space_id: &str, seq: u64, name: &str) -> SpaceProfile {
-        let mut p = SpaceProfile {
-            version: SPACE_PROFILE_VERSION,
+        let mut p = blank_profile(k, space_id, seq, name, SPACE_PROFILE_VERSION);
+        p.signature = sign_space_profile(k, &p);
+        p
+    }
+
+    /// A profile at a chosen version with nothing optional set. Unsigned.
+    fn blank_profile(
+        k: &Ed25519KeyPair,
+        space_id: &str,
+        seq: u64,
+        name: &str,
+        version: u16,
+    ) -> SpaceProfile {
+        SpaceProfile {
+            version,
             space_id: space_id.to_string(),
             seq,
             updated_at: "2026-08-13T00:00:01.000Z".to_string(),
             name: name.to_string(),
             description: None,
             logo: None,
+            about: None,
+            cover: None,
+            accent: None,
+            tags: Vec::new(),
+            language: None,
+            listed: true,
+            filing: SpaceFiling::Open,
             signer_did: "did:plc:founder".to_string(),
             signer_signing_public: k.public_bytes(),
             signature: [0u8; 64],
-        };
-        p.signature = sign_space_profile(k, &p);
-        p
+        }
     }
 
     fn policy_for(
@@ -1095,5 +1240,113 @@ mod tests {
             verify_space_genesis(&g),
             Err(SpaceRefusal::UnsupportedVersion { claimed: 2 })
         );
+    }
+
+    // --- the fields version 2 added ------------------------------------------------------------
+
+    /// ⚡⚡ The compatibility rule, as a counterexample rather than as a comment: a version 1 record
+    /// still verifies, and **the fields version 2 added cannot reach its transcript**. If they could,
+    /// every profile published before today would stop verifying and every Space would lose its name.
+    #[test]
+    fn a_version_one_profile_still_verifies_and_ignores_the_new_fields() {
+        let k = key(7);
+        let mut old = blank_profile(&k, "SPACE", 1, "Kamebara", 1);
+        old.signature = sign_space_profile(&k, &old);
+        assert_eq!(verify_space_profile_record(&old), Ok("SPACE".to_string()));
+
+        let signed = space_profile_transcript(&old);
+        let mut dressed = old.clone();
+        dressed.about = Some("a long text".to_string());
+        dressed.cover = Some("bafycover".to_string());
+        dressed.tags = vec!["one".to_string()];
+        dressed.listed = false;
+        dressed.filing = SpaceFiling::Managers;
+        assert_eq!(space_profile_transcript(&dressed), signed);
+        assert_eq!(
+            verify_space_profile_record(&dressed),
+            Ok("SPACE".to_string())
+        );
+    }
+
+    /// ⚠ And the other half of it: at version 2 those same fields **are** covered, so editing one
+    /// after signing is caught. A field outside the transcript is a field anybody may rewrite.
+    #[test]
+    fn a_version_two_profile_signs_over_every_new_field() {
+        let k = key(8);
+        let mut p = blank_profile(&k, "SPACE", 1, "Kamebara", 2);
+        p.about = Some("what it is for".to_string());
+        p.cover = Some("bafycover".to_string());
+        p.accent = Some("#e2551f".to_string());
+        p.tags = vec!["photography".to_string(), "tbilisi".to_string()];
+        p.language = Some("ka".to_string());
+        p.listed = false;
+        p.filing = SpaceFiling::Managers;
+        p.signature = sign_space_profile(&k, &p);
+        assert_eq!(verify_space_profile_record(&p), Ok("SPACE".to_string()));
+
+        for edited in [
+            SpaceProfile {
+                about: Some("something else".to_string()),
+                ..p.clone()
+            },
+            SpaceProfile {
+                cover: None,
+                ..p.clone()
+            },
+            SpaceProfile {
+                accent: Some("#000000".to_string()),
+                ..p.clone()
+            },
+            SpaceProfile {
+                tags: vec!["tbilisi".to_string(), "photography".to_string()],
+                ..p.clone()
+            },
+            SpaceProfile {
+                language: Some("en".to_string()),
+                ..p.clone()
+            },
+            SpaceProfile {
+                listed: true,
+                ..p.clone()
+            },
+            SpaceProfile {
+                filing: SpaceFiling::Open,
+                ..p.clone()
+            },
+        ] {
+            assert_eq!(
+                verify_space_profile_record(&edited),
+                Err(SpaceRefusal::NotSignedByItsOwnKey),
+            );
+        }
+    }
+
+    /// ⓘ Topics are the author's sequence, not a set — so two orders are two different records, which
+    /// is the assertion above. Here: the bound is refused before the signature is even looked at.
+    #[test]
+    fn more_topics_than_the_protocol_allows_are_refused() {
+        let k = key(9);
+        let mut p = blank_profile(&k, "SPACE", 1, "Kamebara", 2);
+        p.tags = (0..=MAX_SPACE_TAGS).map(|n| format!("tag{n}")).collect();
+        p.signature = sign_space_profile(&k, &p);
+        assert_eq!(
+            verify_space_profile_record(&p),
+            Err(SpaceRefusal::TooManyTags {
+                count: MAX_SPACE_TAGS + 1
+            })
+        );
+    }
+
+    /// ⚡ A word this build has never heard of reads as `open`. A reader that invented a stricter
+    /// meaning for what it cannot understand would empty a Space it merely failed to keep up with.
+    #[test]
+    fn an_unknown_filing_word_reads_as_open() {
+        assert_eq!(SpaceFiling::from_word("managers"), SpaceFiling::Managers);
+        assert_eq!(SpaceFiling::from_word("open"), SpaceFiling::Open);
+        assert_eq!(
+            SpaceFiling::from_word("committee-of-seven"),
+            SpaceFiling::Open
+        );
+        assert_eq!(SpaceFiling::from_word(""), SpaceFiling::Open);
     }
 }

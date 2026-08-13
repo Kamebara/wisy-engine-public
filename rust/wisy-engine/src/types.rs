@@ -1123,6 +1123,36 @@ pub struct EngineSpaceProfile {
     pub description: Option<String>,
     /// A logo reference (blob CID or URL), opaque to the engine.
     pub logo: Option<String>,
+    /// The long text. Version 2 and later.
+    ///
+    /// ⚠⚠ **Defaulted on the way in and never on the way out.** A version 1 record has no such field,
+    /// and its transcript does not contain one either — so the default reaches the struct and stops
+    /// there. A default that leaked into a version 1 transcript would break every signature ever
+    /// written.
+    #[serde(default)]
+    pub about: Option<String>,
+    /// A cover image reference (blob CID), opaque to the engine. Version 2 and later.
+    #[serde(default)]
+    pub cover: Option<String>,
+    /// A colour as the author wrote it. Version 2 and later.
+    #[serde(default)]
+    pub accent: Option<String>,
+    /// Topics, in the author's own order. Version 2 and later.
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// The primary language, BCP-47. Version 2 and later.
+    #[serde(default)]
+    pub language: Option<String>,
+    /// Whether readers may offer this Space in a public listing. Version 2 and later.
+    ///
+    /// ⓘ Defaults to `true`: a record written before the field existed was published into a public
+    /// directory by a client that had no way to ask for anything else, and reading it as *unlisted*
+    /// would quietly withdraw every Space on the network.
+    #[serde(default = "yes")]
+    pub listed: bool,
+    /// `open` or `managers` — whose channels a reader lists under it. Version 2 and later.
+    #[serde(default)]
+    pub filing: Option<String>,
     /// Who signed it, as they claimed. Display only.
     pub signer_did: String,
     /// The raw Ed25519 key that signed it.
@@ -1149,6 +1179,33 @@ pub struct EngineSpaceProfileDraft {
     pub description: Option<String>,
     /// A logo reference.
     pub logo: Option<String>,
+    /// The long text.
+    #[serde(default)]
+    pub about: Option<String>,
+    /// A cover image reference (blob CID).
+    #[serde(default)]
+    pub cover: Option<String>,
+    /// A colour, `#rrggbb`.
+    #[serde(default)]
+    pub accent: Option<String>,
+    /// Topics, in the order they were written.
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// The primary language, BCP-47.
+    #[serde(default)]
+    pub language: Option<String>,
+    /// Whether readers may offer this Space in a public listing.
+    #[serde(default = "yes")]
+    pub listed: bool,
+    /// `open` or `managers`. Anything else is read as `open` — see `SpaceFiling`.
+    #[serde(default)]
+    pub filing: Option<String>,
+}
+
+/// ⓘ The default for a field whose absence means *the way it has always been*. See
+/// [`EngineSpaceProfile::listed`].
+fn yes() -> bool {
+    true
 }
 
 /// A Space's authority record: which keys may speak for it.

@@ -1252,6 +1252,16 @@ fn a_spaces_profile_and_policy_chain_are_pinned() {
         name: c.profile.name.clone(),
         description: c.profile.description.clone(),
         logo: c.profile.logo.clone(),
+        // ⚡⚡ The pinned vector is a **version 1** profile, and these are the fields version 2 added.
+        // They are set here to prove they cannot reach a version 1 transcript: the hex below is the
+        // one pinned before they existed, and it still has to match.
+        about: None,
+        cover: None,
+        accent: None,
+        tags: Vec::new(),
+        language: None,
+        listed: true,
+        filing: wisy_protocol::space::SpaceFiling::Open,
         signer_did: c.profile.signer_did.clone(),
         signer_signing_public: signing.public_bytes(),
         signature: [0u8; 64],

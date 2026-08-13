@@ -166,6 +166,13 @@ fn a_space_is_founded_and_replicated_across_the_bridge() {
             name: "Kamebara".to_string(),
             description: None,
             logo: None,
+            about: None,
+            cover: None,
+            accent: None,
+            tags: Vec::new(),
+            language: None,
+            listed: true,
+            filing: None,
         })
         .unwrap()
     };

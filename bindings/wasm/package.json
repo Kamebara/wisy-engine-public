@@ -1,6 +1,6 @@
 {
   "name": "@kamebara/wisy-engine-wasm",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "description": "WebAssembly binding for the Wisy cryptographic engine.",
   "license": "Apache-2.0",
   "type": "module",

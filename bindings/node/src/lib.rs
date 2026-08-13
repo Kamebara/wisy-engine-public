@@ -488,7 +488,7 @@ impl NodeEngine {
         env.to_js_value(&self.inner.found_space(&created_at).map_err(to_napi)?)
     }
 
-    /// Sign a Space's display record (name, description, logo) under this identity's key.
+    /// Sign a Space's display record under this identity's key.
     ///
     /// ⚠ Does not check that this identity is authorised — nothing here can. `verifySpaceProfile` is
     /// what decides, and every reader applies it, including this author's own next session.

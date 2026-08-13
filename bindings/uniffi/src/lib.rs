@@ -525,7 +525,7 @@ impl Engine {
         dump(&self.inner.lock().found_space(&created_at)?)
     }
 
-    /// Sign a Space's display record (name, description, logo) under this identity's key.
+    /// Sign a Space's display record under this identity's key.
     ///
     /// ⚠ Does not check that this identity is authorised — nothing here can. `verify_space_profile`
     /// is what decides, and every reader applies it, including this author's own next session.
