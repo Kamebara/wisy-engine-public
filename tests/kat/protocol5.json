@@ -104,14 +104,32 @@
   ],
   "memberSet": {
     "members": [
-      { "did": "did:plc:bbb", "role": "member" },
-      { "did": "did:plc:aaa", "role": "operator" },
-      { "did": "did:plc:ccc", "role": "member" }
+      {
+        "did": "did:plc:bbb",
+        "role": "member"
+      },
+      {
+        "did": "did:plc:aaa",
+        "role": "operator"
+      },
+      {
+        "did": "did:plc:ccc",
+        "role": "member"
+      }
     ],
     "entries": [
-      { "did": "did:plc:aaa", "role": "operator" },
-      { "did": "did:plc:bbb", "role": "member" },
-      { "did": "did:plc:ccc", "role": "member" }
+      {
+        "did": "did:plc:aaa",
+        "role": "operator"
+      },
+      {
+        "did": "did:plc:bbb",
+        "role": "member"
+      },
+      {
+        "did": "did:plc:ccc",
+        "role": "member"
+      }
     ],
     "hash": "KWnR0h2je1RsaDdBXcqNLD7AWxkcXCHZKYlW6DOMXkA="
   },
@@ -354,7 +372,10 @@
   "admissionsDigest": [
     {
       "note": "two exhibits given in the WRONG order, so the joiner sort has work to do; the reversed input must hash the same",
-      "exhibits": [1, 0],
+      "exhibits": [
+        1,
+        0
+      ],
       "digest": "JgIq1rTBemt52dTNebpTAaNbBY4YhleK59NXzy6kMhY="
     },
     {
@@ -383,7 +404,10 @@
         "policy": {
           "rulesVersion": 1,
           "join": "gated",
-          "gate": { "kind": "epoch-code", "verifyKey": "n0lDnp2wlbxBEe0l01eV2DG8VaBH9LHX9q7jd3u0EiA=" },
+          "gate": {
+            "kind": "epoch-code",
+            "verifyKey": "n0lDnp2wlbxBEe0l01eV2DG8VaBH9LHX9q7jd3u0EiA="
+          },
           "mayMint": "any-member",
           "mayAdmit": "operators",
           "mayChangePolicy": "creator"
@@ -501,5 +525,51 @@
       "sealCode": "78EE-WFC7-1QH0-BRVT-73VX-3YDB-YSET-TM7H-SX3M-WAA9-F8VF-WB0J",
       "sealQr": "shadowseal:v2:did:plc:a|b:OhzuPYcN4gXjejj30fmr9l2tUPHPR04pSXo2/iwSji4="
     }
-  ]
+  ],
+  "spaceChain": {
+    "spaceId": "2QBJZ8KSP9Q0MJH4569M4P6VSQGGGMQQCWV7DHSN94VT5RRCW330",
+    "profile": {
+      "version": 1,
+      "seq": 4,
+      "updatedAt": "2026-08-13T00:00:01.000Z",
+      "name": "Kamebara",
+      "description": null,
+      "logo": null,
+      "signerDid": "did:plc:founder",
+      "signingSeedHex": "0101010101010101010101010101010101010101010101010101010101010101",
+      "transcriptHex": "15000000776973797c76357c73706163652d70726f66696c650100000000000000340000003251424a5a384b53503951304d4a48343536394d3450365653514747474d5151435756374448534e393456543552524357333330040000000000000018000000323032362d30382d31335430303a30303a30312e3030305a080000004b616d656261726100000f0000006469643a706c633a666f756e646572200000008a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
+      "signatureHex": "d9f70b8906692748a59f2557c1ef7848129f3faba17d678be251d513cb6e707ae635bb00816fd6d64aa1eaff94afc22ca5130ae98471e03361638c0dbb3e2908",
+      "idHex": "ab0b3be81de95025de7fb8367f9ad896594e7b63314061715f88024895ea601c"
+    },
+    "policyRoot": {
+      "version": 2,
+      "updatedAt": "2026-08-13T00:00:02.000Z",
+      "signerDid": "did:plc:founder",
+      "signingSeedHex": "0101010101010101010101010101010101010101010101010101010101010101",
+      "managers": [
+        {
+          "did": "did:plc:b",
+          "signingSeedHex": "0505050505050505050505050505050505050505050505050505050505050505"
+        },
+        {
+          "did": "did:plc:a",
+          "signingSeedHex": "0404040404040404040404040404040404040404040404040404040404040404"
+        }
+      ],
+      "transcriptHex": "14000000776973797c76357c73706163652d706f6c6963790200000000000000340000003251424a5a384b53503951304d4a48343536394d3450365653514747474d5151435756374448534e3934565435525243573333300018000000323032362d30382d31335430303a30303a30322e3030305a0f0000006469643a706c633a666f756e646572200000008a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c0200000000000000090000006469643a706c633a62200000006e7a1cdd29b0b78fd13af4c5598feff4ef2a97166e3ca6f2e4fbfccd80505bf1090000006469643a706c633a6120000000ca93ac1705187071d67b83c7ff0efe8108e8ec4530575d7726879333dbdabe7c",
+      "signatureHex": "e0b053d38868053dd4fbff81010f085162fcbdcc6e1c5f3f8b014813e22615d7e831a501612faf7c60f9c2ae57e053eb0937bfbb68e83912619c0eae5b78d30e",
+      "idHex": "03ebb2c8617ac6aa99540b70a28f85dc159c6fbc099859046b857abe9fd9bc94"
+    },
+    "policyChild": {
+      "version": 2,
+      "updatedAt": "2026-08-13T01:00:00.000Z",
+      "signerDid": "did:plc:a",
+      "signingSeedHex": "0404040404040404040404040404040404040404040404040404040404040404",
+      "managers": [],
+      "prevHex": "03ebb2c8617ac6aa99540b70a28f85dc159c6fbc099859046b857abe9fd9bc94",
+      "transcriptHex": "14000000776973797c76357c73706163652d706f6c6963790200000000000000340000003251424a5a384b53503951304d4a48343536394d3450365653514747474d5151435756374448534e393456543552524357333330012000000003ebb2c8617ac6aa99540b70a28f85dc159c6fbc099859046b857abe9fd9bc9418000000323032362d30382d31335430313a30303a30302e3030305a090000006469643a706c633a6120000000ca93ac1705187071d67b83c7ff0efe8108e8ec4530575d7726879333dbdabe7c0000000000000000",
+      "signatureHex": "4fb0a6b5c63d5ed128701841da7d21bfdb26f4afcadc795c34176e4f059163b577cbcb2667668b9273ecdd9f83a2317b80321537883df2c64afc16d8f588350e",
+      "idHex": "0c988a53220b75db860da5f7d843e079b87c619916b949426efd710ac54161a6"
+    }
+  }
 }

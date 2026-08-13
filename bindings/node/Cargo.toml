@@ -1,6 +1,6 @@
 [package]
 name = "wisy-node"
-version = "0.8.0"
+version = "0.9.0"
 description = "Node.js (N-API) binding for the Wisy cryptographic engine (consumed by wisy-core and wisy-cli)."
 edition.workspace = true
 license.workspace = true

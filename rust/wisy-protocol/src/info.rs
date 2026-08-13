@@ -730,11 +730,31 @@ pub const LABELS: &[Label] = &[
         retired_in: None,
     },
     Label {
+        name: "space-profile-id",
+        head: "wisy|v5|space-profile-id",
+        feeds: Feeds::Transcript,
+        purpose: "derivation of a Space display record's own name, which is what breaks a tie \
+                  between two revisions without consulting arrival order (crate::space)",
+        inputs: &[],
+        introduced_in: 5,
+        retired_in: None,
+    },
+    Label {
         name: "space-policy",
         head: "wisy|v5|space-policy",
         feeds: Feeds::Transcript,
         purpose: "the bytes a Space's authority record signs — which keys may speak for it \
                   (crate::space)",
+        inputs: &[],
+        introduced_in: 5,
+        retired_in: None,
+    },
+    Label {
+        name: "space-policy-id",
+        head: "wisy|v5|space-policy-id",
+        feeds: Feeds::Transcript,
+        purpose: "derivation of a Space authority record's own name — what the next policy names \
+                  as its parent, so the chain is a chain (crate::space)",
         inputs: &[],
         introduced_in: 5,
         retired_in: None,
@@ -1249,9 +1269,26 @@ pub fn space_profile_domain() -> &'static str {
     domain("space-profile")
 }
 
+/// Head of the derivation of a Space display record's own name.
+///
+/// ⚡ It exists so that two revisions claiming one `seq` are separated by something both readers
+/// compute rather than by which one reached them first.
+pub fn space_profile_id_domain() -> &'static str {
+    domain("space-profile-id")
+}
+
 /// Head of the transcript a Space's authority record signs.
 pub fn space_policy_domain() -> &'static str {
     domain("space-policy")
+}
+
+/// Head of the derivation of a Space authority record's own name.
+///
+/// ⚡⚡ **This is what makes the policy chain a chain.** A successor names its parent by this id, so
+/// "which policy is in force" is a walk over the records held rather than a memory of the order they
+/// turned up in.
+pub fn space_policy_id_domain() -> &'static str {
+    domain("space-policy-id")
 }
 
 #[cfg(test)]

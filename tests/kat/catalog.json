@@ -319,9 +319,21 @@
     "bytesHex": "15000000776973797c76357c73706163652d70726f66696c65"
   },
   {
+    "name": "space-profile-id",
+    "feeds": "transcript",
+    "introducedIn": 5,
+    "bytesHex": "18000000776973797c76357c73706163652d70726f66696c652d6964"
+  },
+  {
     "name": "space-policy",
     "feeds": "transcript",
     "introducedIn": 5,
     "bytesHex": "14000000776973797c76357c73706163652d706f6c696379"
+  },
+  {
+    "name": "space-policy-id",
+    "feeds": "transcript",
+    "introducedIn": 5,
+    "bytesHex": "17000000776973797c76357c73706163652d706f6c6963792d6964"
   }
 ]

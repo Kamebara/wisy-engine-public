@@ -125,6 +125,68 @@ struct Protocol5 {
     epoch_bundle: Vec<EpochBundleVec>,
     #[serde(rename = "spaceGenesis")]
     space_genesis: Vec<SpaceGenesisVec>,
+    #[serde(rename = "spaceChain")]
+    space_chain: SpaceChainVec,
+}
+
+/// What a Space is allowed to say about itself, and the link that says who decided.
+#[derive(Deserialize)]
+struct SpaceChainVec {
+    #[serde(rename = "spaceId")]
+    space_id: String,
+    profile: SpaceProfileVec,
+    #[serde(rename = "policyRoot")]
+    policy_root: SpacePolicyVec,
+    #[serde(rename = "policyChild")]
+    policy_child: SpacePolicyVec,
+}
+
+#[derive(Deserialize)]
+struct SpaceProfileVec {
+    version: u16,
+    seq: u64,
+    #[serde(rename = "updatedAt")]
+    updated_at: String,
+    name: String,
+    description: Option<String>,
+    logo: Option<String>,
+    #[serde(rename = "signerDid")]
+    signer_did: String,
+    #[serde(rename = "signingSeedHex")]
+    signing_seed_hex: String,
+    #[serde(rename = "transcriptHex")]
+    transcript_hex: String,
+    #[serde(rename = "signatureHex")]
+    signature_hex: String,
+    #[serde(rename = "idHex")]
+    id_hex: String,
+}
+
+#[derive(Deserialize)]
+struct SpacePolicyVec {
+    version: u16,
+    #[serde(rename = "updatedAt")]
+    updated_at: String,
+    #[serde(rename = "signerDid")]
+    signer_did: String,
+    #[serde(rename = "signingSeedHex")]
+    signing_seed_hex: String,
+    managers: Vec<SpaceManagerVec>,
+    #[serde(rename = "prevHex")]
+    prev_hex: Option<String>,
+    #[serde(rename = "transcriptHex")]
+    transcript_hex: String,
+    #[serde(rename = "signatureHex")]
+    signature_hex: String,
+    #[serde(rename = "idHex")]
+    id_hex: String,
+}
+
+#[derive(Deserialize)]
+struct SpaceManagerVec {
+    did: String,
+    #[serde(rename = "signingSeedHex")]
+    signing_seed_hex: String,
 }
 
 /// A Space's founding bytes, its signature, and the id every replica of it re-derives.
@@ -1159,6 +1221,99 @@ fn a_spaces_genesis_transcript_signature_and_id_are_pinned() {
         );
         assert_eq!(space_id(&transcript), c.space_id, "spaceId");
     }
+}
+
+/// A Space's display record, its authority chain, and the link between two policies.
+///
+/// ⚡⚡ **The two things a second author gets wrong here are both about absence and identity.** An
+/// absent parent is a tag byte and not an empty field — collapse those and a root policy and a policy
+/// succeeding a nameless one sign the same bytes. And a record's id covers its transcript *and* its
+/// signature: without the second field two authorised keys signing identical content produce one id,
+/// and a chain that forks onto a link nobody wrote.
+#[test]
+fn a_spaces_profile_and_policy_chain_are_pinned() {
+    use wisy_crypto::sign::Ed25519KeyPair;
+    use wisy_protocol::space::{
+        sign_space_policy, sign_space_profile, space_policy_id, space_policy_transcript,
+        space_profile_id, space_profile_transcript, SpaceManager, SpacePolicy, SpaceProfile,
+    };
+
+    let v = protocol5();
+    let c = &v.space_chain;
+    let key = |seed_hex: &str| {
+        let seed: [u8; 32] = from_hex(seed_hex).try_into().expect("32-byte seed");
+        Ed25519KeyPair::from_seed(&seed)
+    };
+
+    let signing = key(&c.profile.signing_seed_hex);
+    let mut profile = SpaceProfile {
+        version: c.profile.version,
+        space_id: c.space_id.clone(),
+        seq: c.profile.seq,
+        updated_at: c.profile.updated_at.clone(),
+        name: c.profile.name.clone(),
+        description: c.profile.description.clone(),
+        logo: c.profile.logo.clone(),
+        signer_did: c.profile.signer_did.clone(),
+        signer_signing_public: signing.public_bytes(),
+        signature: [0u8; 64],
+    };
+    assert_eq!(
+        hex(&space_profile_transcript(&profile)),
+        c.profile.transcript_hex,
+        "profile transcript"
+    );
+    profile.signature = sign_space_profile(&signing, &profile);
+    assert_eq!(
+        hex(&profile.signature),
+        c.profile.signature_hex,
+        "profile signature"
+    );
+    assert_eq!(
+        hex(&space_profile_id(&profile)),
+        c.profile.id_hex,
+        "profile id"
+    );
+
+    let build = |p: &SpacePolicyVec, prev: Option<[u8; 32]>| {
+        let signing = key(&p.signing_seed_hex);
+        let mut policy = SpacePolicy {
+            version: p.version,
+            space_id: c.space_id.clone(),
+            prev,
+            updated_at: p.updated_at.clone(),
+            managers: p
+                .managers
+                .iter()
+                .map(|m| SpaceManager {
+                    did: m.did.clone(),
+                    signing_public: key(&m.signing_seed_hex).public_bytes(),
+                })
+                .collect(),
+            signer_did: p.signer_did.clone(),
+            signer_signing_public: signing.public_bytes(),
+            signature: [0u8; 64],
+        };
+        assert_eq!(
+            hex(&space_policy_transcript(&policy)),
+            p.transcript_hex,
+            "policy transcript"
+        );
+        policy.signature = sign_space_policy(&signing, &policy);
+        assert_eq!(hex(&policy.signature), p.signature_hex, "policy signature");
+        assert_eq!(hex(&space_policy_id(&policy)), p.id_hex, "policy id");
+        policy
+    };
+
+    let root = build(&c.policy_root, None);
+    // ⚡ Recomputed rather than read: the vector's `prevHex` and the engine's own id of the root must
+    // be the same value, which is the whole of what a chain claims.
+    assert_eq!(
+        Some(hex(&space_policy_id(&root))),
+        c.policy_child.prev_hex,
+        "the successor names the root it succeeds"
+    );
+    build(&c.policy_child, Some(space_policy_id(&root)));
 }
 
 fn mode_of(s: &str) -> AdmitMode {

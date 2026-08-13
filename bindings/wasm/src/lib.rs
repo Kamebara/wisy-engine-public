@@ -844,15 +844,17 @@ pub fn verify_space_genesis(genesis: JsValue) -> Result<String, JsError> {
     Ok(engine::verify_space_genesis(&genesis)?)
 }
 
-/// Verify a Space's display record against its genesis, its current policy and the revision held.
+/// Verify a Space's display record against its genesis and the policy in force.
 ///
 /// ⓘ The genesis is passed rather than a key list, so a caller cannot assemble the authority wrongly.
+///
+/// ⚡⚡ **No revision already held is consulted**, so two readers seeing a pair of rival revisions in
+/// opposite orders admit the same pair. Which one is *current* is `spaceProfileCurrent`.
 #[wasm_bindgen(js_name = verifySpaceProfile)]
 pub fn verify_space_profile(
     profile: JsValue,
     genesis: JsValue,
     policy: JsValue,
-    held: Option<u32>,
 ) -> Result<(), JsError> {
     let profile: EngineSpaceProfile = from_js(profile)?;
     let genesis: EngineSpaceGenesis = from_js(genesis)?;
@@ -861,28 +863,53 @@ pub fn verify_space_profile(
         &profile,
         &genesis,
         policy.as_ref(),
-        held.map(u64::from),
     )?)
 }
 
-/// Verify a Space's authority record against its genesis and the policy currently held.
+/// Which of the display records held is current: the highest `seq`, ties by lowest record id.
+#[wasm_bindgen(js_name = spaceProfileCurrent)]
+pub fn space_profile_current(held: JsValue) -> Result<JsValue, JsError> {
+    let held: Vec<EngineSpaceProfile> = from_js(held)?;
+    to_js(&engine::space_profile_current(&held)?)
+}
+
+/// Verify a Space's authority record as the successor of the parent it names.
 ///
-/// Authority is only ever handed on by somebody who already had it: the first policy is signed by the
-/// genesis key, and every later one by a key the previous policy authorised.
+/// Authority is only ever handed on by somebody who already had it: the root policy is signed by the
+/// genesis key, and every later one by a key its parent authorised.
 #[wasm_bindgen(js_name = verifySpacePolicy)]
 pub fn verify_space_policy(
     policy: JsValue,
     genesis: JsValue,
-    previous: JsValue,
+    parent: JsValue,
 ) -> Result<(), JsError> {
     let policy: EngineSpacePolicy = from_js(policy)?;
     let genesis: EngineSpaceGenesis = from_js(genesis)?;
-    let previous: Option<EngineSpacePolicy> = from_js(previous)?;
+    let parent: Option<EngineSpacePolicy> = from_js(parent)?;
     Ok(engine::verify_space_policy(
         &policy,
         &genesis,
-        previous.as_ref(),
+        parent.as_ref(),
     )?)
+}
+
+/// A policy's own id — what its successor names as `prev`.
+#[wasm_bindgen(js_name = spacePolicyId)]
+pub fn space_policy_id(policy: JsValue) -> Result<JsValue, JsError> {
+    let policy: EngineSpacePolicy = from_js(policy)?;
+    to_js(&engine::space_policy_id(&policy)?)
+}
+
+/// The policy in force, computed from every policy held for the Space.
+///
+/// ⚡⚡ **A walk over the set, never a memory of arrival order.** A fork — two authorised keys both
+/// answering one parent, which both of them were entitled to do — is settled identically by every
+/// reader and by a rebuilt index.
+#[wasm_bindgen(js_name = spacePolicyHead)]
+pub fn space_policy_head(genesis: JsValue, held: JsValue) -> Result<JsValue, JsError> {
+    let genesis: EngineSpaceGenesis = from_js(genesis)?;
+    let held: Vec<EngineSpacePolicy> = from_js(held)?;
+    to_js(&engine::space_policy_head(&genesis, &held)?)
 }
 
 // The binding is exercised on its real target (wasm) via `wasm-pack test --node`; these tests are
@@ -1003,20 +1030,18 @@ mod tests {
         let mine = founder
             .sign_space_profile(to_js(&draft(&space_id, 1)).unwrap())
             .unwrap();
-        verify_space_profile(mine, genesis.clone(), JsValue::NULL, None).unwrap();
+        verify_space_profile(mine.clone(), genesis.clone(), JsValue::NULL).unwrap();
 
         let theirs = manager
             .sign_space_profile(to_js(&draft(&space_id, 2)).unwrap())
             .unwrap();
-        assert!(
-            verify_space_profile(theirs.clone(), genesis.clone(), JsValue::NULL, None).is_err()
-        );
+        assert!(verify_space_profile(theirs.clone(), genesis.clone(), JsValue::NULL).is_err());
 
         let policy = founder
             .sign_space_policy(
                 to_js(&EngineSpacePolicyDraft {
                     space_id: space_id.clone(),
-                    seq: 1,
+                    prev: None,
                     updated_at: "2026-08-13T00:00:03.000Z".into(),
                     managers: vec![EngineSpaceManager {
                         did: "did:plc:manager".into(),
@@ -1027,7 +1052,51 @@ mod tests {
             )
             .unwrap();
         verify_space_policy(policy.clone(), genesis.clone(), JsValue::NULL).unwrap();
-        verify_space_profile(theirs, genesis, policy, None).unwrap();
+        verify_space_profile(theirs.clone(), genesis.clone(), policy.clone()).unwrap();
+
+        // ⚡⚡ Two authorised keys answering one parent is a fork, and both were entitled to write it.
+        // What must never depend on anything is which one a reader lands on.
+        let parent: Vec<u8> = from_js(space_policy_id(policy.clone()).unwrap()).unwrap();
+        let child = |engine: &WasmEngine, at: &str| {
+            engine
+                .sign_space_policy(
+                    to_js(&EngineSpacePolicyDraft {
+                        space_id: space_id.clone(),
+                        prev: Some(parent.clone()),
+                        updated_at: at.into(),
+                        managers: vec![],
+                    })
+                    .unwrap(),
+                )
+                .unwrap()
+        };
+        let a = child(&founder, "2026-08-13T01:00:00.000Z");
+        let b = child(&manager, "2026-08-13T01:00:01.000Z");
+        let held = |x: &JsValue, y: &JsValue, z: &JsValue| {
+            let out = js_sys::Array::new();
+            out.push(x);
+            out.push(y);
+            out.push(z);
+            JsValue::from(out)
+        };
+        let one: EngineSpacePolicy =
+            from_js(space_policy_head(genesis.clone(), held(&policy, &a, &b)).unwrap()).unwrap();
+        let other: EngineSpacePolicy =
+            from_js(space_policy_head(genesis.clone(), held(&b, &a, &policy)).unwrap()).unwrap();
+        assert_eq!(one, other, "a fork must not be settled by arrival order");
+
+        // The same for two rival display revisions.
+        let pair = |x: &JsValue, y: &JsValue| {
+            let out = js_sys::Array::new();
+            out.push(x);
+            out.push(y);
+            JsValue::from(out)
+        };
+        let current: EngineSpaceProfile =
+            from_js(space_profile_current(pair(&mine, &theirs)).unwrap()).unwrap();
+        let reversed: EngineSpaceProfile =
+            from_js(space_profile_current(pair(&theirs, &mine)).unwrap()).unwrap();
+        assert_eq!(current, reversed);
     }
 
     // Exercises the full marshalling path AND getrandom-in-wasm (provision generates keys): build the

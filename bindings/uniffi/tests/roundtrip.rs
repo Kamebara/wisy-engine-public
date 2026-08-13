@@ -14,8 +14,9 @@ use wisy_engine::{
     EngineSpaceGenesis, EngineSpaceManager, EngineSpacePolicyDraft, EngineSpaceProfileDraft,
 };
 use wisy_uniffi::{
-    derive_channel_ref, verify_epoch_bundle, verify_identity_record, verify_identity_successor,
-    verify_space_genesis, verify_space_policy, verify_space_profile, Engine,
+    derive_channel_ref, space_policy_head, space_policy_id, space_profile_current,
+    verify_epoch_bundle, verify_identity_record, verify_identity_successor, verify_space_genesis,
+    verify_space_policy, verify_space_profile, Engine,
 };
 
 /// A deterministic 32-byte `identitySeed` (same helper shape as the Node smoke suite).
@@ -170,17 +171,17 @@ fn a_space_is_founded_and_replicated_across_the_bridge() {
     };
 
     let mine = founder.sign_space_profile(draft(1)).unwrap();
-    verify_space_profile(mine, genesis_json.clone(), None, None).unwrap();
+    verify_space_profile(mine.clone(), genesis_json.clone(), None).unwrap();
 
     // A stranger cannot speak for the Space until the founder's policy names their key.
     let theirs = manager.sign_space_profile(draft(2)).unwrap();
-    assert!(verify_space_profile(theirs.clone(), genesis_json.clone(), None, None).is_err());
+    assert!(verify_space_profile(theirs.clone(), genesis_json.clone(), None).is_err());
 
     let policy = founder
         .sign_space_policy(
             serde_json::to_string(&EngineSpacePolicyDraft {
                 space_id: space_id.clone(),
-                seq: 1,
+                prev: None,
                 updated_at: "2026-08-13T00:00:03.000Z".to_string(),
                 managers: vec![EngineSpaceManager {
                     did: "did:plc:manager".to_string(),
@@ -191,7 +192,51 @@ fn a_space_is_founded_and_replicated_across_the_bridge() {
         )
         .unwrap();
     verify_space_policy(policy.clone(), genesis_json.clone(), None).unwrap();
-    verify_space_profile(theirs, genesis_json, Some(policy), None).unwrap();
+    verify_space_profile(theirs.clone(), genesis_json.clone(), Some(policy.clone())).unwrap();
+
+    // ⚡⚡ Two managers answering one parent is a fork, and both records are admissible. What must not
+    // depend on anything is which of them a reader lands on — so the same set is walked in both
+    // orders and the answer compared.
+    let child = |engine: &Engine, at: &str| {
+        engine
+            .sign_space_policy(
+                serde_json::to_string(&EngineSpacePolicyDraft {
+                    space_id: space_id.clone(),
+                    prev: Some(
+                        serde_json::from_str::<Vec<u8>>(&space_policy_id(policy.clone()).unwrap())
+                            .unwrap(),
+                    ),
+                    updated_at: at.to_string(),
+                    managers: vec![],
+                })
+                .unwrap(),
+            )
+            .unwrap()
+    };
+    let mine_next = child(&founder, "2026-08-13T01:00:00.000Z");
+    let theirs_next = child(&manager, "2026-08-13T01:00:01.000Z");
+    let held = |a: &str, b: &str, c: &str| format!("[{a},{b},{c}]");
+    assert_eq!(
+        space_policy_head(
+            genesis_json.clone(),
+            held(&policy, &mine_next, &theirs_next)
+        )
+        .unwrap(),
+        space_policy_head(
+            genesis_json.clone(),
+            held(&theirs_next, &mine_next, &policy)
+        )
+        .unwrap(),
+        "a fork must not be settled by which copy was read first"
+    );
+
+    // And the same for a pair of rival display revisions.
+    let rival = manager.sign_space_profile(draft(2)).unwrap();
+    assert_eq!(
+        space_profile_current(format!("[{mine},{rival}]")).unwrap(),
+        space_profile_current(format!("[{rival},{mine}]")).unwrap(),
+    );
+    let _ = theirs;
 }
 
 #[test]

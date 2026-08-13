@@ -28,6 +28,9 @@ const {
   verifySpaceGenesis,
   verifySpaceProfile,
   verifySpacePolicy,
+  spaceProfileCurrent,
+  spacePolicyId,
+  spacePolicyHead,
 } = require('../index.js');
 
 // ⚡ The catalog crossing to JS unchanged. What this adds over the Rust test is exactly that — the
@@ -72,24 +75,44 @@ test('a Space is founded, replicated and spoken for through the binding', () => 
     spaceId, seq: 1, updatedAt: '2026-08-13T00:00:01.000Z',
     name: 'Kamebara', description: null, logo: null,
   });
-  verifySpaceProfile(profile, genesis, null, null);
+  verifySpaceProfile(profile, genesis, null);
 
   // A stranger's profile is refused until the founder's policy names their key.
   const outsider = manager.signSpaceProfile({
     spaceId, seq: 2, updatedAt: '2026-08-13T00:00:02.000Z',
     name: 'Taken', description: null, logo: null,
   });
-  assert.throws(() => verifySpaceProfile(outsider, genesis, null, null), /does not authorise/);
+  assert.throws(() => verifySpaceProfile(outsider, genesis, null), /does not authorise/);
 
   const policy = founder.signSpacePolicy({
-    spaceId, seq: 1, updatedAt: '2026-08-13T00:00:03.000Z',
+    spaceId, prev: null, updatedAt: '2026-08-13T00:00:03.000Z',
     managers: [{ did: 'did:plc:manager', signingPublic: manager.signingPublic() }],
   });
   verifySpacePolicy(policy, genesis, null);
-  verifySpaceProfile(outsider, genesis, policy, null);
+  verifySpaceProfile(outsider, genesis, policy);
 
-  // ⚠ And a revision that does not advance is refused, equal included.
-  assert.throws(() => verifySpaceProfile(outsider, genesis, policy, 2), /does not advance/);
+  // ⚡⚡ **The fault this replaced.** Two managers both answering one parent is a fork, and both of
+  // them were entitled to write it — so what must never decide is which copy a reader saw first.
+  const parent = spacePolicyId(policy);
+  const child = (engine, at) => engine.signSpacePolicy({
+    spaceId, prev: parent, updatedAt: at, managers: [],
+  });
+  const mine = child(founder, '2026-08-13T01:00:00.000Z');
+  const theirs = child(manager, '2026-08-13T01:00:01.000Z');
+  assert.deepEqual(
+    spacePolicyHead(genesis, [policy, mine, theirs]),
+    spacePolicyHead(genesis, [theirs, mine, policy]),
+  );
+
+  // ⚠ And a policy naming a parent other than the one it is checked against is refused rather than
+  // spliced on — a fork is two records with the *same* parent, which is a different thing.
+  assert.throws(() => verifySpacePolicy(mine, genesis, null), /does not succeed/);
+
+  // The same rule for two rival display revisions: admissible both, current one, whatever the order.
+  assert.deepEqual(
+    spaceProfileCurrent([profile, outsider]),
+    spaceProfileCurrent([outsider, profile]),
+  );
 });
 
 const NOW = 1721800000000;

@@ -69,6 +69,9 @@ function u64(n: number | bigint): Uint8Array {
 const optText = (s: string | null): Uint8Array =>
   s === null ? new Uint8Array([0]) : concat(new Uint8Array([1]), text(s));
 
+const optField = (b: Uint8Array | null): Uint8Array =>
+  b === null ? new Uint8Array([0]) : concat(new Uint8Array([1]), field(b));
+
 // --- the labels, written from the registry --------------------------------------------------------
 //
 // A label with no inputs is its head verbatim; a label with inputs is `text(head)` then one framed
@@ -426,6 +429,12 @@ type EpochBundleVec = {
 };
 
 const here = dirname(fileURLToPath(import.meta.url));
+interface SpacePolicyVec {
+  version: number; updatedAt: string; signerDid: string; signingSeedHex: string;
+  managers: { did: string; signingSeedHex: string }[];
+  transcriptHex: string; signatureHex: string; idHex: string;
+}
+
 const vectors = JSON.parse(readFileSync(join(here, 'protocol5.json'), 'utf8')) as {
   channelRef: ChannelRefVec[]; inviteeRef: InviteeRefVec[];
   channelTag: ChannelTagVec[]; memberSet: MemberSetVec;
@@ -436,6 +445,16 @@ const vectors = JSON.parse(readFileSync(join(here, 'protocol5.json'), 'utf8')) a
     version: number; founderDid: string; createdAt: string; nonceHex: string;
     signingSeedHex: string; transcriptHex: string; signatureHex: string; spaceId: string;
   }[];
+  spaceChain: {
+    spaceId: string;
+    profile: {
+      version: number; seq: number; updatedAt: string; name: string;
+      description: string | null; logo: string | null; signerDid: string;
+      signingSeedHex: string; transcriptHex: string; signatureHex: string; idHex: string;
+    };
+    policyRoot: SpacePolicyVec;
+    policyChild: SpacePolicyVec & { prevHex: string };
+  };
   messageSignature: MessageSignatureVec[];
   deviceSignature: DeviceSignatureVec[];
   admissionCapability: CapabilityVec[];
@@ -636,7 +655,9 @@ const TRANSCRIPT_HEADS: Record<string, string> = {
   'space-genesis': 'wisy|v5|space-genesis',
   'space-id': 'wisy|v5|space-id',
   'space-profile': 'wisy|v5|space-profile',
+  'space-profile-id': 'wisy|v5|space-profile-id',
   'space-policy': 'wisy|v5|space-policy',
+  'space-policy-id': 'wisy|v5|space-policy-id',
 };
 
 const catalog = JSON.parse(readFileSync(join(here, 'catalog.json'), 'utf8')) as {
@@ -754,6 +775,78 @@ for (const c of vectors.spaceGenesis) {
     toHex(ed25519Sign(fromHex(c.signingSeedHex), transcript)), c.signatureHex);
   const id = concat(text('wisy|v5|space-id'), field(transcript));
   expect(`spaceId for ${c.founderDid}`, base32Crockford(await sha256(id)), c.spaceId);
+}
+
+// ⚡⚡ **What a Space is allowed to say about itself, and who decides.** These two records are the ones
+// arrival order used to decide: a profile was admitted only if it beat the revision already held, and a
+// policy only if its number advanced on the one in force — so of two rivals the loser was refused for
+// ever, and two readers reached opposite answers from identical bytes.
+//
+// ⇒ a policy now names its **parent by id**, which is what makes the chain checkable by somebody who
+// was not watching. A second author can get exactly two things wrong here and both are pinned: the
+// absent parent is a tag byte rather than an empty field, and a record's id covers its transcript
+// **and its signature** as two separate fields — without the second, two authorised keys signing the
+// same content would produce one id and the chain would fork onto a link that does not exist.
+{
+  const c = vectors.spaceChain;
+
+  const profileTranscript = concat(
+    text('wisy|v5|space-profile'),
+    u64(c.profile.version),
+    text(c.spaceId),
+    u64(c.profile.seq),
+    text(c.profile.updatedAt),
+    text(c.profile.name),
+    optText(c.profile.description),
+    optText(c.profile.logo),
+    text(c.profile.signerDid),
+    field(ed25519Public(fromHex(c.profile.signingSeedHex))),
+  );
+  expect('space profile transcript', toHex(profileTranscript), c.profile.transcriptHex);
+  const profileSig = ed25519Sign(fromHex(c.profile.signingSeedHex), profileTranscript);
+  expect('space profile signature', toHex(profileSig), c.profile.signatureHex);
+  expect('space profile id', toHex(await sha256(concat(
+    text('wisy|v5|space-profile-id'), field(profileTranscript), field(profileSig),
+  ))), c.profile.idHex);
+
+  // ⓘ Managers are sorted by key, so two clients assembling one list in different orders sign one
+  // transcript — the same rule an identity record's device list follows.
+  const policyBytes = (p: typeof c.policyRoot, prev: Uint8Array | null): Uint8Array => {
+    const managers = p.managers
+      .map((m) => ({ did: m.did, key: ed25519Public(fromHex(m.signingSeedHex)) }))
+      .sort((a, b) => toHex(a.key) < toHex(b.key) ? -1 : 1);
+    return concat(
+      text('wisy|v5|space-policy'),
+      u64(p.version),
+      text(c.spaceId),
+      optField(prev),
+      text(p.updatedAt),
+      text(p.signerDid),
+      field(ed25519Public(fromHex(p.signingSeedHex))),
+      u64(managers.length),
+      ...managers.flatMap((m) => [text(m.did), field(m.key)]),
+    );
+  };
+  const policyId = async (p: typeof c.policyRoot, prev: Uint8Array | null) => {
+    const bytes = policyBytes(p, prev);
+    const sig = ed25519Sign(fromHex(p.signingSeedHex), bytes);
+    return { bytes, sig, id: await sha256(concat(
+      text('wisy|v5|space-policy-id'), field(bytes), field(sig),
+    )) };
+  };
+
+  const root = await policyId(c.policyRoot, null);
+  expect('space policy root transcript', toHex(root.bytes), c.policyRoot.transcriptHex);
+  expect('space policy root signature', toHex(root.sig), c.policyRoot.signatureHex);
+  expect('space policy root id', toHex(root.id), c.policyRoot.idHex);
+
+  // ⚡⚡ The link itself: the successor's `prev` is not a stored fact here, it is recomputed from the
+  // root. A vector that merely repeated the pinned string would pin a copy and not a chain.
+  expect('the successor names the root it succeeds', toHex(root.id), c.policyChild.prevHex);
+  const child = await policyId(c.policyChild, root.id);
+  expect('space policy child transcript', toHex(child.bytes), c.policyChild.transcriptHex);
+  expect('space policy child signature', toHex(child.sig), c.policyChild.signatureHex);
+  expect('space policy child id', toHex(child.id), c.policyChild.idHex);
 }
 
 if (!checked) {

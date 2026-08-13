@@ -27,7 +27,7 @@
 //!   nonce, and the key that signed the whole thing.
 //! - **Profile** is the mutable display record — name, description, logo — under a monotonic `seq`.
 //! - **Policy** is the authority record: which keys may speak for the Space. Rooted at the genesis
-//!   key, and every later policy is signed by a key the previous one authorised.
+//!   key, and every later policy names its parent by id and is signed by a key that parent authorised.
 //!
 //! ## ⚡⚡ Authority is a key, never a DID
 //!
@@ -40,10 +40,31 @@
 //! ⓘ Which means a verifier needs no network. A host that wants to show *and this really is that
 //! person* compares the genesis key against the DID's published identity record, exactly as it does
 //! everywhere else — a separate question, with a separate answer, that no rule here depends on.
+//!
+//! ## ⚡⚡ Nothing here may depend on the order records arrived in
+//!
+//! Two people holding one Space's records in different repositories read them in whatever order their
+//! servers hand them over, and a rebuilt index reads them in a third order again. ⇒ **every rule below
+//! is a function of the set of records held, never of the sequence they were seen in**, and the two
+//! places that could have broken it are the two that are constructed against it:
+//!
+//! - A policy names its parent by [`space_policy_id`], so admitting one is a check against *that*
+//!   record rather than against whatever the reader currently calls current. Two managers who both
+//!   answer one parent have produced a **fork**, which is a legitimate act by legitimate authority and
+//!   is settled by [`space_policy_head`] — a walk from the root taking the lowest id at each step, so
+//!   every reader in the network lands on the same policy.
+//! - A profile is admitted on its signature and its authority alone; *which* revision is current is
+//!   [`space_profile_current`], the highest `seq` with ties broken the same way.
+//!
+//! ⛔ The counter is what the earlier version of this module got wrong: a monotonic `seq` checked
+//! against the revision already held admits whichever of two rivals turns up first and refuses the
+//! other for ever. That is arrival order deciding who speaks for a Space, and no amount of care
+//! elsewhere recovers from it.
 
 use crate::framing::transcript;
 use crate::info::{
-    space_genesis_domain, space_id_domain, space_policy_domain, space_profile_domain,
+    space_genesis_domain, space_id_domain, space_policy_domain, space_policy_id_domain,
+    space_profile_domain, space_profile_id_domain,
 };
 use wisy_crypto::encoding::base32_crockford;
 use wisy_crypto::hash::sha256;
@@ -55,7 +76,11 @@ pub const SPACE_GENESIS_VERSION: u16 = 1;
 /// Profile record schema version.
 pub const SPACE_PROFILE_VERSION: u16 = 1;
 /// Policy record schema version.
-pub const SPACE_POLICY_VERSION: u16 = 1;
+///
+/// ⓘ 2 because the record lost its `seq` and gained [`SpacePolicy::prev`]. A version 1 policy is
+/// refused by number rather than reinterpreted — its authority was decided by arrival order, and
+/// nothing here can work out what that order had been.
+pub const SPACE_POLICY_VERSION: u16 = 2;
 
 /// Bytes of founding entropy.
 ///
@@ -126,8 +151,12 @@ pub struct SpacePolicy {
     pub version: u16,
     /// Which Space this is about.
     pub space_id: String,
-    /// Monotonic revision, on its own ladder — a policy and a profile do not share a counter.
-    pub seq: u64,
+    /// The [`space_policy_id`] of the policy this one succeeds, or `None` for the root.
+    ///
+    /// ⚡⚡ **The chain, and the reason there is no `seq` here.** A number says *later*; this says
+    /// *later than exactly this record*, which is the only form of the statement a second reader can
+    /// check without knowing what the first one had already seen.
+    pub prev: Option<[u8; 32]>,
     /// When the signer says they wrote it (ISO-8601, opaque).
     pub updated_at: String,
     /// The keys this policy authorises, besides the genesis key, which is authorised by construction.
@@ -164,16 +193,16 @@ pub enum SpaceRefusal {
     },
     /// The signing key is not one this Space's authority names.
     NotAuthorised,
-    /// The revision does not advance on the one already held.
+    /// The policy does not succeed the parent it was checked against.
     ///
-    /// ⚠ Equal is refused as well as lower. Two different records at one `seq` are a contradiction by
-    /// their own author, and quietly preferring whichever arrived second is how an index answers a
-    /// question its own data does not settle.
-    SequenceDidNotAdvance {
-        /// The revision the record claims.
-        claimed: u64,
-        /// The revision already held.
-        held: u64,
+    /// ⚠ Not a fork. A fork is two policies naming *the same* parent, which is admissible and is
+    /// settled by [`space_policy_head`]. This is a policy naming a **different** parent — so it
+    /// belongs somewhere else in the chain, and honouring it here would splice two histories.
+    ChainDidNotFollow {
+        /// The parent the record names, hex, or `None` if it claims to be the root.
+        claimed: Option<String>,
+        /// The parent it was checked against, hex, or `None` at the root.
+        expected: Option<String>,
     },
     /// The policy names more managers than [`MAX_SPACE_MANAGERS`].
     TooManyManagers {
@@ -194,8 +223,8 @@ impl SpaceRefusal {
             SpaceRefusal::NotAuthorised => {
                 "a space record is signed by a key this space does not authorise"
             }
-            SpaceRefusal::SequenceDidNotAdvance { .. } => {
-                "a space record does not advance on the one held"
+            SpaceRefusal::ChainDidNotFollow { .. } => {
+                "a space policy does not succeed the policy it was checked against"
             }
             SpaceRefusal::TooManyManagers { .. } => {
                 "a space policy names more managers than the protocol allows"
@@ -215,8 +244,14 @@ impl core::fmt::Display for SpaceRefusal {
                 write!(f, "space record names {claimed}, read for {expected}")
             }
             SpaceRefusal::NotAuthorised => f.write_str(self.reason()),
-            SpaceRefusal::SequenceDidNotAdvance { claimed, held } => {
-                write!(f, "space record seq {claimed} does not advance on {held}")
+            SpaceRefusal::ChainDidNotFollow { claimed, expected } => {
+                let name = |v: &Option<String>| v.clone().unwrap_or_else(|| "the root".to_string());
+                write!(
+                    f,
+                    "space policy succeeds {}, checked against {}",
+                    name(claimed),
+                    name(expected)
+                )
             }
             SpaceRefusal::TooManyManagers { count } => {
                 write!(f, "space policy names {count} managers")
@@ -334,14 +369,26 @@ pub fn sign_space_profile(signing: &Ed25519KeyPair, p: &SpaceProfile) -> [u8; 64
     signing.sign(&space_profile_transcript(&with_key))
 }
 
+/// A display record's own name, used to break a tie between two revisions.
+pub fn space_profile_id(p: &SpaceProfile) -> [u8; 32] {
+    sha256(
+        &transcript(space_profile_id_domain())
+            .field(&space_profile_transcript(p))
+            .field(&p.signature)
+            .into_bytes(),
+    )
+}
+
 /// Verify a Space profile against a Space's id and its current authority.
 ///
-/// `held` is the `seq` of the profile already accepted for this Space, if any.
+/// ⚡⚡ **Nothing is compared against a revision already held.** A record either is a validly signed
+/// profile by an authorised key for this Space or it is not, and that answer is the same on a reader
+/// seeing it first and a reader seeing it last. Which of several admissible revisions is *current* is
+/// [`space_profile_current`], a question about the set rather than about this record.
 pub fn verify_space_profile(
     p: &SpaceProfile,
     space_id: &str,
     authority: &[[u8; 32]],
-    held: Option<u64>,
 ) -> Result<()> {
     if p.version != SPACE_PROFILE_VERSION {
         return Err(SpaceRefusal::UnsupportedVersion { claimed: p.version });
@@ -361,7 +408,20 @@ pub fn verify_space_profile(
     if !authority.contains(&p.signer_signing_public) {
         return Err(SpaceRefusal::NotAuthorised);
     }
-    advances(p.seq, held)
+    Ok(())
+}
+
+/// Which of the display records held is the current one: the highest `seq`, ties by lowest id.
+///
+/// ⚡ The tiebreak is not decoration. Two managers can legitimately publish `seq` 4, and without a rule
+/// both readers compute, one shows a Space one name and the other shows it another — for ever, since
+/// neither will ever see a reason to change its mind.
+pub fn space_profile_current(held: &[SpaceProfile]) -> Option<&SpaceProfile> {
+    held.iter().max_by(|a, b| {
+        a.seq
+            .cmp(&b.seq)
+            .then(space_profile_id(b).cmp(&space_profile_id(a)))
+    })
 }
 
 // --- policy ------------------------------------------------------------------
@@ -377,7 +437,7 @@ pub fn space_policy_transcript(p: &SpacePolicy) -> Vec<u8> {
     let mut w = transcript(space_policy_domain())
         .u64(p.version as u64)
         .text(&p.space_id)
-        .u64(p.seq)
+        .opt_field(p.prev.as_ref().map(|h| h.as_slice()))
         .text(&p.updated_at)
         .text(&p.signer_did)
         .field(&p.signer_signing_public)
@@ -415,16 +475,30 @@ pub fn space_authority(genesis_key: &[u8; 32], policy: Option<&SpacePolicy>) -> 
     keys
 }
 
-/// Verify a Space policy against the Space's genesis key and the policy currently held.
+/// An authority record's own name — what its successor names as [`SpacePolicy::prev`].
 ///
-/// A policy is admissible when it is signed by a key the **previous** policy authorised — which, at
-/// the root, is the genesis key alone. That is the chain: authority is only ever handed on by
-/// somebody who already had it.
+/// ⓘ The signature is inside it, so two policies identical in every signed field but signed by two
+/// different authorised keys are two links rather than one.
+pub fn space_policy_id(p: &SpacePolicy) -> [u8; 32] {
+    sha256(
+        &transcript(space_policy_id_domain())
+            .field(&space_policy_transcript(p))
+            .field(&p.signature)
+            .into_bytes(),
+    )
+}
+
+/// Verify a Space policy as the successor of the parent it names.
+///
+/// A policy is admissible when it is signed by a key its **parent** authorised — which, at the root,
+/// is the genesis key alone — and when the parent it names is the one it is being checked against.
+/// That is the chain: authority is only ever handed on by somebody who already had it, to a record
+/// that says which hand it came from.
 pub fn verify_space_policy(
     p: &SpacePolicy,
     space_id: &str,
     genesis_key: &[u8; 32],
-    previous: Option<&SpacePolicy>,
+    parent: Option<&SpacePolicy>,
 ) -> Result<()> {
     if p.version != SPACE_POLICY_VERSION {
         return Err(SpaceRefusal::UnsupportedVersion { claimed: p.version });
@@ -446,17 +520,53 @@ pub fn verify_space_policy(
         &p.signature,
     )
     .map_err(|_| SpaceRefusal::NotSignedByItsOwnKey)?;
-    if !space_authority(genesis_key, previous).contains(&p.signer_signing_public) {
+
+    let expected = parent.map(space_policy_id);
+    if p.prev != expected {
+        return Err(SpaceRefusal::ChainDidNotFollow {
+            claimed: p.prev.as_ref().map(hex32),
+            expected: expected.as_ref().map(hex32),
+        });
+    }
+    if !space_authority(genesis_key, parent).contains(&p.signer_signing_public) {
         return Err(SpaceRefusal::NotAuthorised);
     }
-    advances(p.seq, previous.map(|q| q.seq))
+    Ok(())
 }
 
-fn advances(claimed: u64, held: Option<u64>) -> Result<()> {
-    match held {
-        Some(held) if claimed <= held => Err(SpaceRefusal::SequenceDidNotAdvance { claimed, held }),
-        _ => Ok(()),
+/// The policy in force, computed from every policy held for the Space.
+///
+/// ⚡⚡ **A walk, not a memory.** Start at the root — the policy naming no parent — and at each step
+/// take the admissible successor with the lowest [`space_policy_id`]. The answer is a function of the
+/// set, so two readers holding the same records agree, a rebuilt index agrees with the live one, and a
+/// fork is settled by arithmetic instead of by whose write reached which server first.
+///
+/// ⚠ A record that fails [`verify_space_policy`] against the node it hangs off is simply not walked
+/// into. Holding it costs nothing: it names a parent, and either that parent is on the chain or it is
+/// not.
+pub fn space_policy_head<'a>(
+    space_id: &str,
+    genesis_key: &[u8; 32],
+    held: &'a [SpacePolicy],
+) -> Option<&'a SpacePolicy> {
+    let mut current: Option<&'a SpacePolicy> = None;
+    // Bounded by the records held, and each step consumes at least one — a cycle is impossible anyway,
+    // since a policy's id covers the parent it names.
+    for _ in 0..=held.len() {
+        let next = held
+            .iter()
+            .filter(|c| verify_space_policy(c, space_id, genesis_key, current).is_ok())
+            .min_by_key(|c| space_policy_id(c));
+        match next {
+            Some(step) => current = Some(step),
+            None => break,
+        }
     }
+    current
+}
+
+fn hex32(bytes: &[u8; 32]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 #[cfg(test)]
@@ -505,14 +615,24 @@ mod tests {
     fn policy_for(
         k: &Ed25519KeyPair,
         space_id: &str,
-        seq: u64,
+        parent: Option<&SpacePolicy>,
         managers: Vec<SpaceManager>,
+    ) -> SpacePolicy {
+        policy_at(k, space_id, parent, managers, "2026-08-13T00:00:02.000Z")
+    }
+
+    fn policy_at(
+        k: &Ed25519KeyPair,
+        space_id: &str,
+        parent: Option<&SpacePolicy>,
+        managers: Vec<SpaceManager>,
+        updated_at: &str,
     ) -> SpacePolicy {
         let mut p = SpacePolicy {
             version: SPACE_POLICY_VERSION,
             space_id: space_id.to_string(),
-            seq,
-            updated_at: "2026-08-13T00:00:02.000Z".to_string(),
+            prev: parent.map(space_policy_id),
+            updated_at: updated_at.to_string(),
             managers,
             signer_did: "did:plc:founder".to_string(),
             signer_signing_public: k.public_bytes(),
@@ -520,6 +640,13 @@ mod tests {
         };
         p.signature = sign_space_policy(k, &p);
         p
+    }
+
+    fn manager(k: &Ed25519KeyPair, did: &str) -> SpaceManager {
+        SpaceManager {
+            did: did.to_string(),
+            signing_public: k.public_bytes(),
+        }
     }
 
     #[test]
@@ -579,45 +706,73 @@ mod tests {
         let authority = space_authority(&g.founder_signing_public, None);
 
         let good = profile_for(&founder, &id, 1, "Kamebara");
-        assert_eq!(verify_space_profile(&good, &id, &authority, None), Ok(()));
+        assert_eq!(verify_space_profile(&good, &id, &authority), Ok(()));
 
         let outsider = profile_for(&stranger, &id, 1, "Kamebara");
         assert_eq!(
-            verify_space_profile(&outsider, &id, &authority, None),
+            verify_space_profile(&outsider, &id, &authority),
             Err(SpaceRefusal::NotAuthorised)
         );
 
         let elsewhere = profile_for(&founder, "OTHERSPACE", 1, "Kamebara");
         assert!(matches!(
-            verify_space_profile(&elsewhere, &id, &authority, None),
+            verify_space_profile(&elsewhere, &id, &authority),
             Err(SpaceRefusal::WrongSpace { .. })
         ));
     }
 
     #[test]
-    fn a_profile_at_a_sequence_already_held_is_refused() {
+    fn which_profile_is_current_does_not_depend_on_the_order_they_arrived() {
+        // ⚡⚡ The fault this replaced: a revision was admitted only if it beat the one already held, so
+        // the loser of a race was refused for ever. Now both are valid records and the *set* decides.
         let founder = key(1);
         let g = genesis_by(&founder, "did:plc:founder");
         let id = verify_space_genesis(&g).unwrap();
         let authority = space_authority(&g.founder_signing_public, None);
-        let p = profile_for(&founder, &id, 4, "Kamebara");
-        assert!(matches!(
-            verify_space_profile(&p, &id, &authority, Some(4)),
-            Err(SpaceRefusal::SequenceDidNotAdvance { .. })
-        ));
-        assert_eq!(verify_space_profile(&p, &id, &authority, Some(3)), Ok(()));
+
+        let older = profile_for(&founder, &id, 3, "Old");
+        let newer = profile_for(&founder, &id, 4, "New");
+        for p in [&older, &newer] {
+            assert_eq!(verify_space_profile(p, &id, &authority), Ok(()));
+        }
+
+        let forwards = [older.clone(), newer.clone()];
+        let backwards = [newer.clone(), older.clone()];
+        let one = space_profile_current(&forwards).unwrap();
+        assert_eq!(Some(one), space_profile_current(&backwards));
+        assert_eq!(one.name, "New");
+    }
+
+    #[test]
+    fn two_profiles_at_one_sequence_are_settled_by_arithmetic() {
+        let founder = key(1);
+        let manager_key = key(2);
+        let g = genesis_by(&founder, "did:plc:founder");
+        let id = verify_space_genesis(&g).unwrap();
+
+        let a = profile_for(&founder, &id, 4, "One");
+        let b = profile_for(&manager_key, &id, 4, "Two");
+        let expected = if space_profile_id(&a) < space_profile_id(&b) {
+            &a
+        } else {
+            &b
+        };
+        let forwards = [a.clone(), b.clone()];
+        let backwards = [b.clone(), a.clone()];
+        assert_eq!(space_profile_current(&forwards), Some(expected));
+        assert_eq!(space_profile_current(&backwards), Some(expected));
     }
 
     #[test]
     fn authority_is_handed_on_only_by_somebody_who_had_it() {
         let founder = key(1);
-        let manager = key(2);
+        let manager_key = key(2);
         let stranger = key(3);
         let g = genesis_by(&founder, "did:plc:founder");
         let id = verify_space_genesis(&g).unwrap();
 
         // A stranger cannot write the first policy.
-        let usurped = policy_for(&stranger, &id, 1, vec![]);
+        let usurped = policy_for(&stranger, &id, None, vec![]);
         assert_eq!(
             verify_space_policy(&usurped, &id, &g.founder_signing_public, None),
             Err(SpaceRefusal::NotAuthorised)
@@ -627,11 +782,8 @@ mod tests {
         let first = policy_for(
             &founder,
             &id,
-            1,
-            vec![SpaceManager {
-                did: "did:plc:manager".to_string(),
-                signing_public: manager.public_bytes(),
-            }],
+            None,
+            vec![manager(&manager_key, "did:plc:manager")],
         );
         assert_eq!(
             verify_space_policy(&first, &id, &g.founder_signing_public, None),
@@ -640,12 +792,9 @@ mod tests {
 
         // The manager can now write a profile, and the next policy.
         let authority = space_authority(&g.founder_signing_public, Some(&first));
-        let by_manager = profile_for(&manager, &id, 1, "Kamebara");
-        assert_eq!(
-            verify_space_profile(&by_manager, &id, &authority, None),
-            Ok(())
-        );
-        let second = policy_for(&manager, &id, 2, vec![]);
+        let by_manager = profile_for(&manager_key, &id, 1, "Kamebara");
+        assert_eq!(verify_space_profile(&by_manager, &id, &authority), Ok(()));
+        let second = policy_for(&manager_key, &id, Some(&first), vec![]);
         assert_eq!(
             verify_space_policy(&second, &id, &g.founder_signing_public, Some(&first)),
             Ok(())
@@ -653,21 +802,114 @@ mod tests {
     }
 
     #[test]
+    fn a_policy_naming_a_different_parent_is_not_spliced_onto_this_one() {
+        let founder = key(1);
+        let g = genesis_by(&founder, "did:plc:founder");
+        let id = verify_space_genesis(&g).unwrap();
+
+        let first = policy_for(&founder, &id, None, vec![]);
+        let second = policy_for(&founder, &id, Some(&first), vec![]);
+        // `second` succeeds `first`, so checking it at the root must refuse rather than accept.
+        assert!(matches!(
+            verify_space_policy(&second, &id, &g.founder_signing_public, None),
+            Err(SpaceRefusal::ChainDidNotFollow { .. })
+        ));
+    }
+
+    #[test]
+    fn a_fork_lands_on_one_head_whichever_order_it_is_read_in() {
+        // ⚡⚡ The fault this replaced. Two authorised keys both answered the same parent — both acts
+        // legitimate — and the head used to be whichever the reader happened to see first.
+        let founder = key(1);
+        let manager_key = key(2);
+        let g = genesis_by(&founder, "did:plc:founder");
+        let id = verify_space_genesis(&g).unwrap();
+
+        let root = policy_for(
+            &founder,
+            &id,
+            None,
+            vec![manager(&manager_key, "did:plc:manager")],
+        );
+        // Two rivals, same parent, distinguished only by what they say and who signed them.
+        let mine = policy_at(
+            &founder,
+            &id,
+            Some(&root),
+            vec![],
+            "2026-08-13T01:00:00.000Z",
+        );
+        let theirs = policy_at(
+            &manager_key,
+            &id,
+            Some(&root),
+            vec![],
+            "2026-08-13T01:00:01.000Z",
+        );
+
+        let one = space_policy_head(
+            &id,
+            &g.founder_signing_public,
+            &[root.clone(), mine.clone(), theirs.clone()],
+        )
+        .unwrap()
+        .clone();
+        let other = space_policy_head(
+            &id,
+            &g.founder_signing_public,
+            &[theirs.clone(), mine.clone(), root.clone()],
+        )
+        .unwrap()
+        .clone();
+
+        assert_eq!(one, other);
+        let winner = if space_policy_id(&mine) < space_policy_id(&theirs) {
+            &mine
+        } else {
+            &theirs
+        };
+        assert_eq!(&one, winner);
+    }
+
+    #[test]
+    fn a_head_walks_past_every_link_it_holds() {
+        let founder = key(1);
+        let g = genesis_by(&founder, "did:plc:founder");
+        let id = verify_space_genesis(&g).unwrap();
+
+        let a = policy_for(&founder, &id, None, vec![]);
+        let b = policy_at(&founder, &id, Some(&a), vec![], "2026-08-13T02:00:00.000Z");
+        let c = policy_at(&founder, &id, Some(&b), vec![], "2026-08-13T03:00:00.000Z");
+
+        // Held out of order, and with the middle link missing the answer stops where the chain does.
+        assert_eq!(
+            space_policy_head(
+                &id,
+                &g.founder_signing_public,
+                &[c.clone(), a.clone(), b.clone()]
+            ),
+            Some(&c)
+        );
+        assert_eq!(
+            space_policy_head(&id, &g.founder_signing_public, &[c.clone(), a.clone()]),
+            Some(&a)
+        );
+        assert_eq!(space_policy_head(&id, &g.founder_signing_public, &[]), None);
+    }
+
+    #[test]
     fn the_founding_key_cannot_be_dropped_by_a_policy() {
         // ⚡ Stated as a test because the alternative is silent: a manager publishing a policy that
         // omits the founder would otherwise take the Space away from the person who made it.
         let founder = key(1);
-        let manager = key(2);
+        let manager_key = key(2);
         let g = genesis_by(&founder, "did:plc:founder");
         let id = verify_space_genesis(&g).unwrap();
         let purge = policy_for(
-            &manager,
+            &manager_key,
             &id,
-            2,
-            vec![SpaceManager {
-                did: "did:plc:manager".to_string(),
-                signing_public: manager.public_bytes(),
-            }],
+            None,
+            vec![manager(&manager_key, "did:plc:manager")],
         );
         assert!(space_authority(&g.founder_signing_public, Some(&purge))
             .contains(&g.founder_signing_public));
@@ -678,16 +920,10 @@ mod tests {
         let founder = key(1);
         let g = genesis_by(&founder, "did:plc:founder");
         let id = verify_space_genesis(&g).unwrap();
-        let a = SpaceManager {
-            did: "did:plc:a".to_string(),
-            signing_public: key(4).public_bytes(),
-        };
-        let b = SpaceManager {
-            did: "did:plc:b".to_string(),
-            signing_public: key(5).public_bytes(),
-        };
-        let one = policy_for(&founder, &id, 1, vec![a.clone(), b.clone()]);
-        let other = policy_for(&founder, &id, 1, vec![b, a]);
+        let a = manager(&key(4), "did:plc:a");
+        let b = manager(&key(5), "did:plc:b");
+        let one = policy_for(&founder, &id, None, vec![a.clone(), b.clone()]);
+        let other = policy_for(&founder, &id, None, vec![b, a]);
         assert_eq!(
             space_policy_transcript(&one),
             space_policy_transcript(&other)

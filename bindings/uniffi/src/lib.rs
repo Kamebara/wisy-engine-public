@@ -928,15 +928,17 @@ pub fn verify_space_genesis(genesis_json: String) -> Result<String, WisyError> {
     Ok(engine::verify_space_genesis(&genesis)?)
 }
 
-/// Verify a Space's display record against its genesis, its current policy and the revision held.
+/// Verify a Space's display record against its genesis and the policy in force.
 ///
 /// ⓘ The genesis is passed rather than a key list, so a caller cannot assemble the authority wrongly.
+///
+/// ⚡⚡ **No revision already held is consulted**, so two readers seeing a pair of rival revisions in
+/// opposite orders admit the same pair. Which one is *current* is `space_profile_current`.
 #[uniffi::export]
 pub fn verify_space_profile(
     profile_json: String,
     genesis_json: String,
     policy_json: Option<String>,
-    held: Option<u64>,
 ) -> Result<(), WisyError> {
     let profile: engine::EngineSpaceProfile = parse(&profile_json)?;
     let genesis: engine::EngineSpaceGenesis = parse(&genesis_json)?;
@@ -946,27 +948,54 @@ pub fn verify_space_profile(
         &profile,
         &genesis,
         policy.as_ref(),
-        held,
     )?)
 }
 
-/// Verify a Space's authority record against its genesis and the policy currently held.
+/// Which of the display records held is current: the highest `seq`, ties by lowest record id.
 ///
-/// Authority is only ever handed on by somebody who already had it: the first policy is signed by the
-/// genesis key, and every later one by a key the previous policy authorised.
+/// ⓘ Returns `null` when the list is empty, so *no profile* and *a profile* stay two answers.
+#[uniffi::export]
+pub fn space_profile_current(held_json: String) -> Result<String, WisyError> {
+    let held: Vec<engine::EngineSpaceProfile> = parse(&held_json)?;
+    dump(&engine::space_profile_current(&held)?)
+}
+
+/// Verify a Space's authority record as the successor of the parent it names.
+///
+/// Authority is only ever handed on by somebody who already had it: the root policy is signed by the
+/// genesis key, and every later one by a key its parent authorised.
 #[uniffi::export]
 pub fn verify_space_policy(
     policy_json: String,
     genesis_json: String,
-    previous_json: Option<String>,
+    parent_json: Option<String>,
 ) -> Result<(), WisyError> {
     let policy: engine::EngineSpacePolicy = parse(&policy_json)?;
     let genesis: engine::EngineSpaceGenesis = parse(&genesis_json)?;
-    let previous: Option<engine::EngineSpacePolicy> =
-        previous_json.as_deref().map(parse).transpose()?;
+    let parent: Option<engine::EngineSpacePolicy> =
+        parent_json.as_deref().map(parse).transpose()?;
     Ok(engine::verify_space_policy(
         &policy,
         &genesis,
-        previous.as_ref(),
+        parent.as_ref(),
     )?)
+}
+
+/// A policy's own id — what its successor names as `prev`.
+#[uniffi::export]
+pub fn space_policy_id(policy_json: String) -> Result<String, WisyError> {
+    let policy: engine::EngineSpacePolicy = parse(&policy_json)?;
+    dump(&engine::space_policy_id(&policy)?)
+}
+
+/// The policy in force, computed from every policy held for the Space.
+///
+/// ⚡⚡ **A walk over the set, never a memory of arrival order.** A fork — two authorised keys both
+/// answering one parent, which both of them were entitled to do — is settled identically by every
+/// reader and by a rebuilt index.
+#[uniffi::export]
+pub fn space_policy_head(genesis_json: String, held_json: String) -> Result<String, WisyError> {
+    let genesis: engine::EngineSpaceGenesis = parse(&genesis_json)?;
+    let held: Vec<engine::EngineSpacePolicy> = parse(&held_json)?;
+    dump(&engine::space_policy_head(&genesis, &held)?)
 }

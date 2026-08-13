@@ -900,39 +900,69 @@ pub fn verify_space_genesis(env: Env, genesis: JsUnknown) -> Result<String> {
     engine::verify_space_genesis(&genesis).map_err(to_napi)
 }
 
-/// Verify a Space's display record against its genesis, its current policy and the revision held.
+/// Verify a Space's display record against its genesis and the policy in force.
 ///
 /// ⓘ The genesis is passed rather than a key list, so a caller cannot assemble the authority wrongly.
-/// `policy` is the accepted policy or `null`; `held` the `seq` already accepted, or `null`.
+/// `policy` is the policy in force or `null`.
+///
+/// ⚡⚡ **No revision already held is consulted**, so two readers seeing a pair of rival revisions in
+/// opposite orders admit the same pair. Which one is *current* is `spaceProfileCurrent`.
 #[napi(js_name = "verifySpaceProfile")]
 pub fn verify_space_profile(
     env: Env,
     profile: JsUnknown,
     genesis: JsUnknown,
     policy: JsUnknown,
-    held: JsUnknown,
 ) -> Result<()> {
     let profile: engine::EngineSpaceProfile = env.from_js_value(profile)?;
     let genesis: engine::EngineSpaceGenesis = env.from_js_value(genesis)?;
     let policy: Option<engine::EngineSpacePolicy> = env.from_js_value(policy)?;
-    let held: Option<u32> = env.from_js_value(held)?;
-    engine::verify_space_profile(&profile, &genesis, policy.as_ref(), held.map(u64::from))
-        .map_err(to_napi)
+    engine::verify_space_profile(&profile, &genesis, policy.as_ref()).map_err(to_napi)
 }
 
-/// Verify a Space's authority record against its genesis and the policy currently held.
+/// Which of the display records held is current: the highest `seq`, ties by lowest record id.
+#[napi(js_name = "spaceProfileCurrent")]
+pub fn space_profile_current(env: Env, held: JsUnknown) -> Result<JsUnknown> {
+    let held: Vec<engine::EngineSpaceProfile> = env.from_js_value(held)?;
+    env.to_js_value(&engine::space_profile_current(&held).map_err(to_napi)?)
+}
+
+/// Verify a Space's authority record as the successor of the parent it names.
 ///
-/// Authority is only ever handed on by somebody who already had it: the first policy is signed by the
-/// genesis key, and every later one by a key the previous policy authorised.
+/// Authority is only ever handed on by somebody who already had it: the root policy is signed by the
+/// genesis key, and every later one by a key its parent authorised.
 #[napi(js_name = "verifySpacePolicy")]
 pub fn verify_space_policy(
     env: Env,
     policy: JsUnknown,
     genesis: JsUnknown,
-    previous: JsUnknown,
+    parent: JsUnknown,
 ) -> Result<()> {
     let policy: engine::EngineSpacePolicy = env.from_js_value(policy)?;
     let genesis: engine::EngineSpaceGenesis = env.from_js_value(genesis)?;
-    let previous: Option<engine::EngineSpacePolicy> = env.from_js_value(previous)?;
-    engine::verify_space_policy(&policy, &genesis, previous.as_ref()).map_err(to_napi)
+    let parent: Option<engine::EngineSpacePolicy> = env.from_js_value(parent)?;
+    engine::verify_space_policy(&policy, &genesis, parent.as_ref()).map_err(to_napi)
+}
+
+/// A policy's own id — what its successor names as `prev`.
+///
+/// ⚠ A `Buffer` rather than a serialised array, because it goes straight back in as `prev`, and this
+/// binding's byte fields cross as typed arrays. Handing back something that has to be converted first
+/// is a step a caller can only get wrong.
+#[napi(js_name = "spacePolicyId")]
+pub fn space_policy_id(env: Env, policy: JsUnknown) -> Result<Buffer> {
+    let policy: engine::EngineSpacePolicy = env.from_js_value(policy)?;
+    Ok(engine::space_policy_id(&policy).map_err(to_napi)?.into())
+}
+
+/// The policy in force, computed from every policy held for the Space.
+///
+/// ⚡⚡ **A walk over the set, never a memory of arrival order.** A fork — two authorised keys both
+/// answering one parent, which both of them were entitled to do — is settled identically by every
+/// reader and by a rebuilt index.
+#[napi(js_name = "spacePolicyHead")]
+pub fn space_policy_head(env: Env, genesis: JsUnknown, held: JsUnknown) -> Result<JsUnknown> {
+    let genesis: engine::EngineSpaceGenesis = env.from_js_value(genesis)?;
+    let held: Vec<engine::EngineSpacePolicy> = env.from_js_value(held)?;
+    env.to_js_value(&engine::space_policy_head(&genesis, &held).map_err(to_napi)?)
 }

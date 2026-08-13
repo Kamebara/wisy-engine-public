@@ -74,7 +74,7 @@ impl Engine {
         let mut policy = SpacePolicy {
             version: space::SPACE_POLICY_VERSION,
             space_id: draft.space_id.clone(),
-            seq: draft.seq,
+            prev: to_prev(&draft.prev)?,
             updated_at: draft.updated_at.clone(),
             managers: to_managers(&draft.managers)?,
             signer_did: self.did.clone(),
@@ -96,44 +96,78 @@ pub fn verify_space_genesis(genesis: &EngineSpaceGenesis) -> Result<String> {
     space::verify_space_genesis(&to_genesis(genesis)?).map_err(space_refused)
 }
 
-/// Verify a Space profile against the Space's genesis, its current policy, and the revision held.
+/// Verify a Space profile against the Space's genesis and the policy in force.
 ///
 /// ⓘ The genesis is passed rather than a key list, so the authority cannot be assembled wrongly by a
-/// caller. `policy` is the currently accepted policy, if any; `held` the `seq` of the profile already
-/// accepted, if any.
+/// caller.
+///
+/// ⚡⚡ **No revision already held is consulted.** A record either is a validly signed profile by an
+/// authorised key for this Space or it is not, and both readers of a pair of rivals get the same
+/// answer. Which revision is *current* is [`space_profile_current`], a question about the set.
 pub fn verify_space_profile(
     profile: &EngineSpaceProfile,
     genesis: &EngineSpaceGenesis,
     policy: Option<&EngineSpacePolicy>,
-    held: Option<u64>,
 ) -> Result<()> {
     let genesis = to_genesis(genesis)?;
     let space_id = space::verify_space_genesis(&genesis).map_err(space_refused)?;
     let policy = policy.map(to_policy).transpose()?;
     let authority = space::space_authority(&genesis.founder_signing_public, policy.as_ref());
-    space::verify_space_profile(&to_profile(profile)?, &space_id, &authority, held)
-        .map_err(space_refused)
+    space::verify_space_profile(&to_profile(profile)?, &space_id, &authority).map_err(space_refused)
 }
 
-/// Verify a Space policy against the Space's genesis and the policy currently held.
+/// Which of the display records held is current: the highest `seq`, ties by lowest record id.
 ///
-/// Authority is only ever handed on by somebody who already had it: the first policy is signed by the
-/// genesis key, and every later one by a key the previous policy authorised.
+/// ⚠ Every entry is expected to have passed [`verify_space_profile`] already — this decides between
+/// admissible records and does not re-admit them.
+pub fn space_profile_current(held: &[EngineSpaceProfile]) -> Result<Option<EngineSpaceProfile>> {
+    let profiles: Vec<SpaceProfile> = held.iter().map(to_profile).collect::<Result<_>>()?;
+    Ok(space::space_profile_current(&profiles).map(from_profile))
+}
+
+/// Verify a Space policy as the successor of the parent it names.
+///
+/// Authority is only ever handed on by somebody who already had it: the root policy is signed by the
+/// genesis key, and every later one by a key its parent authorised.
 pub fn verify_space_policy(
     policy: &EngineSpacePolicy,
     genesis: &EngineSpaceGenesis,
-    previous: Option<&EngineSpacePolicy>,
+    parent: Option<&EngineSpacePolicy>,
 ) -> Result<()> {
     let genesis = to_genesis(genesis)?;
     let space_id = space::verify_space_genesis(&genesis).map_err(space_refused)?;
-    let previous = previous.map(to_policy).transpose()?;
+    let parent = parent.map(to_policy).transpose()?;
     space::verify_space_policy(
         &to_policy(policy)?,
         &space_id,
         &genesis.founder_signing_public,
-        previous.as_ref(),
+        parent.as_ref(),
     )
     .map_err(space_refused)
+}
+
+/// A policy's own id — what its successor names as `prev`.
+pub fn space_policy_id(policy: &EngineSpacePolicy) -> Result<Vec<u8>> {
+    Ok(space::space_policy_id(&to_policy(policy)?).to_vec())
+}
+
+/// The policy in force, computed from every policy held for the Space.
+///
+/// ⚡⚡ **A walk over the set, never a memory of arrival order.** Start at the root and take the
+/// admissible successor with the lowest id at each step, so a fork — two authorised keys both
+/// answering one parent, which is a legitimate thing for both of them to do — is settled identically
+/// by every reader in the network and by a rebuilt index.
+pub fn space_policy_head(
+    genesis: &EngineSpaceGenesis,
+    held: &[EngineSpacePolicy],
+) -> Result<Option<EngineSpacePolicy>> {
+    let genesis = to_genesis(genesis)?;
+    let space_id = space::verify_space_genesis(&genesis).map_err(space_refused)?;
+    let policies: Vec<SpacePolicy> = held.iter().map(to_policy).collect::<Result<_>>()?;
+    Ok(
+        space::space_policy_head(&space_id, &genesis.founder_signing_public, &policies)
+            .map(from_policy),
+    )
 }
 
 fn space_refused(refusal: SpaceRefusal) -> EngineError {
@@ -187,11 +221,25 @@ fn from_profile(p: &SpaceProfile) -> EngineSpaceProfile {
     }
 }
 
+/// A named parent, at the exact width the chain is defined to be.
+///
+/// ⚠ A wrong-length value is refused rather than padded: a truncated id would name a policy that does
+/// not exist, and the chain would silently stop one link short of the truth.
+fn to_prev(prev: &Option<Vec<u8>>) -> Result<Option<[u8; 32]>> {
+    match prev {
+        None => Ok(None),
+        Some(bytes) => Ok(Some(to_array::<32>(
+            bytes,
+            "a space policy parent id must be 32 bytes",
+        )?)),
+    }
+}
+
 fn to_policy(p: &EngineSpacePolicy) -> Result<SpacePolicy> {
     Ok(SpacePolicy {
         version: p.version,
         space_id: p.space_id.clone(),
-        seq: p.seq,
+        prev: to_prev(&p.prev)?,
         updated_at: p.updated_at.clone(),
         managers: to_managers(&p.managers)?,
         signer_did: p.signer_did.clone(),
@@ -207,7 +255,7 @@ fn from_policy(p: &SpacePolicy) -> EngineSpacePolicy {
     EngineSpacePolicy {
         version: p.version,
         space_id: p.space_id.clone(),
-        seq: p.seq,
+        prev: p.prev.map(|h| h.to_vec()),
         updated_at: p.updated_at.clone(),
         managers: p
             .managers
