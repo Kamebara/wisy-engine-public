@@ -1,6 +1,6 @@
 {
   "name": "@kamebara/wisy-engine-node",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "description": "Node.js (N-API) binding for the Wisy cryptographic engine.",
   "license": "Apache-2.0",
   "type": "commonjs",

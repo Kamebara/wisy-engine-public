@@ -985,7 +985,7 @@ pub fn verify_space_policy(
 #[uniffi::export]
 pub fn space_policy_id(policy_json: String) -> Result<String, WisyError> {
     let policy: engine::EngineSpacePolicy = parse(&policy_json)?;
-    dump(&engine::space_policy_id(&policy)?)
+    Ok(engine::space_policy_id(&policy)?)
 }
 
 /// The policy in force, computed from every policy held for the Space.

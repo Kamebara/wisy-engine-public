@@ -1159,13 +1159,16 @@ pub struct EngineSpacePolicy {
     pub version: u16,
     /// Which Space this is about.
     pub space_id: String,
-    /// The id of the policy this one succeeds (32 bytes), or absent for the root.
+    /// The id of the policy this one succeeds, or absent for the root.
     ///
     /// ⚡⚡ **A link, not a number.** A revision counter says *later*; this says *later than exactly
     /// this record*, which is the only form of the claim a second reader can check without knowing
     /// what the first one had already accepted.
-    #[serde(with = "serde_bytes", default, skip_serializing_if = "Option::is_none")]
-    pub prev: Option<Vec<u8>>,
+    ///
+    /// ⚡ Also the record's **rkey**: every link sits at its own address, or publishing a successor
+    /// would overwrite the record it succeeds and the chain would have no root to walk from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev: Option<String>,
     /// When the signer says they wrote it (ISO-8601).
     pub updated_at: String,
     /// The keys this policy authorises besides the genesis key.
@@ -1186,9 +1189,9 @@ pub struct EngineSpacePolicy {
 pub struct EngineSpacePolicyDraft {
     /// Which Space this is about.
     pub space_id: String,
-    /// The id of the policy being succeeded (32 bytes), or absent to found the chain.
-    #[serde(with = "serde_bytes", default, skip_serializing_if = "Option::is_none")]
-    pub prev: Option<Vec<u8>>,
+    /// The id of the policy being succeeded, or absent to found the chain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev: Option<String>,
     /// When it was written (ISO-8601).
     pub updated_at: String,
     /// The keys to authorise. The genesis key is authorised by construction and need not be listed.

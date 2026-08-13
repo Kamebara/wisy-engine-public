@@ -895,9 +895,9 @@ pub fn verify_space_policy(
 
 /// A policy's own id — what its successor names as `prev`.
 #[wasm_bindgen(js_name = spacePolicyId)]
-pub fn space_policy_id(policy: JsValue) -> Result<JsValue, JsError> {
+pub fn space_policy_id(policy: JsValue) -> Result<String, JsError> {
     let policy: EngineSpacePolicy = from_js(policy)?;
-    to_js(&engine::space_policy_id(&policy)?)
+    Ok(engine::space_policy_id(&policy)?)
 }
 
 /// The policy in force, computed from every policy held for the Space.
@@ -1056,7 +1056,7 @@ mod tests {
 
         // ⚡⚡ Two authorised keys answering one parent is a fork, and both were entitled to write it.
         // What must never depend on anything is which one a reader lands on.
-        let parent: Vec<u8> = from_js(space_policy_id(policy.clone()).unwrap()).unwrap();
+        let parent = space_policy_id(policy.clone()).unwrap();
         let child = |engine: &WasmEngine, at: &str| {
             engine
                 .sign_space_policy(

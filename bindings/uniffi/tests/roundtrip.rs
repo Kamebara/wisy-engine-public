@@ -202,10 +202,7 @@ fn a_space_is_founded_and_replicated_across_the_bridge() {
             .sign_space_policy(
                 serde_json::to_string(&EngineSpacePolicyDraft {
                     space_id: space_id.clone(),
-                    prev: Some(
-                        serde_json::from_str::<Vec<u8>>(&space_policy_id(policy.clone()).unwrap())
-                            .unwrap(),
-                    ),
+                    prev: Some(space_policy_id(policy.clone()).unwrap()),
                     updated_at: at.to_string(),
                     managers: vec![],
                 })

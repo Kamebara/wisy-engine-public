@@ -69,9 +69,6 @@ function u64(n: number | bigint): Uint8Array {
 const optText = (s: string | null): Uint8Array =>
   s === null ? new Uint8Array([0]) : concat(new Uint8Array([1]), text(s));
 
-const optField = (b: Uint8Array | null): Uint8Array =>
-  b === null ? new Uint8Array([0]) : concat(new Uint8Array([1]), field(b));
-
 // --- the labels, written from the registry --------------------------------------------------------
 //
 // A label with no inputs is its head verbatim; a label with inputs is `text(head)` then one framed
@@ -432,7 +429,7 @@ const here = dirname(fileURLToPath(import.meta.url));
 interface SpacePolicyVec {
   version: number; updatedAt: string; signerDid: string; signingSeedHex: string;
   managers: { did: string; signingSeedHex: string }[];
-  transcriptHex: string; signatureHex: string; idHex: string;
+  transcriptHex: string; signatureHex: string; id: string;
 }
 
 const vectors = JSON.parse(readFileSync(join(here, 'protocol5.json'), 'utf8')) as {
@@ -453,7 +450,7 @@ const vectors = JSON.parse(readFileSync(join(here, 'protocol5.json'), 'utf8')) a
       signingSeedHex: string; transcriptHex: string; signatureHex: string; idHex: string;
     };
     policyRoot: SpacePolicyVec;
-    policyChild: SpacePolicyVec & { prevHex: string };
+    policyChild: SpacePolicyVec & { prev: string };
   };
   messageSignature: MessageSignatureVec[];
   deviceSignature: DeviceSignatureVec[];
@@ -811,7 +808,7 @@ for (const c of vectors.spaceGenesis) {
 
   // ⓘ Managers are sorted by key, so two clients assembling one list in different orders sign one
   // transcript — the same rule an identity record's device list follows.
-  const policyBytes = (p: typeof c.policyRoot, prev: Uint8Array | null): Uint8Array => {
+  const policyBytes = (p: typeof c.policyRoot, prev: string | null): Uint8Array => {
     const managers = p.managers
       .map((m) => ({ did: m.did, key: ed25519Public(fromHex(m.signingSeedHex)) }))
       .sort((a, b) => toHex(a.key) < toHex(b.key) ? -1 : 1);
@@ -819,7 +816,7 @@ for (const c of vectors.spaceGenesis) {
       text('wisy|v5|space-policy'),
       u64(p.version),
       text(c.spaceId),
-      optField(prev),
+      optText(prev),
       text(p.updatedAt),
       text(p.signerDid),
       field(ed25519Public(fromHex(p.signingSeedHex))),
@@ -827,26 +824,26 @@ for (const c of vectors.spaceGenesis) {
       ...managers.flatMap((m) => [text(m.did), field(m.key)]),
     );
   };
-  const policyId = async (p: typeof c.policyRoot, prev: Uint8Array | null) => {
+  const policyId = async (p: typeof c.policyRoot, prev: string | null) => {
     const bytes = policyBytes(p, prev);
     const sig = ed25519Sign(fromHex(p.signingSeedHex), bytes);
-    return { bytes, sig, id: await sha256(concat(
+    return { bytes, sig, id: base32Crockford(await sha256(concat(
       text('wisy|v5|space-policy-id'), field(bytes), field(sig),
-    )) };
+    ))) };
   };
 
   const root = await policyId(c.policyRoot, null);
   expect('space policy root transcript', toHex(root.bytes), c.policyRoot.transcriptHex);
   expect('space policy root signature', toHex(root.sig), c.policyRoot.signatureHex);
-  expect('space policy root id', toHex(root.id), c.policyRoot.idHex);
+  expect('space policy root id', root.id, c.policyRoot.id);
 
   // ⚡⚡ The link itself: the successor's `prev` is not a stored fact here, it is recomputed from the
   // root. A vector that merely repeated the pinned string would pin a copy and not a chain.
-  expect('the successor names the root it succeeds', toHex(root.id), c.policyChild.prevHex);
+  expect('the successor names the root it succeeds', root.id, c.policyChild.prev);
   const child = await policyId(c.policyChild, root.id);
   expect('space policy child transcript', toHex(child.bytes), c.policyChild.transcriptHex);
   expect('space policy child signature', toHex(child.sig), c.policyChild.signatureHex);
-  expect('space policy child id', toHex(child.id), c.policyChild.idHex);
+  expect('space policy child id', child.id, c.policyChild.id);
 }
 
 if (!checked) {

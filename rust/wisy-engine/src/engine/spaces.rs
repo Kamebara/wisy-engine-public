@@ -74,7 +74,7 @@ impl Engine {
         let mut policy = SpacePolicy {
             version: space::SPACE_POLICY_VERSION,
             space_id: draft.space_id.clone(),
-            prev: to_prev(&draft.prev)?,
+            prev: draft.prev.clone(),
             updated_at: draft.updated_at.clone(),
             managers: to_managers(&draft.managers)?,
             signer_did: self.did.clone(),
@@ -146,9 +146,9 @@ pub fn verify_space_policy(
     .map_err(space_refused)
 }
 
-/// A policy's own id — what its successor names as `prev`.
-pub fn space_policy_id(policy: &EngineSpacePolicy) -> Result<Vec<u8>> {
-    Ok(space::space_policy_id(&to_policy(policy)?).to_vec())
+/// A policy's own id — what its successor names as `prev`, and the rkey it is published at.
+pub fn space_policy_id(policy: &EngineSpacePolicy) -> Result<String> {
+    Ok(space::space_policy_id(&to_policy(policy)?))
 }
 
 /// The policy in force, computed from every policy held for the Space.
@@ -221,25 +221,11 @@ fn from_profile(p: &SpaceProfile) -> EngineSpaceProfile {
     }
 }
 
-/// A named parent, at the exact width the chain is defined to be.
-///
-/// ⚠ A wrong-length value is refused rather than padded: a truncated id would name a policy that does
-/// not exist, and the chain would silently stop one link short of the truth.
-fn to_prev(prev: &Option<Vec<u8>>) -> Result<Option<[u8; 32]>> {
-    match prev {
-        None => Ok(None),
-        Some(bytes) => Ok(Some(to_array::<32>(
-            bytes,
-            "a space policy parent id must be 32 bytes",
-        )?)),
-    }
-}
-
 fn to_policy(p: &EngineSpacePolicy) -> Result<SpacePolicy> {
     Ok(SpacePolicy {
         version: p.version,
         space_id: p.space_id.clone(),
-        prev: to_prev(&p.prev)?,
+        prev: p.prev.clone(),
         updated_at: p.updated_at.clone(),
         managers: to_managers(&p.managers)?,
         signer_did: p.signer_did.clone(),
@@ -255,7 +241,7 @@ fn from_policy(p: &SpacePolicy) -> EngineSpacePolicy {
     EngineSpacePolicy {
         version: p.version,
         space_id: p.space_id.clone(),
-        prev: p.prev.map(|h| h.to_vec()),
+        prev: p.prev.clone(),
         updated_at: p.updated_at.clone(),
         managers: p
             .managers

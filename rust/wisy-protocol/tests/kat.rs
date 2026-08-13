@@ -172,14 +172,12 @@ struct SpacePolicyVec {
     #[serde(rename = "signingSeedHex")]
     signing_seed_hex: String,
     managers: Vec<SpaceManagerVec>,
-    #[serde(rename = "prevHex")]
-    prev_hex: Option<String>,
+    prev: Option<String>,
     #[serde(rename = "transcriptHex")]
     transcript_hex: String,
     #[serde(rename = "signatureHex")]
     signature_hex: String,
-    #[serde(rename = "idHex")]
-    id_hex: String,
+    id: String,
 }
 
 #[derive(Deserialize)]
@@ -1275,7 +1273,7 @@ fn a_spaces_profile_and_policy_chain_are_pinned() {
         "profile id"
     );
 
-    let build = |p: &SpacePolicyVec, prev: Option<[u8; 32]>| {
+    let build = |p: &SpacePolicyVec, prev: Option<String>| {
         let signing = key(&p.signing_seed_hex);
         let mut policy = SpacePolicy {
             version: p.version,
@@ -1301,7 +1299,7 @@ fn a_spaces_profile_and_policy_chain_are_pinned() {
         );
         policy.signature = sign_space_policy(&signing, &policy);
         assert_eq!(hex(&policy.signature), p.signature_hex, "policy signature");
-        assert_eq!(hex(&space_policy_id(&policy)), p.id_hex, "policy id");
+        assert_eq!(space_policy_id(&policy), p.id, "policy id");
         policy
     };
 
@@ -1309,8 +1307,8 @@ fn a_spaces_profile_and_policy_chain_are_pinned() {
     // ⚡ Recomputed rather than read: the vector's `prevHex` and the engine's own id of the root must
     // be the same value, which is the whole of what a chain claims.
     assert_eq!(
-        Some(hex(&space_policy_id(&root))),
-        c.policy_child.prev_hex,
+        Some(space_policy_id(&root)),
+        c.policy_child.prev,
         "the successor names the root it succeeds"
     );
     build(&c.policy_child, Some(space_policy_id(&root)));

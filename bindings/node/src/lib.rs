@@ -950,9 +950,9 @@ pub fn verify_space_policy(
 /// binding's byte fields cross as typed arrays. Handing back something that has to be converted first
 /// is a step a caller can only get wrong.
 #[napi(js_name = "spacePolicyId")]
-pub fn space_policy_id(env: Env, policy: JsUnknown) -> Result<Buffer> {
+pub fn space_policy_id(env: Env, policy: JsUnknown) -> Result<String> {
     let policy: engine::EngineSpacePolicy = env.from_js_value(policy)?;
-    Ok(engine::space_policy_id(&policy).map_err(to_napi)?.into())
+    engine::space_policy_id(&policy).map_err(to_napi)
 }
 
 /// The policy in force, computed from every policy held for the Space.

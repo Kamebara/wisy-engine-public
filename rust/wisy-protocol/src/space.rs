@@ -156,7 +156,11 @@ pub struct SpacePolicy {
     /// ⚡⚡ **The chain, and the reason there is no `seq` here.** A number says *later*; this says
     /// *later than exactly this record*, which is the only form of the statement a second reader can
     /// check without knowing what the first one had already seen.
-    pub prev: Option<[u8; 32]>,
+    ///
+    /// ⚡ A string in the same encoding as [`space_id`], because it is also the **record's address**:
+    /// every link in a chain has to sit at its own rkey, or publishing a successor would overwrite
+    /// the record it succeeds and the chain would have no root to start from.
+    pub prev: Option<String>,
     /// When the signer says they wrote it (ISO-8601, opaque).
     pub updated_at: String,
     /// The keys this policy authorises, besides the genesis key, which is authorised by construction.
@@ -199,9 +203,9 @@ pub enum SpaceRefusal {
     /// settled by [`space_policy_head`]. This is a policy naming a **different** parent — so it
     /// belongs somewhere else in the chain, and honouring it here would splice two histories.
     ChainDidNotFollow {
-        /// The parent the record names, hex, or `None` if it claims to be the root.
+        /// The parent the record names, or `None` if it claims to be the root.
         claimed: Option<String>,
-        /// The parent it was checked against, hex, or `None` at the root.
+        /// The parent it was checked against, or `None` at the root.
         expected: Option<String>,
     },
     /// The policy names more managers than [`MAX_SPACE_MANAGERS`].
@@ -437,7 +441,7 @@ pub fn space_policy_transcript(p: &SpacePolicy) -> Vec<u8> {
     let mut w = transcript(space_policy_domain())
         .u64(p.version as u64)
         .text(&p.space_id)
-        .opt_field(p.prev.as_ref().map(|h| h.as_slice()))
+        .opt_text(p.prev.as_deref())
         .text(&p.updated_at)
         .text(&p.signer_did)
         .field(&p.signer_signing_public)
@@ -475,17 +479,21 @@ pub fn space_authority(genesis_key: &[u8; 32], policy: Option<&SpacePolicy>) -> 
     keys
 }
 
-/// An authority record's own name — what its successor names as [`SpacePolicy::prev`].
+/// An authority record's own name — what its successor names as [`SpacePolicy::prev`], and the rkey
+/// it is published at.
 ///
 /// ⓘ The signature is inside it, so two policies identical in every signed field but signed by two
 /// different authorised keys are two links rather than one.
-pub fn space_policy_id(p: &SpacePolicy) -> [u8; 32] {
-    sha256(
+///
+/// ⚡ Crockford Base32, the same as [`space_id`] and for the same reason: it is an address as well as
+/// a value, and one value gets one encoding.
+pub fn space_policy_id(p: &SpacePolicy) -> String {
+    base32_crockford(&sha256(
         &transcript(space_policy_id_domain())
             .field(&space_policy_transcript(p))
             .field(&p.signature)
             .into_bytes(),
-    )
+    ))
 }
 
 /// Verify a Space policy as the successor of the parent it names.
@@ -524,8 +532,8 @@ pub fn verify_space_policy(
     let expected = parent.map(space_policy_id);
     if p.prev != expected {
         return Err(SpaceRefusal::ChainDidNotFollow {
-            claimed: p.prev.as_ref().map(hex32),
-            expected: expected.as_ref().map(hex32),
+            claimed: p.prev.clone(),
+            expected,
         });
     }
     if !space_authority(genesis_key, parent).contains(&p.signer_signing_public) {
@@ -563,10 +571,6 @@ pub fn space_policy_head<'a>(
         }
     }
     current
-}
-
-fn hex32(bytes: &[u8; 32]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 #[cfg(test)]

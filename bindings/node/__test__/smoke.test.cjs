@@ -93,7 +93,7 @@ test('a Space is founded, replicated and spoken for through the binding', () => 
 
   // ⚡⚡ **The fault this replaced.** Two managers both answering one parent is a fork, and both of
   // them were entitled to write it — so what must never decide is which copy a reader saw first.
-  const parent = spacePolicyId(policy);
+  const parent = spacePolicyId(policy);  // a Crockford Base32 id, and the successor's rkey
   const child = (engine, at) => engine.signSpacePolicy({
     spaceId, prev: parent, updatedAt: at, managers: [],
   });
