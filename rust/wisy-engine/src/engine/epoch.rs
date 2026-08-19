@@ -51,6 +51,20 @@ impl Engine {
             params.previous_member_set_hash.as_deref(),
             params.previous_branch_id.as_deref(),
         )?;
+        // ⚡⚡ **The gate a newcomer just spent is retired here, not by whoever called** (D32.1h). There
+        // is exactly one policy such a transition may carry, `verify_epoch_transition` computes it and
+        // refuses anything else, and asking three bindings and every client to arrive at it
+        // independently is precisely how the rule was lost the first time: *one code, one entry* was
+        // settled and proved in July 2026 and disappeared into a client that carried the predecessor's
+        // policy forward without thinking about it.
+        //
+        // ⚠ **So a rotation and an admission cannot be one mint**, and neither could they before this
+        // — the verifier refuses that pair whoever composes it. A channel hangs its next door in a mint
+        // of its own, which is also the only way the new sealed seed reaches the record.
+        let params = EngineProvisionParams {
+            policy: retire_spent_gate(params.policy, &params.admissions),
+            ..params
+        };
         let policy = to_policy(&params.policy)?;
         let epoch_key = generate_epoch_key()?;
         let created_by = self.did.clone();
@@ -1131,3 +1145,34 @@ impl Engine {
         }
     }
 }
+
+/// The rules an epoch carries when somebody entered it through the channel's gate — D32.1h's
+/// *one code, one entry*, applied where a bundle is composed rather than where one is judged.
+///
+/// ⚡⚡ **A gate admits one arrival and does not survive it.** Whether a code was redeemed *somewhere
+/// else* is knowable by nobody without a consensus this protocol refuses to build, so single-use
+/// cannot be a property the artefact carries. But *this* transition entering by the gate is a fact
+/// about bytes in hand, and `verify_epoch_transition` computes the one policy that may follow — this
+/// derives the same value, so a caller cannot mint a record its own readers will refuse.
+///
+/// ⚠⚠ **`invite`, not `closed` and not `open`.** The channel wanted a door rather than a wall, so a
+/// member may still vouch somebody in; opening it would turn a spent lock into no lock at all.
+///
+/// ⓘ Idempotent by construction: a caller that already passed the retired rules is not `gated`, so
+/// there is nothing to retire and nothing to get wrong by calling twice.
+fn retire_spent_gate(policy: EnginePolicy, admissions: &[EngineAdmission]) -> EnginePolicy {
+    let entered_by_the_gate = admissions
+        .iter()
+        .any(|a| a.capability.mode == GATE_ADMIT_MODE);
+    if policy.join != "gated" || !entered_by_the_gate {
+        return policy;
+    }
+    EnginePolicy {
+        join: "invite".to_string(),
+        gate: None,
+        ..policy
+    }
+}
+
+/// How an admission naming the gate spells its mode on the wire.
+const GATE_ADMIT_MODE: &str = "gate";

@@ -430,7 +430,55 @@ fn a_gate_is_created_signed_and_spent_and_no_call_touches_an_epoch_key() {
         .bob
         .redeem_capability(&cap, &w.genesis, &w.with_bob)
         .unwrap();
-    bob_arrives(&mut w, policy, proof);
+    let second = bob_arrives(&mut w, policy.clone(), proof);
+
+    // ⛔⛔ **D32.1h: one code, one entry — and the epoch says so itself.** Bob's own client passed the
+    // channel's *gated* rules in, exactly as a carry-forward client would, and the epoch it minted
+    // carries no gate. ⓘ Derived by the engine rather than by the caller, because asking three
+    // bindings and every client to arrive at the one legal value independently is how this rule was
+    // lost the first time.
+    assert_eq!(second.policy.join, "invite");
+    assert!(second.policy.gate.is_none());
+    // ⚡ And nothing else moved with it: retiring a door is not a licence to restate the governance.
+    assert_eq!(second.policy.may_mint, policy.may_mint);
+    assert_eq!(second.policy.may_admit, policy.may_admit);
+    assert_eq!(second.policy.may_change_policy, policy.may_change_policy);
+    assert_eq!(second.policy.rules_version, policy.rules_version);
+
+    // ⛔ The same code, offered a second time against the epoch it opened, buys nothing: the rules Bob
+    // arrived under name no gate, so there is no door left for the seed to be checked against.
+    assert!(issue_gate_capability(
+        &chan(),
+        &second,
+        &created.sealed_seed,
+        SECRET,
+        "did:plc:carol",
+        0,
+        FAR_FUTURE,
+    )
+    .is_err());
+}
+
+#[test]
+fn a_gate_stands_through_a_mint_that_admits_nobody() {
+    // ⚡ The other half of D32.1h, and without it the rule reads as *a gated channel may not re-key*.
+    // A gate is spent by an **arrival**; an ordinary mint over the same members carries it forward.
+    let created = create_gate("epoch-code", SECRET).unwrap();
+    let policy = gated_by(created.gate.clone());
+    let mut w = outside(policy.clone());
+
+    let again = provision_admitting(
+        &mut w.alice,
+        2,
+        Some(&w.genesis),
+        policy.clone(),
+        vec![w.am.clone()],
+        vec![],
+    )
+    .unwrap();
+
+    assert_eq!(again.policy.join, "gated");
+    assert_eq!(again.policy.gate, policy.gate);
 }
 
 #[test]

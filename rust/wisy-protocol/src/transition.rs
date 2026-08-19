@@ -216,6 +216,12 @@ pub enum Refusal {
     NotPermittedToMint(String),
     /// The epoch rewrites the channel's rules, and the previous policy does not let its minter do so.
     NotPermittedToChangeTheRules(String),
+    /// The epoch admits somebody through a gate and does not retire that gate (D32.1h).
+    ///
+    /// ⚡⚡ Not an authority failure — **no authority would help**. The rules a spent gate leaves
+    /// behind are the one policy a transition may state without being permitted to change anything,
+    /// and equally the only one it may state at all.
+    GateNotRetired,
     /// The minter is a member, and the previous policy does not let them admit anybody.
     NotPermittedToAdmit(String),
     /// The channel is closed and this epoch adds somebody.
@@ -426,6 +432,9 @@ impl Refusal {
             Refusal::NotPermittedToChangeTheRules(_) => {
                 "its minter is not allowed to change this channel's rules"
             }
+            Refusal::GateNotRetired => {
+                "it admits somebody by the gate and leaves the gate standing"
+            }
             Refusal::NotPermittedToAdmit(_) => "its minter is not allowed to admit anybody here",
             Refusal::ChannelIsClosed => "the channel is closed and this epoch adds someone",
             Refusal::SelfAdmissionIsNotJustThemselves(_) => {
@@ -566,6 +575,11 @@ impl core::fmt::Display for Refusal {
             Refusal::NotPermittedToAdmit(did) => {
                 write!(f, "{did} is not allowed to admit anybody to this channel")
             }
+            Refusal::GateNotRetired => write!(
+                f,
+                "a gate admits one arrival: this epoch enters by it and has to leave the channel with \
+                 no gate and `join: invite`",
+            ),
             Refusal::ChannelIsClosed => {
                 write!(f, "the channel is closed and this epoch adds someone")
             }
@@ -793,6 +807,18 @@ pub fn verify_epoch_transition(
         .cloned()
         .collect();
 
+    // ⚡⚡ **A gate admits one arrival, and the transition that spends it says so** (D32.1h). The rules
+    // this leaves behind are computed rather than chosen, so `next.policy` has exactly one legal value
+    // whenever somebody enters by the gate — which is what makes single-use a property a verifier can
+    // check without knowing anything about redemptions anywhere else.
+    //
+    // ⚡ **Where a gate is spent the policy question is settled by this rule instead of by authority**,
+    // for both minters alike: there is nothing left to permit, because there is nothing left to
+    // choose. ⇒ the two branches below skip their policy check entirely, and the value is pinned
+    // *after* the door has been checked, so a transition that is faulty in some other way says so in
+    // its own words rather than in this one's.
+    let spent = spent_gate(policy, &added);
+
     match minters_role {
         Some(role) => {
             if !policy.may_mint.permits(next.created_by, role, creator_did) {
@@ -805,7 +831,10 @@ pub fn verify_epoch_transition(
             // the chain for everybody — no key leaked and the channel dead. ⇒ every field, one
             // authority, and it is the **predecessor's**, which is how it governs itself without
             // recursing.
-            if next.policy != policy
+            // ⓘ `spent.is_none()`, because the one rewrite a spent gate *compels* is not a change
+            // anybody chose and no authority would help — it is pinned below, for everybody.
+            if spent.is_none()
+                && next.policy != policy
                 && !policy
                     .may_change_policy
                     .permits(next.created_by, role, creator_did)
@@ -833,7 +862,13 @@ pub fn verify_epoch_transition(
             // policy is a predicate over a set this minter is not in, so for them **none of it has a
             // value** — the same sentence that made `selfAdmit` this branch's rule rather than an
             // exception to the others. A newcomer arrives under the rules that admitted them.
-            if next.policy != policy {
+            //
+            // ⚡⚡ **And retiring the gate they just spent is not an exception to that.** They are not
+            // permitted to change the rules; they are *required* to state one specific consequence,
+            // which every reader recomputes and none of them has to trust. ⇒ **the exemption is
+            // exactly `gate: null` + `join: invite` and no wider** — a newcomer allowed to name a
+            // *new* gate would own the door from the moment they walked through it.
+            if spent.is_none() && next.policy != policy {
                 return Err(Refusal::NotPermittedToChangeTheRules(
                     next.created_by.to_string(),
                 ));
@@ -867,9 +902,49 @@ pub fn verify_epoch_transition(
         issuer_signing_fps,
     )?;
 
+    // ⛔⛔ **Last, and no authority excuses it** (D32.1h). A creator holding `mayChangePolicy` may not
+    // enter by the gate and leave it standing either — *the door was spent* is a fact about what this
+    // transition did, not a permission somebody holds. ⓘ Placed after the door so that a transition
+    // with no proof at all is refused for having no proof, which is the fault worth reporting.
+    if let Some(retired) = &spent {
+        if next.policy != retired {
+            return Err(Refusal::GateNotRetired);
+        }
+    }
+
     // `BTreeMap` iterates in key order, so both lists are already DID-sorted and two clients that
     // agree on the sets agree on the delta byte for byte.
     Ok(TransitionDelta { added, removed })
+}
+
+/// The rules a `gated` channel is left with by the transition that spends its gate — or `None` when
+/// no gate was spent and the policy is simply carried forward (D32.1h).
+///
+/// ⚡⚡ **One code, one entry, as a verifier rule rather than an act somebody remembers to perform.**
+/// Whether a code has been redeemed *elsewhere* needs agreement about the set of redemptions, which
+/// is the consensus [`Q22.2`] refuses to build — but *this* transition entering by the gate is a fact
+/// about bytes in hand, and a rule that the gate does not survive it needs nobody's agreement. ⓘ Which
+/// is why the answer is **computed**, not compared against a claim: there is one legal successor
+/// policy and every reader derives the same one.
+///
+/// ⚠⚠ **`Join::Invite` and not `Join::Closed`.** The channel wanted a door, not a wall — after the
+/// code is spent a member may still vouch somebody in, which is the same fail-towards-fewer direction
+/// every other unbuilt door falls in. ⓘ And not `Open`, which would turn a spent lock into no lock.
+///
+/// ⚠ **The next code cannot be minted here, and that is a property of where a gate lives.** The verify
+/// key is in the policy, but the seed a joiner has to reach is sealed on the **channel record**, in
+/// the creator's repository, whose server refuses a write signed by anybody else. So a joiner can
+/// retire a door and cannot hang one ⇒ the channel's owner issues the next code, which is D32.1h's
+/// *one-time is an act the issuer performs* arriving at its real cost.
+fn spent_gate(policy: &Policy, added: &[String]) -> Option<Policy> {
+    if policy.join != Join::Gated || added.is_empty() {
+        return None;
+    }
+    Some(Policy {
+        join: Join::Invite,
+        gate: None,
+        ..policy.clone()
+    })
 }
 
 /// The membership this transition starts from, arrives at, and the newcomers between them.
@@ -2058,7 +2133,18 @@ mod tests {
             entry("did:plc:bbb", Role::Member),
             entry("did:plc:zzz", Role::Member),
         ];
-        let mut next = view(2, Some("chan_epoch_1"), minter, &after, policy);
+        // ⚡ D32.1h: a gated predecessor plus an arrival means the epoch carries the retired rules, so
+        // the helper states what a lawful transition states. ⓘ The rule itself is asserted directly in
+        // `a_gate_admits_one_arrival_and_does_not_survive_it` — a fixture that computes the rule under
+        // test would otherwise be the only thing checking it.
+        let carried = spent_gate(policy, &["did:plc:zzz".to_string()]);
+        let mut next = view(
+            2,
+            Some("chan_epoch_1"),
+            minter,
+            &after,
+            carried.as_ref().unwrap_or(policy),
+        );
         next.admissions = admissions;
         verify_epoch_transition(
             &view(1, None, CREATOR, &before, policy),
@@ -2765,6 +2851,15 @@ mod tests {
             entry("did:plc:bbb", Role::Member),
         ];
 
+        // ⚡ D32.1h: entering by the gate retires it, so the epoch the arrival signs carries the
+        // retired rules. ⓘ Not an authority this newcomer has — it is the one value every reader
+        // computes for them.
+        let retired = Policy {
+            join: Join::Invite,
+            gate: None,
+            ..policy.clone()
+        };
+
         let arrive = |after: &[MemberSetEntry]| {
             let cap = gate_cap("did:plc:zzz", &key);
             let cap_id = capability_id(&cap);
@@ -2775,7 +2870,7 @@ mod tests {
                 redemption,
                 redemption_signature: &UNREAD,
             }];
-            let mut next = view(2, Some("chan_epoch_1"), "did:plc:zzz", after, &policy);
+            let mut next = view(2, Some("chan_epoch_1"), "did:plc:zzz", after, &retired);
             next.admissions = &admissions;
             verify_epoch_transition(
                 &view(1, None, CREATOR, &before, &policy),
@@ -2877,6 +2972,110 @@ mod tests {
         assert_eq!(
             carry(&gated(key.clone()), "did:plc:bbb").unwrap().added,
             vec!["did:plc:zzz"]
+        );
+    }
+
+    #[test]
+    fn a_gate_admits_one_arrival_and_does_not_survive_it() {
+        // ⛔⛔ **D32.1h, and the whole of what `one code, one entry` now means.** Single-use cannot be a
+        // property the artefact carries — knowing whether a code was redeemed *elsewhere* needs the
+        // consensus Q22.2 refuses to build. What a verifier *can* see is this transition entering by
+        // the gate, and a rule that the gate does not survive it needs nobody's agreement.
+        //
+        // ⓘ Every assertion here is against `verify_epoch_transition` directly rather than through
+        // `admitting_as`, whose fixture computes the retirement — otherwise the helper would be the
+        // only thing asserting the rule it implements.
+        let key = gate_key();
+        let policy = gated(key.clone());
+        let retired = Policy {
+            join: Join::Invite,
+            gate: None,
+            ..policy.clone()
+        };
+        let before = [
+            entry(CREATOR, Role::Operator),
+            entry("did:plc:bbb", Role::Member),
+        ];
+        let after = [
+            entry(CREATOR, Role::Operator),
+            entry("did:plc:bbb", Role::Member),
+            entry("did:plc:zzz", Role::Member),
+        ];
+
+        let enter = |minter: &str, leaves: &Policy| {
+            let cap = gate_cap("did:plc:zzz", &key);
+            let cap_id = capability_id(&cap);
+            let redemption = spend_at_two(&cap, &cap_id);
+            let admissions = [Admission {
+                capability: cap,
+                capability_signature: &UNREAD,
+                redemption,
+                redemption_signature: &UNREAD,
+            }];
+            let mut next = view(2, Some("chan_epoch_1"), minter, &after, leaves);
+            next.admissions = &admissions;
+            verify_epoch_transition(
+                &view(1, None, CREATOR, &before, &policy),
+                &next,
+                CREATOR,
+                PARENT,
+                &resolved(),
+            )
+        };
+
+        // ⚡ The positive control: the same proof, the same minter, the gate retired ⇒ accepted.
+        assert_eq!(
+            enter("did:plc:bbb", &retired).unwrap().added,
+            vec!["did:plc:zzz"]
+        );
+
+        // ⛔ Carrying the gate forward is what every build did until now, and it is the fault.
+        assert_eq!(enter("did:plc:bbb", &policy), Err(Refusal::GateNotRetired));
+
+        // ⛔⛔ **The creator holds `mayChangePolicy` and it does not help**, which is the difference
+        // between a permission and a consequence: the door was spent, and that is a fact about what
+        // this transition did rather than something anybody is allowed to decide.
+        assert_eq!(enter(CREATOR, &policy), Err(Refusal::GateNotRetired));
+
+        // ⛔⛔ **The exemption is exactly `null` and no wider.** A joiner naming a gate of their own
+        // would own the door from the moment they walked through it — enter once on a leaked code,
+        // then admit anybody for nothing.
+        let mine = gated(b64(
+            &sign::Ed25519KeyPair::from_seed(&[9u8; sign::KEY_LEN]).public_bytes()
+        ));
+        assert_eq!(enter("did:plc:bbb", &mine), Err(Refusal::GateNotRetired));
+
+        // ⛔ Nor `open`, which would turn a spent lock into no lock at all.
+        assert_eq!(enter("did:plc:bbb", &open()), Err(Refusal::GateNotRetired));
+
+        // ⛔ Nor anything else riding along with the retirement — one field of governance moved under
+        // cover of a change nobody had to authorise is exactly what the narrow shape exists to stop.
+        let widened = Policy {
+            may_change_policy: Authority::AnyMember,
+            ..retired.clone()
+        };
+        assert_eq!(enter("did:plc:bbb", &widened), Err(Refusal::GateNotRetired));
+    }
+
+    #[test]
+    fn a_gate_stands_through_a_mint_that_admits_nobody() {
+        // ⚡ The other half, and without it the rule above would read as *a gated channel may not
+        // rotate*. A gate is spent by an **arrival**, so an ordinary re-key — a member minting the next
+        // epoch with the same set — carries the door forward untouched.
+        let key = gate_key();
+        let policy = gated(key);
+        let members = [
+            entry(CREATOR, Role::Operator),
+            entry("did:plc:bbb", Role::Member),
+        ];
+        assert_eq!(
+            step(
+                &view(1, None, CREATOR, &members, &policy),
+                &view(2, Some("chan_epoch_1"), "did:plc:bbb", &members, &policy),
+            )
+            .unwrap()
+            .added,
+            Vec::<String>::new()
         );
     }
 
