@@ -25,7 +25,7 @@ use serde::Deserialize;
 
 use wisy_crypto::aead;
 use wisy_crypto::ecdh::EcdhKeyPair;
-use wisy_crypto::encoding::base32_crockford;
+use wisy_crypto::encoding::{b64, base32_crockford};
 use wisy_crypto::mlkem::MlKemKeyPair;
 use wisy_crypto::sign::Ed25519KeyPair;
 use wisy_protocol::capability::{
@@ -34,13 +34,14 @@ use wisy_protocol::capability::{
 };
 use wisy_protocol::channel::ChannelIdentity;
 use wisy_protocol::conformance::{catalog, CatalogEntry};
+use wisy_protocol::gate::open_gate_code;
 use wisy_protocol::identity::{fingerprints_from_public, Identity};
 use wisy_protocol::member_set::{compute_member_set, MemberSetEntry, Role};
 use wisy_protocol::message::{
     advance_chain_key, derive_chain_root, message_key_at, message_signing_transcript, seal_v2,
     RatchetPos, SealedMessage,
 };
-use wisy_protocol::policy::{Authority, Gate, GateKind, Join, Policy};
+use wisy_protocol::policy::{Authority, Gate, GateKind, Join, Policy, SealedCode};
 use wisy_protocol::quote::{open_quote, quote_key, seal_quote, QuotedParent, SealedQuote};
 use wisy_protocol::refs::{derive_channel_ref, derive_channel_tag, derive_invitee_ref};
 use wisy_protocol::sealing::{open_channel_field, SealedField};
@@ -115,6 +116,8 @@ struct Protocol5 {
     device_signature: Vec<DeviceSignatureVec>,
     #[serde(rename = "sealedField")]
     sealed_field: Vec<SealedFieldVec>,
+    #[serde(rename = "gateCode")]
+    gate_code: Vec<GateCodeVec>,
     #[serde(rename = "admissionCapability")]
     admission_capability: Vec<CapabilityVec>,
     #[serde(rename = "admissionRedemption")]
@@ -361,6 +364,21 @@ struct SealedFieldVec {
     #[serde(rename = "nonceHex")]
     nonce_hex: String,
     plaintext: String,
+    #[serde(rename = "ciphertextHex")]
+    ciphertext_hex: String,
+}
+
+#[derive(Deserialize)]
+struct GateCodeVec {
+    #[serde(rename = "epochKeyHex")]
+    epoch_key_hex: String,
+    #[serde(rename = "epochKeyCommitment")]
+    epoch_key_commitment: String,
+    #[serde(rename = "createdBy")]
+    created_by: String,
+    #[serde(rename = "nonceHex")]
+    nonce_hex: String,
+    code: String,
     #[serde(rename = "ciphertextHex")]
     ciphertext_hex: String,
 }
@@ -820,6 +838,41 @@ fn a_sealed_field_matches_the_independent_oracle() {
             other => panic!("unknown sealed-field purpose {other:?}"),
         };
         assert_eq!(opened.expect("the oracle's ciphertext opens"), c.plaintext);
+    }
+}
+
+/// The gate code an epoch publishes for its own members, against bytes a second author sealed.
+///
+/// ⚡⚡ **The whole of *the losing fork's code does not open* is in this vector.** The key is derived
+/// from the epoch root and bound to that epoch's commitment and minter, so a rival at the same height
+/// — a different root, a different commitment — produces an envelope these bytes cannot be read from.
+/// ⓘ Asserted through `open`, like every other sealed field here: the nonce is drawn on seal, so the
+/// pinnable direction is the one a reader runs.
+#[test]
+fn a_gate_code_matches_the_independent_oracle() {
+    let v = protocol5();
+    assert!(!v.gate_code.is_empty());
+    for c in &v.gate_code {
+        let sealed = SealedCode {
+            iv: b64(&from_hex(&c.nonce_hex)),
+            ciphertext: b64(&from_hex(&c.ciphertext_hex)),
+        };
+        let opened = open_gate_code(
+            &from_hex(&c.epoch_key_hex),
+            &c.epoch_key_commitment,
+            &c.created_by,
+            &sealed,
+        );
+        assert_eq!(*opened.expect("the oracle's ciphertext opens"), c.code);
+
+        // ⛔ And the binding, in the direction that matters: another epoch's minter reads nothing.
+        assert!(open_gate_code(
+            &from_hex(&c.epoch_key_hex),
+            &c.epoch_key_commitment,
+            "did:plc:somebody-else",
+            &sealed,
+        )
+        .is_err());
     }
 }
 
@@ -1390,6 +1443,9 @@ fn policy_of(p: &PolicyVec) -> Policy {
                 other => panic!("unknown gate kind {other}"),
             },
             verify_key: g.verify_key.clone(),
+            // ⓘ The pinned vectors are all at rules version 1, where the rotating gate's fields are
+            // outside the transcript. A vector that exercised them would have to carry them.
+            secrets: None,
         }),
         may_mint: authority_of(&p.may_mint),
         may_admit: authority_of(&p.may_admit),

@@ -36,7 +36,7 @@ use crate::info::{
     epoch_bundle_domain, epoch_ref_body_domain, epoch_ref_key_info, fork_vote_domain,
     fork_withdrawal_domain, identity_domain, identity_record_id_domain, identity_rotation_domain,
 };
-use crate::policy::Policy;
+use crate::policy::{Policy, RULES_VERSION_ROTATING_GATE};
 use crate::transition::Admission;
 use wisy_crypto::aead::{self, NONCE_LEN};
 use wisy_crypto::error::{CryptoError, Result};
@@ -249,14 +249,33 @@ pub fn device_bundle_signing_transcript(h: &DeviceBundleHeader) -> Vec<u8> {
 /// that it is no longer optional and no longer an ECDH point: a verifier reads an **Ed25519 verify
 /// key** off the predecessor's signed policy and checks a capability against it. ⓘ `selfAdmit` left
 /// the transcript with the field; it was `invite` with the signature omitted.
+///
+/// ⚡⚡ **The rotating gate's three fields are written only at [`RULES_VERSION_ROTATING_GATE`] and
+/// above, and that is the whole compatibility story** (D32.1j). Appending them unconditionally would
+/// have changed the bytes under **every** signature already published, including protocol-4 records —
+/// so the version that names the arithmetic also decides the shape, and it is the first field of this
+/// transcript. ⓘ Not a downgrade surface: a policy cannot lower its own `rulesVersion`
+/// ([`crate::transition::Refusal::RulesVersionWentBackwards`]), so the shorter shape is reachable only
+/// by a channel that has always been on it.
 fn policy_transcript(w: Writer, p: &Policy) -> Writer {
-    w.u64(p.rules_version as u64)
+    let w = w
+        .u64(p.rules_version as u64)
         .text(p.join.as_wire())
         .opt_text(p.gate.as_ref().map(|g| g.kind.as_wire()))
         .opt_text(p.gate.as_ref().map(|g| g.verify_key.as_str()))
         .text(p.may_mint.as_wire())
         .text(p.may_admit.as_wire())
-        .text(p.may_change_policy.as_wire())
+        .text(p.may_change_policy.as_wire());
+    if p.rules_version < RULES_VERSION_ROTATING_GATE {
+        return w;
+    }
+    let s = p.gate.as_ref().and_then(|g| g.secrets.as_ref());
+    w.opt_text(s.map(|s| s.sealed_seed.salt.as_str()))
+        .opt_text(s.map(|s| s.sealed_seed.iv.as_str()))
+        .opt_text(s.map(|s| s.sealed_seed.ciphertext.as_str()))
+        .opt_text(s.map(|s| s.code.iv.as_str()))
+        .opt_text(s.map(|s| s.code.ciphertext.as_str()))
+        .u64(s.map_or(0, |s| s.not_after))
 }
 
 /// Sign a protocol-5 epoch-bundle header with the provisioner's Ed25519 key.
@@ -851,7 +870,10 @@ pub fn decrypt_epoch_ref(epoch_key: &[u8; 32], env: &EpochRefEnvelope) -> Result
 mod tests {
     use super::*;
     use crate::capability::{AdmitCapability, AdmitMode, Redemption};
-    use crate::policy::{Authority, Gate, GateKind, Join};
+    use crate::passphrase::PassphraseEnvelope;
+    use crate::policy::{
+        Authority, Gate, GateKind, GateSecrets, Join, SealedCode, RULES_VERSION_FLOOR,
+    };
 
     fn wrapped(member_byte: u8, kem: Option<Vec<u8>>) -> WrappedEpochKey {
         WrappedEpochKey {
@@ -1234,11 +1256,13 @@ mod tests {
         gated.gate = Some(Gate {
             kind: GateKind::EpochCode,
             verify_key: "a-gate-key".into(),
+            secrets: None,
         });
         let mut keyed = base.clone();
         keyed.gate = Some(Gate {
             kind: GateKind::Question,
             verify_key: "a-gate-key".into(),
+            secrets: None,
         });
         // ⚡⚡ **The rotation case, and it is what makes a gate revocable at all** (D32.1a). A gate's
         // verify key is what every capability is checked against, so a policy carrying a different one
@@ -1248,6 +1272,7 @@ mod tests {
         other_key.gate = Some(Gate {
             kind: GateKind::Question,
             verify_key: "a-different-gate-key".into(),
+            secrets: None,
         });
 
         for edited in [
@@ -1272,6 +1297,94 @@ mod tests {
         // describes what this engine does with it and not what a client shows a person.
         let keyed_signature = sign_device_bundle(&signing, &device_bundle(&keyed));
         assert!(verify_device_bundle(&public, &device_bundle(&gated), &keyed_signature).is_err());
+    }
+
+    #[test]
+    fn every_field_of_a_rotating_gate_is_signed_and_only_above_its_version() {
+        // ⛔⛔ **The compatibility half, and it is the whole reason these fields are conditional.**
+        // Appending them unconditionally would have moved the bytes under every signature already
+        // published — so the shape is decided by `rulesVersion`, which is the transcript's first field.
+        let signing = Ed25519KeyPair::from_seed(&[8u8; 32]);
+        let public = signing.public_bytes();
+
+        let secrets = |not_after: u64| GateSecrets {
+            sealed_seed: PassphraseEnvelope {
+                salt: "c2FsdA==".into(),
+                iv: "aXY=".into(),
+                ciphertext: "c2VlZA==".into(),
+            },
+            code: SealedCode {
+                iv: "aXY=".into(),
+                ciphertext: "Y29kZQ==".into(),
+            },
+            not_after,
+        };
+        let with = |version: u16, s: Option<GateSecrets>| Policy {
+            rules_version: version,
+            gate: Some(Gate {
+                kind: GateKind::EpochCode,
+                verify_key: "a-gate-key".into(),
+                secrets: s,
+            }),
+            ..Policy::unrestricted()
+        };
+
+        // ⓘ At version 1 the fields are outside the transcript, so a policy carrying them signs the
+        // same bytes as one that does not. That is not a hole: `rotates_its_gate` is false there and
+        // nothing reads them — what would be a hole is the *reverse*, and it is asserted below.
+        let old = with(RULES_VERSION_FLOOR, None);
+        let old_signature = sign_device_bundle(&signing, &device_bundle(&old));
+        assert!(verify_device_bundle(
+            &public,
+            &device_bundle(&with(RULES_VERSION_FLOOR, Some(secrets(9)))),
+            &old_signature,
+        )
+        .is_ok());
+
+        // ⚡⚡ At the rotating version every one of them is under the signature — the seed a joiner
+        // opens, the code the members read, and the window nobody may widen.
+        let base = with(RULES_VERSION_ROTATING_GATE, Some(secrets(9)));
+        let signature = sign_device_bundle(&signing, &device_bundle(&base));
+        let mut later = base.clone();
+        later
+            .gate
+            .as_mut()
+            .unwrap()
+            .secrets
+            .as_mut()
+            .unwrap()
+            .not_after = 10;
+        let mut other_seed = base.clone();
+        other_seed
+            .gate
+            .as_mut()
+            .unwrap()
+            .secrets
+            .as_mut()
+            .unwrap()
+            .sealed_seed
+            .ciphertext = "b3RoZXI=".into();
+        let mut other_code = base.clone();
+        other_code
+            .gate
+            .as_mut()
+            .unwrap()
+            .secrets
+            .as_mut()
+            .unwrap()
+            .code
+            .ciphertext = "b3RoZXI=".into();
+        for edited in [
+            later,
+            other_seed,
+            other_code,
+            with(RULES_VERSION_ROTATING_GATE, None),
+        ] {
+            assert!(
+                verify_device_bundle(&public, &device_bundle(&edited), &signature).is_err(),
+                "an edited rotating gate verified against the original signature"
+            );
+        }
     }
 
     #[test]

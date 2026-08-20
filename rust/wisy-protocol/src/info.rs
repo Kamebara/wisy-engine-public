@@ -259,6 +259,19 @@ pub const LABELS: &[Label] = &[
         introduced_in: 5,
         retired_in: Some(5),
     },
+    // ⚡⚡ **What lets a member read the next code without the creator being awake** (D32.1j). The code
+    // that opens the gate of epoch N+1 is sealed under N+1's own root, so exactly the people that root
+    // was wrapped for can pass it on — and a rival branch at the same height, having drawn a different
+    // root, produces a code that does not open rather than one that merely is not shown.
+    Label {
+        name: "gate-code",
+        head: "wisy|v5|gate-code",
+        feeds: Feeds::Hkdf,
+        purpose: "the epoch's own gate code, sealed for the members that epoch was wrapped for",
+        inputs: &[text("epochKeyCommitment"), text("createdBy")],
+        introduced_in: 5,
+        retired_in: None,
+    },
     Label {
         name: "channel-tag",
         head: "wisy|v5|channel-tag",
@@ -893,6 +906,17 @@ fn channel_segs<'a>(channel: &ChannelIdentity<'a>) -> [Seg<'a>; 2] {
 
 // ⛔ `gate_wrap_info` stood here. Its row is retired rather than removed, and it has no accessor: a
 // gate receives no epoch key, so nothing may derive under that head again.
+
+/// The key one epoch's gate code is sealed under, for the members that epoch was wrapped for.
+///
+/// ⚠⚠ **Keyed on the epoch root and bound to the commitment, which has no cycle in it.** The
+/// commitment already names the channel, the height, the predecessor branch and the member set
+/// ([`epoch_key_commit_info`]), and it is computed from the root *before* any policy exists — so
+/// `root → commitment → code seal → policy → signed transcript → branchId` runs one way, where
+/// binding to the branch id could not.
+pub fn gate_code_info(epoch_key_commitment: &str, created_by: &str) -> Vec<u8> {
+    label("gate-code").render(&[Seg::Text(epoch_key_commitment), Seg::Text(created_by)])
+}
 
 /// Per-epoch opaque channel pseudonym ("channelTag").
 pub fn channel_tag_info(channel: &ChannelIdentity) -> Vec<u8> {

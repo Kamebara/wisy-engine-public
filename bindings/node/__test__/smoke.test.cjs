@@ -639,10 +639,14 @@ test('a gate is created, issued under and spent through the binding', () => {
   const alice = Engine.fromIdentitySeed('did:plc:alice', identitySeed(21));
   const bob = Engine.fromIdentitySeed('did:plc:bob', identitySeed(22));
 
-  const created = createGate('epoch-code', 'a generated code, not a chosen word');
+  // ⓘ A **question** gate, so the key this test names is the key the channel carries. Since D32.1j a
+  // code gate's key is drawn by the engine at every height — what crosses the boundary here is the
+  // gate's ABI, and a door whose key the caller states is what makes that assertable. The code
+  // lifecycle itself is asserted in the Rust suite, against the gate the engine minted.
+  const created = createGate('question', 'a generated code, not a chosen word');
   assert.equal(typeof created.gate.verifyKey, 'string');
   assert.equal(typeof created.sealedSeed.ciphertext, 'string');
-  assert.equal(created.gate.kind, 'epoch-code');
+  assert.equal(created.gate.kind, 'question');
 
   const policy = { ...defaultPolicy(), join: 'gated', gate: created.gate };
   const aliceMember = member(alice, true);

@@ -383,6 +383,23 @@ impl Engine {
         self.inner.lock().holds_branch(&channel, &branch_id)
     }
 
+    /// The code that opens one accepted record's gate — the invitation a member passes on (D32.1j).
+    ///
+    /// ⚡ Holding the root **is** the membership test, so there is no permission check: a non-member
+    /// holds no root and gets an error. ⓘ `None` where the door is not a rotating code gate.
+    ///
+    /// ⛔⛔ **Never log, screenshot or persist what this returns.** It is the channel's next
+    /// invitation, and one entry is exactly what it is worth.
+    pub fn read_gate_code(
+        &self,
+        founded_by: String,
+        channel_id: String,
+        branch_id: String,
+    ) -> Result<Option<String>, WisyError> {
+        let channel = channel_of(founded_by, channel_id);
+        Ok(self.inner.lock().read_gate_code(&channel, &branch_id)?)
+    }
+
     /// Drop a single held epoch key and every secret derived from it (zeroized). No-op if not held.
     ///
     /// ⚠⚠ **An error rather than silence** where the `epoch_id` names two records: being told a key
@@ -701,11 +718,14 @@ pub fn issue_gate_capability(
 ) -> Result<String, WisyError> {
     let channel: engine::EngineChannelIdentity = parse(&channel_json)?;
     let previous: engine::EngineBundle = parse(&previous_json)?;
-    let sealed: engine::EngineSealedGateSeed = parse(&sealed_seed_json)?;
+    // ⓘ Optional since D32.1j: a code gate publishes its own envelope on the epoch record, so this
+    // argument is what a **question** gate still needs and nothing else supplies it. ⓘ `"null"` is the
+    // JSON a caller with no envelope sends, which is what keeps the signature one string per argument.
+    let sealed: Option<engine::EngineSealedGateSeed> = parse(&sealed_seed_json)?;
     dump(&engine::issue_gate_capability(
         &channel,
         &previous,
-        &sealed,
+        sealed.as_ref(),
         &secret,
         &joiner_did,
         not_before,

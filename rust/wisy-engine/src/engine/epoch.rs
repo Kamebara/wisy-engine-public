@@ -51,21 +51,6 @@ impl Engine {
             params.previous_member_set_hash.as_deref(),
             params.previous_branch_id.as_deref(),
         )?;
-        // ⚡⚡ **The gate a newcomer just spent is retired here, not by whoever called** (D32.1h). There
-        // is exactly one policy such a transition may carry, `verify_epoch_transition` computes it and
-        // refuses anything else, and asking three bindings and every client to arrive at it
-        // independently is precisely how the rule was lost the first time: *one code, one entry* was
-        // settled and proved in July 2026 and disappeared into a client that carried the predecessor's
-        // policy forward without thinking about it.
-        //
-        // ⚠ **So a rotation and an admission cannot be one mint**, and neither could they before this
-        // — the verifier refuses that pair whoever composes it. A channel hangs its next door in a mint
-        // of its own, which is also the only way the new sealed seed reaches the record.
-        let params = EngineProvisionParams {
-            policy: retire_spent_gate(params.policy, &params.admissions),
-            ..params
-        };
-        let policy = to_policy(&params.policy)?;
         let epoch_key = generate_epoch_key()?;
         let created_by = self.did.clone();
 
@@ -88,6 +73,28 @@ impl Engine {
                 member_set_hash: &member_set_hash,
             },
         )?);
+
+        // ⚡⚡ **A code-gated channel draws a fresh door here, at every height, and the caller has no
+        // say in it** (D32.1j). There is exactly one lawful shape for the successor gate,
+        // `verify_epoch_transition` refuses anything else, and asking three bindings and every client
+        // to arrive at it independently is precisely how *one code, one entry* was lost the first
+        // time — settled and proved in July 2026, then carried forward by a client that never thought
+        // about it.
+        //
+        // ⚠⚠ **After the commitment, and that ordering is forced.** The code is sealed under this
+        // epoch's own root and bound to the commitment, so the policy cannot exist before the root
+        // does: `root → commitment → code seal → policy → signed transcript → branchId`, one way.
+        let params = EngineProvisionParams {
+            policy: mint_rotating_gate(
+                params.policy,
+                epoch_key.as_slice(),
+                &commitment,
+                &created_by,
+                params.created_at,
+            )?,
+            ..params
+        };
+        let policy = to_policy(&params.policy)?;
 
         let mut wraps: Vec<EngineWrappedKey> = Vec::new();
         let mut snapshot: Vec<EngineDeviceSnapshot> = Vec::new();
@@ -729,6 +736,50 @@ impl Engine {
             .contains_key(&(channel.clone(), EpochSlot::Published(branch_id.to_string())))
     }
 
+    /// Read the code that opens one accepted record's gate — the invitation a member passes on.
+    ///
+    /// ⚡⚡ **Holding the root *is* the membership test, so there is no permission check here.** The
+    /// code is sealed under the epoch's own key, which this engine holds only for epochs it was
+    /// wrapped into; a non-member asking gets the same answer as a tampered envelope, which is
+    /// nothing.
+    ///
+    /// ⚠⚠ **Asked by branch id, never by `epochId`.** Two rivals at one height carry two codes and
+    /// only the canonical branch's opens the canonical door — a caller that named the height would be
+    /// asking a question with two answers, and the wrong one is an invitation that quietly fails at
+    /// the far end.
+    ///
+    /// ⓘ `None` for a record whose door is not a rotating code gate: a question gate keeps its answer
+    /// with the person who chose it, and there is nothing here to read.
+    pub fn read_gate_code(
+        &self,
+        channel: &EngineChannelIdentity,
+        branch_id: &str,
+    ) -> Result<Option<String>> {
+        let held = self
+            .epoch_keys
+            .get(&(channel.clone(), EpochSlot::Published(branch_id.to_string())))
+            .ok_or(EngineError::Invalid("no root is held for this branch"))?;
+        let bundle = &self
+            .channels
+            .get(channel)
+            .and_then(|s| s.branches.get(branch_id))
+            .ok_or(EngineError::Invalid("no record is accepted at this branch"))?
+            .bundle;
+        let Some(secrets) = bundle.policy.gate.as_ref().and_then(|g| g.secrets.as_ref()) else {
+            return Ok(None);
+        };
+        let code = gate::open_gate_code(
+            held.root.as_slice(),
+            &bundle.epoch_key_commitment,
+            &bundle.created_by,
+            &SealedCode {
+                iv: secrets.code.iv.clone(),
+                ciphertext: secrets.code.ciphertext.clone(),
+            },
+        )?;
+        Ok(Some(code.to_string()))
+    }
+
     /// Drop the root of **one accepted record** and every secret derived from it, leaving every other
     /// branch of the channel exactly as it was.
     ///
@@ -1146,40 +1197,69 @@ impl Engine {
     }
 }
 
-/// The rules an epoch carries when somebody entered it through the channel's gate — D32.1h's
-/// *one code, one entry*, applied where a bundle is composed rather than where one is judged.
+/// Draw the door this epoch publishes — *one code, one entry*, applied where a bundle is composed
+/// rather than where one is judged (D32.1j).
 ///
-/// ⚡⚡ **A gate admits one arrival and does not survive it.** Whether a code was redeemed *somewhere
-/// else* is knowable by nobody without a consensus this protocol refuses to build, so single-use
-/// cannot be a property the artefact carries. But *this* transition entering by the gate is a fact
-/// about bytes in hand, and `verify_epoch_transition` computes the one policy that may follow — this
-/// derives the same value, so a caller cannot mint a record its own readers will refuse.
+/// ⚡⚡ **Every epoch of a code-gated channel, and not only the ones that admit somebody.** Single-use
+/// cannot be a property the artefact carries: *was this code redeemed elsewhere* needs agreement about
+/// the set of redemptions, which this protocol refuses to build. What it can be is a property of the
+/// **chain** — the code that opened height N verifies against nothing at N+1, because N+1 publishes a
+/// key drawn from fresh randomness. ⓘ Rotating only on admission would leave a code alive across every
+/// ordinary rekey, which is a window nobody chose and nobody can see.
 ///
-/// ⚠⚠ **`invite`, not `closed` and not `open`.** The channel wanted a door rather than a wall, so a
-/// member may still vouch somebody in; opening it would turn a spent lock into no lock at all.
+/// ⚠⚠ **The caller's `verifyKey` is overwritten and its `secrets` are ignored.** A gate a caller could
+/// name is a gate a caller could choose, and choosing this one means owning the door: the whole reason
+/// the newcomer may carry a policy change here is that there is exactly one lawful value and every
+/// reader recomputes its **shape**. ⓘ Which is why the caller states the *kind* and nothing else.
 ///
-/// ⓘ Idempotent by construction: a caller that already passed the retired rules is not `gated`, so
-/// there is nothing to retire and nothing to get wrong by calling twice.
-///
-/// ⛔⛔ **Half a rule (D32.1i, 2026-08-20, the owner's ruling).** Retiring the spent door hangs no
-/// other, and the next one cannot be hung here — sealing a seed under a secret means holding it, so a
-/// joiner minting the successor would *be* the holder of the next code. ⇒ the missing half is a
-/// **set** of gates drawn by the creator in advance, of which a redemption spends exactly one; this
-/// function is that rule with a set of size one, and generalises rather than being replaced.
-/// ⓘ Specified and not built — a policy-transcript break against a frozen Protocol 5.
-fn retire_spent_gate(policy: EnginePolicy, admissions: &[EngineAdmission]) -> EnginePolicy {
-    let entered_by_the_gate = admissions
-        .iter()
-        .any(|a| a.capability.mode == GATE_ADMIT_MODE);
-    if policy.join != "gated" || !entered_by_the_gate {
-        return policy;
+/// ⛔ **A question gate is untouched at every version.** An answer is meant to persist and rotating it
+/// at each height would mean re-telling everybody the question; its lifecycle is its owner's, and
+/// `create_gate` still serves it.
+fn mint_rotating_gate(
+    policy: EnginePolicy,
+    epoch_key: &[u8],
+    commitment: &str,
+    created_by: &str,
+    created_at: u64,
+) -> Result<EnginePolicy> {
+    if !rotates_its_gate(&policy) {
+        return Ok(policy);
     }
-    EnginePolicy {
-        join: "invite".to_string(),
-        gate: None,
+    let code = gate::draw_code()?;
+    let mut seed = Zeroizing::new([0u8; wisy_crypto::sign::KEY_LEN]);
+    wisy_crypto::random::fill(seed.as_mut())?;
+    let verify_key = wisy_crypto::sign::Ed25519KeyPair::from_seed(&seed).public_bytes();
+    let sealed_seed = passphrase::wrap_with_passphrase(seed.as_ref(), &code)?;
+    let sealed_code = gate::seal_gate_code(epoch_key, commitment, created_by, &code)?;
+
+    Ok(EnginePolicy {
+        gate: Some(EngineGate {
+            kind: GATE_CODE_KIND.to_string(),
+            verify_key: b64(&verify_key),
+            secrets: Some(EngineGateSecrets {
+                sealed_seed: super::admission::from_envelope(sealed_seed),
+                code: EngineSealedCode {
+                    iv: sealed_code.iv,
+                    ciphertext: sealed_code.ciphertext,
+                },
+                // ⚠ Derived from the epoch's own signed instant, never from a caller's now — a window
+                // a redeemer could pick is the window `notAfter` already failed to be.
+                not_after: created_at.saturating_add(GATE_WINDOW_MS),
+            }),
+        }),
         ..policy
-    }
+    })
 }
 
-/// How an admission naming the gate spells its mode on the wire.
-const GATE_ADMIT_MODE: &str = "gate";
+/// Whether this policy's door is the kind that is redrawn at every height.
+fn rotates_its_gate(policy: &EnginePolicy) -> bool {
+    policy.rules_version >= RULES_VERSION_ROTATING_GATE
+        && policy.join == "gated"
+        && policy
+            .gate
+            .as_ref()
+            .is_some_and(|g| g.kind == GATE_CODE_KIND)
+}
+
+/// How a code gate spells its kind on the wire.
+const GATE_CODE_KIND: &str = "epoch-code";

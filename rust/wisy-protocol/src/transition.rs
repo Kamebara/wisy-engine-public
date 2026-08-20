@@ -46,7 +46,10 @@ use crate::capability::{
 };
 use crate::instant::representable;
 use crate::member_set::{MemberSetEntry, Role};
-use crate::policy::{Join, Policy, RULES_VERSION_CEILING, RULES_VERSION_FLOOR};
+use crate::policy::{
+    GateKind, Join, Policy, GATE_WINDOW_MS, RULES_VERSION_CEILING, RULES_VERSION_FLOOR,
+    RULES_VERSION_ROTATING_GATE,
+};
 use std::collections::BTreeMap;
 use wisy_crypto::encoding::b64_decode;
 use wisy_crypto::sign;
@@ -218,10 +221,34 @@ pub enum Refusal {
     NotPermittedToChangeTheRules(String),
     /// The epoch admits somebody through a gate and does not retire that gate (D32.1h).
     ///
-    /// ⚡⚡ Not an authority failure — **no authority would help**. The rules a spent gate leaves
-    /// behind are the one policy a transition may state without being permitted to change anything,
-    /// and equally the only one it may state at all.
-    GateNotRetired,
+    /// ⚡⚡ Not an authority failure — **no authority would help**. A code-gated channel redraws its
+    /// door at every height, which is what makes its code single-use; carrying the old key forward is
+    /// a fact about what this transition did rather than something anybody is allowed to decide.
+    GateWasNotRedrawn,
+    /// The successor names a fresh gate and publishes neither the seed that opens it nor the code
+    /// this epoch's members read. ⓘ A door nobody can be given is a channel that admits nobody, and
+    /// there is no repair for it once the epoch is signed.
+    GateIsNotPublished,
+    /// The successor gate's window is not the epoch's own instant plus the fixed span.
+    ///
+    /// ⚠⚠ **An expiry a minter could choose is the expiry this door already failed to have.** On a
+    /// gate the issuer *is* the holder, so a chosen window is one the code-holder writes for
+    /// themselves — which is why this value is arithmetic over a signed instant.
+    GateWindowNotDerived {
+        /// What the successor policy claims.
+        claimed: u64,
+        /// What the epoch's own `createdAt` makes it.
+        expected: u64,
+    },
+    /// The capability's window runs past the one its gate publishes.
+    AdmissionOutlivesItsGate(String),
+    /// A code gate on a channel still at rules version 1, where the code has no lifecycle.
+    ///
+    /// ⚠⚠ **The honest unsupported state, and deliberately not a silent read.** Under version 1 a
+    /// gate is carried forward for ever and its secret lives on the channel record; nothing in a
+    /// version-2 build can make that code single-use retrospectively. ⇒ the door is refused and its
+    /// channel has to be re-founded, rather than being read under rules it never signed.
+    GatePredatesTheRotation,
     /// The minter is a member, and the previous policy does not let them admit anybody.
     NotPermittedToAdmit(String),
     /// The channel is closed and this epoch adds somebody.
@@ -432,8 +459,12 @@ impl Refusal {
             Refusal::NotPermittedToChangeTheRules(_) => {
                 "its minter is not allowed to change this channel's rules"
             }
-            Refusal::GateNotRetired => {
-                "it admits somebody by the gate and leaves the gate standing"
+            Refusal::GateWasNotRedrawn => "it carries a spent code gate forward",
+            Refusal::GateIsNotPublished => "it names a gate nobody can be given",
+            Refusal::GateWindowNotDerived { .. } => "its gate names a window nobody derived",
+            Refusal::AdmissionOutlivesItsGate(_) => "an admission outlives the gate that signed it",
+            Refusal::GatePredatesTheRotation => {
+                "its door predates the rule that makes a code single-use"
             }
             Refusal::NotPermittedToAdmit(_) => "its minter is not allowed to admit anybody here",
             Refusal::ChannelIsClosed => "the channel is closed and this epoch adds someone",
@@ -575,10 +606,29 @@ impl core::fmt::Display for Refusal {
             Refusal::NotPermittedToAdmit(did) => {
                 write!(f, "{did} is not allowed to admit anybody to this channel")
             }
-            Refusal::GateNotRetired => write!(
+            Refusal::GateWasNotRedrawn => write!(
                 f,
-                "a gate admits one arrival: this epoch enters by it and has to leave the channel with \
-                 no gate and `join: invite`",
+                "a code gate is redrawn at every height: this epoch has to publish a gate key that is \
+                 not the one it was reached through",
+            ),
+            Refusal::GateIsNotPublished => write!(
+                f,
+                "this epoch names a gate without the sealed seed that opens it and the code its own \
+                 members read, so nobody could be given the door",
+            ),
+            Refusal::GateWindowNotDerived { claimed, expected } => write!(
+                f,
+                "a gate's window is its epoch's instant plus the fixed span: {expected}, not {claimed}",
+            ),
+            Refusal::AdmissionOutlivesItsGate(did) => write!(
+                f,
+                "{did}'s capability runs past the window this channel's gate publishes, and on a gate \
+                 the issuer is the holder — so the channel's span is the only one that bounds it",
+            ),
+            Refusal::GatePredatesTheRotation => write!(
+                f,
+                "this channel's code gate was signed under rules that never retired it, and no later \
+                 build can make that code single-use — the channel has to be founded again",
             ),
             Refusal::ChannelIsClosed => {
                 write!(f, "the channel is closed and this epoch adds someone")
@@ -807,17 +857,19 @@ pub fn verify_epoch_transition(
         .cloned()
         .collect();
 
-    // ⚡⚡ **A gate admits one arrival, and the transition that spends it says so** (D32.1h). The rules
-    // this leaves behind are computed rather than chosen, so `next.policy` has exactly one legal value
-    // whenever somebody enters by the gate — which is what makes single-use a property a verifier can
-    // check without knowing anything about redemptions anywhere else.
+    // ⚡⚡ **A code-gated channel redraws its door at every height** (D32.1j). The gate field therefore
+    // *must* differ, so comparing whole policies would report a rule change on every ordinary rekey —
+    // the two branches below ask their question about everything **except** the gate, and the gate's
+    // own shape is pinned afterwards, for everybody.
     //
-    // ⚡ **Where a gate is spent the policy question is settled by this rule instead of by authority**,
-    // for both minters alike: there is nothing left to permit, because there is nothing left to
-    // choose. ⇒ the two branches below skip their policy check entirely, and the value is pinned
-    // *after* the door has been checked, so a transition that is faulty in some other way says so in
-    // its own words rather than in this one's.
-    let spent = spent_gate(policy, &added);
+    // ⚡ **Which is not a waiver of `mayChangePolicy`, and the difference is the whole design.** A
+    // minter is not being permitted to choose this field; they are *required* to produce a value of
+    // one shape, drawn fresh, that every reader checks. ⓘ Pinned *after* [`check_admissions`], so a
+    // transition faulty in some other way is refused in its own words rather than in this one's.
+    //
+    // ⓘ The shorter policy transcript below [`RULES_VERSION_ROTATING_GATE`] is not a way out of this:
+    // `rulesVersion` may not go backwards, which the range check above has already established.
+    let rotates = rotates_its_gate(policy);
 
     match minters_role {
         Some(role) => {
@@ -831,10 +883,9 @@ pub fn verify_epoch_transition(
             // the chain for everybody — no key leaked and the channel dead. ⇒ every field, one
             // authority, and it is the **predecessor's**, which is how it governs itself without
             // recursing.
-            // ⓘ `spent.is_none()`, because the one rewrite a spent gate *compels* is not a change
+            // ⓘ The gate is excluded, because the one field a rotating door *compels* is not a change
             // anybody chose and no authority would help — it is pinned below, for everybody.
-            if spent.is_none()
-                && next.policy != policy
+            if rules_moved(policy, next.policy, rotates)
                 && !policy
                     .may_change_policy
                     .permits(next.created_by, role, creator_did)
@@ -863,12 +914,13 @@ pub fn verify_epoch_transition(
             // value** — the same sentence that made `selfAdmit` this branch's rule rather than an
             // exception to the others. A newcomer arrives under the rules that admitted them.
             //
-            // ⚡⚡ **And retiring the gate they just spent is not an exception to that.** They are not
-            // permitted to change the rules; they are *required* to state one specific consequence,
-            // which every reader recomputes and none of them has to trust. ⇒ **the exemption is
-            // exactly `gate: null` + `join: invite` and no wider** — a newcomer allowed to name a
-            // *new* gate would own the door from the moment they walked through it.
-            if spent.is_none() && next.policy != policy {
+            // ⚡⚡ **And redrawing the door they just came through is not an exception to that.** They
+            // are not permitted to change the rules; they are *required* to publish one field, of one
+            // shape, drawn fresh — which every reader checks and none of them has to trust. ⇒ **the
+            // exemption is exactly the gate and no wider**: the join mode, the three authorities and
+            // the rules version are compared byte for byte here, so a newcomer who tried to open the
+            // channel, keep the old door or take the constitution is refused in this line.
+            if rules_moved(policy, next.policy, rotates) {
                 return Err(Refusal::NotPermittedToChangeTheRules(
                     next.created_by.to_string(),
                 ));
@@ -902,14 +954,12 @@ pub fn verify_epoch_transition(
         issuer_signing_fps,
     )?;
 
-    // ⛔⛔ **Last, and no authority excuses it** (D32.1h). A creator holding `mayChangePolicy` may not
-    // enter by the gate and leave it standing either — *the door was spent* is a fact about what this
-    // transition did, not a permission somebody holds. ⓘ Placed after the door so that a transition
-    // with no proof at all is refused for having no proof, which is the fault worth reporting.
-    if let Some(retired) = &spent {
-        if next.policy != retired {
-            return Err(Refusal::GateNotRetired);
-        }
+    // ⛔⛔ **Last, and no authority excuses it** (D32.1j). A creator holding `mayChangePolicy` may not
+    // carry the old door forward either — *this channel's code is single-use* is a fact about the
+    // chain, not a permission somebody holds. ⓘ Placed after the door so that a transition with no
+    // proof at all is refused for having no proof, which is the fault worth reporting.
+    if rotates {
+        the_gate_was_redrawn(policy, next.policy, next.created_at)?;
     }
 
     // `BTreeMap` iterates in key order, so both lists are already DID-sorted and two clients that
@@ -917,42 +967,75 @@ pub fn verify_epoch_transition(
     Ok(TransitionDelta { added, removed })
 }
 
-/// The rules a `gated` channel is left with by the transition that spends its gate — or `None` when
-/// no gate was spent and the policy is simply carried forward (D32.1h).
+/// Whether this policy's door is the kind that is redrawn at every height (D32.1j).
 ///
-/// ⚡⚡ **One code, one entry, as a verifier rule rather than an act somebody remembers to perform.**
-/// Whether a code has been redeemed *elsewhere* needs agreement about the set of redemptions, which
-/// is the consensus [`Q22.2`] refuses to build — but *this* transition entering by the gate is a fact
-/// about bytes in hand, and a rule that the gate does not survive it needs nobody's agreement. ⓘ Which
-/// is why the answer is **computed**, not compared against a claim: there is one legal successor
-/// policy and every reader derives the same one.
+/// ⚡⚡ **Every epoch, not only the ones that admit somebody.** *Was this code redeemed elsewhere*
+/// needs agreement about the set of redemptions, which is the consensus [`Q22.2`] refuses to build.
+/// *Does this code open the door the canonical epoch publishes* needs none — so single-use is made a
+/// property of the **chain**: height N+1 draws a new key, and N's code verifies against nothing.
+/// ⓘ Rotating only on admission would leave a code alive across every ordinary rekey, which is a
+/// window nobody chose and no reader can see.
+pub fn rotates_its_gate(policy: &Policy) -> bool {
+    policy.rules_version >= RULES_VERSION_ROTATING_GATE
+        && policy.join == Join::Gated
+        && policy
+            .gate
+            .as_ref()
+            .is_some_and(|g| g.kind == GateKind::EpochCode)
+}
+
+/// Whether the rules moved in a way somebody had to be authorised for — the gate excluded where the
+/// channel's door rotates by rule.
 ///
-/// ⚠⚠ **`Join::Invite` and not `Join::Closed`.** The channel wanted a door, not a wall — after the
-/// code is spent a member may still vouch somebody in, which is the same fail-towards-fewer direction
-/// every other unbuilt door falls in. ⓘ And not `Open`, which would turn a spent lock into no lock.
-///
-/// ⛔⛔ **HALF A RULE, and the owner has said so (D32.1i, 2026-08-20).** This shuts the spent door and
-/// hangs no other, so a `gated` channel admits one arrival and then waits for its creator — which is
-/// the online-creator dependency the whole area exists to remove. ⚠ **It cannot be fixed by letting
-/// the joiner mint the successor:** sealing a seed under a secret means holding that secret, so the
-/// author of the next envelope *is* the holder of the next code, and a joiner who could name a new
-/// gate would own the door from the moment they walked through it.
-///
-/// ⇒ **the missing half is a channel having a *set* of gates rather than one** — one sealed seed per
-/// verify key, drawn by the creator in advance; a redemption removes exactly the key that signed it;
-/// `join` stays `Gated` while any key remains and reaches `Invite` when the last is spent. ⚡⚡ **That
-/// is this function generalised, not replaced** — `added` still retires what it spent, and the only
-/// change is which policy the retirement leaves behind. ⓘ Specified, not built: it is a
-/// policy-transcript break and the owner's call while Protocol 5 is frozen.
-fn spent_gate(policy: &Policy, added: &[String]) -> Option<Policy> {
-    if policy.join != Join::Gated || added.is_empty() {
-        return None;
+/// ⓘ One function rather than the comparison written twice, because the two minter branches ask the
+/// identical question and a copy is where two answers come from.
+fn rules_moved(policy: &Policy, next: &Policy, rotates: bool) -> bool {
+    if !rotates {
+        return next != policy;
     }
-    Some(Policy {
-        join: Join::Invite,
+    Policy {
+        gate: None,
+        ..next.clone()
+    } != Policy {
         gate: None,
         ..policy.clone()
-    })
+    }
+}
+
+/// The successor door of a code-gated channel: freshly drawn, fully published, and dated by the
+/// epoch that minted it.
+///
+/// ⚠⚠ **The shape is checkable and the entropy is not, which is the honest boundary.** No verifier can
+/// confirm that a key was drawn rather than reused from somewhere — what it can confirm is that the
+/// key is **not the one just spent**, that both envelopes are present, and that the window is exactly
+/// the epoch's own instant plus [`GATE_WINDOW_MS`]. ⇒ a minter's remaining freedom is to hand the next
+/// code to whoever they like, which is what a member could always do.
+fn the_gate_was_redrawn(policy: &Policy, next: &Policy, created_at: u64) -> Result<(), Refusal> {
+    let old = match policy.gate.as_ref() {
+        Some(gate) => gate,
+        // ⓘ Unreachable through `rotates_its_gate`, and answered rather than unwrapped: a panic here
+        // would be a denial anybody could post.
+        None => return Err(Refusal::GatedWithoutAGate),
+    };
+    let new = match next.gate.as_ref() {
+        Some(gate) if next.join == Join::Gated && gate.kind == GateKind::EpochCode => gate,
+        _ => return Err(Refusal::GateWasNotRedrawn),
+    };
+    if new.verify_key == old.verify_key {
+        return Err(Refusal::GateWasNotRedrawn);
+    }
+    let secrets = new.secrets.as_ref().ok_or(Refusal::GateIsNotPublished)?;
+    // ⛔⛔ **The expiry is arithmetic, not a claim.** `notAfter` was named as this door's second control
+    // and was never one — on a gate the issuer *is* the holder, so whoever had the code wrote
+    // themselves a fresh window at every attempt. A window computed from the epoch's own signed
+    // instant cannot be widened without moving the instant, which moves the transcript.
+    if secrets.not_after != created_at.saturating_add(GATE_WINDOW_MS) {
+        return Err(Refusal::GateWindowNotDerived {
+            claimed: secrets.not_after,
+            expected: created_at.saturating_add(GATE_WINDOW_MS),
+        });
+    }
+    Ok(())
 }
 
 /// The membership this transition starts from, arrives at, and the newcomers between them.
@@ -1251,6 +1334,27 @@ pub fn capability_stands(s: &Standing, cap: &AdmitCapability) -> Result<(), Refu
         return Err(Refusal::AdmissionOutsideItsWindow(did()));
     }
 
+    // 3b · ⛔⛔ **And a code gate's window is the channel's, not the issuer's** (D32.1j). On this door
+    // the issuer *is* the holder — whoever has the code signs their own capability — so `cap.notAfter`
+    // is a number the redeemer picked and bounds nothing at all. What bounds it is the span the
+    // **predecessor's signed policy** carries, derived from that epoch's own instant.
+    if let Some(gate) = s.policy.gate.as_ref() {
+        match gate.secrets.as_ref() {
+            Some(secrets) => {
+                if cap.not_after > secrets.not_after || s.at > secrets.not_after {
+                    return Err(Refusal::AdmissionOutlivesItsGate(did()));
+                }
+            }
+            // ⚠⚠ **A code gate with nothing published is one from before the rule**, and it is refused
+            // rather than read leniently: nothing a later build does can make that code single-use,
+            // and treating it as unbounded is the silent misreading this refusal exists to replace.
+            None if gate.kind == GateKind::EpochCode && s.policy.join == Join::Gated => {
+                return Err(Refusal::GatePredatesTheRotation);
+            }
+            None => {}
+        }
+    }
+
     // 4 · ⚡⚡ **Which channel, by both halves** (D10) — and against the **chain**, not against the
     // redemption beside it. What an rkey cannot carry is uniqueness: anybody may found a channel
     // under the `channelId` somebody else chose, so a capability for Alice's `chan` was a capability
@@ -1429,7 +1533,7 @@ fn indexed(entries: &[MemberSetEntry]) -> Result<BTreeMap<String, Role>, Refusal
 mod tests {
     use super::*;
     use crate::instant::MAX_INSTANT;
-    use crate::policy::{Authority, Gate, GateKind};
+    use crate::policy::{Authority, Gate, GateKind, GateSecrets, SealedCode};
     use wisy_crypto::encoding::b64;
 
     /// The channel's creator in every test below, and the DID `Authority::Creator` names.
@@ -2031,6 +2135,7 @@ mod tests {
         gated.gate = Some(Gate {
             kind: GateKind::Question,
             verify_key: gate_key(),
+            secrets: None,
         });
         let before = [entry(CREATOR, Role::Operator)];
         let after = [
@@ -2141,18 +2246,12 @@ mod tests {
             entry("did:plc:bbb", Role::Member),
             entry("did:plc:zzz", Role::Member),
         ];
-        // ⚡ D32.1h: a gated predecessor plus an arrival means the epoch carries the retired rules, so
-        // the helper states what a lawful transition states. ⓘ The rule itself is asserted directly in
-        // `a_gate_admits_one_arrival_and_does_not_survive_it` — a fixture that computes the rule under
-        // test would otherwise be the only thing checking it.
-        let carried = spent_gate(policy, &["did:plc:zzz".to_string()]);
-        let mut next = view(
-            2,
-            Some("chan_epoch_1"),
-            minter,
-            &after,
-            carried.as_ref().unwrap_or(policy),
-        );
+        // ⓘ The policy is carried forward unchanged, which is lawful for every fixture here: they are
+        // all at rules version 1, where a gate does not rotate. D32.1j's rule is asserted directly in
+        // `a_code_gate_is_redrawn_at_every_height` against a version-2 policy — a helper that computed
+        // the rule under test would otherwise be the only thing checking it.
+        let carried = redrawn(policy, 1_721_800_000_002);
+        let mut next = view(2, Some("chan_epoch_1"), minter, &after, &carried);
         next.admissions = admissions;
         verify_epoch_transition(
             &view(1, None, CREATOR, &before, policy),
@@ -2660,6 +2759,7 @@ mod tests {
             kind: GateKind::Question,
             verify_key: "BBERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERE="
                 .into(),
+            secrets: None,
         });
         let before = [entry(CREATOR, Role::Operator)];
 
@@ -2711,6 +2811,7 @@ mod tests {
             p.gate = Some(Gate {
                 kind: GateKind::Question,
                 verify_key: key,
+                secrets: None,
             });
             p
         };
@@ -2750,14 +2851,61 @@ mod tests {
     }
 
     /// A channel whose door is the gate `key` opens.
+    /// The instant [`view`] dates height 1 at — the epoch every gated fixture's door is drawn by.
+    const EPOCH_1_AT: u64 = 1_721_800_000_001;
+
+    /// Envelopes with nothing in them: these tests never open a gate, they check the rules around one.
+    fn gate_secrets(not_after: u64) -> GateSecrets {
+        GateSecrets {
+            sealed_seed: crate::passphrase::PassphraseEnvelope {
+                salt: "c2FsdA==".into(),
+                iv: "aXYtdHdlbHZlLQ==".into(),
+                ciphertext: "c2VhbGVkLXNlZWQ=".into(),
+            },
+            code: SealedCode {
+                iv: "aXYtdHdlbHZlLQ==".into(),
+                ciphertext: "c2VhbGVkLWNvZGU=".into(),
+            },
+            not_after,
+        }
+    }
+
+    /// A code-gated channel at the rules version where its door rotates — the live shape.
     fn gated(key: String) -> Policy {
         let mut p = open();
+        p.rules_version = RULES_VERSION_ROTATING_GATE;
         p.join = Join::Gated;
         p.gate = Some(Gate {
             kind: GateKind::EpochCode,
             verify_key: key,
+            secrets: Some(gate_secrets(EPOCH_1_AT + GATE_WINDOW_MS)),
         });
         p
+    }
+
+    /// A second gate key, distinct from [`gate_key`] — what a lawfully redrawn door names.
+    fn next_gate_key() -> String {
+        b64(&sign::Ed25519KeyPair::from_seed(&[9u8; sign::KEY_LEN]).public_bytes())
+    }
+
+    /// A lawful successor to a rotating door, **stated** rather than computed from the rule under
+    /// test: a different key, both envelopes present, and the window this epoch's instant implies.
+    ///
+    /// ⓘ It consults [`rotates_its_gate`] only to know *whether* this fixture's channel has a door of
+    /// that kind. What a successor must look like — the thing every assertion here is about — is
+    /// written out below and nowhere else.
+    fn redrawn(policy: &Policy, at: u64) -> Policy {
+        if !rotates_its_gate(policy) {
+            return policy.clone();
+        }
+        Policy {
+            gate: Some(Gate {
+                kind: GateKind::EpochCode,
+                verify_key: next_gate_key(),
+                secrets: Some(gate_secrets(at + GATE_WINDOW_MS)),
+            }),
+            ..policy.clone()
+        }
     }
 
     /// A capability the channel's gate issued — the door that needs no identity resolved, which is
@@ -2771,9 +2919,12 @@ mod tests {
             mode: AdmitMode::Gate,
             issuer: key,
             issuer_signing_fp: "",
-            rules_version: RULES_VERSION_FLOOR,
+            rules_version: RULES_VERSION_ROTATING_GATE,
             not_before: 0,
-            not_after: FAR_FUTURE,
+            // ⓘ Not `FAR_FUTURE` any more, and it could not be: a code gate's window is the
+            // channel's, so a capability claiming more than the door publishes is refused for
+            // outliving it — asserted in `a_code_gates_window_is_the_channels_and_not_the_holders`.
+            not_after: EPOCH_1_AT + GATE_WINDOW_MS,
         }
     }
 
@@ -2859,14 +3010,10 @@ mod tests {
             entry("did:plc:bbb", Role::Member),
         ];
 
-        // ⚡ D32.1h: entering by the gate retires it, so the epoch the arrival signs carries the
-        // retired rules. ⓘ Not an authority this newcomer has — it is the one value every reader
-        // computes for them.
-        let retired = Policy {
-            join: Join::Invite,
-            gate: None,
-            ..policy.clone()
-        };
+        // ⚡ D32.1j: a code-gated channel redraws its door at every height, so the epoch the arrival
+        // signs carries a fresh gate. ⓘ Not an authority this newcomer has — it is one field, of one
+        // shape, that every reader checks.
+        let retired = redrawn(&policy, 1_721_800_000_002);
 
         let arrive = |after: &[MemberSetEntry]| {
             let cap = gate_cap("did:plc:zzz", &key);
@@ -2984,22 +3131,20 @@ mod tests {
     }
 
     #[test]
-    fn a_gate_admits_one_arrival_and_does_not_survive_it() {
-        // ⛔⛔ **D32.1h, and the whole of what `one code, one entry` now means.** Single-use cannot be a
+    fn a_code_gate_is_redrawn_at_every_height() {
+        // ⛔⛔ **D32.1j, and the whole of what `one code, one entry` means.** Single-use cannot be a
         // property the artefact carries — knowing whether a code was redeemed *elsewhere* needs the
-        // consensus Q22.2 refuses to build. What a verifier *can* see is this transition entering by
-        // the gate, and a rule that the gate does not survive it needs nobody's agreement.
+        // consensus Q22.2 refuses to build. What every reader *can* check is that height N+1 publishes
+        // a door that is not height N's, which makes N's code open nothing without anybody agreeing
+        // about anything.
         //
-        // ⓘ Every assertion here is against `verify_epoch_transition` directly rather than through
-        // `admitting_as`, whose fixture computes the retirement — otherwise the helper would be the
-        // only thing asserting the rule it implements.
+        // ⓘ Asserted against `verify_epoch_transition` directly rather than through `admitting_as`,
+        // whose fixture states a lawful successor — otherwise the helper would be the only thing
+        // asserting the rule it satisfies.
         let key = gate_key();
         let policy = gated(key.clone());
-        let retired = Policy {
-            join: Join::Invite,
-            gate: None,
-            ..policy.clone()
-        };
+        let at = 1_721_800_000_002;
+        let fresh = redrawn(&policy, at);
         let before = [
             entry(CREATOR, Role::Operator),
             entry("did:plc:bbb", Role::Member),
@@ -3031,59 +3176,216 @@ mod tests {
             )
         };
 
-        // ⚡ The positive control: the same proof, the same minter, the gate retired ⇒ accepted.
+        // ⚡ The positive control: the same proof, the same minter, a freshly drawn door ⇒ accepted.
         assert_eq!(
-            enter("did:plc:bbb", &retired).unwrap().added,
+            enter("did:plc:bbb", &fresh).unwrap().added,
             vec!["did:plc:zzz"]
         );
 
         // ⛔ Carrying the gate forward is what every build did until now, and it is the fault.
-        assert_eq!(enter("did:plc:bbb", &policy), Err(Refusal::GateNotRetired));
+        assert_eq!(
+            enter("did:plc:bbb", &policy),
+            Err(Refusal::GateWasNotRedrawn)
+        );
 
         // ⛔⛔ **The creator holds `mayChangePolicy` and it does not help**, which is the difference
-        // between a permission and a consequence: the door was spent, and that is a fact about what
-        // this transition did rather than something anybody is allowed to decide.
-        assert_eq!(enter(CREATOR, &policy), Err(Refusal::GateNotRetired));
+        // between a permission and a consequence: this channel's code is single-use, and that is a
+        // fact about the chain rather than something anybody is allowed to decide.
+        assert_eq!(enter(CREATOR, &policy), Err(Refusal::GateWasNotRedrawn));
 
-        // ⛔⛔ **The exemption is exactly `null` and no wider.** A joiner naming a gate of their own
-        // would own the door from the moment they walked through it — enter once on a leaked code,
-        // then admit anybody for nothing.
-        let mine = gated(b64(
-            &sign::Ed25519KeyPair::from_seed(&[9u8; sign::KEY_LEN]).public_bytes()
-        ));
-        assert_eq!(enter("did:plc:bbb", &mine), Err(Refusal::GateNotRetired));
+        // ⛔ Retiring the door instead of redrawing it — the shape that shipped on 2026-08-20 and was
+        // refused for leaving the channel waiting on its creator. ⓘ Asserted through the **creator**,
+        // who holds `mayChangePolicy`: leaving the gate behind changes `join` as well, so a member
+        // without that authority is stopped one rule earlier and would prove the weaker thing.
+        let retired = Policy {
+            join: Join::Invite,
+            gate: None,
+            ..policy.clone()
+        };
+        assert_eq!(
+            enter("did:plc:bbb", &retired),
+            Err(Refusal::NotPermittedToChangeTheRules("did:plc:bbb".into()))
+        );
+        assert_eq!(enter(CREATOR, &retired), Err(Refusal::GateWasNotRedrawn));
 
         // ⛔ Nor `open`, which would turn a spent lock into no lock at all.
-        assert_eq!(enter("did:plc:bbb", &open()), Err(Refusal::GateNotRetired));
+        let unlocked = Policy {
+            join: Join::Open,
+            gate: None,
+            ..policy.clone()
+        };
+        assert_eq!(enter(CREATOR, &unlocked), Err(Refusal::GateWasNotRedrawn));
 
-        // ⛔ Nor anything else riding along with the retirement — one field of governance moved under
-        // cover of a change nobody had to authorise is exactly what the narrow shape exists to stop.
+        // ⛔⛔ **A door nobody can be given.** A fresh key with no envelopes beside it is a channel
+        // that admits nobody ever again, and it is unrepairable once signed — so it is refused for
+        // what it is rather than discovered by the first person who tries to knock.
+        let unpublished = Policy {
+            gate: Some(Gate {
+                kind: GateKind::EpochCode,
+                verify_key: next_gate_key(),
+                secrets: None,
+            }),
+            ..policy.clone()
+        };
+        assert_eq!(
+            enter("did:plc:bbb", &unpublished),
+            Err(Refusal::GateIsNotPublished)
+        );
+
+        // ⛔⛔ **The window is arithmetic, and a minter may not widen it.** This is where `notAfter`
+        // stops being a number the code-holder writes for themselves.
+        let mut stretched = fresh.clone();
+        stretched
+            .gate
+            .as_mut()
+            .unwrap()
+            .secrets
+            .as_mut()
+            .unwrap()
+            .not_after += 1;
+        assert_eq!(
+            enter("did:plc:bbb", &stretched),
+            Err(Refusal::GateWindowNotDerived {
+                claimed: at + GATE_WINDOW_MS + 1,
+                expected: at + GATE_WINDOW_MS,
+            })
+        );
+
+        // ⛔ And nothing else rides along with the redraw. One field of governance moved under cover of
+        // a change nobody had to authorise is exactly what the narrow exemption exists to stop.
         let widened = Policy {
             may_change_policy: Authority::AnyMember,
-            ..retired.clone()
+            ..fresh.clone()
         };
-        assert_eq!(enter("did:plc:bbb", &widened), Err(Refusal::GateNotRetired));
+        assert_eq!(
+            enter("did:plc:bbb", &widened),
+            Err(Refusal::NotPermittedToChangeTheRules("did:plc:bbb".into()))
+        );
     }
 
     #[test]
-    fn a_gate_stands_through_a_mint_that_admits_nobody() {
-        // ⚡ The other half, and without it the rule above would read as *a gated channel may not
-        // rotate*. A gate is spent by an **arrival**, so an ordinary re-key — a member minting the next
-        // epoch with the same set — carries the door forward untouched.
+    fn a_code_gate_is_redrawn_even_by_a_mint_that_admits_nobody() {
+        // ⚡⚡ **The half that makes the rule a rule.** If a door only moved when somebody arrived, a
+        // code would survive every ordinary re-key — a window nobody chose and no reader can see. So an
+        // unchanged member set redraws the gate too, and carrying it forward is the same refusal.
         let key = gate_key();
         let policy = gated(key);
         let members = [
             entry(CREATOR, Role::Operator),
             entry("did:plc:bbb", Role::Member),
         ];
-        assert_eq!(
+        let rekey = |leaves: &Policy| {
             step(
                 &view(1, None, CREATOR, &members, &policy),
-                &view(2, Some("chan_epoch_1"), "did:plc:bbb", &members, &policy),
+                &view(2, Some("chan_epoch_1"), "did:plc:bbb", &members, leaves),
             )
-            .unwrap()
-            .added,
+        };
+        assert_eq!(
+            rekey(&redrawn(&policy, 1_721_800_000_002)).unwrap().added,
             Vec::<String>::new()
+        );
+        assert_eq!(rekey(&policy), Err(Refusal::GateWasNotRedrawn));
+    }
+
+    #[test]
+    fn a_question_gate_is_carried_forward_untouched() {
+        // ⛔ **The door that is deliberately not in this rule.** An answer is meant to persist and its
+        // lifecycle belongs to whoever chose it; redrawing it at every height would mean re-telling
+        // everybody the question. ⓘ Asserted, because *unchanged* is exactly the kind of claim that
+        // stops being true without anybody noticing.
+        let mut policy = open();
+        policy.rules_version = RULES_VERSION_ROTATING_GATE;
+        policy.join = Join::Gated;
+        policy.gate = Some(Gate {
+            kind: GateKind::Question,
+            verify_key: gate_key(),
+            secrets: None,
+        });
+        let members = [entry(CREATOR, Role::Operator)];
+        assert!(step(
+            &view(1, None, CREATOR, &members, &policy),
+            &view(2, Some("chan_epoch_1"), CREATOR, &members, &policy),
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn a_code_gates_window_is_the_channels_and_not_the_holders() {
+        // ⛔⛔ **The second control that was never one.** On a gate the issuer *is* the holder — whoever
+        // has the code signs their own capability — so `notAfter` was a number the redeemer picked.
+        // What bounds it is the span the predecessor's **signed policy** carries.
+        let key = gate_key();
+        let policy = gated(key.clone());
+        let before = [
+            entry(CREATOR, Role::Operator),
+            entry("did:plc:bbb", Role::Member),
+        ];
+        let after = [
+            entry(CREATOR, Role::Operator),
+            entry("did:plc:bbb", Role::Member),
+            entry("did:plc:zzz", Role::Member),
+        ];
+        let enter = |cap: AdmitCapability<'_>| {
+            let cap_id = capability_id(&cap);
+            let redemption = spend_at_two(&cap, &cap_id);
+            let admissions = [Admission {
+                capability: cap,
+                capability_signature: &UNREAD,
+                redemption,
+                redemption_signature: &UNREAD,
+            }];
+            let fresh = redrawn(&policy, 1_721_800_000_002);
+            let mut next = view(2, Some("chan_epoch_1"), "did:plc:bbb", &after, &fresh);
+            next.admissions = &admissions;
+            verify_epoch_transition(
+                &view(1, None, CREATOR, &before, &policy),
+                &next,
+                CREATOR,
+                PARENT,
+                &resolved(),
+            )
+        };
+
+        // ⚡ The control: a capability inside the door's own window is accepted.
+        assert!(enter(gate_cap("did:plc:zzz", &key)).is_ok());
+
+        // ⛔ One millisecond past it is not, and the refusal names the gate rather than the window —
+        // *this document outlived the door*, which is a different fault from *this document expired*.
+        let mut greedy = gate_cap("did:plc:zzz", &key);
+        greedy.not_after += 1;
+        assert_eq!(
+            enter(greedy),
+            Err(Refusal::AdmissionOutlivesItsGate("did:plc:zzz".into()))
+        );
+    }
+
+    #[test]
+    fn a_code_gate_from_before_the_rule_is_refused_rather_than_read() {
+        // ⛔⛔ **The compatibility decision, and it is deliberately not lenient.** A version-1 code gate
+        // was carried forward for ever and its secret lived on the channel record; nothing a
+        // version-2 build does can make that code single-use retrospectively. ⇒ the door is refused by
+        // name and its channel has to be founded again — reading it as an unbounded gate would be the
+        // silent misreading this refusal replaces.
+        let key = gate_key();
+        let mut old = gated(key.clone());
+        old.rules_version = RULES_VERSION_FLOOR;
+        old.gate.as_mut().unwrap().secrets = None;
+
+        let mut cap = gate_cap("did:plc:zzz", &key);
+        cap.rules_version = RULES_VERSION_FLOOR;
+        assert_eq!(
+            capability_stands(
+                &Standing {
+                    policy: &old,
+                    creator_did: CREATOR,
+                    channel_id: "chan",
+                    before: &BTreeMap::new(),
+                    at: EPOCH_1_AT,
+                    issuer_signing_fp: None,
+                },
+                &cap,
+            ),
+            Err(Refusal::GatePredatesTheRotation)
         );
     }
 

@@ -22,6 +22,7 @@ pub mod dna;
 pub mod epoch;
 pub mod fork;
 mod framing;
+pub mod gate;
 pub mod identity;
 pub mod info;
 pub mod instant;

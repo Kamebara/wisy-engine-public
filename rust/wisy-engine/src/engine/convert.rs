@@ -184,6 +184,16 @@ pub(super) fn to_policy(p: &EnginePolicy) -> Result<Policy> {
                     _ => return Err(EngineError::Invalid("unknown gate kind")),
                 },
                 verify_key: g.verify_key.clone(),
+                // ⓘ Carried across whole or not at all: the three fields are one statement, and the
+                // boundary type makes a partial one unrepresentable rather than checking for it here.
+                secrets: g.secrets.as_ref().map(|s| GateSecrets {
+                    sealed_seed: super::admission::to_envelope(&s.sealed_seed),
+                    code: SealedCode {
+                        iv: s.code.iv.clone(),
+                        ciphertext: s.code.ciphertext.clone(),
+                    },
+                    not_after: s.not_after,
+                }),
             }),
         },
         may_mint: to_authority(&p.may_mint)?,
@@ -295,9 +305,15 @@ pub(super) fn to_authority(token: &str) -> Result<Authority> {
 /// reason is gone, and **a default is what almost every channel will actually run**: leaving it open
 /// would make the door a thing only the careful switch on. ⓘ A channel that genuinely wants anyone to
 /// walk in asks for `open` and says so.
+///
+/// ⚡⚡ **The version is the ceiling, not the floor** (D32.1j). A new channel is founded under the
+/// newest arithmetic this build has, because the floor exists to *read* channels founded before a rule
+/// and never to found new ones without it — a default that stayed at the floor would mean every
+/// channel created from today still had a code that lived for ever. ⓘ An older channel is unaffected:
+/// its own signed `rulesVersion` travels with it and may not go backwards.
 pub fn default_policy() -> EnginePolicy {
     EnginePolicy {
-        rules_version: wisy_protocol::policy::RULES_VERSION_FLOOR,
+        rules_version: wisy_protocol::policy::RULES_VERSION_CEILING,
         join: Join::Invite.as_wire().to_string(),
         gate: None,
         may_mint: Authority::AnyMember.as_wire().to_string(),

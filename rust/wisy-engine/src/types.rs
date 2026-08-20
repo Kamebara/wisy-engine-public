@@ -181,6 +181,38 @@ pub struct EngineGate {
     pub kind: String,
     /// Base64 Ed25519 verify key.
     pub verify_key: String,
+    /// The envelopes and window a rotating code gate publishes (D32.1j). Absent for a question gate
+    /// and for any channel still on rules version 1.
+    ///
+    /// ⛔ **Never filled by a caller.** The engine mints these where an epoch is composed, because they
+    /// are keyed on that epoch's own root — a caller supplying them would be supplying a seal under a
+    /// key it should not have been holding.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub secrets: Option<EngineGateSecrets>,
+}
+
+/// A rotating code gate's published halves, as they cross the boundary.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineGateSecrets {
+    /// The gate's signing seed, sealed under the code.
+    pub sealed_seed: EngineSealedGateSeed,
+    /// The code, sealed under this epoch's own root — readable by exactly this epoch's members.
+    pub code: EngineSealedCode,
+    /// The last instant a capability signed by this gate may be spent at. Derived from the epoch's
+    /// `createdAt`, so no redeemer can widen it.
+    pub not_after: u64,
+}
+
+/// A code sealed under an epoch key. ⓘ No salt: the key is derived from drawn bytes, not stretched
+/// from something a person typed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineSealedCode {
+    /// Base64 AES-GCM nonce.
+    pub iv: String,
+    /// Base64 AES-GCM `ciphertext || tag`.
+    pub ciphertext: String,
 }
 
 /// A gate's signing seed, sealed under the code or answer that opens it.

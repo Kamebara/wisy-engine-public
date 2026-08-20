@@ -63,10 +63,29 @@ pub const RULES_VERSION_FLOOR: u16 = 1;
 
 /// The highest `rulesVersion` this build implements. Above it the channel is asking for arithmetic
 /// this engine does not have **yet**, which is the same answer as not having it any more.
+pub const RULES_VERSION_CEILING: u16 = 2;
+
+/// The `rulesVersion` at which an `epoch-code` gate **rotates at every epoch** (D32.1j).
 ///
-/// ⓘ Equal to the floor today, and that is the honest state of a protocol with one version: the pair
-/// is a *range*, and a range whose ends coincide is not a special case.
-pub const RULES_VERSION_CEILING: u16 = 1;
+/// ⚡⚡ **A version and not a flag, because the two arithmetics are genuinely different.** Under 1 a
+/// gate is carried forward and its secret lives on the channel record; under 2 the gate's whole
+/// lifecycle is on the signed chain — a fresh verify key, a fresh code and a signed expiry at every
+/// height — and a verifier applying one to a channel that meant the other is the approximation
+/// [`Policy::rules_version`] exists to make impossible.
+///
+/// ⚠⚠ **A version-1 `epoch-code` channel is refused at redemption rather than read under these
+/// rules**, which is the honest unsupported state: its door predates the rule and its creator has to
+/// re-found it. See [`crate::transition::Refusal::GatePredatesTheRotation`].
+pub const RULES_VERSION_ROTATING_GATE: u16 = 2;
+
+/// How long a rotating gate stands: seven days from the instant of the epoch that minted it.
+///
+/// ⚡⚡ **Derived, never chosen, and that is the whole of the fix.** `notAfter` was named as a control
+/// on a gate and was never one — on a gate the issuer *is* the holder, so whoever had the code wrote
+/// themselves a fresh window at every attempt. A window computed from the epoch's own signed instant
+/// is one no redeemer can extend, because extending it means moving `createdAt`, which moves the
+/// transcript, which the predecessor's members will not accept.
+pub const GATE_WINDOW_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 
 /// What a newcomer must show to be added to a channel.
 ///
@@ -123,23 +142,83 @@ pub enum Authority {
 pub struct Gate {
     /// What kind of secret opens it — product copy and expiry advice, never a verifier rule.
     pub kind: GateKind,
-    /// Base64 Ed25519 **verify** key. The seed that matches it is sealed under the code or answer and
-    /// lives nowhere on the record.
+    /// Base64 Ed25519 **verify** key. The seed that matches it is sealed under the code or answer.
     ///
     /// ⓘ It earns its place in a signed policy for the reason the old public key did: this is the only
     /// statement of it anywhere, and an unsigned one could be swapped by whoever hosts the record to
     /// harvest join attempts.
     pub verify_key: String,
+    /// The two envelopes and the window that make a code single-use — present exactly for a
+    /// [`GateKind::EpochCode`] gate at [`RULES_VERSION_ROTATING_GATE`] or above.
+    ///
+    /// ⚠ Absent for a [`GateKind::Question`] gate at every version: an answer is meant to persist,
+    /// its lifecycle is its owner's, and rotating it at every height would mean re-telling everybody
+    /// the question. That door is unchanged.
+    pub secrets: Option<GateSecrets>,
+}
+
+/// Everything a rotating code gate publishes beyond its verify key (D32.1j).
+///
+/// ⚡⚡ **One field, not three, because the three are one statement.** A gate with a sealed seed and no
+/// code is a door nobody can be given; a code with no window is the unbounded door this replaces. ⇒
+/// they arrive together or the gate is not a rotating one, and there is no partial shape for a
+/// verifier to have an opinion about.
+///
+/// ⛔⛔ **Both envelopes are world-readable and neither carries a key of the channel's.** The seed
+/// signs admissions and opens nothing; the code opens the seed. What the code buys its holder is one
+/// admission at the next height, under a fresh root — never a message that came before.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GateSecrets {
+    /// The gate's Ed25519 signing seed, sealed under the **code**.
+    ///
+    /// ⚠⚠ **PBKDF2 over a drawn code, and the entropy is what makes that sound.** The envelope is
+    /// published, so it is worth exactly what opens it — which is why a rotating gate is
+    /// [`GateKind::EpochCode`] only. A question gate's answer would be ground offline at leisure, and
+    /// it is not offered this shape.
+    pub sealed_seed: crate::passphrase::PassphraseEnvelope,
+    /// The code itself, sealed under **this epoch's own key** so that every member of this epoch —
+    /// including the newcomer it just admitted — can read it and pass it on.
+    ///
+    /// ⚡⚡ **This is what takes the creator out of the loop, and it is not a widening.** Any member may
+    /// already vouch somebody in; handing them the next code grants nothing they did not have. What it
+    /// removes is the arrangement where one person had to be awake for anybody else to arrive.
+    ///
+    /// ⚠⚠ **And it is what binds a code to its branch.** Two rivals at one height draw two roots, so
+    /// the losing branch's code is sealed under a key the surviving members never hold — it does not
+    /// merely go unshown, it does not open.
+    pub code: SealedCode,
+    /// The last instant a capability signed by this gate may be spent at.
+    ///
+    /// ⚠ Signed here and derived from the epoch's own `createdAt` ([`GATE_WINDOW_MS`]), so a redeemer
+    /// cannot widen it — see [`crate::transition::Refusal::AdmissionOutlivesItsGate`].
+    pub not_after: u64,
+}
+
+/// A code sealed under an epoch key: AES-256-GCM, both halves Base64, as it sits on the record.
+///
+/// ⓘ No salt, unlike [`crate::passphrase::PassphraseEnvelope`] — the key is derived from 32 drawn
+/// bytes through a domain-bound HKDF, not stretched from something a person typed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SealedCode {
+    /// Base64 AES-GCM nonce (12 bytes).
+    pub iv: String,
+    /// Base64 AES-GCM `ciphertext || tag`.
+    pub ciphertext: String,
 }
 
 /// Which kind of secret opens a gate. ⚠ Advisory, and deliberately not a verifier rule — the two
 /// differ in entropy and expected lifetime, which is a product decision and not arithmetic.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GateKind {
-    /// A generated code, meant to be short-lived. ⚠ **"One-time" is enforceable by nobody** — knowing
-    /// whether a code has been redeemed needs agreement about the set of redemptions, which is the
-    /// consensus this protocol refuses to build. ⇒ a short window plus dropping the gate at the next
-    /// mint is the control, and product copy must not promise more.
+    /// A generated code, and at [`RULES_VERSION_ROTATING_GATE`] a genuinely single-use one.
+    ///
+    /// ⚡⚡ **One code, one entry — as arithmetic, not as a promise.** *Was this code redeemed
+    /// somewhere else* needs agreement about the set of redemptions, which is the consensus this
+    /// protocol refuses to build. *Does this code open the door the canonical epoch publishes* needs
+    /// no agreement at all — so the rule is that **every** epoch of a code-gated channel carries a
+    /// freshly drawn gate, and the code that opened height N verifies against nothing at height N+1.
+    ///
+    /// ⓘ The paragraph here used to say the opposite, and said it while the rule was live in July.
     EpochCode,
     /// A human answer, meant to persist. ⚠ **It is a password**, grindable offline at the cost of
     /// PBKDF2 — which is a cost and not a wall — and should be described as one.
@@ -283,6 +362,7 @@ mod tests {
                 gate: Some(Gate {
                     kind: GateKind::EpochCode,
                     verify_key: "a-verify-key".into(),
+                    secrets: None,
                 }),
                 ..Policy::unrestricted()
             },
@@ -293,6 +373,7 @@ mod tests {
                 gate: Some(Gate {
                     kind: GateKind::EpochCode,
                     verify_key: "a-rotated-key".into(),
+                    secrets: None,
                 }),
                 ..Policy::unrestricted()
             },

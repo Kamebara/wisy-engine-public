@@ -24,12 +24,20 @@ fn gate_key() -> Ed25519KeyPair {
     Ed25519KeyPair::from_seed(&[7u8; 32])
 }
 
+/// A gated channel whose door is a **question**, so the key above stays the channel's.
+///
+/// ⚡⚡ **The kind is what makes this file's fixtures possible, and it is not a dodge.** Every test here
+/// is about a gate as an *admission authority* — who may carry a proof, whose signature counts, what a
+/// malformed key does — and none of them is about a code's lifecycle. Since D32.1j a code gate's key is
+/// drawn by the engine at every height, so a test that named one would be testing a value the engine
+/// overwrites. ⓘ The lifecycle itself is asserted in `issuing.rs`, against the gate the engine minted.
 fn gated_policy() -> EnginePolicy {
     EnginePolicy {
         join: Join::Gated.as_wire().to_string(),
         gate: Some(EngineGate {
-            kind: "epoch-code".into(),
+            kind: "question".into(),
             verify_key: b64(&gate_key().public_bytes()),
+            secrets: None,
         }),
         ..default_policy()
     }
@@ -56,7 +64,10 @@ fn invite(
         mode: "invite".into(),
         issuer: issuer.did().to_string(),
         issuer_signing_fp: signing_fp_of(issuer),
-        rules_version: wisy_protocol::policy::RULES_VERSION_FLOOR,
+        // ⓘ The version a new channel is founded under, which is what `default_policy` states. A
+        // capability is redeemed under the rules it was issued under, so a literal here would drift
+        // from the fixture the moment the ceiling moved.
+        rules_version: wisy_protocol::policy::RULES_VERSION_CEILING,
         not_before: 0,
         not_after: FAR_FUTURE,
     };
@@ -92,7 +103,10 @@ fn gate_admission(
         mode: "gate".into(),
         issuer: b64(&gate_key().public_bytes()),
         issuer_signing_fp: String::new(),
-        rules_version: wisy_protocol::policy::RULES_VERSION_FLOOR,
+        // ⓘ The version a new channel is founded under, which is what `default_policy` states. A
+        // capability is redeemed under the rules it was issued under, so a literal here would drift
+        // from the fixture the moment the ceiling moved.
+        rules_version: wisy_protocol::policy::RULES_VERSION_CEILING,
         not_before: 0,
         not_after: FAR_FUTURE,
     };
@@ -439,7 +453,10 @@ fn a_founding_record_may_not_carry_a_proof_of_admission() {
             mode: "gate".into(),
             issuer: b64(&gate_key().public_bytes()),
             issuer_signing_fp: String::new(),
-            rules_version: wisy_protocol::policy::RULES_VERSION_FLOOR,
+            // ⓘ The version a new channel is founded under, which is what `default_policy` states. A
+            // capability is redeemed under the rules it was issued under, so a literal here would drift
+            // from the fixture the moment the ceiling moved.
+            rules_version: wisy_protocol::policy::RULES_VERSION_CEILING,
             not_before: 0,
             not_after: FAR_FUTURE,
         },
@@ -549,6 +566,7 @@ fn a_gate_key_this_engine_cannot_operate_is_refused_before_anybody_knocks() {
                 p[0] = 0x04;
                 p
             }),
+            secrets: None,
         }),
         ..gated_policy()
     };
@@ -591,6 +609,7 @@ fn a_gate_key_this_engine_cannot_operate_is_refused_before_anybody_knocks() {
                 p[0] = 1;
                 p
             }),
+            secrets: None,
         }),
         ..gated_policy()
     };

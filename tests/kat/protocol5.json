@@ -453,6 +453,24 @@
       "signatureHex": "a07af0aaae9a8d3194ca83018497d2638884ce1b9c03074d4f7f42527491cf1782dd23fc8b91b41e9ed0b5b304df92911bed4546817b895ffeed7467bba2ea03"
     }
   ],
+  "gateCode": [
+    {
+      "epochKeyHex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+      "epochKeyCommitment": "Y29tbWl0bWVudC1vZi1lcG9jaC0y",
+      "createdBy": "did:plc:alice",
+      "nonceHex": "000102030405060708090a0b",
+      "code": "K7Q2M9XW4T1BVZ8N",
+      "ciphertextHex": "36a42ca1ff28bee9aa617a354b7a6c48215e6bb59a658749822034f009bd5fbe"
+    },
+    {
+      "epochKeyHex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "epochKeyCommitment": "Y29tbWl0bWVudC1vZi1hLXJpdmFs",
+      "createdBy": "did:plc:bob",
+      "nonceHex": "0b0a090807060504030201ff",
+      "code": "0123456789ABCDEF",
+      "ciphertextHex": "2350b0ef0b2ee4bcea42aa532d48f5fe7334f2bda21fcca1b6c2c1dee727c53a"
+    }
+  ],
   "sealedField": [
     {
       "purpose": "channel-name",

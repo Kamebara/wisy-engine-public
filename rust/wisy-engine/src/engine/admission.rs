@@ -60,6 +60,10 @@ pub fn create_gate(kind: &str, secret: &str) -> Result<EngineCreatedGate> {
         gate: EngineGate {
             kind: kind.to_string(),
             verify_key: b64(&verify_key),
+            // ⓘ A gate created out here is never a rotating one: its envelopes are keyed on an epoch
+            // root, and this function has no epoch. See [`Engine::provision_epoch`], which mints the
+            // rotating kind where the root exists.
+            secrets: None,
         },
         sealed_seed: from_envelope(sealed),
     })
@@ -85,10 +89,16 @@ pub fn create_gate(kind: &str, secret: &str) -> Result<EngineCreatedGate> {
 /// an rkey, unique only inside one repository, and the founder half is what a walker took from the
 /// creator's own repository (D10) — so it is stated by the party that established it, never inferred
 /// from a record that could have been written by anyone.
+/// ⚡⚡ **A rotating gate carries its own envelope and its own window, and both win** (D32.1j). The
+/// sealed seed of a code gate is on the **epoch record**, where a joiner who holds nothing else can
+/// reach it — so `sealed` is what a question gate still needs and nothing else supplies it. And the
+/// window is the tighter of what the caller asked for and what the gate publishes, which is how
+/// `notAfter` stops being a number the code-holder writes for themselves: on this door the issuer *is*
+/// the holder.
 pub fn issue_gate_capability(
     channel: &EngineChannelIdentity,
     previous: &EngineBundle,
-    sealed: &EngineSealedGateSeed,
+    sealed: Option<&EngineSealedGateSeed>,
     secret: &str,
     joiner_did: &str,
     not_before: u64,
@@ -103,7 +113,15 @@ pub fn issue_gate_capability(
         .gate
         .as_ref()
         .ok_or(EngineError::Invalid("this channel has no gate"))?;
-    let raw = passphrase::unwrap_with_passphrase(&to_envelope(sealed), secret)?;
+    let published = gate.secrets.as_ref();
+    let envelope = published
+        .map(|s| &s.sealed_seed)
+        .or(sealed)
+        .ok_or(EngineError::Invalid(
+            "this gate publishes no sealed seed and none was supplied",
+        ))?;
+    let not_after = published.map_or(not_after, |s| not_after.min(s.not_after));
+    let raw = passphrase::unwrap_with_passphrase(&to_envelope(envelope), secret)?;
     let seed: [u8; SIGN_SEED_LEN] = to_array(&raw, "a 32-byte gate seed")?;
     let pair = Ed25519KeyPair::from_seed(&seed);
 
@@ -381,7 +399,7 @@ fn sign_with(
     })
 }
 
-fn to_envelope(s: &EngineSealedGateSeed) -> PassphraseEnvelope {
+pub(super) fn to_envelope(s: &EngineSealedGateSeed) -> PassphraseEnvelope {
     PassphraseEnvelope {
         salt: s.salt.clone(),
         iv: s.iv.clone(),
@@ -389,7 +407,7 @@ fn to_envelope(s: &EngineSealedGateSeed) -> PassphraseEnvelope {
     }
 }
 
-fn from_envelope(e: PassphraseEnvelope) -> EngineSealedGateSeed {
+pub(super) fn from_envelope(e: PassphraseEnvelope) -> EngineSealedGateSeed {
     EngineSealedGateSeed {
         salt: e.salt,
         iv: e.iv,

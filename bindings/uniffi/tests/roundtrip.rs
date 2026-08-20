@@ -744,10 +744,12 @@ fn a_gate_is_created_issued_under_and_spent_across_the_bridge() {
 
     let alice = Engine::from_identity_seed(ALICE.to_string(), identity_seed(11)).unwrap();
     let bob = Engine::from_identity_seed("did:plc:bob".to_string(), identity_seed(12)).unwrap();
-    let created: serde_json::Value = serde_json::from_str(
-        &wisy_uniffi::create_gate("epoch-code".into(), SECRET.into()).unwrap(),
-    )
-    .unwrap();
+    // ⓘ A **question** gate, so the key this test names is the key the channel carries. Since D32.1j a
+    // code gate's key is drawn by the engine at every height — what crosses the bridge here is the
+    // gate's *ABI*, and a door whose key the caller states is what makes that assertable.
+    let created: serde_json::Value =
+        serde_json::from_str(&wisy_uniffi::create_gate("question".into(), SECRET.into()).unwrap())
+            .unwrap();
     let sealed_seed = created["sealedSeed"].to_string();
 
     // Alice's channel, gated by the key that was just minted.

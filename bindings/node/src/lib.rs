@@ -348,6 +348,26 @@ impl NodeEngine {
         Ok(self.inner.holds_branch(&channel, &branch_id))
     }
 
+    /// The code that opens one accepted record's gate — the invitation a member passes on (D32.1j).
+    ///
+    /// ⚡ Holding the root **is** the membership test, so there is no permission check: a non-member
+    /// holds no root and gets an error. ⓘ `null` where the door is not a rotating code gate.
+    ///
+    /// ⛔⛔ **Never log, screenshot or persist what this returns.** It is the channel's next
+    /// invitation, and one entry is exactly what it is worth.
+    #[napi(js_name = "readGateCode")]
+    pub fn read_gate_code(
+        &self,
+        env: Env,
+        channel: JsUnknown,
+        branch_id: String,
+    ) -> Result<Option<String>> {
+        let channel: engine::EngineChannelIdentity = env.from_js_value(channel)?;
+        self.inner
+            .read_gate_code(&channel, &branch_id)
+            .map_err(to_napi)
+    }
+
     /// Drop a single held epoch key and every secret derived from it (zeroized). No-op if not held.
     ///
     /// ⚠⚠ **Throws rather than doing nothing** where the `epochId` names two records: being told a
@@ -668,12 +688,14 @@ pub fn issue_gate_capability(
 ) -> Result<JsUnknown> {
     let channel: engine::EngineChannelIdentity = env.from_js_value(channel)?;
     let previous: engine::EngineBundle = env.from_js_value(previous)?;
-    let sealed: engine::EngineSealedGateSeed = env.from_js_value(sealed_seed)?;
+    // ⓘ Optional since D32.1j: a code gate publishes its own envelope on the epoch record, so this
+    // argument is what a **question** gate still needs and nothing else supplies it.
+    let sealed: Option<engine::EngineSealedGateSeed> = env.from_js_value(sealed_seed)?;
     env.to_js_value(
         &engine::issue_gate_capability(
             &channel,
             &previous,
-            &sealed,
+            sealed.as_ref(),
             &secret,
             &joiner_did,
             not_before.get_u64().1,

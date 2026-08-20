@@ -326,6 +326,23 @@ impl WasmEngine {
         Ok(self.inner.holds_branch(&channel, &branch_id))
     }
 
+    /// The code that opens one accepted record's gate — the invitation a member passes on (D32.1j).
+    ///
+    /// ⚡ Holding the root **is** the membership test, so there is no permission check: a non-member
+    /// holds no root and gets an error. ⓘ `null` where the door is not a rotating code gate.
+    ///
+    /// ⛔⛔ **Never log, screenshot or persist what this returns.** It is the channel's next
+    /// invitation, and one entry is exactly what it is worth.
+    #[wasm_bindgen(js_name = readGateCode)]
+    pub fn read_gate_code(
+        &self,
+        channel: JsValue,
+        branch_id: String,
+    ) -> Result<Option<String>, JsError> {
+        let channel: EngineChannelIdentity = from_js(channel)?;
+        Ok(self.inner.read_gate_code(&channel, &branch_id)?)
+    }
+
     /// Drop a single held epoch key and every secret derived from it (zeroized). No-op if not held.
     ///
     /// ⚠⚠ **Throws rather than doing nothing** where the `epochId` names two records: being told a
@@ -619,11 +636,13 @@ pub fn issue_gate_capability(
 ) -> Result<JsValue, JsError> {
     let channel: EngineChannelIdentity = from_js(channel)?;
     let previous: EngineBundle = from_js(previous)?;
-    let sealed: EngineSealedGateSeed = from_js(sealed_seed)?;
+    // ⓘ Optional since D32.1j: a code gate publishes its own envelope on the epoch record, so this
+    // argument is what a **question** gate still needs and nothing else supplies it.
+    let sealed: Option<EngineSealedGateSeed> = from_js(sealed_seed)?;
     to_js(&engine::issue_gate_capability(
         &channel,
         &previous,
-        &sealed,
+        sealed.as_ref(),
         &secret,
         &joiner_did,
         not_before,
@@ -1730,10 +1749,16 @@ mod tests {
         // cross — *serialising* it, before any rule looks at it. ⛔ That is settled now: the engine
         // refuses an unrepresentable window rather than the wire growing to carry one, so the failure
         // has a name and arrives at the person who chose the value. See the boundary case below.
-        const FAR_FUTURE: u64 = 4_102_444_800_000; // 2100-01-01T00:00:00Z
+        // 2100-01-01T00:00:00Z
+        const FAR_FUTURE: u64 = 4_102_444_800_000;
+
+        // ⓘ A **question** gate, so the key this test names is the key the channel carries. Since
+        // D32.1j a code gate's key is drawn by the engine at every height — what crosses the boundary
+        // here is the gate's ABI, and a door whose key the caller states is what makes that
+        // assertable. The code lifecycle itself is asserted in the Rust suite.
         let created: EngineCreatedGate =
-            from_js(create_gate("epoch-code".into(), SECRET.into()).unwrap()).unwrap();
-        assert_eq!(created.gate.kind, "epoch-code");
+            from_js(create_gate("question".into(), SECRET.into()).unwrap()).unwrap();
+        assert_eq!(created.gate.kind, "question");
 
         let mut alice =
             WasmEngine::from_identity_seed("did:plc:alice".into(), &identity_seed(21)).unwrap();

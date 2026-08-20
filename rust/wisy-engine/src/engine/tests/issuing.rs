@@ -400,31 +400,75 @@ fn what_a_capability_cannot_answer_for_is_named_before_anything_is_minted() {
     );
 }
 
+/// A channel that asks for a code gate. ⓘ The verify key is empty and is *meant* to be: since D32.1j
+/// the caller states the **kind** and the engine draws the door, because a gate a caller could name is
+/// a gate a caller could choose.
+fn wants_a_code_gate() -> EnginePolicy {
+    gated_by(EngineGate {
+        kind: "epoch-code".into(),
+        verify_key: String::new(),
+        secrets: None,
+    })
+}
+
+/// The code one accepted record publishes for its own members, read back the way a client does:
+/// publish, accept, then open with the root that acceptance installed.
+fn code_of(
+    reader: &mut Engine,
+    bundle: &EngineBundle,
+    readings: Vec<EngineResolvedIdentity>,
+) -> String {
+    accept(reader, bundle, readings).unwrap();
+    let route = reader
+        .readable_branch_routes(&chan())
+        .into_iter()
+        .find(|r| r.epoch_id == bundle.epoch_id)
+        .expect("the record this engine just accepted is readable");
+    reader
+        .read_gate_code(&chan(), &route.branch_id)
+        .unwrap()
+        .expect("a code gate publishes a code")
+}
+
 #[test]
-fn a_gate_is_created_signed_and_spent_and_no_call_touches_an_epoch_key() {
-    // ⚡ The whole gate lifecycle through the public API: mint a seed, publish the verify key in a
-    // signed policy, seal the seed under the secret, and later open it only long enough to sign.
-    let created = create_gate("epoch-code", SECRET).unwrap();
-    let policy = gated_by(created.gate.clone());
+fn a_code_gate_admits_one_arrival_and_the_arrival_hangs_the_next_door() {
+    // ⚡⚡ **The whole of D32.1j through the public API.** Alice founds a code-gated channel and never
+    // touches it again. Bob is given the code, walks in, and the epoch *he* mints carries a door
+    // **he** could not choose and a code every member of that epoch — including Bob — can read. The
+    // creator is not in the loop for the second arrival, or the tenth.
+    let policy = wants_a_code_gate();
     let mut w = outside(policy.clone());
 
-    // ⛔ Whoever holds the code issues — no `Engine`, no membership, no identity. That *is* what a gate
-    // is, and it is why rotation is its only revocation.
-    let cap = issue_gate_capability(
-        &chan(),
-        &w.genesis,
-        &created.sealed_seed,
-        SECRET,
-        w.bob.did(),
-        0,
-        FAR_FUTURE,
-    )
-    .unwrap();
+    // ⚡ The caller asked for a kind; the engine drew a key and published both envelopes with it.
+    let first = w.genesis.policy.gate.clone().unwrap();
+    assert_eq!(first.kind, "epoch-code");
+    assert!(!first.verify_key.is_empty());
+    let published = first.secrets.clone().unwrap();
+
+    // ⛔⛔ **The window is the epoch's own instant plus the fixed span**, so nobody who holds the code
+    // can write themselves a longer one.
+    assert_eq!(
+        published.not_after,
+        w.genesis.created_at + wisy_protocol::policy::GATE_WINDOW_MS
+    );
+
+    // ⚡ Alice reads the code off her own record — the root is the membership test, and she has it.
+    let genesis = w.genesis.clone();
+    let alices_reading = reading_of(&w.alice, &w.am);
+    let code = code_of(&mut w.alice, &genesis, vec![alices_reading.clone()]);
+
+    // ⛔ Whoever holds the code issues — no `Engine`, no membership, no identity, and no envelope
+    // passed in: the seed is on the record where a keyless joiner can reach it.
+    let cap = issue_gate_capability(&chan(), &w.genesis, None, &code, w.bob.did(), 0, FAR_FUTURE)
+        .unwrap();
     assert_eq!(cap.capability.mode, "gate");
     // ⓘ A gate **is** a key, so it names itself — and `issuerSigningFp` is empty, which the reading
     // side checks rather than skips: a field a verifier ignores for one mode is a field a forger fills.
-    assert_eq!(cap.capability.issuer, created.gate.verify_key);
+    assert_eq!(cap.capability.issuer, first.verify_key);
     assert!(cap.capability.issuer_signing_fp.is_empty());
+    // ⛔⛔ **`FAR_FUTURE` was asked for and the gate's window is what came back.** On this door the
+    // issuer *is* the holder, so a window the issuer picks bounds nothing.
+    assert_eq!(cap.capability.not_after, published.not_after);
 
     let proof = w
         .bob
@@ -432,39 +476,69 @@ fn a_gate_is_created_signed_and_spent_and_no_call_touches_an_epoch_key() {
         .unwrap();
     let second = bob_arrives(&mut w, policy.clone(), proof);
 
-    // ⛔⛔ **D32.1h: one code, one entry — and the epoch says so itself.** Bob's own client passed the
-    // channel's *gated* rules in, exactly as a carry-forward client would, and the epoch it minted
-    // carries no gate. ⓘ Derived by the engine rather than by the caller, because asking three
-    // bindings and every client to arrive at the one legal value independently is how this rule was
-    // lost the first time.
-    assert_eq!(second.policy.join, "invite");
-    assert!(second.policy.gate.is_none());
-    // ⚡ And nothing else moved with it: retiring a door is not a licence to restate the governance.
+    // ⛔⛔ **One code, one entry — and the epoch says so itself.** Bob's client passed the channel's
+    // own rules in, exactly as a carry-forward client would, and the door that came out is not the one
+    // he walked through.
+    let next = second.policy.gate.clone().unwrap();
+    assert_eq!(second.policy.join, "gated");
+    assert_eq!(next.kind, "epoch-code");
+    assert_ne!(next.verify_key, first.verify_key);
+    assert!(next.secrets.is_some());
+    // ⚡ And nothing else moved with it: redrawing a door is not a licence to restate the governance.
     assert_eq!(second.policy.may_mint, policy.may_mint);
     assert_eq!(second.policy.may_admit, policy.may_admit);
     assert_eq!(second.policy.may_change_policy, policy.may_change_policy);
     assert_eq!(second.policy.rules_version, policy.rules_version);
 
-    // ⛔ The same code, offered a second time against the epoch it opened, buys nothing: the rules Bob
-    // arrived under name no gate, so there is no door left for the seed to be checked against.
+    // ⛔ The same code, offered against the epoch it opened, buys nothing: the seed it unseals is not
+    // the key those rules name.
     assert!(issue_gate_capability(
         &chan(),
         &second,
-        &created.sealed_seed,
-        SECRET,
+        None,
+        &code,
         "did:plc:carol",
         0,
-        FAR_FUTURE,
+        FAR_FUTURE
     )
     .is_err());
+
+    // ⚡⚡ **And Bob, who arrived a moment ago, can hand the next person in.** That is the creator
+    // leaving the loop: a member reads the code from the epoch they were wrapped into.
+    let mut carol = engine("did:plc:carol", 9);
+    // ⓘ Bob accepts the predecessor first: he minted height 2 but has never read height 1 back, and a
+    // record that names a predecessor this engine has not accepted is a missing dependency, not a
+    // fault. That is the ordinary shape of a joiner's first sweep.
+    let readings = vec![alices_reading.clone(), reading_of(&w.bob, &w.bm)];
+    accept(&mut w.bob, &genesis, vec![alices_reading.clone()]).unwrap();
+    let next_code = code_of(&mut w.bob, &second, readings);
+    assert_ne!(next_code, code);
+    assert!(issue_gate_capability(
+        &chan(),
+        &second,
+        None,
+        &next_code,
+        carol.did(),
+        0,
+        FAR_FUTURE
+    )
+    .is_ok());
+
+    // ⛔ A stranger holding no root of this channel reads nothing, and the refusal is the absence of a
+    // key rather than a permission check somebody could be granted.
+    accept(&mut carol, &genesis, vec![reading_of(&w.alice, &w.am)]).unwrap();
+    let route = carol.readable_branch_routes(&chan()).into_iter().next();
+    assert!(
+        route.is_none(),
+        "a non-member holds no branch of this channel"
+    );
 }
 
 #[test]
-fn a_gate_stands_through_a_mint_that_admits_nobody() {
-    // ⚡ The other half of D32.1h, and without it the rule reads as *a gated channel may not re-key*.
-    // A gate is spent by an **arrival**; an ordinary mint over the same members carries it forward.
-    let created = create_gate("epoch-code", SECRET).unwrap();
-    let policy = gated_by(created.gate.clone());
+fn a_code_gate_is_redrawn_even_by_a_mint_that_admits_nobody() {
+    // ⚡⚡ **The half that makes the rule a rule.** If a door only moved when somebody arrived, a code
+    // would survive every ordinary re-key — a window nobody chose and no reader can see.
+    let policy = wants_a_code_gate();
     let mut w = outside(policy.clone());
 
     let again = provision_admitting(
@@ -478,6 +552,32 @@ fn a_gate_stands_through_a_mint_that_admits_nobody() {
     .unwrap();
 
     assert_eq!(again.policy.join, "gated");
+    assert_ne!(
+        again.policy.gate.as_ref().unwrap().verify_key,
+        w.genesis.policy.gate.as_ref().unwrap().verify_key
+    );
+}
+
+#[test]
+fn a_question_gate_keeps_the_key_its_owner_chose() {
+    // ⛔ **The door that is deliberately outside this rule.** An answer is meant to persist and its
+    // lifecycle belongs to whoever chose it; redrawing it at every height would mean re-telling
+    // everybody the question. ⓘ Asserted, because *unchanged* is the kind of claim that stops being
+    // true without anybody noticing.
+    let created = create_gate("question", SECRET).unwrap();
+    let policy = gated_by(created.gate.clone());
+    let mut w = outside(policy.clone());
+
+    assert_eq!(w.genesis.policy.gate, policy.gate);
+    let again = provision_admitting(
+        &mut w.alice,
+        2,
+        Some(&w.genesis),
+        policy.clone(),
+        vec![w.am.clone()],
+        vec![],
+    )
+    .unwrap();
     assert_eq!(again.policy.gate, policy.gate);
 }
 
@@ -490,7 +590,7 @@ fn the_wrong_secret_and_the_wrong_gate_are_both_refused_before_a_signature_exist
     assert!(issue_gate_capability(
         &chan(),
         &w.genesis,
-        &created.sealed_seed,
+        Some(&created.sealed_seed),
         "not the answer",
         w.bob.did(),
         0,
@@ -506,7 +606,7 @@ fn the_wrong_secret_and_the_wrong_gate_are_both_refused_before_a_signature_exist
         issue_gate_capability(
             &chan(),
             &w.genesis,
-            &other.sealed_seed,
+            Some(&other.sealed_seed),
             SECRET,
             w.bob.did(),
             0,
@@ -524,7 +624,7 @@ fn the_wrong_secret_and_the_wrong_gate_are_both_refused_before_a_signature_exist
         issue_gate_capability(
             &chan(),
             &open.genesis,
-            &created.sealed_seed,
+            Some(&created.sealed_seed),
             SECRET,
             open.bob.did(),
             0,
@@ -569,7 +669,7 @@ fn the_grinder_admits_themselves_and_gets_not_one_message_of_the_history() {
     let cap = issue_gate_capability(
         &chan(),
         &genesis,
-        &created.sealed_seed,
+        Some(&created.sealed_seed),
         SECRET,
         mallory.did(),
         0,
@@ -913,7 +1013,9 @@ fn a_window_this_protocol_cannot_carry_is_refused_before_a_seed_is_opened() {
     // ⚡ The bound rather than a wider wire: carrying every `u64` as a `BigInt` would change how the
     // whole protocol crosses, for a value nothing wants — a window is meant to be short, and 2⁵³ ms is
     // the year 287396.
-    let created = create_gate("epoch-code", SECRET).unwrap();
+    // ⓘ A **question** gate, so the key stays the one this test named. Since D32.1j a code gate's key
+    // is drawn by the engine at every height, and what is under test here is a gate as an authority.
+    let created = create_gate("question", SECRET).unwrap();
     let policy = gated_by(created.gate.clone());
     let w = outside(policy);
     let unrepresentable = Some(EngineError::Invalid(
@@ -941,7 +1043,7 @@ fn a_window_this_protocol_cannot_carry_is_refused_before_a_seed_is_opened() {
             issue_gate_capability(
                 &chan(),
                 &w.genesis,
-                &created.sealed_seed,
+                Some(&created.sealed_seed),
                 SECRET,
                 w.bob.did(),
                 0,
@@ -1027,7 +1129,9 @@ fn no_epoch_root_is_ever_wrapped_for_the_gate() {
     // mint's recipients are derived from `members`, and a gate has no DID and no device key, so the
     // wrap list of a gated channel names exactly the people in its member set. The second is for the
     // minter who builds one anyway.
-    let created = create_gate("epoch-code", SECRET).unwrap();
+    // ⓘ A **question** gate, so the key stays the one this test named. Since D32.1j a code gate's key
+    // is drawn by the engine at every height, and what is under test here is a gate as an authority.
+    let created = create_gate("question", SECRET).unwrap();
     let policy = gated_by(created.gate.clone());
     let w = outside(policy);
 
@@ -1084,7 +1188,9 @@ fn a_newcomer_carrying_a_real_gate_proof_still_admits_only_themselves() {
     // ⚡⚡ A removal is *reported and never validated*, because no verifier can tell a departure from an
     // outage — which is why a stranger may not carry one. The rule that lets honest removals through is
     // the same rule that would have let this through beside them.
-    let created = create_gate("epoch-code", SECRET).unwrap();
+    // ⓘ A **question** gate, so the key stays the one this test named. Since D32.1j a code gate's key
+    // is drawn by the engine at every height, and what is under test here is a gate as an authority.
+    let created = create_gate("question", SECRET).unwrap();
     let policy = gated_by(created.gate.clone());
 
     let mut alice = engine("did:plc:alice", 1);
@@ -1109,7 +1215,7 @@ fn a_newcomer_carrying_a_real_gate_proof_still_admits_only_themselves() {
     let cap = issue_gate_capability(
         &chan(),
         &genesis,
-        &created.sealed_seed,
+        Some(&created.sealed_seed),
         SECRET,
         mallory.did(),
         0,
@@ -1160,7 +1266,7 @@ fn a_newcomer_carrying_a_real_gate_proof_still_admits_only_themselves() {
     let cap = issue_gate_capability(
         &chan(),
         &genesis,
-        &created.sealed_seed,
+        Some(&created.sealed_seed),
         SECRET,
         mallory_again.did(),
         0,
@@ -1205,7 +1311,9 @@ fn minting_and_admitting_are_two_grants_and_a_real_capability_buys_neither() {
     // `mayAdmit`, so a refusal would have two possible sources and an `A | B` assertion over them would
     // survive one of the rules being deleted. A gate satisfies the door outright, which leaves exactly
     // one question, about the minter.
-    let created = create_gate("epoch-code", SECRET).unwrap();
+    // ⓘ A **question** gate, so the key stays the one this test named. Since D32.1j a code gate's key
+    // is drawn by the engine at every height, and what is under test here is a gate as an authority.
+    let created = create_gate("question", SECRET).unwrap();
     let gated = gated_by(created.gate.clone());
 
     let mut alice = engine("did:plc:alice", 1);
@@ -1242,7 +1350,7 @@ fn minting_and_admitting_are_two_grants_and_a_real_capability_buys_neither() {
     let cap = issue_gate_capability(
         &chan(),
         &genesis,
-        &created.sealed_seed,
+        Some(&created.sealed_seed),
         SECRET,
         zoe.did(),
         0,
@@ -1291,7 +1399,7 @@ fn minting_and_admitting_are_two_grants_and_a_real_capability_buys_neither() {
     let cap2 = issue_gate_capability(
         &chan(),
         &genesis2,
-        &created.sealed_seed,
+        Some(&created.sealed_seed),
         SECRET,
         zoe.did(),
         0,

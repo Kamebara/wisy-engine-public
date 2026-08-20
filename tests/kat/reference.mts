@@ -90,6 +90,10 @@ const msgChainInfo = (branchId: string, senderDid: string, keyId: string) =>
   parameterised('wisy|v5|msg-chain', text(branchId), text(senderDid), text(keyId));
 const msgKeyInfo = () => fixed('wisy|v5|msg-key');
 const msgNextInfo = () => fixed('wisy|v5|msg-next');
+// ⚡⚡ The code that opens one epoch's door, keyed on that epoch's own root. Bound to the commitment
+// and the minter, which is what makes a rival branch's code unreadable rather than merely unshown.
+const gateCodeInfo = (epochKeyCommitment: string, createdBy: string) =>
+  parameterised('wisy|v5|gate-code', text(epochKeyCommitment), text(createdBy));
 const channelNameKeyInfo = () => fixed('wisy|v5|channel-name');
 const selfIndexKeyInfo = () => fixed('wisy|v5|self-index');
 const identitySigningSeedInfo = () => fixed('wisy|v5|identity-signing-seed');
@@ -459,6 +463,10 @@ const vectors = JSON.parse(readFileSync(join(here, 'protocol5.json'), 'utf8')) a
   admissionsDigest: AdmissionsDigestVec[];
   epochBundle: EpochBundleVec[];
   sealedField: SealedFieldVec[];
+  gateCode: {
+    epochKeyHex: string; epochKeyCommitment: string; createdBy: string;
+    nonceHex: string; code: string; ciphertextHex: string;
+  }[];
   forkEvidence: {
     foundedBy: string; channelId: string; height: number; parent: string | null;
     target: string; withdrawalHex: string; voteHex: string;
@@ -519,6 +527,16 @@ for (const c of vectors.identity) {
 for (const c of vectors.sealedField) {
   expect(`sealedField ${c.purpose}`,
     await sealedField(c.purpose, fromHex(c.ikmHex), fromHex(c.nonceHex), c.plaintext),
+    c.ciphertextHex);
+}
+
+// ⚡ Sealed here and opened by the Rust suite: the two implementations meet in opposite directions
+// over the same bytes, which is what a second author is for.
+for (const c of vectors.gateCode) {
+  const key = await hkdf(fromHex(c.epochKeyHex), EMPTY,
+    gateCodeInfo(c.epochKeyCommitment, c.createdBy), 32);
+  expect(`gateCode ${c.createdBy}`,
+    toHex(await aesGcmSeal(key, fromHex(c.nonceHex), EMPTY, utf8(c.code))),
     c.ciphertextHex);
 }
 

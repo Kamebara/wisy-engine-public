@@ -40,6 +40,7 @@ use wisy_protocol::epoch::{
     wrap_epoch_key_for_device, DeviceWrapContext, WrappedEpochKey, EPOCH_KEY_LEN,
 };
 use wisy_protocol::fork::{MintAuthority, Renunciations, Statements};
+use wisy_protocol::gate;
 use wisy_protocol::identity::{
     fingerprints_from_public, signing_fingerprint, Fingerprints, Identity, CRYPTO_IDENTITY_VERSION,
     CRYPTO_SUITE,
@@ -50,7 +51,11 @@ use wisy_protocol::member_set::{
     compute_member_set, is_canonical, member_set_hash, MemberSetEntry, Role,
 };
 use wisy_protocol::message::{self, open_v2, seal_v2, RatchetPos, SealedMessage};
-use wisy_protocol::policy::{Authority, Gate, GateKind, Join, Policy};
+use wisy_protocol::passphrase;
+use wisy_protocol::policy::{
+    Authority, Gate, GateKind, GateSecrets, Join, Policy, SealedCode, GATE_WINDOW_MS,
+    RULES_VERSION_ROTATING_GATE,
+};
 use wisy_protocol::refs::{self, derive_branch_tag, derive_channel_tag};
 use wisy_protocol::sealing;
 use wisy_protocol::self_index;
@@ -66,11 +71,12 @@ use crate::types::{
     EngineAcceptParams, EngineAcceptedEpoch, EngineAdmission, EngineAdmitCapability,
     EngineBranchRoute, EngineBundle, EngineChannelHead, EngineChannelIdentity, EngineDeviceKey,
     EngineDeviceKeyMint, EngineDeviceList, EngineDeviceSnapshot, EngineDna, EngineEncryptedRef,
-    EngineEpochRef, EngineFingerprints, EngineForkStatement, EngineGate, EngineIdentityRecord,
-    EngineMember, EngineMemberSetEntry, EngineNotWrapped, EnginePolicy, EngineProvisionParams,
-    EngineRebase, EngineRecoveryFault, EngineRedemption, EngineResolvedIdentity,
-    EngineRotationProof, EngineSealedField, EngineSealedMessage, EngineSealedQuote, EngineSeqFloor,
-    EngineShadowSeal, EngineTransitionDelta, EngineWrappedKey,
+    EngineEpochRef, EngineFingerprints, EngineForkStatement, EngineGate, EngineGateSecrets,
+    EngineIdentityRecord, EngineMember, EngineMemberSetEntry, EngineNotWrapped, EnginePolicy,
+    EngineProvisionParams, EngineRebase, EngineRecoveryFault, EngineRedemption,
+    EngineResolvedIdentity, EngineRotationProof, EngineSealedCode, EngineSealedField,
+    EngineSealedMessage, EngineSealedQuote, EngineSeqFloor, EngineShadowSeal,
+    EngineTransitionDelta, EngineWrappedKey,
 };
 
 /// A session identity, the device keys it can open wraps with, and the epoch keys it holds.
