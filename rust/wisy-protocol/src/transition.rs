@@ -931,11 +931,19 @@ pub fn verify_epoch_transition(
 /// code is spent a member may still vouch somebody in, which is the same fail-towards-fewer direction
 /// every other unbuilt door falls in. ⓘ And not `Open`, which would turn a spent lock into no lock.
 ///
-/// ⚠ **The next code cannot be minted here, and that is a property of where a gate lives.** The verify
-/// key is in the policy, but the seed a joiner has to reach is sealed on the **channel record**, in
-/// the creator's repository, whose server refuses a write signed by anybody else. So a joiner can
-/// retire a door and cannot hang one ⇒ the channel's owner issues the next code, which is D32.1h's
-/// *one-time is an act the issuer performs* arriving at its real cost.
+/// ⛔⛔ **HALF A RULE, and the owner has said so (D32.1i, 2026-08-20).** This shuts the spent door and
+/// hangs no other, so a `gated` channel admits one arrival and then waits for its creator — which is
+/// the online-creator dependency the whole area exists to remove. ⚠ **It cannot be fixed by letting
+/// the joiner mint the successor:** sealing a seed under a secret means holding that secret, so the
+/// author of the next envelope *is* the holder of the next code, and a joiner who could name a new
+/// gate would own the door from the moment they walked through it.
+///
+/// ⇒ **the missing half is a channel having a *set* of gates rather than one** — one sealed seed per
+/// verify key, drawn by the creator in advance; a redemption removes exactly the key that signed it;
+/// `join` stays `Gated` while any key remains and reaches `Invite` when the last is spent. ⚡⚡ **That
+/// is this function generalised, not replaced** — `added` still retires what it spent, and the only
+/// change is which policy the retirement leaves behind. ⓘ Specified, not built: it is a
+/// policy-transcript break and the owner's call while Protocol 5 is frozen.
 fn spent_gate(policy: &Policy, added: &[String]) -> Option<Policy> {
     if policy.join != Join::Gated || added.is_empty() {
         return None;

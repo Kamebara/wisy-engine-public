@@ -1160,6 +1160,13 @@ impl Engine {
 ///
 /// ⓘ Idempotent by construction: a caller that already passed the retired rules is not `gated`, so
 /// there is nothing to retire and nothing to get wrong by calling twice.
+///
+/// ⛔⛔ **Half a rule (D32.1i, 2026-08-20, the owner's ruling).** Retiring the spent door hangs no
+/// other, and the next one cannot be hung here — sealing a seed under a secret means holding it, so a
+/// joiner minting the successor would *be* the holder of the next code. ⇒ the missing half is a
+/// **set** of gates drawn by the creator in advance, of which a redemption spends exactly one; this
+/// function is that rule with a set of size one, and generalises rather than being replaced.
+/// ⓘ Specified and not built — a policy-transcript break against a frozen Protocol 5.
 fn retire_spent_gate(policy: EnginePolicy, admissions: &[EngineAdmission]) -> EnginePolicy {
     let entered_by_the_gate = admissions
         .iter()
