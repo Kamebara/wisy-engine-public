@@ -19,6 +19,7 @@ pub mod conformance;
 pub mod coverage;
 pub mod device;
 pub mod dna;
+pub mod enrollment;
 pub mod epoch;
 pub mod fork;
 pub mod founding;

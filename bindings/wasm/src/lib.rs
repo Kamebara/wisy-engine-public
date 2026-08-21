@@ -16,12 +16,12 @@ use wasm_bindgen::prelude::*;
 
 use wisy_engine::{
     self as engine, EngineAcceptParams, EngineBundle, EngineChannelIdentity, EngineDeviceList,
-    EngineEncryptedRef, EngineEpochRef, EngineForkStatement, EngineIdentityRecord, EngineMember,
-    EngineProvisionParams, EngineRotationProof, EngineSealedField, EngineSealedGateSeed,
-    EngineSealedMessage, EngineSignedCapability, EngineSpaceAuthorityFloor,
-    EngineSpaceFounderTransition, EngineSpaceFounderTransitionDraft, EngineSpaceGenesis,
-    EngineSpacePolicy, EngineSpacePolicyDraft, EngineSpaceProfile, EngineSpaceProfileDraft,
-    MAX_INSTANT,
+    EngineEncryptedRef, EngineEnrollmentClaim, EngineEnrollmentGrant, EngineEpochRef,
+    EngineForkStatement, EngineIdentityRecord, EngineMember, EngineProvisionParams,
+    EngineRotationProof, EngineSealedField, EngineSealedGateSeed, EngineSealedMessage,
+    EngineSignedCapability, EngineSpaceAuthorityFloor, EngineSpaceFounderTransition,
+    EngineSpaceFounderTransitionDraft, EngineSpaceGenesis, EngineSpacePolicy,
+    EngineSpacePolicyDraft, EngineSpaceProfile, EngineSpaceProfileDraft, MAX_INSTANT,
 };
 
 fn to_js<T: serde::Serialize>(value: &T) -> Result<JsValue, JsError> {
@@ -123,6 +123,35 @@ impl WasmEngine {
                 .inner
                 .mint_device_key(&device_id, instant(created_at)?)?,
         )
+    }
+
+    /// As an **authorised** device: take a second machine into this account.
+    ///
+    /// `identitySeed` is this account's own 32 bytes, handed back in from wherever the host staged
+    /// them — the engine derives its identity from the seed and never keeps it, and it checks the one
+    /// it is given against the identity it already is. `current` is the identity record read from the
+    /// account's **own server**; this device must be the identity that record publishes, or it cannot
+    /// take anything in.
+    ///
+    /// Returns `{ key, grant }`. ⚠⚠ **Publish `key` first and hand `grant` over second.** The
+    /// proposing device reads the account's published record before it installs anything, so a grant
+    /// delivered ahead of its package is one that will be refused.
+    #[wasm_bindgen(js_name = endorseDeviceEnrollment)]
+    pub fn endorse_device_enrollment(
+        &self,
+        identity_seed: &[u8],
+        claim: JsValue,
+        current: JsValue,
+        now_ms: f64,
+    ) -> Result<JsValue, JsError> {
+        let claim: EngineEnrollmentClaim = from_js(claim)?;
+        let current: EngineIdentityRecord = from_js(current)?;
+        to_js(&self.inner.endorse_device_enrollment(
+            identity_seed,
+            &claim,
+            &current,
+            instant(now_ms)?,
+        )?)
     }
 
     /// Reproduce a device key from the seed the host stored, and hold it under `keyId`.
@@ -945,6 +974,57 @@ pub fn encode_dna(dna: JsValue) -> Result<String, JsError> {
 #[wasm_bindgen(js_name = decodeDna)]
 pub fn decode_dna(code: String) -> Result<JsValue, JsError> {
     to_js(&engine::decode_dna(&code)?)
+}
+
+/// As the **proposing** device: stage a device key here and make the request to carry.
+///
+/// Returns `{ seed, claim }`. ⚠⚠ `seed` is the secret to stage in the host's own store — an ordinary
+/// device seed, unreachable from any backup. ⛔ `claim` is the value a person shows on a screen and it
+/// carries no secret at all; do not put the seed anywhere near it.
+///
+/// ⓘ Free rather than a method, because the machine calling it has no identity yet — which is the
+/// whole of the problem this ceremony solves.
+#[wasm_bindgen(js_name = beginDeviceEnrollment)]
+pub fn begin_device_enrollment(
+    did: String,
+    device_id: String,
+    now_ms: f64,
+) -> Result<JsValue, JsError> {
+    to_js(&engine::begin_device_enrollment(
+        &did,
+        &device_id,
+        instant(now_ms)?,
+    )?)
+}
+
+/// As the **proposing** device, once the account has published: check everything and hand back what
+/// to install.
+///
+/// `published` must be the identity record this device read from the account's own server — it is the
+/// one input that did not arrive down the hand-carried path, and therefore the one that turns
+/// *somebody answered me* into *the account took me in*.
+///
+/// Returns `{ did, deviceId, keyId, identitySeed }`. ⚠⚠ **`identitySeed` is the account**, on the same
+/// terms as a DNA restore: store it exactly where a restored account's seed goes, and load the staged
+/// device seed under `keyId`.
+#[wasm_bindgen(js_name = completeDeviceEnrollment)]
+pub fn complete_device_enrollment(
+    staged_seed: &[u8],
+    claim: JsValue,
+    grant: JsValue,
+    published: JsValue,
+    now_ms: f64,
+) -> Result<JsValue, JsError> {
+    let claim: EngineEnrollmentClaim = from_js(claim)?;
+    let grant: EngineEnrollmentGrant = from_js(grant)?;
+    let published: EngineIdentityRecord = from_js(published)?;
+    to_js(&engine::complete_device_enrollment(
+        staged_seed,
+        &claim,
+        &grant,
+        &published,
+        instant(now_ms)?,
+    )?)
 }
 
 /// Verify a Space's genesis record and return the `spaceId` it derives to.
@@ -1830,6 +1910,92 @@ mod tests {
     // that addressed that key id. This is the lifecycle a browser actually runs — the seed leaves as
     // Base64 into an origin-private store and comes back next session — and acceptance is the only
     // route by which a root gets held, so the whole decision crosses the boundary with it.
+    #[wasm_bindgen_test]
+    fn a_second_device_is_enrolled_through_the_binding() {
+        // ⚡ Three calls on two sides, and the shape of the problem is in the signatures: the proposing
+        // half is a free function because the machine calling it has no engine to be a method of.
+        let seed = identity_seed(7);
+        let laptop = WasmEngine::from_identity_seed("did:plc:alice".into(), &seed).unwrap();
+        let record = laptop
+            .sign_identity_record(
+                "2026-08-21T00:00:00.000Z".into(),
+                None,
+                to_js(&EngineDeviceList {
+                    identity_seq: 1,
+                    keys: vec![],
+                })
+                .unwrap(),
+            )
+            .unwrap();
+
+        let proposal: wisy_engine::EngineEnrollmentProposal = serde_wasm_bindgen::from_value(
+            begin_device_enrollment("did:plc:alice".into(), "phone".into(), NOW).unwrap(),
+        )
+        .unwrap();
+        let enrollment: wisy_engine::EngineEnrollment = serde_wasm_bindgen::from_value(
+            laptop
+                .endorse_device_enrollment(
+                    &seed,
+                    to_js(&proposal.claim).unwrap(),
+                    record.clone(),
+                    NOW,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+
+        // The host's step: the endorsed package is merged into the account's list and published.
+        let after = laptop
+            .sign_identity_record(
+                "2026-08-21T00:00:00.000Z".into(),
+                None,
+                to_js(&EngineDeviceList {
+                    identity_seq: 2,
+                    keys: vec![enrollment.key.clone()],
+                })
+                .unwrap(),
+            )
+            .unwrap();
+
+        let enrolled: wisy_engine::EngineEnrolled = serde_wasm_bindgen::from_value(
+            complete_device_enrollment(
+                &proposal.seed,
+                to_js(&proposal.claim).unwrap(),
+                to_js(&enrollment.grant).unwrap(),
+                after,
+                NOW,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        // ⛔⛔ What crossed is the account. A device key alone would leave this machine unable to mint,
+        // admit, publish or find its own channels — see `wisy_protocol::enrollment`.
+        let mut phone =
+            WasmEngine::from_identity_seed("did:plc:alice".into(), &enrolled.identity_seed)
+                .unwrap();
+        assert_eq!(
+            phone.signing_public(),
+            laptop.signing_public(),
+            "both machines are the same identity, because nothing rotated"
+        );
+        assert!(phone
+            .load_device_key(enrolled.key_id.clone(), proposal.seed.clone())
+            .is_ok());
+        assert!(phone.holds_device_key(enrolled.key_id));
+
+        // ⚡ And the refusal crosses as a thrown error rather than as a value: a grant whose package
+        // was never published installs nothing.
+        assert!(complete_device_enrollment(
+            &proposal.seed,
+            to_js(&proposal.claim).unwrap(),
+            to_js(&enrollment.grant).unwrap(),
+            record,
+            NOW,
+        )
+        .is_err());
+    }
+
     #[wasm_bindgen_test]
     fn a_device_key_loaded_from_its_seed_opens_the_wrap_through_the_binding() {
         let mut alice =

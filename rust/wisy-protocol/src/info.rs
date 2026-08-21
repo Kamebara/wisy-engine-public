@@ -381,6 +381,26 @@ pub const LABELS: &[Label] = &[
         introduced_in: 5,
         retired_in: None,
     },
+    // ⚡⚡ **The one wrap in the protocol whose plaintext is the identity seed**, and the reason it has
+    // a label of its own rather than borrowing the epoch's: an epoch wrap and this one are the same
+    // hybrid construction over the same kind of recipient, so without domain separation a ciphertext
+    // written for one could be presented as the other. ⓘ The nonce is in the info, so a grant is bound
+    // to the single claim that asked for it — replaying an endorsement against a second proposal
+    // derives a different key and opens nothing.
+    Label {
+        name: "enrollment-wrap",
+        head: "wisy|v5|enrollment-wrap",
+        feeds: Feeds::Hkdf,
+        purpose: "the identity an authorised device seals to a proposing device, bound to its claim",
+        inputs: &[
+            text("did"),
+            text("keyId"),
+            text("nonce"),
+            text("identityFp"),
+        ],
+        introduced_in: 5,
+        retired_in: None,
+    },
     Label {
         name: "vault-mlkem-seed",
         head: "wisy|v5|vault-mlkem-seed",
@@ -573,6 +593,20 @@ pub const LABELS: &[Label] = &[
         head: "wisy|v5|device-key-id",
         feeds: Feeds::Transcript,
         purpose: "derivation of a key id from a package's own signed contents (crate::wire)",
+        inputs: &[],
+        introduced_in: 5,
+        retired_in: None,
+    },
+    // ⚡ Signed by the **proposing** device's own signing key, which is the whole of what this
+    // transcript proves: whoever wrote the claim holds the private half of the signing key in it. ⓘ
+    // The other two halves cannot be proved this way at all — an agreement key and a KEM key sign
+    // nothing — so possession of those is settled where it can be, at the far end, by the grant
+    // failing to open. See [`crate::enrollment`].
+    Label {
+        name: "enrollment-claim",
+        head: "wisy|v5|enrollment-claim",
+        feeds: Feeds::Transcript,
+        purpose: "the bytes a device's enrollment claim signs over (crate::wire)",
         inputs: &[],
         introduced_in: 5,
         retired_in: None,
@@ -1079,6 +1113,23 @@ pub fn device_signing_seed_info() -> Vec<u8> {
     label("device-signing-seed").render(&[])
 }
 
+/// The wrap that carries an identity to a device its owner has just endorsed.
+///
+/// ⚠⚠ **`nonce` is what makes an endorsement single-use.** Every other segment is a value that repeats
+/// — one account, one key id per package, one fingerprint for the life of the identity — so without
+/// the claim's own random bytes a grant captured once would open a second, later proposal that
+/// happened to reuse a key. ⓘ `identity_fp` is in here as well as in the plaintext's own check: it
+/// binds the ciphertext to *which* identity is being handed over, so a grant cannot be replayed
+/// across a re-key.
+pub fn enrollment_wrap_info(did: &str, key_id: &str, nonce: &str, identity_fp: &str) -> Vec<u8> {
+    label("enrollment-wrap").render(&[
+        Seg::Text(did),
+        Seg::Text(key_id),
+        Seg::Text(nonce),
+        Seg::Text(identity_fp),
+    ])
+}
+
 /// ML-KEM seed for the **vault** key, derived from the DNA's `vaultSeed` (D34, D36).
 pub fn vault_mlkem_seed_info() -> Vec<u8> {
     label("vault-mlkem-seed").render(&[])
@@ -1188,6 +1239,11 @@ pub fn identity_fingerprint_domain() -> &'static str {
 /// Head of the transcript a device key package's own signature covers.
 pub fn device_key_domain() -> &'static str {
     domain("device-key")
+}
+
+/// Head of the transcript an enrollment claim's signature covers.
+pub fn enrollment_claim_domain() -> &'static str {
+    domain("enrollment-claim")
 }
 
 /// Head of the transcript a fork withdrawal's signature covers.

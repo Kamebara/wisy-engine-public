@@ -116,6 +116,38 @@ impl NodeEngine {
         )
     }
 
+    /// As an **authorised** device: take a second machine into this account.
+    ///
+    /// `identitySeed` is this account's own 32 bytes, handed back in from wherever the host staged
+    /// them; the engine checks it against the identity it already is. `current` is the identity record
+    /// read from the account's **own server**, and this device must be the identity it publishes.
+    ///
+    /// Returns `{ key, grant }`. ⚠⚠ **Publish `key` first and hand `grant` over second** — the
+    /// proposing device reads the published record before it installs anything.
+    #[napi(js_name = "endorseDeviceEnrollment")]
+    pub fn endorse_device_enrollment(
+        &self,
+        env: Env,
+        identity_seed: Uint8Array,
+        claim: JsUnknown,
+        current: JsUnknown,
+        now_ms: BigInt,
+    ) -> Result<JsUnknown> {
+        let claim: engine::EngineEnrollmentClaim = env.from_js_value(claim)?;
+        let current: engine::EngineIdentityRecord = env.from_js_value(current)?;
+        env.to_js_value(
+            &self
+                .inner
+                .endorse_device_enrollment(
+                    identity_seed.as_ref(),
+                    &claim,
+                    &current,
+                    now_ms.get_u64().1,
+                )
+                .map_err(to_napi)?,
+        )
+    }
+
     /// Reproduce a device key from the seed the host stored, and hold it under `keyId`.
     ///
     /// ⚠⚠ **Returns the channels where a wrap addressed to this key would not open — do not drop it.**
@@ -1012,6 +1044,56 @@ pub fn encode_dna(env: Env, dna: JsUnknown) -> Result<String> {
 #[napi(js_name = "decodeDna")]
 pub fn decode_dna(env: Env, code: String) -> Result<JsUnknown> {
     env.to_js_value(&engine::decode_dna(&code).map_err(to_napi)?)
+}
+
+/// As the **proposing** device: stage a device key here and make the request to carry.
+///
+/// Returns `{ seed, claim }`. ⚠⚠ `seed` is the secret to stage in the host's own store. ⛔ `claim` is
+/// shown on a screen and carries no secret; keep the two apart.
+///
+/// ⓘ Free rather than a method, because the machine calling it has no identity yet.
+#[napi(js_name = "beginDeviceEnrollment")]
+pub fn begin_device_enrollment(
+    env: Env,
+    did: String,
+    device_id: String,
+    now_ms: BigInt,
+) -> Result<JsUnknown> {
+    env.to_js_value(
+        &engine::begin_device_enrollment(&did, &device_id, now_ms.get_u64().1).map_err(to_napi)?,
+    )
+}
+
+/// As the **proposing** device, once the account has published: check everything and hand back what
+/// to install.
+///
+/// `published` must be the identity record this device read from the account's own server — the one
+/// input that did not arrive down the hand-carried path.
+///
+/// Returns `{ did, deviceId, keyId, identitySeed }`. ⚠⚠ **`identitySeed` is the account**, on the same
+/// terms as a DNA restore.
+#[napi(js_name = "completeDeviceEnrollment")]
+pub fn complete_device_enrollment(
+    env: Env,
+    staged_seed: Uint8Array,
+    claim: JsUnknown,
+    grant: JsUnknown,
+    published: JsUnknown,
+    now_ms: BigInt,
+) -> Result<JsUnknown> {
+    let claim: engine::EngineEnrollmentClaim = env.from_js_value(claim)?;
+    let grant: engine::EngineEnrollmentGrant = env.from_js_value(grant)?;
+    let published: engine::EngineIdentityRecord = env.from_js_value(published)?;
+    env.to_js_value(
+        &engine::complete_device_enrollment(
+            staged_seed.as_ref(),
+            &claim,
+            &grant,
+            &published,
+            now_ms.get_u64().1,
+        )
+        .map_err(to_napi)?,
+    )
 }
 
 /// Verify a Space's genesis record and return the `spaceId` it derives to.

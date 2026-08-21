@@ -1085,6 +1085,135 @@ pub struct EngineDeviceKeyMint {
     pub key: EngineDeviceKey,
 }
 
+/// What a device asks with when it wants to be taken into an account.
+///
+/// ⚡ Entirely public — every byte of it may be photographed, and the only thing a photograph confers
+/// is the ability to be endorsed *as the device that made it*, which requires being that device.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineEnrollmentClaim {
+    /// The account this device is asking to join.
+    pub did: String,
+    /// The stable per-device identifier the endorsed package will carry.
+    pub device_id: String,
+    /// Raw uncompressed SEC1 ECDH public point (65 bytes).
+    #[serde(with = "serde_bytes")]
+    pub ecdh_public: Vec<u8>,
+    /// Raw ML-KEM-768 public key bytes.
+    #[serde(with = "serde_bytes")]
+    pub mlkem_public: Vec<u8>,
+    /// Raw Ed25519 verifying key of the proposing device (32 bytes).
+    #[serde(with = "serde_bytes")]
+    pub signing_public: Vec<u8>,
+    /// Base64 of the claim's own random bytes — what makes an endorsement single-use.
+    pub nonce: String,
+    /// When the claim was made (milliseconds since the Unix epoch).
+    pub created_at: u64,
+    /// When it stops being answerable (milliseconds since the Unix epoch).
+    pub not_after: u64,
+    /// Ed25519 signature by the proposing device's own signing key (64 bytes).
+    #[serde(with = "serde_bytes")]
+    pub proof: Vec<u8>,
+}
+
+/// A staged device key and the request that goes with it.
+///
+/// ⚠⚠ **`seed` is the secret and the claim is not.** The seed is staged in the host's secret store,
+/// exactly as a minted device key's is; the claim is shown on a screen. Nothing derived from the seed
+/// beyond its three public halves appears in the claim.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineEnrollmentProposal {
+    /// The 32-byte device seed to stage. Not recoverable from any backup.
+    #[serde(with = "serde_bytes")]
+    pub seed: Vec<u8>,
+    /// The public request to carry to an authorised device.
+    pub claim: EngineEnrollmentClaim,
+}
+
+impl fmt::Debug for EngineEnrollmentProposal {
+    /// ⚠ The claim prints; the seed never does.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EngineEnrollmentProposal")
+            .field("claim", &self.claim)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What an authorised device answers a claim with.
+///
+/// ⚡⚡ **Ciphertext and names, and no readable secret.** The identity it carries is sealed to two
+/// public keys that never left the proposing device and bound to that claim's own nonce, so this value
+/// is worth nothing to anybody else — including to the device that produced it a second time.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineEnrollmentGrant {
+    /// Base64 of the answered claim's nonce, echoed back.
+    pub nonce: String,
+    /// The key id of the package the endorsing device signed and published.
+    pub key_id: String,
+    /// The identity fingerprint being handed over.
+    pub identity_fp: String,
+    /// When the endorsement was made (milliseconds since the Unix epoch).
+    pub endorsed_at: u64,
+    /// Raw uncompressed SEC1 ephemeral ECDH public point (65 bytes).
+    #[serde(with = "serde_bytes")]
+    pub ephemeral_public: Vec<u8>,
+    /// AES-GCM nonce (12 bytes).
+    #[serde(with = "serde_bytes")]
+    pub iv: Vec<u8>,
+    /// AES-GCM `ciphertext ‖ tag` of the identity seed.
+    #[serde(with = "serde_bytes")]
+    pub encrypted_identity: Vec<u8>,
+    /// ML-KEM ciphertext. ⚠ Never absent — a device key has both halves by construction.
+    #[serde(with = "serde_bytes")]
+    pub kem_ciphertext: Vec<u8>,
+}
+
+/// What an endorsement produces: a package to publish, and an answer to carry back.
+///
+/// ⚠⚠ **In that order, and the caller must keep it.** The grant is worth nothing until the package is
+/// published — the proposing device checks the account's own record before it installs anything — so
+/// handing the grant over first is handing over a value that will be refused.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineEnrollment {
+    /// The public, identity-signed package to merge into the account's device list under CAS.
+    pub key: EngineDeviceKey,
+    /// The answer to carry back to the proposing device.
+    pub grant: EngineEnrollmentGrant,
+}
+
+/// What a completed enrollment hands the host to install.
+///
+/// ⚠⚠ **`identity_seed` is the account.** A host that stores it has made this machine the account, on
+/// the same terms as a DNA restore — see [`EngineDna`]. Nothing about how it arrived changes what it
+/// is, which is why every check the ceremony can make is made before this value exists.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineEnrolled {
+    /// The account this device now belongs to.
+    pub did: String,
+    /// The stable per-device identifier its package carries.
+    pub device_id: String,
+    /// The key id to load the staged device seed under.
+    pub key_id: String,
+    /// The 32-byte identity seed to store in the host's secret store.
+    #[serde(with = "serde_bytes")]
+    pub identity_seed: Vec<u8>,
+}
+
+impl fmt::Debug for EngineEnrolled {
+    /// ⚠ The names print; the seed never does.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EngineEnrolled")
+            .field("did", &self.did)
+            .field("deviceId", &self.device_id)
+            .field("keyId", &self.key_id)
+            .finish_non_exhaustive()
+    }
+}
+
 impl fmt::Debug for EngineDeviceKeyMint {
     /// ⚠ The public package prints; the seed never does.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

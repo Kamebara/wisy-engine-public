@@ -237,6 +237,10 @@ impl DeviceKeyPair {
     /// ⚡ `not_after` is computed here rather than accepted: the window is the protocol's, not the
     /// caller's. A binding that wanted a different one would have to say so to [`verify_device_set`],
     /// which refuses it.
+    ///
+    /// ⓘ The self-minting case of [`package_over`], and written as one so it cannot drift: the only
+    /// difference between minting for yourself and endorsing another machine is where the three public
+    /// halves came from, which is a question this crate answers before either is called.
     pub fn package(
         &self,
         identity_signing: &Ed25519KeyPair,
@@ -244,35 +248,71 @@ impl DeviceKeyPair {
         device_id: &str,
         created_at: u64,
     ) -> DeviceKeyPackage {
-        let ecdh_public = self.ecdh.public_raw();
-        let mlkem_public = self.mlkem.public_bytes();
-        let signing_public = self.signing.public_bytes();
-        let header = DeviceKeyHeader {
+        let (ecdh_public, mlkem_public, signing_public) = self.public_halves();
+        package_over(
+            identity_signing,
             did,
             device_id,
-            ecdh_public: &ecdh_public,
-            mlkem_public: &mlkem_public,
-            signing_public: &signing_public,
-            not_before: created_at,
-            not_after: created_at.saturating_add(DEVICE_KEY_LIFETIME_MS),
+            &ecdh_public,
+            &mlkem_public,
+            &signing_public,
             created_at,
-        };
-        let key_id = device_key_id(&header);
-        let signature = sign_device_key(identity_signing, &header);
-        let (not_before, not_after) = (header.not_before, header.not_after);
-        DeviceKeyPackage {
-            key_id,
-            did: did.to_string(),
-            device_id: device_id.to_string(),
-            ecdh_public,
-            mlkem_public,
-            signing_public,
-            not_before,
-            not_after,
-            created_at,
-            revoked_at: None,
-            signature,
-        }
+        )
+    }
+}
+
+/// Build and identity-sign a package over public halves this signer does **not** hold.
+///
+/// ⚡⚡ **The endorsement, and it needed no new record shape because a package was already only ever a
+/// statement about public keys.** [`DeviceKeyPair::package`] reads the three halves off the pair
+/// because that is convenient when the signer is also the holder; nothing in the transcript, the key
+/// id or [`verify_device_set`] ever depended on it. ⇒ what comes out of here is byte-identical to a
+/// self-minted package, and a reader cannot tell — which is right: whether the account's owner was
+/// sitting at that machine or at another one of theirs is not a fact their identity record should
+/// publish.
+///
+/// ⚠⚠ **Signing this is the whole authorisation.** There is no second check downstream: from the
+/// moment this signature exists, every minter in every channel is *obliged* to wrap to that key. It is
+/// [`crate::enrollment`]'s job to establish that the halves came from a device the owner meant to take
+/// in, and this function assumes it has been done.
+///
+/// ⓘ `not_after` is derived here exactly as it is for a self-minted key: the window is the protocol's,
+/// and an endorsed device is not on a different clock from a minted one.
+#[allow(clippy::too_many_arguments)]
+pub fn package_over(
+    identity_signing: &Ed25519KeyPair,
+    did: &str,
+    device_id: &str,
+    ecdh_public: &[u8; ECDH_PUBLIC_LEN],
+    mlkem_public: &[u8],
+    signing_public: &[u8; SIGN_KEY_LEN],
+    created_at: u64,
+) -> DeviceKeyPackage {
+    let header = DeviceKeyHeader {
+        did,
+        device_id,
+        ecdh_public,
+        mlkem_public,
+        signing_public,
+        not_before: created_at,
+        not_after: created_at.saturating_add(DEVICE_KEY_LIFETIME_MS),
+        created_at,
+    };
+    let key_id = device_key_id(&header);
+    let signature = sign_device_key(identity_signing, &header);
+    let (not_before, not_after) = (header.not_before, header.not_after);
+    DeviceKeyPackage {
+        key_id,
+        did: did.to_string(),
+        device_id: device_id.to_string(),
+        ecdh_public: *ecdh_public,
+        mlkem_public: mlkem_public.to_vec(),
+        signing_public: *signing_public,
+        not_before,
+        not_after,
+        created_at,
+        revoked_at: None,
+        signature,
     }
 }
 

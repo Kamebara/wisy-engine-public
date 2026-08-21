@@ -33,8 +33,9 @@ use crate::identity::Fingerprints;
 use crate::info::{
     admissions_domain, archive_body_domain, archive_entry_domain, branch_id_domain,
     device_claims_domain, device_key_domain, device_key_id_domain, device_wraps_domain,
-    epoch_bundle_domain, epoch_ref_body_domain, epoch_ref_key_info, fork_vote_domain,
-    fork_withdrawal_domain, identity_domain, identity_record_id_domain, identity_rotation_domain,
+    enrollment_claim_domain, epoch_bundle_domain, epoch_ref_body_domain, epoch_ref_key_info,
+    fork_vote_domain, fork_withdrawal_domain, identity_domain, identity_record_id_domain,
+    identity_rotation_domain,
 };
 use crate::policy::{Policy, RULES_VERSION_ROTATING_GATE};
 use crate::transition::Admission;
@@ -657,6 +658,66 @@ pub fn device_key_id(h: &DeviceKeyHeader) -> String {
 /// key is for under D33: it authorises devices and verifies history, and it no longer opens history.
 pub fn sign_device_key(identity_signing: &Ed25519KeyPair, header: &DeviceKeyHeader) -> [u8; 64] {
     identity_signing.sign(&device_key_signing_transcript(header))
+}
+
+// --- the enrollment claim's transcript (protocol 5, D69) --------------------
+
+/// What a proposing device signs when it asks an authorised one to endorse it.
+///
+/// ⚡⚡ **Every value the endorsement will act on is in here, and that is the point of the signature.**
+/// A claim is carried by hand between two screens, so each field is one an attacker in the middle
+/// would otherwise be free to edit: swap `ecdh_public` and the identity is sealed to their key; swap
+/// `did` and an endorsement made for one account is presented as one for another; move `not_after` and
+/// a claim never expires. Signed as one transcript, none of them can move without the signature
+/// failing — and the private half that signs it never leaves the proposing device.
+///
+/// ⓘ The claim's own `nonce` is here rather than derived, because it is the value that makes an
+/// endorsement single-use: see [`crate::info::enrollment_wrap_info`].
+pub struct EnrollmentClaimHeader<'a> {
+    /// The account this device is asking to join.
+    pub did: &'a str,
+    /// The stable per-device identifier the eventual package will carry.
+    pub device_id: &'a str,
+    /// Raw uncompressed SEC1 ECDH public point (65 bytes).
+    pub ecdh_public: &'a [u8; 65],
+    /// Raw ML-KEM-768 public key bytes.
+    pub mlkem_public: &'a [u8],
+    /// Raw Ed25519 signing public key of the proposing device (32 bytes).
+    pub signing_public: &'a [u8; 32],
+    /// The claim's own random bytes, Base64.
+    pub nonce: &'a str,
+    /// When the claim was made (milliseconds since the Unix epoch).
+    pub created_at: u64,
+    /// When it stops being answerable (milliseconds since the Unix epoch).
+    pub not_after: u64,
+}
+
+/// The canonical bytes an enrollment claim's signature covers.
+pub fn enrollment_claim_transcript(h: &EnrollmentClaimHeader) -> Vec<u8> {
+    transcript(enrollment_claim_domain())
+        .text(h.did)
+        .text(h.device_id)
+        .field(h.ecdh_public)
+        .field(h.mlkem_public)
+        .field(h.signing_public)
+        .text(h.nonce)
+        .u64(h.created_at)
+        .u64(h.not_after)
+        .into_bytes()
+}
+
+/// Verify an enrollment claim against the signing public key it carries.
+///
+/// ⓘ There is no `sign_enrollment_claim` beside this. The signer is a
+/// [`crate::device::DeviceKeyPair`], which exposes the *operation* and never the key — so the signing
+/// happens in [`crate::enrollment::propose`] over this transcript, and the one thing that would
+/// require a second exit from that type is deliberately absent.
+pub fn verify_enrollment_claim(header: &EnrollmentClaimHeader, signature: &[u8; 64]) -> Result<()> {
+    verify(
+        header.signing_public,
+        &enrollment_claim_transcript(header),
+        signature,
+    )
 }
 
 /// Verify a device key package's signature against the identity's signing public key. Whether that

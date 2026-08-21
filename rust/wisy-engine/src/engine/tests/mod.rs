@@ -14,6 +14,7 @@ mod admission;
 mod attribution;
 mod bundle;
 mod dna;
+mod enrollment;
 mod epoch_keys;
 mod evidence;
 mod fork;

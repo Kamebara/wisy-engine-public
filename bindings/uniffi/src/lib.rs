@@ -157,6 +157,31 @@ impl Engine {
         dump(&self.inner.lock().mint_device_key(&device_id, created_at)?)
     }
 
+    /// As an **authorised** device: take a second machine into this account (JSON in, JSON out).
+    ///
+    /// `identity_seed` is this account's own 32 bytes, handed back in from the keychain; the engine
+    /// checks it against the identity it already is. `current_json` is the identity record read from
+    /// the account's **own server**, and this device must be the identity it publishes.
+    ///
+    /// Answers `{ key, grant }`. ⚠⚠ **Publish `key` first and hand `grant` over second** — the
+    /// proposing device reads the published record before it installs anything.
+    pub fn endorse_device_enrollment(
+        &self,
+        identity_seed: Vec<u8>,
+        claim_json: String,
+        current_json: String,
+        now_ms: u64,
+    ) -> Result<String, WisyError> {
+        let claim: engine::EngineEnrollmentClaim = parse(&claim_json)?;
+        let current: engine::EngineIdentityRecord = parse(&current_json)?;
+        dump(&self.inner.lock().endorse_device_enrollment(
+            &identity_seed,
+            &claim,
+            &current,
+            now_ms,
+        )?)
+    }
+
     /// Reproduce a device key from the seed the host stored, and hold it under `key_id`, and answer
     /// with the channels where a wrap addressed to it would not open (JSON array).
     ///
@@ -1027,6 +1052,49 @@ pub fn encode_dna(dna_json: String) -> Result<String, WisyError> {
 #[uniffi::export]
 pub fn decode_dna(code: String) -> Result<String, WisyError> {
     dump(&engine::decode_dna(&code)?)
+}
+
+/// As the **proposing** device: stage a device key here and make the request to carry (JSON).
+///
+/// Answers `{ seed, claim }`. ⚠⚠ `seed` is the secret to stage — on this platform, the keychain. ⛔
+/// `claim` is shown on a screen and carries no secret; keep the two apart.
+///
+/// ⓘ Free rather than a method, because the machine calling it has no identity yet.
+#[uniffi::export]
+pub fn begin_device_enrollment(
+    did: String,
+    device_id: String,
+    now_ms: u64,
+) -> Result<String, WisyError> {
+    dump(&engine::begin_device_enrollment(&did, &device_id, now_ms)?)
+}
+
+/// As the **proposing** device, once the account has published: check everything and answer with what
+/// to install (JSON).
+///
+/// `published_json` must be the identity record this device read from the account's own server — the
+/// one input that did not arrive down the hand-carried path.
+///
+/// Answers `{ did, deviceId, keyId, identitySeed }`. ⚠⚠ **`identitySeed` is the account**, on the same
+/// terms as a DNA restore.
+#[uniffi::export]
+pub fn complete_device_enrollment(
+    staged_seed: Vec<u8>,
+    claim_json: String,
+    grant_json: String,
+    published_json: String,
+    now_ms: u64,
+) -> Result<String, WisyError> {
+    let claim: engine::EngineEnrollmentClaim = parse(&claim_json)?;
+    let grant: engine::EngineEnrollmentGrant = parse(&grant_json)?;
+    let published: engine::EngineIdentityRecord = parse(&published_json)?;
+    dump(&engine::complete_device_enrollment(
+        &staged_seed,
+        &claim,
+        &grant,
+        &published,
+        now_ms,
+    )?)
 }
 
 /// Verify a Space's genesis record and return the `spaceId` it derives to.
