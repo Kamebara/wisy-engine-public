@@ -118,9 +118,11 @@ impl NodeEngine {
 
     /// As an **authorised** device: take a second machine into this account.
     ///
-    /// `identitySeed` is this account's own 32 bytes, handed back in from wherever the host staged
-    /// them; the engine checks it against the identity it already is. `current` is the identity record
-    /// read from the account's **own server**, and this device must be the identity it publishes.
+    /// `account` is this account's own `{ did, identitySeed, vaultSeed }`, handed back in from
+    /// wherever the host staged it; the engine checks the identity half against the identity it
+    /// already is. ⚡ Both seeds, because one of them is not an account. `current` is the identity
+    /// record read from the account's **own server**, and this device must be the identity it
+    /// publishes.
     ///
     /// Returns `{ key, grant }`. ⚠⚠ **Publish `key` first and hand `grant` over second** — the
     /// proposing device reads the published record before it installs anything.
@@ -128,22 +130,18 @@ impl NodeEngine {
     pub fn endorse_device_enrollment(
         &self,
         env: Env,
-        identity_seed: Uint8Array,
+        account: JsUnknown,
         claim: JsUnknown,
         current: JsUnknown,
         now_ms: BigInt,
     ) -> Result<JsUnknown> {
+        let account: engine::EngineDna = env.from_js_value(account)?;
         let claim: engine::EngineEnrollmentClaim = env.from_js_value(claim)?;
         let current: engine::EngineIdentityRecord = env.from_js_value(current)?;
         env.to_js_value(
             &self
                 .inner
-                .endorse_device_enrollment(
-                    identity_seed.as_ref(),
-                    &claim,
-                    &current,
-                    now_ms.get_u64().1,
-                )
+                .endorse_device_enrollment(&account, &claim, &current, now_ms.get_u64().1)
                 .map_err(to_napi)?,
         )
     }
@@ -1070,8 +1068,8 @@ pub fn begin_device_enrollment(
 /// `published` must be the identity record this device read from the account's own server — the one
 /// input that did not arrive down the hand-carried path.
 ///
-/// Returns `{ did, deviceId, keyId, identitySeed }`. ⚠⚠ **`identitySeed` is the account**, on the same
-/// terms as a DNA restore.
+/// Returns `{ deviceId, keyId, account }`, where `account` is a DNA — the same `{ did, identitySeed,
+/// vaultSeed }` `decodeDna` hands back. ⚠⚠ **It is the account**, on the same terms as a restore.
 #[napi(js_name = "completeDeviceEnrollment")]
 pub fn complete_device_enrollment(
     env: Env,

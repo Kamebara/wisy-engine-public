@@ -25,8 +25,9 @@
 //! cannot rotate its own key when the 21 days are up, and **cannot even find out which channels it is
 //! in**. It is not a second device; it is a screen.
 //!
-//! ⇒ so the ceremony's payload is the 32-byte `identitySeed`, and every rule here exists because of
-//! that:
+//! ⇒ so the ceremony's payload is the account itself — the same two seeds a [`crate::dna`] code
+//! carries, because a machine given only the `identitySeed` still could not open its History Vault or
+//! seal a local row. Every rule here exists because of that:
 //!
 //! - it is **never in a code a person can read**, only in a hybrid wrap addressed to two public keys
 //!   that were generated on the receiving device and never left it;
@@ -37,10 +38,11 @@
 //!   installs anything.
 //!
 //! ⓘ What that leaves standing is exactly what the DNA code leaves standing, because it is the same
-//! secret: an account is its identity seed, and a machine that holds it is that account. The ceremony
+//! secret: an account is its two seeds, and a machine that holds them is that account. The ceremony
 //! is worth having over reading the DNA code aloud because the DNA code is a **transferable bearer
 //! secret** — anybody who sees it once has the account for ever — whereas a claim is useless to
-//! everyone except the device that made it.
+//! everyone except the device that made it, and a grant is useless to everyone except the device that
+//! made that claim.
 //!
 //! ## Possession, and the half that cannot be proved in one message
 //!
@@ -54,6 +56,7 @@
 //! opens for that somebody, who never asked for it and cannot use it without the signing half either.
 
 use crate::device::{DeviceKeyPair, DEVICE_SEED_LEN};
+use crate::dna::{DnaBackup, SEED_LEN};
 use crate::identity::Identity;
 use crate::info::enrollment_wrap_info;
 use crate::instant::representable;
@@ -329,7 +332,13 @@ pub fn verify_claim(
     Ok(())
 }
 
-/// Seal an identity seed to the keys a verified claim asked with.
+/// Seal an account's two seeds to the keys a verified claim asked with.
+///
+/// ⚡⚡ **Both seeds, because a device that holds one of them is still not a device.** The
+/// `identitySeed` is what signs and what seals this account's own private state; the `vaultSeed` is
+/// the archival key and this browser's own storage secret ([`crate::archive`]). A machine given only
+/// the first cannot open its History Vault and cannot seal a local row — ⇒ what crosses is exactly
+/// what a [`crate::dna`] code carries, which is also the plainest way to say what this ceremony is.
 ///
 /// ⚠ Takes a claim that [`verify_claim`] has already accepted — this function does no checking, it
 /// only encrypts, and calling it on an unverified claim is sealing an account to whatever was in the
@@ -338,7 +347,7 @@ pub fn seal_grant(
     claim: &EnrollmentClaim,
     key_id: &str,
     identity_fp: &str,
-    identity_seed: &[u8; 32],
+    account: &DnaBackup,
     endorsed_at: u64,
 ) -> CryptoResult<EnrollmentGrant> {
     let ephemeral = EcdhKeyPair::generate()?;
@@ -349,9 +358,15 @@ pub fn seal_grant(
     let wrapping_key =
         hybrid_wrapping_key(ecdh_shared.as_slice(), Some(kem_shared.as_slice()), &info);
 
+    // ⓘ Concatenated in the order they are named, and fixed-width, so there is nothing to frame: two
+    // seeds of a length this crate fixes, inside one AEAD whose tag covers both.
+    let mut plaintext = Zeroizing::new([0u8; SEED_LEN * 2]);
+    plaintext[..SEED_LEN].copy_from_slice(account.identity_seed.as_slice());
+    plaintext[SEED_LEN..].copy_from_slice(account.vault_seed.as_slice());
+
     let mut iv = [0u8; NONCE_LEN];
     random::fill(&mut iv)?;
-    let encrypted_identity = aead::seal(&wrapping_key, &iv, identity_seed, &[]);
+    let encrypted_identity = aead::seal(&wrapping_key, &iv, plaintext.as_slice(), &[]);
 
     Ok(EnrollmentGrant {
         nonce: claim.nonce.clone(),
@@ -365,7 +380,7 @@ pub fn seal_grant(
     })
 }
 
-/// Open a grant with the staged device pair, and hand back the identity seed it carried.
+/// Open a grant with the staged device pair, and hand back the account it carried.
 ///
 /// ⚡⚡ **Opening *is* the proof of possession the claim could not carry**, and it is also the whole of
 /// what a proposing device can check on its own: the wrapping key is derived from this device's two
@@ -378,7 +393,7 @@ pub fn open_grant(
     staged: &DeviceKeyPair,
     claim: &EnrollmentClaim,
     grant: &EnrollmentGrant,
-) -> Result<Zeroizing<[u8; 32]>, EnrollmentRefusal> {
+) -> Result<DnaBackup, EnrollmentRefusal> {
     if grant.nonce != claim.nonce {
         return Err(EnrollmentRefusal::AnotherClaim);
     }
@@ -393,14 +408,22 @@ pub fn open_grant(
     let wrapping_key =
         hybrid_wrapping_key(ecdh_shared.as_slice(), Some(kem_shared.as_slice()), &info);
 
-    let raw = aead::open(&wrapping_key, &grant.iv, &grant.encrypted_identity, &[])
-        .map_err(|_| EnrollmentRefusal::DoesNotOpen)?;
-    if raw.len() != 32 {
+    let raw = Zeroizing::new(
+        aead::open(&wrapping_key, &grant.iv, &grant.encrypted_identity, &[])
+            .map_err(|_| EnrollmentRefusal::DoesNotOpen)?,
+    );
+    if raw.len() != SEED_LEN * 2 {
         return Err(EnrollmentRefusal::DoesNotOpen);
     }
-    let mut out = Zeroizing::new([0u8; 32]);
-    out.copy_from_slice(&raw);
-    Ok(out)
+    let mut identity_seed = Zeroizing::new([0u8; SEED_LEN]);
+    let mut vault_seed = Zeroizing::new([0u8; SEED_LEN]);
+    identity_seed.copy_from_slice(&raw[..SEED_LEN]);
+    vault_seed.copy_from_slice(&raw[SEED_LEN..]);
+    Ok(DnaBackup {
+        did: claim.did.clone(),
+        identity_seed,
+        vault_seed,
+    })
 }
 
 /// Whether an opened seed really is the identity whose fingerprint the account publishes.
@@ -429,9 +452,19 @@ mod tests {
     const T0: u64 = 1_721_800_000_000;
     const DID: &str = "did:plc:alice";
     const SEED: [u8; 32] = [5u8; 32];
+    const VAULT: [u8; 32] = [8u8; 32];
 
     fn identity() -> Identity {
         Identity::from_seed(&SEED).unwrap()
+    }
+
+    /// The account being handed over — the same value a DNA code carries.
+    fn account(identity_seed: [u8; 32]) -> DnaBackup {
+        DnaBackup {
+            did: DID.into(),
+            identity_seed: Zeroizing::new(identity_seed),
+            vault_seed: Zeroizing::new(VAULT),
+        }
     }
 
     #[test]
@@ -498,19 +531,26 @@ mod tests {
         );
 
         let fp = me.fingerprints(DID).identity;
-        let grant = seal_grant(&claim, &package.key_id, &fp, &SEED, T0).unwrap();
+        let grant = seal_grant(&claim, &package.key_id, &fp, &account(SEED), T0).unwrap();
 
         let opened = open_grant(&staged, &claim, &grant).unwrap();
-        assert_eq!(*opened, SEED);
-        assert_eq!(grant_matches_identity(&opened, DID, &fp), Ok(()));
+        // ⚡ Both seeds, because one of them is not an account: without the vault seed the machine
+        // could sign and could not open its own History Vault or seal a local row.
+        assert_eq!(*opened.identity_seed, SEED);
+        assert_eq!(*opened.vault_seed, VAULT);
+        assert_eq!(opened.did, DID);
+        assert_eq!(
+            grant_matches_identity(&opened.identity_seed, DID, &fp),
+            Ok(())
+        );
 
         // ⚠⚠ **And to no other device.** A second machine holding the same claim bytes — which are
         // public and photographable — cannot open the grant, because the wrapping key is derived from
         // private halves that never left the first one.
         let (stranger, _, _) = propose(DID, "laptop", T0).unwrap();
         assert_eq!(
-            open_grant(&stranger, &claim, &grant),
-            Err(EnrollmentRefusal::DoesNotOpen)
+            open_grant(&stranger, &claim, &grant).unwrap_err(),
+            EnrollmentRefusal::DoesNotOpen
         );
     }
 
@@ -524,18 +564,18 @@ mod tests {
         assert_ne!(first.nonce, second.nonce);
 
         let fp = identity().fingerprints(DID).identity;
-        let grant = seal_grant(&first, "key-id", &fp, &SEED, T0).unwrap();
+        let grant = seal_grant(&first, "key-id", &fp, &account(SEED), T0).unwrap();
 
         let mut replayed = grant.clone();
         replayed.nonce = second.nonce.clone();
         assert_eq!(
-            open_grant(&staged, &second, &replayed),
-            Err(EnrollmentRefusal::DoesNotOpen)
+            open_grant(&staged, &second, &replayed).unwrap_err(),
+            EnrollmentRefusal::DoesNotOpen
         );
         // And presented unedited against the second claim it is refused before any crypto runs.
         assert_eq!(
-            open_grant(&staged, &second, &grant),
-            Err(EnrollmentRefusal::AnotherClaim)
+            open_grant(&staged, &second, &grant).unwrap_err(),
+            EnrollmentRefusal::AnotherClaim
         );
     }
 
@@ -547,11 +587,11 @@ mod tests {
         let real = identity().fingerprints(DID).identity;
         let other = [6u8; 32];
 
-        let grant = seal_grant(&claim, "key-id", &real, &other, T0).unwrap();
+        let grant = seal_grant(&claim, "key-id", &real, &account(other), T0).unwrap();
         let opened = open_grant(&staged, &claim, &grant).unwrap();
-        assert_eq!(*opened, other);
+        assert_eq!(*opened.identity_seed, other);
         assert_eq!(
-            grant_matches_identity(&opened, DID, &real),
+            grant_matches_identity(&opened.identity_seed, DID, &real),
             Err(EnrollmentRefusal::NotTheIdentity)
         );
     }

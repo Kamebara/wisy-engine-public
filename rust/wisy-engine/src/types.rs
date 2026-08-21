@@ -1186,32 +1186,22 @@ pub struct EngineEnrollment {
 
 /// What a completed enrollment hands the host to install.
 ///
-/// ⚠⚠ **`identity_seed` is the account.** A host that stores it has made this machine the account, on
-/// the same terms as a DNA restore — see [`EngineDna`]. Nothing about how it arrived changes what it
-/// is, which is why every check the ceremony can make is made before this value exists.
-#[derive(Clone, Serialize, Deserialize)]
+/// ⚠⚠ **`account` is the account, and it is an [`EngineDna`] on purpose.** A host that stores it has
+/// made this machine the account, on exactly the terms a DNA restore does — same two seeds, same
+/// destination, same rule about never logging either. Naming the type the same thing is how the host
+/// is told there is no second path to write.
+///
+/// ⚡ Both seeds, because one of them is not an account: the `identitySeed` signs and seals this
+/// account's own state, and the `vaultSeed` is its archive key and this browser's storage secret.
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EngineEnrolled {
-    /// The account this device now belongs to.
-    pub did: String,
     /// The stable per-device identifier its package carries.
     pub device_id: String,
     /// The key id to load the staged device seed under.
     pub key_id: String,
-    /// The 32-byte identity seed to store in the host's secret store.
-    #[serde(with = "serde_bytes")]
-    pub identity_seed: Vec<u8>,
-}
-
-impl fmt::Debug for EngineEnrolled {
-    /// ⚠ The names print; the seed never does.
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("EngineEnrolled")
-            .field("did", &self.did)
-            .field("deviceId", &self.device_id)
-            .field("keyId", &self.key_id)
-            .finish_non_exhaustive()
-    }
+    /// The account to install. ⓘ Its own `Debug` prints the DID and nothing else.
+    pub account: EngineDna,
 }
 
 impl fmt::Debug for EngineDeviceKeyMint {

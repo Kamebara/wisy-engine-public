@@ -127,11 +127,13 @@ impl WasmEngine {
 
     /// As an **authorised** device: take a second machine into this account.
     ///
-    /// `identitySeed` is this account's own 32 bytes, handed back in from wherever the host staged
-    /// them — the engine derives its identity from the seed and never keeps it, and it checks the one
-    /// it is given against the identity it already is. `current` is the identity record read from the
-    /// account's **own server**; this device must be the identity that record publishes, or it cannot
-    /// take anything in.
+    /// `account` is this account's own `{ did, identitySeed, vaultSeed }`, handed back in from
+    /// wherever the host staged it — the engine keeps neither seed, and it checks the identity half
+    /// against the identity it already is. ⚡ Both, because one of them is not an account: with the
+    /// identity seed alone the new machine could sign and could not open its History Vault.
+    ///
+    /// `current` is the identity record read from the account's **own server**; this device must be
+    /// the identity that record publishes, or it cannot take anything in.
     ///
     /// Returns `{ key, grant }`. ⚠⚠ **Publish `key` first and hand `grant` over second.** The
     /// proposing device reads the account's published record before it installs anything, so a grant
@@ -139,15 +141,16 @@ impl WasmEngine {
     #[wasm_bindgen(js_name = endorseDeviceEnrollment)]
     pub fn endorse_device_enrollment(
         &self,
-        identity_seed: &[u8],
+        account: JsValue,
         claim: JsValue,
         current: JsValue,
         now_ms: f64,
     ) -> Result<JsValue, JsError> {
+        let account: engine::EngineDna = from_js(account)?;
         let claim: EngineEnrollmentClaim = from_js(claim)?;
         let current: EngineIdentityRecord = from_js(current)?;
         to_js(&self.inner.endorse_device_enrollment(
-            identity_seed,
+            &account,
             &claim,
             &current,
             instant(now_ms)?,
@@ -1004,8 +1007,9 @@ pub fn begin_device_enrollment(
 /// one input that did not arrive down the hand-carried path, and therefore the one that turns
 /// *somebody answered me* into *the account took me in*.
 ///
-/// Returns `{ did, deviceId, keyId, identitySeed }`. ⚠⚠ **`identitySeed` is the account**, on the same
-/// terms as a DNA restore: store it exactly where a restored account's seed goes, and load the staged
+/// Returns `{ deviceId, keyId, account }`, where `account` is a DNA — the same `{ did, identitySeed,
+/// vaultSeed }` `decodeDna` hands back. ⚠⚠ **It is the account**: store it exactly where a restored
+/// one goes, on the same terms and with the same rule about never logging it, and load the staged
 /// device seed under `keyId`.
 #[wasm_bindgen(js_name = completeDeviceEnrollment)]
 pub fn complete_device_enrollment(
@@ -1915,6 +1919,11 @@ mod tests {
         // ⚡ Three calls on two sides, and the shape of the problem is in the signatures: the proposing
         // half is a free function because the machine calling it has no engine to be a method of.
         let seed = identity_seed(7);
+        let account = engine::EngineDna {
+            did: "did:plc:alice".into(),
+            identity_seed: seed.clone(),
+            vault_seed: vec![9u8; 32],
+        };
         let laptop = WasmEngine::from_identity_seed("did:plc:alice".into(), &seed).unwrap();
         let record = laptop
             .sign_identity_record(
@@ -1935,7 +1944,7 @@ mod tests {
         let enrollment: wisy_engine::EngineEnrollment = serde_wasm_bindgen::from_value(
             laptop
                 .endorse_device_enrollment(
-                    &seed,
+                    to_js(&account).unwrap(),
                     to_js(&proposal.claim).unwrap(),
                     record.clone(),
                     NOW,
@@ -1969,10 +1978,12 @@ mod tests {
         )
         .unwrap();
 
-        // ⛔⛔ What crossed is the account. A device key alone would leave this machine unable to mint,
-        // admit, publish or find its own channels — see `wisy_protocol::enrollment`.
+        // ⛔⛔ What crossed is the account — both seeds. A device key alone would leave this machine
+        // unable to mint, admit, publish or find its own channels, and the identity seed alone would
+        // leave it unable to open its History Vault. See `wisy_protocol::enrollment`.
+        assert_eq!(enrolled.account.vault_seed, account.vault_seed);
         let mut phone =
-            WasmEngine::from_identity_seed("did:plc:alice".into(), &enrolled.identity_seed)
+            WasmEngine::from_identity_seed("did:plc:alice".into(), &enrolled.account.identity_seed)
                 .unwrap();
         assert_eq!(
             phone.signing_public(),

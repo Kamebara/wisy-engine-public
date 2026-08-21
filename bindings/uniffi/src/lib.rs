@@ -159,27 +159,29 @@ impl Engine {
 
     /// As an **authorised** device: take a second machine into this account (JSON in, JSON out).
     ///
-    /// `identity_seed` is this account's own 32 bytes, handed back in from the keychain; the engine
-    /// checks it against the identity it already is. `current_json` is the identity record read from
+    /// `account_json` is this account's own `{ did, identitySeed, vaultSeed }`, handed back in from
+    /// the keychain; the engine checks the identity half against the identity it already is. ⚡ Both
+    /// seeds, because one of them is not an account. `current_json` is the identity record read from
     /// the account's **own server**, and this device must be the identity it publishes.
     ///
     /// Answers `{ key, grant }`. ⚠⚠ **Publish `key` first and hand `grant` over second** — the
     /// proposing device reads the published record before it installs anything.
     pub fn endorse_device_enrollment(
         &self,
-        identity_seed: Vec<u8>,
+        account_json: String,
         claim_json: String,
         current_json: String,
         now_ms: u64,
     ) -> Result<String, WisyError> {
+        let account: engine::EngineDna = parse(&account_json)?;
         let claim: engine::EngineEnrollmentClaim = parse(&claim_json)?;
         let current: engine::EngineIdentityRecord = parse(&current_json)?;
-        dump(&self.inner.lock().endorse_device_enrollment(
-            &identity_seed,
-            &claim,
-            &current,
-            now_ms,
-        )?)
+        dump(
+            &self
+                .inner
+                .lock()
+                .endorse_device_enrollment(&account, &claim, &current, now_ms)?,
+        )
     }
 
     /// Reproduce a device key from the seed the host stored, and hold it under `key_id`, and answer
@@ -1075,8 +1077,8 @@ pub fn begin_device_enrollment(
 /// `published_json` must be the identity record this device read from the account's own server — the
 /// one input that did not arrive down the hand-carried path.
 ///
-/// Answers `{ did, deviceId, keyId, identitySeed }`. ⚠⚠ **`identitySeed` is the account**, on the same
-/// terms as a DNA restore.
+/// Answers `{ deviceId, keyId, account }`, where `account` is a DNA — the same `{ did, identitySeed,
+/// vaultSeed }` `decode_dna` hands back. ⚠⚠ **It is the account**, on the same terms as a restore.
 #[uniffi::export]
 pub fn complete_device_enrollment(
     staged_seed: Vec<u8>,

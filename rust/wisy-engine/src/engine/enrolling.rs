@@ -16,6 +16,7 @@
 
 use super::*;
 
+use wisy_protocol::dna::DnaBackup;
 use wisy_protocol::enrollment::{
     self, grant_matches_identity, open_grant, propose, seal_grant, verify_claim, EnrollmentClaim,
     EnrollmentGrant, EnrollmentRefusal,
@@ -34,11 +35,15 @@ impl Engine {
     /// As an **authorised** device: check a claim, sign a package over it, and seal this identity to
     /// the keys that asked.
     ///
-    /// ⚠⚠ **`identity_seed` is the account's own, handed back in so it can be handed on.** The engine
-    /// derives its identity from the seed and never keeps it, so it cannot produce one on request —
-    /// which is the right shape: the seed lives exactly where the host put it, and this call is the
-    /// one place it is read out again. ⓘ It is checked against this engine's identity before anything
-    /// else happens, so a wrong seed refuses rather than sealing an account nobody asked for.
+    /// ⚠⚠ **`account` is this account's own DNA, handed back in so it can be handed on.** The engine
+    /// derives its identity from the seed and never keeps either half, so it cannot produce them on
+    /// request — which is the right shape: they live exactly where the host put them, and this call is
+    /// the one place they are read out again. ⓘ The identity seed is checked against this engine's own
+    /// identity before anything else happens, so a wrong DNA refuses rather than sealing an account
+    /// nobody asked for.
+    ///
+    /// ⚡ Both seeds, because one of them is not an account: a machine with the identity seed alone
+    /// could sign, and could not open its History Vault or seal a local row.
     ///
     /// ⚠⚠ **`current` must be the record read from the account's own server**, not one assembled
     /// locally. Two things are established from it that a local view cannot establish: that the
@@ -51,17 +56,17 @@ impl Engine {
     /// than replacing, and only then hands the `grant` back to the proposing device.
     pub fn endorse_device_enrollment(
         &self,
-        identity_seed: &[u8],
+        account: &EngineDna,
         claim: &EngineEnrollmentClaim,
         current: &EngineIdentityRecord,
         now_ms: u64,
     ) -> Result<EngineEnrollment> {
-        let seed = to_array::<32>(identity_seed, "an identity seed must be 32 bytes")?;
+        let handing_over = to_dna_backup(account)?;
         let mine = self.identity.fingerprints(&self.did);
         // ⚡ Derived and compared rather than trusted: the argument is a secret the host is holding for
         // this engine, and the only honest way to ask whether it is the right one is to build the
         // identity from it.
-        let offered = Identity::from_seed(&seed)?;
+        let offered = Identity::from_seed(&handing_over.identity_seed)?;
         if offered.fingerprints(&self.did).identity != mine.identity {
             return Err(EngineError::Invalid(
                 "that identity seed is not this session's identity",
@@ -112,7 +117,13 @@ impl Engine {
             &claim.signing_public,
             now_ms,
         );
-        let grant = seal_grant(&claim, &package.key_id, &mine.identity, &seed, now_ms)?;
+        let grant = seal_grant(
+            &claim,
+            &package.key_id,
+            &mine.identity,
+            &handing_over,
+            now_ms,
+        )?;
 
         Ok(EngineEnrollment {
             key: to_engine_device_key(&package),
@@ -206,14 +217,33 @@ pub fn complete_device_enrollment(
         return Err(refused(EnrollmentRefusal::NotPublished));
     }
 
-    let identity_seed = open_grant(&staged, &claim, &grant).map_err(refused)?;
-    grant_matches_identity(&identity_seed, &claim.did, &fingerprints.identity).map_err(refused)?;
+    let account = open_grant(&staged, &claim, &grant).map_err(refused)?;
+    grant_matches_identity(&account.identity_seed, &claim.did, &fingerprints.identity)
+        .map_err(refused)?;
 
     Ok(EngineEnrolled {
-        did: claim.did.clone(),
         device_id: claim.device_id.clone(),
         key_id: grant.key_id.clone(),
-        identity_seed: identity_seed.as_slice().to_vec(),
+        account: EngineDna {
+            did: claim.did.clone(),
+            identity_seed: account.identity_seed.to_vec(),
+            vault_seed: account.vault_seed.to_vec(),
+        },
+    })
+}
+
+/// The host's DNA as the protocol's, with the two lengths checked rather than assumed.
+fn to_dna_backup(account: &EngineDna) -> Result<DnaBackup> {
+    Ok(DnaBackup {
+        did: account.did.clone(),
+        identity_seed: Zeroizing::new(to_array::<{ dna::SEED_LEN }>(
+            &account.identity_seed,
+            "an identity seed must be 32 bytes",
+        )?),
+        vault_seed: Zeroizing::new(to_array::<{ dna::SEED_LEN }>(
+            &account.vault_seed,
+            "a vault seed must be 32 bytes",
+        )?),
     })
 }
 
