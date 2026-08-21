@@ -391,13 +391,50 @@ pub const LABELS: &[Label] = &[
         name: "enrollment-wrap",
         head: "wisy|v5|enrollment-wrap",
         feeds: Feeds::Hkdf,
-        purpose: "the identity an authorised device seals to a proposing device, bound to its claim",
+        purpose: "the account key an authorised device seals to a proposing device, bound to its claim",
         inputs: &[
             text("did"),
             text("keyId"),
             text("nonce"),
             text("identityFp"),
         ],
+        introduced_in: 5,
+        retired_in: None,
+    },
+    // ⚡⚡ **The three rows that make an account's own private state reachable by a device without
+    // being reachable by the DNA.** A key *derived* from the identity scalar is a key that can never
+    // rotate — which is why the self-index key could not simply be handed to a device: withdrawing it
+    // again would have been impossible. The account key is **drawn**, carries a version, and is
+    // re-drawn whenever a device is revoked, so `account-key-wrap` is the one place a scoped secret
+    // reaches a device and `version` is what a revoke moves.
+    Label {
+        name: "account-key-wrap",
+        head: "wisy|v5|account-key-wrap",
+        feeds: Feeds::Hkdf,
+        purpose: "hybrid wrap carrying one version of the account key to one device key",
+        inputs: &[text("did"), text("keyId"), num("version")],
+        introduced_in: 5,
+        retired_in: None,
+    },
+    // ⚠ Keyed on the identity scalar rather than on a device, because this is the copy a **restore**
+    // opens: an account whose devices are all gone is still an account, and the DNA has to reach its
+    // own index. ⓘ That is not a device secret and does not weaken the withdrawal above — the DNA
+    // holder is the account, not one of its machines.
+    Label {
+        name: "account-key-owner",
+        head: "wisy|v5|account-key-owner",
+        feeds: Feeds::Hkdf,
+        purpose: "the account key sealed to the identity's own scalar, so a DNA restore recovers it",
+        inputs: &[text("did"), num("version")],
+        introduced_in: 5,
+        retired_in: None,
+    },
+    Label {
+        name: "account-index",
+        head: "wisy|v5|account-index",
+        feeds: Feeds::Hkdf,
+        purpose: "the self-index content key, derived from one version of the account key",
+        inputs: &[num("version")],
         introduced_in: 5,
         retired_in: None,
     },
@@ -1034,8 +1071,35 @@ pub fn channel_name_key_info() -> Vec<u8> {
 }
 
 /// Identity-derived key that encrypts a member's own channel index (self-discovery).
+///
+/// ⚠⚠ **Version 0 of the account keyring, and it is kept for exactly that.** A key derived from the
+/// identity scalar cannot rotate, so an index sealed under it can never be withdrawn from a device
+/// that has read it — which is why [`account_index_key_info`] replaced it the moment a device was
+/// allowed to read one at all. Every write moves an index off this key; the accessor stays until the
+/// last v0 record has been rewritten, and the version that selects it is a plaintext field so a reader
+/// never has to guess. See [`crate::keyring`].
 pub fn self_index_key_info() -> Vec<u8> {
     label("self-index").render(&[])
+}
+
+/// Hybrid wrap that carries one version of the account key to one device key.
+pub fn account_key_wrap_info(did: &str, key_id: &str, version: u64) -> Vec<u8> {
+    label("account-key-wrap").render(&[Seg::Text(did), Seg::Text(key_id), Seg::Num(version)])
+}
+
+/// The account key sealed to the identity's own ECDH scalar, so a DNA restore recovers it.
+pub fn account_key_owner_info(did: &str, version: u64) -> Vec<u8> {
+    label("account-key-owner").render(&[Seg::Text(did), Seg::Num(version)])
+}
+
+/// The self-index content key, derived from one version of the account key.
+///
+/// ⚡ The version is in the derivation as well as in the wrap. Both wraps of one version already
+/// produce the same secret, so this buys nothing against an attacker — what it buys is that a
+/// mislabelled version is a key that opens nothing, instead of one that quietly opens the wrong epoch
+/// of the account's own history.
+pub fn account_index_key_info(version: u64) -> Vec<u8> {
+    label("account-index").render(&[Seg::Num(version)])
 }
 
 /// Identity-derived key that seals a channel's acceptance state across a restart (D48).

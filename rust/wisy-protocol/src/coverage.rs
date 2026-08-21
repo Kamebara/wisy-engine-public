@@ -551,15 +551,22 @@ pub fn raise_seq_floor(floor: &mut BTreeMap<String, u64>, verified: &VerifiedCov
 /// chain proves the minter was a member and the signature proves *somebody holding this key* produced
 /// the bytes — and until those two are joined, an ex-member with any valid signing key mints epochs
 /// that every acceptance check passes. The join is cheap: a member's identity record carries their DID
-/// and their signing key **inside one signature**, so whoever resolved the record for the coverage
-/// check above already holds both.
+/// and their keys **inside one signature**, so whoever resolved the record for the coverage check
+/// above already holds all of them.
+///
+/// ⚡⚡ **`acting` is the identity key *and every live device key*, and that widening is the whole of
+/// delegated minting.** It used to be one key, which meant every act of an account had to come from
+/// the machine holding the DNA-derived identity key — so a second browser could receive epochs and
+/// mint none. The set comes from [`crate::delegation::acting_keys`], evaluated at the **bundle's own
+/// signed instant**, so a device that was revoked before the epoch it signed is not in it. ⚠ The
+/// caller passes what it *verified*, never what the bundle claimed.
 pub fn verify_minter_key(
     created_by: &str,
     bundle_signing_public: &[u8; 32],
     minters_record_did: &str,
-    minters_record_signing_public: &[u8; 32],
+    acting: &[[u8; 32]],
 ) -> Result<(), CoverageRefusal> {
-    if created_by == minters_record_did && bundle_signing_public == minters_record_signing_public {
+    if created_by == minters_record_did && acting.contains(bundle_signing_public) {
         return Ok(());
     }
     Err(CoverageRefusal::MinterKeyIsNotTheirs {
@@ -1135,16 +1142,27 @@ mod tests {
     }
 
     #[test]
-    fn the_minters_key_must_be_the_minters_own() {
+    fn the_minters_key_must_be_one_of_the_minters_own() {
         let mine = [1u8; 32];
+        let my_laptop = [3u8; 32];
         let stranger = [2u8; 32];
+        let acting = [mine, my_laptop];
         assert_eq!(
-            verify_minter_key("did:plc:alice", &mine, "did:plc:alice", &mine),
+            verify_minter_key("did:plc:alice", &mine, "did:plc:alice", &acting),
+            Ok(())
+        );
+        // ⚡⚡ Delegated minting, in one line: a device key of the account's is as good as the identity
+        // key, and the reader learned both from the same signed record.
+        assert_eq!(
+            verify_minter_key("did:plc:alice", &my_laptop, "did:plc:alice", &acting),
             Ok(())
         );
         // Right person, wrong key — an ex-member with any valid signing key would otherwise mint.
-        assert!(verify_minter_key("did:plc:alice", &stranger, "did:plc:alice", &mine).is_err());
+        assert!(verify_minter_key("did:plc:alice", &stranger, "did:plc:alice", &acting).is_err());
+        // ⛔ And a device the caller left out of the acting set — revoked, expired, not yet begun —
+        // is refused exactly like a stranger, which is what makes a withdrawal reach authority.
+        assert!(verify_minter_key("did:plc:alice", &my_laptop, "did:plc:alice", &[mine]).is_err());
         // Right key, wrong name.
-        assert!(verify_minter_key("did:plc:alice", &mine, "did:plc:bob", &mine).is_err());
+        assert!(verify_minter_key("did:plc:alice", &mine, "did:plc:bob", &acting).is_err());
     }
 }

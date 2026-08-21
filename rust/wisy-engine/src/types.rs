@@ -1162,12 +1162,57 @@ pub struct EngineEnrollmentGrant {
     /// AES-GCM nonce (12 bytes).
     #[serde(with = "serde_bytes")]
     pub iv: Vec<u8>,
-    /// AES-GCM `ciphertext ‖ tag` of the identity seed.
+    /// Which version of the account key this carries.
+    pub key_version: u32,
+    /// AES-GCM `ciphertext ‖ tag` of the account key.
+    ///
+    /// ⛔ **Not a seed.** It was `encryptedIdentity` and carried the account's two seeds, which is the
+    /// design the owner refused: see [`wisy_protocol::enrollment`].
     #[serde(with = "serde_bytes")]
-    pub encrypted_identity: Vec<u8>,
+    pub encrypted_account_key: Vec<u8>,
     /// ML-KEM ciphertext. ⚠ Never absent — a device key has both halves by construction.
     #[serde(with = "serde_bytes")]
     pub kem_ciphertext: Vec<u8>,
+}
+
+/// The account key sealed to one device key, as a keyring publishes it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineAccountKeyWrap {
+    /// The device key package this is addressed to.
+    pub key_id: String,
+    /// Raw uncompressed SEC1 ephemeral ECDH public point (65 bytes).
+    #[serde(with = "serde_bytes")]
+    pub ephemeral_public: Vec<u8>,
+    /// AES-GCM nonce (12 bytes).
+    #[serde(with = "serde_bytes")]
+    pub iv: Vec<u8>,
+    /// AES-GCM `ciphertext ‖ tag` of the account key.
+    #[serde(with = "serde_bytes")]
+    pub ciphertext: Vec<u8>,
+    /// ML-KEM ciphertext.
+    #[serde(with = "serde_bytes")]
+    pub kem_ciphertext: Vec<u8>,
+}
+
+/// Every published copy of one version of the account key.
+///
+/// ⚡⚡ **This is what a revoke moves.** A new version is drawn and addressed to everybody but the
+/// withdrawn device, so leaving a device out of `devices` *is* the withdrawal — see
+/// [`wisy_protocol::keyring`], including what a rotation does **not** reach.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineKeyring {
+    /// Which version these wraps carry.
+    pub version: u32,
+    /// AES-GCM nonce of the copy a DNA restore opens (12 bytes).
+    #[serde(with = "serde_bytes")]
+    pub owner_iv: Vec<u8>,
+    /// AES-GCM `ciphertext ‖ tag` of the copy a DNA restore opens.
+    #[serde(with = "serde_bytes")]
+    pub owner_ciphertext: Vec<u8>,
+    /// One copy per device key that was live when the version was drawn.
+    pub devices: Vec<EngineAccountKeyWrap>,
 }
 
 /// What an endorsement produces: a package to publish, and an answer to carry back.
@@ -1200,8 +1245,13 @@ pub struct EngineEnrolled {
     pub device_id: String,
     /// The key id to load the staged device seed under.
     pub key_id: String,
-    /// The account to install. ⓘ Its own `Debug` prints the DID and nothing else.
-    pub account: EngineDna,
+    /// Which version of the account key the grant carried.
+    ///
+    /// ⛔ **The account is not here, and that is the correction.** This used to be an `EngineDna` —
+    /// the enrolled device installed the whole account. What it gets now is a device key it already
+    /// holds and one version of a scoped key, and the version is the number a later keyring is read
+    /// against.
+    pub key_version: u32,
 }
 
 impl fmt::Debug for EngineDeviceKeyMint {

@@ -109,6 +109,24 @@
     "bytesHex": "17000000776973797c76357c656e726f6c6c6d656e742d7772617003000000646964050000006b65794964050000006e6f6e63650a0000006964656e746974794670"
   },
   {
+    "name": "account-key-wrap",
+    "feeds": "hkdf",
+    "introducedIn": 5,
+    "bytesHex": "18000000776973797c76357c6163636f756e742d6b65792d7772617003000000646964050000006b657949640100000000000000"
+  },
+  {
+    "name": "account-key-owner",
+    "feeds": "hkdf",
+    "introducedIn": 5,
+    "bytesHex": "19000000776973797c76357c6163636f756e742d6b65792d6f776e6572030000006469640100000000000000"
+  },
+  {
+    "name": "account-index",
+    "feeds": "hkdf",
+    "introducedIn": 5,
+    "bytesHex": "15000000776973797c76357c6163636f756e742d696e6465780100000000000000"
+  },
+  {
     "name": "vault-mlkem-seed",
     "feeds": "hkdf",
     "introducedIn": 5,

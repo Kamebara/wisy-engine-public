@@ -130,20 +130,73 @@ impl NodeEngine {
     pub fn endorse_device_enrollment(
         &self,
         env: Env,
-        account: JsUnknown,
+        keyring: JsUnknown,
         claim: JsUnknown,
         current: JsUnknown,
         now_ms: BigInt,
     ) -> Result<JsUnknown> {
-        let account: engine::EngineDna = env.from_js_value(account)?;
+        let keyring: engine::EngineKeyring = env.from_js_value(keyring)?;
         let claim: engine::EngineEnrollmentClaim = env.from_js_value(claim)?;
         let current: engine::EngineIdentityRecord = env.from_js_value(current)?;
         env.to_js_value(
             &self
                 .inner
-                .endorse_device_enrollment(&account, &claim, &current, now_ms.get_u64().1)
+                .endorse_device_enrollment(&keyring, &claim, &current, now_ms.get_u64().1)
                 .map_err(to_napi)?,
         )
+    }
+
+    /// Publish this account's key to exactly `recipients`, and to the account's own scalar.
+    ///
+    /// ⚡ The version moves only when the set **loses** a device — see
+    /// `Engine::address_account_key`. Pass `null` for `current` on an account with no keyring yet.
+    #[napi(js_name = "addressAccountKey")]
+    pub fn address_account_key(
+        &self,
+        env: Env,
+        current: JsUnknown,
+        recipients: JsUnknown,
+    ) -> Result<JsUnknown> {
+        let current: Option<engine::EngineKeyring> = env.from_js_value(current)?;
+        let recipients: Vec<engine::EngineDeviceKey> = env.from_js_value(recipients)?;
+        env.to_js_value(
+            &self
+                .inner
+                .address_account_key(current.as_ref(), &recipients)
+                .map_err(to_napi)?,
+        )
+    }
+
+    /// Seal one of this account's own private values under the account key its keyring carries.
+    #[napi(js_name = "sealAccountIndex")]
+    pub fn seal_account_index(
+        &self,
+        env: Env,
+        keyring: JsUnknown,
+        plaintext: String,
+    ) -> Result<JsUnknown> {
+        let keyring: engine::EngineKeyring = env.from_js_value(keyring)?;
+        env.to_js_value(
+            &self
+                .inner
+                .seal_account_index(&keyring, &plaintext)
+                .map_err(to_napi)?,
+        )
+    }
+
+    /// Recover a value sealed under the account key of `keyring`'s version.
+    #[napi(js_name = "openAccountIndex")]
+    pub fn open_account_index(
+        &self,
+        env: Env,
+        keyring: JsUnknown,
+        field: JsUnknown,
+    ) -> Result<String> {
+        let keyring: engine::EngineKeyring = env.from_js_value(keyring)?;
+        let field: engine::EngineSealedField = env.from_js_value(field)?;
+        self.inner
+            .open_account_index(&keyring, &field)
+            .map_err(to_napi)
     }
 
     /// Reproduce a device key from the seed the host stored, and hold it under `keyId`.

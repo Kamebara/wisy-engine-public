@@ -168,20 +168,60 @@ impl Engine {
     /// proposing device reads the published record before it installs anything.
     pub fn endorse_device_enrollment(
         &self,
-        account_json: String,
+        keyring_json: String,
         claim_json: String,
         current_json: String,
         now_ms: u64,
     ) -> Result<String, WisyError> {
-        let account: engine::EngineDna = parse(&account_json)?;
+        let keyring: engine::EngineKeyring = parse(&keyring_json)?;
         let claim: engine::EngineEnrollmentClaim = parse(&claim_json)?;
         let current: engine::EngineIdentityRecord = parse(&current_json)?;
         dump(
             &self
                 .inner
                 .lock()
-                .endorse_device_enrollment(&account, &claim, &current, now_ms)?,
+                .endorse_device_enrollment(&keyring, &claim, &current, now_ms)?,
         )
+    }
+
+    /// Publish this account's key to exactly `recipients_json`, and to the account's own scalar.
+    ///
+    /// ⚡ The version moves only when the set loses a device. `current_json` is `"null"` on an account
+    /// that has no keyring yet.
+    pub fn address_account_key(
+        &self,
+        current_json: String,
+        recipients_json: String,
+    ) -> Result<String, WisyError> {
+        let current: Option<engine::EngineKeyring> = parse(&current_json)?;
+        let recipients: Vec<engine::EngineDeviceKey> = parse(&recipients_json)?;
+        dump(
+            &self
+                .inner
+                .lock()
+                .address_account_key(current.as_ref(), &recipients)?,
+        )
+    }
+
+    /// Seal one of this account's own private values under the account key its keyring carries.
+    pub fn seal_account_index(
+        &self,
+        keyring_json: String,
+        plaintext: String,
+    ) -> Result<String, WisyError> {
+        let keyring: engine::EngineKeyring = parse(&keyring_json)?;
+        dump(&self.inner.lock().seal_account_index(&keyring, &plaintext)?)
+    }
+
+    /// Recover a value sealed under the account key of the keyring's version.
+    pub fn open_account_index(
+        &self,
+        keyring_json: String,
+        field_json: String,
+    ) -> Result<String, WisyError> {
+        let keyring: engine::EngineKeyring = parse(&keyring_json)?;
+        let field: engine::EngineSealedField = parse(&field_json)?;
+        Ok(self.inner.lock().open_account_index(&keyring, &field)?)
     }
 
     /// Reproduce a device key from the seed the host stored, and hold it under `key_id`, and answer

@@ -201,17 +201,30 @@ pub fn capability_refusal(
     let cap = to_capability(&signed.capability)?;
     let signature = to_array::<64>(&signed.signature, "a signature is 64 bytes")?;
 
-    // The issuer's own current key, established here from the record rather than accepted as a claim.
-    // ⓘ `None` for a gate, where the mode's own branch reads the key out of the signed policy.
-    let resolved = match (cap.mode, issuer) {
+    // Every key the issuer may currently act with, established here from the record rather than
+    // accepted as a claim: the identity signing key and each live device key
+    // ([`wisy_protocol::delegation`]). ⓘ Empty for a gate, where the mode's own branch reads the key
+    // out of the signed policy.
+    //
+    // ⚠ Judged at `at` — the instant the epoch carrying this capability would bear — and not at the
+    // reader's own clock, so this answers the same question the far end will answer.
+    let resolved: Vec<[u8; 32]> = match (cap.mode, issuer) {
         (AdmitMode::Invite, Some(record)) if record.did == cap.issuer => {
-            match verify_identity_record(record) {
-                Ok(fps) => Some((fps.signing, record.signing_public.clone())),
-                Err(_) => None,
+            match (
+                verify_identity_record(record),
+                to_device_packages(&record.device_keys),
+            ) {
+                (Ok(_), Ok(packages)) => {
+                    let signing =
+                        to_array::<32>(&record.signing_public, "a signing key is 32 bytes")?;
+                    delegation::acting_keys(&signing, &packages, at)
+                }
+                _ => Vec::new(),
             }
         }
-        _ => None,
+        _ => Vec::new(),
     };
+    let resolved_fps: Vec<String> = resolved.iter().map(signing_fingerprint).collect();
 
     let before: BTreeMap<String, Role> = entries_of(previous)
         .into_iter()
@@ -224,7 +237,8 @@ pub fn capability_refusal(
             channel_id: &previous.channel_id,
             before: &before,
             at,
-            issuer_signing_fp: resolved.as_ref().map(|(fp, _)| fp.as_str()),
+            issuer_acting_fps: (cap.mode == AdmitMode::Invite && !resolved_fps.is_empty())
+                .then_some(resolved_fps.as_slice()),
         },
         &cap,
     ) {
@@ -235,7 +249,7 @@ pub fn capability_refusal(
     // this establishes that it was. Split for the reason the transition rule is split from its caller:
     // all of them, or none of them means anything. ⓘ Unreachable-by-construction arms rather than an
     // `unwrap`: the branch above refuses an invite whose issuer went unresolved.
-    let key = match cap.mode {
+    let keys: Vec<[u8; 32]> = match cap.mode {
         AdmitMode::Gate => {
             let published = policy
                 .gate
@@ -246,16 +260,19 @@ pub fn capability_refusal(
                 .ok()
                 .and_then(|raw| to_array::<32>(&raw, "").ok())
             {
-                Some(key) => key,
+                Some(key) => vec![key],
                 None => return Ok(Some("this channel publishes no gate key".into())),
             }
         }
-        AdmitMode::Invite => match resolved.as_ref() {
-            Some((_, public)) => to_array::<32>(public, "a signing key is 32 bytes")?,
-            None => return Ok(Some("the issuer's keys could not be read".into())),
-        },
+        AdmitMode::Invite if resolved.is_empty() => {
+            return Ok(Some("the issuer's keys could not be read".into()))
+        }
+        AdmitMode::Invite => resolved,
     };
-    if verify_capability(&key, &cap, &signature).is_err() {
+    if !keys
+        .iter()
+        .any(|k| verify_capability(k, &cap, &signature).is_ok())
+    {
         return Ok(Some(
             "this permission is not signed by the authority it names".into(),
         ));

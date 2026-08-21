@@ -33,6 +33,7 @@ use wisy_protocol::coverage::{
     self, CoverageRefusal, CoverageView, DeviceRecipient, DeviceSnapshot, NotWrapped,
     ResolvedIdentity, VerifiedCoverage,
 };
+use wisy_protocol::delegation;
 use wisy_protocol::device::{self, DeviceKeyPackage, DeviceKeyPair};
 use wisy_protocol::dna;
 use wisy_protocol::epoch::{
@@ -47,6 +48,7 @@ use wisy_protocol::identity::{
 };
 use wisy_protocol::info::EpochKeyCommitCtx;
 use wisy_protocol::instant;
+use wisy_protocol::keyring;
 use wisy_protocol::member_set::{
     compute_member_set, is_canonical, member_set_hash, MemberSetEntry, Role,
 };
@@ -68,13 +70,14 @@ use wisy_protocol::PROTOCOL_VERSION;
 
 use crate::error::{EngineError, Result};
 use crate::types::{
-    EngineAcceptParams, EngineAcceptedEpoch, EngineAdmission, EngineAdmitCapability,
-    EngineBranchRoute, EngineBundle, EngineChannelHead, EngineChannelIdentity, EngineDeviceKey,
-    EngineDeviceKeyMint, EngineDeviceList, EngineDeviceSnapshot, EngineDna, EngineEncryptedRef,
-    EngineEnrolled, EngineEnrollment, EngineEnrollmentClaim, EngineEnrollmentGrant,
-    EngineEnrollmentProposal, EngineEpochRef, EngineFingerprints, EngineForkStatement, EngineGate,
-    EngineGateSecrets, EngineIdentityRecord, EngineMember, EngineMemberSetEntry, EngineNotWrapped,
-    EnginePolicy, EngineProvisionParams, EngineRebase, EngineRecoveryFault, EngineRedemption,
+    EngineAcceptParams, EngineAcceptedEpoch, EngineAccountKeyWrap, EngineAdmission,
+    EngineAdmitCapability, EngineBranchRoute, EngineBundle, EngineChannelHead,
+    EngineChannelIdentity, EngineDeviceKey, EngineDeviceKeyMint, EngineDeviceList,
+    EngineDeviceSnapshot, EngineDna, EngineEncryptedRef, EngineEnrolled, EngineEnrollment,
+    EngineEnrollmentClaim, EngineEnrollmentGrant, EngineEnrollmentProposal, EngineEpochRef,
+    EngineFingerprints, EngineForkStatement, EngineGate, EngineGateSecrets, EngineIdentityRecord,
+    EngineKeyring, EngineMember, EngineMemberSetEntry, EngineNotWrapped, EnginePolicy,
+    EngineProvisionParams, EngineRebase, EngineRecoveryFault, EngineRedemption,
     EngineResolvedIdentity, EngineRotationProof, EngineSealedCode, EngineSealedField,
     EngineSealedMessage, EngineSealedQuote, EngineSeqFloor, EngineShadowSeal,
     EngineTransitionDelta, EngineWrappedKey,

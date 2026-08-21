@@ -740,17 +740,22 @@ impl core::fmt::Display for Refusal {
 /// comparison is against something nobody else had a hand in — where an address would have been the
 /// caller's account of where it looked (D64.1).
 ///
-/// `issuer_signing_fps` is what the **reader** found: for each DID it resolved, the fingerprint of the
-/// signing key that member's current, verified, non-retired identity record publishes. ⚡⚡ **It is a
-/// separate argument because it is a separate kind of fact** — everything else here comes off two
-/// signed records, and this comes off a fetch nothing in the records can influence. ⓘ An issuer absent
-/// from it is refused rather than skipped; see [`Refusal::AdmissionIssuerIdentityUnresolved`].
+/// `issuer_acting_fps` is what the **reader** found: for each DID it resolved, the fingerprints of
+/// every key that member may currently act with — their identity signing key and each live device key
+/// ([`crate::delegation`]). ⚡⚡ **It is a separate argument because it is a separate kind of fact** —
+/// everything else here comes off two signed records, and this comes off a fetch nothing in the
+/// records can influence. ⓘ An issuer absent from it is refused rather than skipped; see
+/// [`Refusal::AdmissionIssuerIdentityUnresolved`].
+///
+/// ⚡ It was a single fingerprint until delegation existed. A set rather than a key is what lets a
+/// second browser issue an invitation at all — and it is not a loosening: every member of the set is
+/// named by a package the identity signed, and a revoked one is not in it.
 pub fn verify_epoch_transition(
     previous: &EpochView,
     next: &EpochView,
     creator_did: &str,
     previous_branch_id: &str,
-    issuer_signing_fps: &BTreeMap<&str, &str>,
+    issuer_acting_fps: &BTreeMap<&str, Vec<String>>,
 ) -> Result<TransitionDelta, Refusal> {
     if previous.channel_id != next.channel_id {
         return Err(Refusal::NotThisChannel);
@@ -951,7 +956,7 @@ pub fn verify_epoch_transition(
             added: &added,
         },
         creator_did,
-        issuer_signing_fps,
+        issuer_acting_fps,
     )?;
 
     // ⛔⛔ **Last, and no authority excuses it** (D32.1j). A creator holding `mayChangePolicy` may not
@@ -1078,7 +1083,7 @@ fn check_admissions(
     previous_branch_id: &str,
     membership: &Membership,
     creator_did: &str,
-    issuer_signing_fps: &BTreeMap<&str, &str>,
+    issuer_acting_fps: &BTreeMap<&str, Vec<String>>,
 ) -> Result<(), Refusal> {
     let &Membership {
         before,
@@ -1146,7 +1151,7 @@ fn check_admissions(
                 channel_id: next.channel_id,
                 before,
                 at: next.created_at,
-                issuer_signing_fp: issuer_signing_fps.get(cap.issuer).copied(),
+                issuer_acting_fps: issuer_acting_fps.get(cap.issuer).map(Vec::as_slice),
             },
             cap,
         )?;
@@ -1258,9 +1263,12 @@ pub struct Standing<'a> {
     pub before: &'a BTreeMap<String, Role>,
     /// The instant the epoch carrying this capability bears, which is the only clock in the rule.
     pub at: u64,
-    /// The signing-key fingerprint the issuer's **current, verified** identity publishes, when one
-    /// was resolved. ⚠ `None` is *unresolved*, which is a refusal and never a pass.
-    pub issuer_signing_fp: Option<&'a str>,
+    /// The fingerprints of every key the issuer's **current, verified** identity may act with — the
+    /// identity signing key and each live device key ([`crate::delegation`]).
+    ///
+    /// ⚠ `None` is *unresolved*, which is a refusal and never a pass. ⓘ An empty slice is a different
+    /// statement — resolved, and acting with nothing — and is refused by the same comparison.
+    pub issuer_acting_fps: Option<&'a [String]>,
 }
 
 /// Everything a capability has to say for itself, with no redemption in the question.
@@ -1403,10 +1411,16 @@ pub fn capability_stands(s: &Standing, cap: &AdmitCapability) -> Result<(), Refu
             // ⓘ A **signing-key** fingerprint, not a record id: a device added or revoked mints a
             // new identity record under an unchanged key, and an invitation that died of that would
             // be answering an authority question with an inventory fact.
+            //
+            // ⚡⚡ **A set, since delegation.** The two readings this field exists to close are still
+            // closed: it is not *the current key* (a rotation would kill outstanding invitations) and
+            // not *any key the DID ever held* (a stolen retired key would write fresh ones for ever).
+            // What it is now is *any key the account may act with **at this epoch's instant***, which
+            // is a list the identity signed and a revoke removes from.
             let current = s
-                .issuer_signing_fp
+                .issuer_acting_fps
                 .ok_or_else(|| Refusal::AdmissionIssuerIdentityUnresolved(did()))?;
-            if cap.issuer_signing_fp != current {
+            if !current.iter().any(|fp| fp == cap.issuer_signing_fp) {
                 return Err(Refusal::AdmissionIssuerKeyIsNotCurrent {
                     did: did(),
                     named: cap.issuer_signing_fp.to_string(),
@@ -2179,9 +2193,21 @@ mod tests {
     /// The fingerprint of the signing key Bob's identity currently publishes.
     const BOBS_KEY: &str = "fp-of-bobs-signing-key";
 
-    /// What the reader resolved: Bob's current key, and nobody else's.
-    fn resolved() -> BTreeMap<&'static str, &'static str> {
-        BTreeMap::from([("did:plc:bbb", BOBS_KEY)])
+    /// The fingerprint of a device key of Bob's — a key he may act with and did not derive from his
+    /// DNA. ⓘ Named separately from [`BOBS_KEY`] so a test can tell *which* of his keys signed.
+    const BOBS_LAPTOP: &str = "fp-of-a-device-key-of-bobs";
+
+    /// What the reader resolved: every key Bob may act with, and nobody else's.
+    fn resolved() -> BTreeMap<&'static str, Vec<String>> {
+        BTreeMap::from([(
+            "did:plc:bbb",
+            vec![BOBS_KEY.to_string(), BOBS_LAPTOP.to_string()],
+        )])
+    }
+
+    /// The same reader, before Bob had a second device — the shape every rule met until delegation.
+    fn resolved_identity_only() -> BTreeMap<&'static str, Vec<String>> {
+        BTreeMap::from([("did:plc:bbb", vec![BOBS_KEY.to_string()])])
     }
 
     /// An invite capability naming its channel by **both halves**.
@@ -2235,7 +2261,7 @@ mod tests {
         minter: &str,
         policy: &Policy,
         admissions: &[Admission],
-        issuer_signing_fps: &BTreeMap<&str, &str>,
+        issuer_acting_fps: &BTreeMap<&str, Vec<String>>,
     ) -> Result<TransitionDelta, Refusal> {
         let before = [
             entry(CREATOR, Role::Operator),
@@ -2258,7 +2284,7 @@ mod tests {
             &next,
             CREATOR,
             PARENT,
-            issuer_signing_fps,
+            issuer_acting_fps,
         )
     }
 
@@ -2452,7 +2478,7 @@ mod tests {
     fn spend(
         cap: AdmitCapability,
         policy: &Policy,
-        resolved: &BTreeMap<&str, &str>,
+        resolved: &BTreeMap<&str, Vec<String>>,
     ) -> Result<TransitionDelta, Refusal> {
         let cap_id = capability_id(&cap);
         let redemption = spend_at_two(&cap, &cap_id);
@@ -2488,6 +2514,29 @@ mod tests {
     }
 
     #[test]
+    fn a_device_of_the_issuers_may_write_an_invitation_until_it_is_revoked() {
+        // ⚡⚡ **Delegated admission, and the refusal beside it is what makes it mean anything.** The
+        // same capability, signed by a device key of Bob's, is a proof while the reader finds that key
+        // among the ones he may act with — and is refused the moment it is not there, which is exactly
+        // what a revoke leaves behind.
+        let mut invite = open();
+        invite.join = Join::Invite;
+        let from_the_laptop = || AdmitCapability {
+            issuer_signing_fp: BOBS_LAPTOP,
+            ..bobs_invite()
+        };
+
+        assert!(spend(from_the_laptop(), &invite, &resolved()).is_ok());
+        assert_eq!(
+            spend(from_the_laptop(), &invite, &resolved_identity_only()),
+            Err(Refusal::AdmissionIssuerKeyIsNotCurrent {
+                did: "did:plc:zzz".into(),
+                named: BOBS_LAPTOP.into(),
+            })
+        );
+    }
+
+    #[test]
     fn an_identity_rotation_ends_an_outstanding_invitation() {
         // ⛔ **Attack test · the retired key, from both directions.** A capability naming a key the
         // issuer no longer publishes is refused whether it was written **before** the rotation and left
@@ -2500,7 +2549,10 @@ mod tests {
         // key writing fresh invitations for as long as a window stays open.
         let mut invite = open();
         invite.join = Join::Invite;
-        let rotated = BTreeMap::from([("did:plc:bbb", "fp-of-bobs-new-signing-key")]);
+        let rotated = BTreeMap::from([(
+            "did:plc:bbb",
+            vec!["fp-of-bobs-new-signing-key".to_string()],
+        )]);
 
         // Written before the rotation, under the key that was current then.
         assert_eq!(
@@ -3381,7 +3433,7 @@ mod tests {
                     channel_id: "chan",
                     before: &BTreeMap::new(),
                     at: EPOCH_1_AT,
-                    issuer_signing_fp: None,
+                    issuer_acting_fps: None,
                 },
                 &cap,
             ),

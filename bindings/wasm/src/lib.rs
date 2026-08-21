@@ -15,13 +15,14 @@
 use wasm_bindgen::prelude::*;
 
 use wisy_engine::{
-    self as engine, EngineAcceptParams, EngineBundle, EngineChannelIdentity, EngineDeviceList,
-    EngineEncryptedRef, EngineEnrollmentClaim, EngineEnrollmentGrant, EngineEpochRef,
-    EngineForkStatement, EngineIdentityRecord, EngineMember, EngineProvisionParams,
-    EngineRotationProof, EngineSealedField, EngineSealedGateSeed, EngineSealedMessage,
-    EngineSignedCapability, EngineSpaceAuthorityFloor, EngineSpaceFounderTransition,
-    EngineSpaceFounderTransitionDraft, EngineSpaceGenesis, EngineSpacePolicy,
-    EngineSpacePolicyDraft, EngineSpaceProfile, EngineSpaceProfileDraft, MAX_INSTANT,
+    self as engine, EngineAcceptParams, EngineBundle, EngineChannelIdentity, EngineDeviceKey,
+    EngineDeviceList, EngineEncryptedRef, EngineEnrollmentClaim, EngineEnrollmentGrant,
+    EngineEpochRef, EngineForkStatement, EngineIdentityRecord, EngineKeyring, EngineMember,
+    EngineProvisionParams, EngineRotationProof, EngineSealedField, EngineSealedGateSeed,
+    EngineSealedMessage, EngineSignedCapability, EngineSpaceAuthorityFloor,
+    EngineSpaceFounderTransition, EngineSpaceFounderTransitionDraft, EngineSpaceGenesis,
+    EngineSpacePolicy, EngineSpacePolicyDraft, EngineSpaceProfile, EngineSpaceProfileDraft,
+    MAX_INSTANT,
 };
 
 fn to_js<T: serde::Serialize>(value: &T) -> Result<JsValue, JsError> {
@@ -141,20 +142,65 @@ impl WasmEngine {
     #[wasm_bindgen(js_name = endorseDeviceEnrollment)]
     pub fn endorse_device_enrollment(
         &self,
-        account: JsValue,
+        keyring: JsValue,
         claim: JsValue,
         current: JsValue,
         now_ms: f64,
     ) -> Result<JsValue, JsError> {
-        let account: engine::EngineDna = from_js(account)?;
+        let keyring: EngineKeyring = from_js(keyring)?;
         let claim: EngineEnrollmentClaim = from_js(claim)?;
         let current: EngineIdentityRecord = from_js(current)?;
         to_js(&self.inner.endorse_device_enrollment(
-            &account,
+            &keyring,
             &claim,
             &current,
             instant(now_ms)?,
         )?)
+    }
+
+    /// Publish this account's key to exactly `recipients`, and to the account's own scalar.
+    ///
+    /// ⚡⚡ **The version moves only when the set loses a device**, which is derived here rather than
+    /// asked of the caller — adding a device needs no new key, and withdrawing one is the whole point
+    /// of drawing one. Pass `null` for `current` on an account that has no keyring yet.
+    ///
+    /// ⚠⚠ A new version does not reach back: what a withdrawn device already opened stays open, and
+    /// epoch keys already delivered to it are rotated per channel, separately and visibly.
+    #[wasm_bindgen(js_name = addressAccountKey)]
+    pub fn address_account_key(
+        &self,
+        current: JsValue,
+        recipients: JsValue,
+    ) -> Result<JsValue, JsError> {
+        let current: Option<EngineKeyring> = from_js(current)?;
+        let recipients: Vec<EngineDeviceKey> = from_js(recipients)?;
+        to_js(
+            &self
+                .inner
+                .address_account_key(current.as_ref(), &recipients)?,
+        )
+    }
+
+    /// Seal one of this account's own private values under the account key its keyring carries.
+    ///
+    /// ⚠ The caller records `keyring.version` **outside** the seal — a version inside the ciphertext
+    /// it selects is a version nobody can read.
+    #[wasm_bindgen(js_name = sealAccountIndex)]
+    pub fn seal_account_index(
+        &self,
+        keyring: JsValue,
+        plaintext: &str,
+    ) -> Result<JsValue, JsError> {
+        let keyring: EngineKeyring = from_js(keyring)?;
+        to_js(&self.inner.seal_account_index(&keyring, plaintext)?)
+    }
+
+    /// Recover a value sealed under the account key of `keyring`'s version.
+    #[wasm_bindgen(js_name = openAccountIndex)]
+    pub fn open_account_index(&self, keyring: JsValue, field: JsValue) -> Result<String, JsError> {
+        let keyring: EngineKeyring = from_js(keyring)?;
+        let field: EngineSealedField = from_js(field)?;
+        Ok(self.inner.open_account_index(&keyring, &field)?)
     }
 
     /// Reproduce a device key from the seed the host stored, and hold it under `keyId`.

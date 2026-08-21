@@ -211,18 +211,18 @@ pub(super) fn seq_floor(map: &BTreeMap<String, u64>) -> Vec<EngineSeqFloor> {
 pub(super) fn confirmed_signing_keys(
     readings: &BTreeMap<String, Reading>,
     verified: &VerifiedCoverage,
-) -> Vec<(String, [u8; 32])> {
+) -> Vec<(String, Vec<[u8; 32]>)> {
     readings
         .values()
         .filter(|r| verified.confirmed().contains_key(r.did.as_str()))
-        .map(|r| (r.did.clone(), r.signing))
+        .map(|r| (r.did.clone(), r.acting.clone()))
         .collect()
 }
 
-/// The same finding as a fingerprint, which is the form the acceptance rule compares against.
-pub(super) fn issuer_signing_fps(keys: &[(String, [u8; 32])]) -> Vec<(String, String)> {
+/// The same finding as fingerprints, which is the form the acceptance rule compares against.
+pub(super) fn issuer_signing_fps(keys: &[(String, Vec<[u8; 32]>)]) -> Vec<(String, Vec<String>)> {
     keys.iter()
-        .map(|(did, k)| (did.clone(), signing_fingerprint(k)))
+        .map(|(did, ks)| (did.clone(), ks.iter().map(signing_fingerprint).collect()))
         .collect()
 }
 
@@ -245,42 +245,56 @@ pub(super) fn issuer_signing_fps(keys: &[(String, [u8; 32])]) -> Vec<(String, St
 pub(super) fn verify_admission_signatures(
     admissions: &[Admission],
     previous_policy: &Policy,
-    signing_keys: &BTreeMap<&str, &[u8; 32]>,
+    signing_keys: &BTreeMap<&str, &[[u8; 32]]>,
 ) -> Result<()> {
     for a in admissions {
-        let issuer_key: [u8; 32] = match a.capability.mode {
+        // ⚡⚡ **A set, and the try-each is not a weakening.** Every key in it is one the member's own
+        // identity signed a package for, and the caller built the set at this epoch's instant — so a
+        // revoked device's signature is not "tried and failed", it is not in the list at all.
+        let issuer_keys: Vec<[u8; 32]> = match a.capability.mode {
             AdmitMode::Gate => {
                 let gate = previous_policy
                     .gate
                     .as_ref()
                     .ok_or(EngineError::Invalid("the channel's rules name no gate"))?;
-                to_array::<32>(
+                vec![to_array::<32>(
                     &b64_decode(&gate.verify_key)?,
                     "a gate verify key is 32 bytes",
-                )?
+                )?]
             }
             // ⓘ Absent rather than wrong when the issuer is unresolved — but the chain rule has already
             // refused that case by name, so reaching it here would mean the two ran out of order.
-            AdmitMode::Invite => {
-                **signing_keys
-                    .get(a.capability.issuer)
-                    .ok_or(EngineError::Invalid(
-                        "no established key for the issuer of an admission proof",
-                    ))?
-            }
+            AdmitMode::Invite => signing_keys
+                .get(a.capability.issuer)
+                .ok_or(EngineError::Invalid(
+                    "no established key for the issuer of an admission proof",
+                ))?
+                .to_vec(),
         };
-        verify_capability(&issuer_key, &a.capability, a.capability_signature).map_err(|_| {
-            EngineError::Invalid("an admission capability's signature does not verify")
-        })?;
+        if !issuer_keys
+            .iter()
+            .any(|k| verify_capability(k, &a.capability, a.capability_signature).is_ok())
+        {
+            return Err(EngineError::Invalid(
+                "an admission capability's signature does not verify",
+            ));
+        }
 
-        let joiner_key = signing_keys
+        let joiner_keys = signing_keys
             .get(a.redemption.joiner_did)
             .ok_or(EngineError::Invalid(
                 "no established key for the joiner of an admission proof",
             ))?;
-        verify_redemption(joiner_key, &a.redemption, a.redemption_signature).map_err(|_| {
-            EngineError::Invalid("an admission redemption's signature does not verify")
-        })?;
+        // ⚡ The joiner's set too, and this is the half that makes a second browser able to **enter** a
+        // channel rather than only to invite somebody into one.
+        if !joiner_keys
+            .iter()
+            .any(|k| verify_redemption(k, &a.redemption, a.redemption_signature).is_ok())
+        {
+            return Err(EngineError::Invalid(
+                "an admission redemption's signature does not verify",
+            ));
+        }
     }
     Ok(())
 }
@@ -298,6 +312,15 @@ pub(super) struct Reading {
     pub(super) seq: u64,
     pub(super) live: Vec<String>,
     pub(super) signing: [u8; 32],
+    /// Every key this member may sign **for the account** with at the epoch's instant: their identity
+    /// key and each live device key ([`wisy_protocol::delegation`]).
+    ///
+    /// ⚡⚡ **Beside `signing` rather than instead of it**, because the two answer different questions.
+    /// `signing` is *which identity this record publishes* — an identity fact, compared against
+    /// anchors and fingerprints. This is *who may act right now*, which is an authority fact and
+    /// shrinks when a device is revoked. Collapsing them would make a revoked device change the
+    /// account's identity, which it does not.
+    pub(super) acting: Vec<[u8; 32]>,
     /// The identity fingerprint of the record itself, as [`verify_identity_record`] computed it.
     ///
     /// ⚡ **Carried because [[Q21]] asks a question about *which* identity this is, not about its
@@ -425,6 +448,9 @@ pub(super) fn verify_readings(
             seq: exhibit.record.identity_seq,
             live,
             signing,
+            // ⚡⚡ Evaluated at the **epoch's own signed instant**, exactly like `live` beside it, and
+            // for the same reason: a verdict about who could act is only checkable if it names when.
+            acting: delegation::acting_keys(&signing, &packages, created_at),
             identity_fp,
         };
         if readings
@@ -558,7 +584,7 @@ pub(super) fn check_transition_rule(
     previous: &EngineBundle,
     next: &EngineBundle,
     creator_did: &str,
-    issuer_signing_fps: &BTreeMap<&str, &str>,
+    issuer_acting_fps: &BTreeMap<&str, Vec<String>>,
 ) -> Result<EngineTransitionDelta> {
     verify_epoch_bundle(previous)?;
     verify_epoch_bundle(next)?;
@@ -581,7 +607,7 @@ pub(super) fn check_transition_rule(
         &view(next, &after, &after_policy, &after_admissions),
         creator_did,
         &previous_branch_id,
-        issuer_signing_fps,
+        issuer_acting_fps,
     )
     .map_err(refused)?;
     Ok(delta_of(delta))

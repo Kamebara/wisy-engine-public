@@ -11,12 +11,13 @@
 //! interrupted by a closed tab, a reload or a flat battery continues from what is on disk, and one
 //! abandoned halfway costs a discarded 32-byte seed.
 //!
-//! See [`wisy_protocol::enrollment`] for what each artefact proves, and for the reason the identity is
-//! what travels.
+//! See [`wisy_protocol::enrollment`] for what each artefact proves, and for the reason **no seed
+//! travels** — the endorsed device's authority comes from the package this module signs
+//! ([`wisy_protocol::delegation`]) and its reach into the account's own private state from one wrap of
+//! the account key ([`wisy_protocol::keyring`]).
 
 use super::*;
 
-use wisy_protocol::dna::DnaBackup;
 use wisy_protocol::enrollment::{
     self, grant_matches_identity, open_grant, propose, seal_grant, verify_claim, EnrollmentClaim,
     EnrollmentGrant, EnrollmentRefusal,
@@ -32,18 +33,18 @@ fn refused(refusal: EnrollmentRefusal) -> EngineError {
 }
 
 impl Engine {
-    /// As an **authorised** device: check a claim, sign a package over it, and seal this identity to
-    /// the keys that asked.
+    /// As an **authorised** device: check a claim, sign a package over it, and seal the *account key*
+    /// to the keys that asked.
     ///
-    /// ⚠⚠ **`account` is this account's own DNA, handed back in so it can be handed on.** The engine
-    /// derives its identity from the seed and never keeps either half, so it cannot produce them on
-    /// request — which is the right shape: they live exactly where the host put them, and this call is
-    /// the one place they are read out again. ⓘ The identity seed is checked against this engine's own
-    /// identity before anything else happens, so a wrong DNA refuses rather than sealing an account
-    /// nobody asked for.
+    /// ⛔⛔ **No seed crosses this boundary, in either direction.** An earlier cut took the account's
+    /// whole [`EngineDna`] and sealed it into the grant, which made every enrolled browser a full
+    /// account and a revoke a request rather than a withdrawal. What is handed over now is one wrap of
+    /// the account key — see [`wisy_protocol::enrollment`] for the argument and
+    /// [`wisy_protocol::delegation`] for where the endorsed device's *authority* comes from instead,
+    /// which is the package this call signs and not anything sealed in the grant.
     ///
-    /// ⚡ Both seeds, because one of them is not an account: a machine with the identity seed alone
-    /// could sign, and could not open its History Vault or seal a local row.
+    /// ⓘ `keyring` is the account's own published keyring; this engine opens it with its identity
+    /// scalar, which is a value it derives and never returns.
     ///
     /// ⚠⚠ **`current` must be the record read from the account's own server**, not one assembled
     /// locally. Two things are established from it that a local view cannot establish: that the
@@ -56,22 +57,22 @@ impl Engine {
     /// than replacing, and only then hands the `grant` back to the proposing device.
     pub fn endorse_device_enrollment(
         &self,
-        account: &EngineDna,
+        keyring: &EngineKeyring,
         claim: &EngineEnrollmentClaim,
         current: &EngineIdentityRecord,
         now_ms: u64,
     ) -> Result<EngineEnrollment> {
-        let handing_over = to_dna_backup(account)?;
+        // ⛔⛔ **The account key, opened here from the account's own published keyring.** It replaced a
+        // `DnaBackup` argument, and the difference is the whole correction: no seed enters this call,
+        // no seed leaves it, and what the endorsed device receives is a scoped key the next revoke
+        // re-draws ([`wisy_protocol::keyring`]).
         let mine = self.identity.fingerprints(&self.did);
-        // ⚡ Derived and compared rather than trusted: the argument is a secret the host is holding for
-        // this engine, and the only honest way to ask whether it is the right one is to build the
-        // identity from it.
-        let offered = Identity::from_seed(&handing_over.identity_seed)?;
-        if offered.fingerprints(&self.did).identity != mine.identity {
-            return Err(EngineError::Invalid(
-                "that identity seed is not this session's identity",
-            ));
-        }
+        let account_key = keyring::open_for_owner(
+            &self.did,
+            &self.identity.ecdh().scalar_bytes(),
+            &to_keyring(keyring)?,
+        )
+        .map_err(|r| EngineError::Invalid(r.reason()))?;
 
         // ⚠⚠ **The published record decides whether this device may endorse at all.** Its signature,
         // its device set and any handover it claims are all checked here, on the way past.
@@ -121,7 +122,7 @@ impl Engine {
             &claim,
             &package.key_id,
             &mine.identity,
-            &handing_over,
+            &account_key,
             now_ms,
         )?;
 
@@ -129,6 +130,96 @@ impl Engine {
             key: to_engine_device_key(&package),
             grant: to_engine_grant(&grant),
         })
+    }
+
+    /// Publish this account's key to exactly `recipients`, and to this account's own scalar.
+    ///
+    /// ⚡⚡ **One operation, and whether the version moves is derived rather than asked.** A caller
+    /// never chooses between *add a device* and *rotate*: adding one needs no new key, because the
+    /// arrival already has nothing to un-learn — and **losing** one does, because the point of a
+    /// withdrawal is that what comes next is beyond it. So the rule is the whole of it: *if every
+    /// device the current keyring addresses is still in `recipients`, keep the version; otherwise draw
+    /// the next one.* ⓘ A flag here would have been a second place to decide what a revoke means.
+    ///
+    /// ⓘ `current` is `None` on an account that has never had a keyring. Pass the **live** packages
+    /// from the record about to be published — the same list the epoch minter is obliged to wrap for,
+    /// so a device cannot be current for traffic and stale for its own index.
+    ///
+    /// ⚠⚠ **A new version does not reach back**, and no surface may say otherwise. Values already
+    /// sealed under the old one stay readable to whoever held it, and epoch keys already delivered are
+    /// not touched at all — those are rotated per channel, which is a separate, visible act.
+    pub fn address_account_key(
+        &self,
+        current: Option<&EngineKeyring>,
+        recipients: &[EngineDeviceKey],
+    ) -> Result<EngineKeyring> {
+        let packages = to_device_packages(recipients)?;
+        let scalar = self.identity.ecdh().scalar_bytes();
+        let ring = match current {
+            None => keyring::rotate(&self.did, &scalar, keyring::LEGACY_VERSION, &packages)?.1,
+            Some(published) => {
+                let kept = published
+                    .devices
+                    .iter()
+                    .all(|w| packages.iter().any(|p| p.key_id == w.key_id));
+                if kept {
+                    keyring::readdress(
+                        &self.did,
+                        &scalar,
+                        &self.account_key(published)?,
+                        &packages,
+                    )?
+                } else {
+                    keyring::rotate(&self.did, &scalar, published.version, &packages)?.1
+                }
+            }
+        };
+        Ok(to_engine_keyring(&ring))
+    }
+
+    /// Seal one of this account's own private values under the account key its keyring carries.
+    ///
+    /// ⚡ The replacement for [`Engine::seal_self_index`], whose key is derived from the identity
+    /// scalar and therefore cannot be taken back from anybody who has ever held it. ⚠ The caller
+    /// records `keyring.version` **outside** the seal, because a version inside the ciphertext it
+    /// selects is a version nobody can read.
+    pub fn seal_account_index(
+        &self,
+        keyring: &EngineKeyring,
+        plaintext: &str,
+    ) -> Result<EngineSealedField> {
+        let key = self.account_key(keyring)?;
+        let sealed = self_index::seal_with(&key.index_key(), plaintext)?;
+        Ok(EngineSealedField {
+            iv: b64(&sealed.iv),
+            ciphertext: b64(&sealed.ciphertext),
+        })
+    }
+
+    /// Recover a value sealed under the account key of `keyring`'s version.
+    pub fn open_account_index(
+        &self,
+        keyring: &EngineKeyring,
+        field: &EngineSealedField,
+    ) -> Result<String> {
+        let key = self.account_key(keyring)?;
+        let iv = b64_decode(&field.iv).map_err(EngineError::from)?;
+        let ciphertext = b64_decode(&field.ciphertext).map_err(EngineError::from)?;
+        let sealed = sealing::SealedField {
+            iv: to_array::<NONCE_LEN>(&iv, "sealed field iv must be 12 bytes")?,
+            ciphertext,
+        };
+        Ok(self_index::open_with(&key.index_key(), &sealed)?)
+    }
+
+    /// The account key of a published keyring, opened with this engine's own identity scalar.
+    fn account_key(&self, ring: &EngineKeyring) -> Result<keyring::AccountKey> {
+        keyring::open_for_owner(
+            &self.did,
+            &self.identity.ecdh().scalar_bytes(),
+            &to_keyring(ring)?,
+        )
+        .map_err(|r| EngineError::Invalid(r.reason()))
     }
 }
 
@@ -217,33 +308,18 @@ pub fn complete_device_enrollment(
         return Err(refused(EnrollmentRefusal::NotPublished));
     }
 
-    let account = open_grant(&staged, &claim, &grant).map_err(refused)?;
-    grant_matches_identity(&account.identity_seed, &claim.did, &fingerprints.identity)
-        .map_err(refused)?;
+    // ⚡⚡ **Opening is the possession proof the claim could not carry**, and the account key that comes
+    // out is dropped at the end of this call. That is not an omission: an engine on this device does
+    // not exist yet — it has no identity to be constructed from — so there is nowhere to keep it. The
+    // verdict is what this call produces, and the key is re-read from the published keyring by
+    // whichever session eventually acts here.
+    let _account_key = open_grant(&staged, &claim, &grant).map_err(refused)?;
+    grant_matches_identity(&grant, &fingerprints.identity).map_err(refused)?;
 
     Ok(EngineEnrolled {
         device_id: claim.device_id.clone(),
         key_id: grant.key_id.clone(),
-        account: EngineDna {
-            did: claim.did.clone(),
-            identity_seed: account.identity_seed.to_vec(),
-            vault_seed: account.vault_seed.to_vec(),
-        },
-    })
-}
-
-/// The host's DNA as the protocol's, with the two lengths checked rather than assumed.
-fn to_dna_backup(account: &EngineDna) -> Result<DnaBackup> {
-    Ok(DnaBackup {
-        did: account.did.clone(),
-        identity_seed: Zeroizing::new(to_array::<{ dna::SEED_LEN }>(
-            &account.identity_seed,
-            "an identity seed must be 32 bytes",
-        )?),
-        vault_seed: Zeroizing::new(to_array::<{ dna::SEED_LEN }>(
-            &account.vault_seed,
-            "a vault seed must be 32 bytes",
-        )?),
+        key_version: grant.key_version,
     })
 }
 
@@ -284,10 +360,58 @@ fn to_engine_grant(grant: &EnrollmentGrant) -> EngineEnrollmentGrant {
         key_id: grant.key_id.clone(),
         identity_fp: grant.identity_fp.clone(),
         endorsed_at: grant.endorsed_at,
+        key_version: grant.key_version,
         ephemeral_public: grant.ephemeral_public.to_vec(),
         iv: grant.iv.to_vec(),
-        encrypted_identity: grant.encrypted_identity.clone(),
+        encrypted_account_key: grant.encrypted_account_key.clone(),
         kem_ciphertext: grant.kem_ciphertext.clone(),
+    }
+}
+
+/// The host's keyring as the protocol's, with every length checked rather than assumed.
+fn to_keyring(keyring: &EngineKeyring) -> Result<keyring::Keyring> {
+    Ok(keyring::Keyring {
+        version: keyring.version,
+        owner: keyring::OwnerSeal {
+            iv: to_array::<NONCE_LEN>(&keyring.owner_iv, "an aead nonce must be 12 bytes")?,
+            ciphertext: keyring.owner_ciphertext.clone(),
+        },
+        devices: keyring
+            .devices
+            .iter()
+            .map(|w| {
+                Ok(keyring::DeviceWrap {
+                    key_id: w.key_id.clone(),
+                    ephemeral_public: to_array::<65>(
+                        &w.ephemeral_public,
+                        "an ephemeral public must be 65 bytes",
+                    )?,
+                    iv: to_array::<NONCE_LEN>(&w.iv, "an aead nonce must be 12 bytes")?,
+                    ciphertext: w.ciphertext.clone(),
+                    kem_ciphertext: w.kem_ciphertext.clone(),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?,
+    })
+}
+
+/// The protocol's keyring as the host's.
+fn to_engine_keyring(keyring: &keyring::Keyring) -> EngineKeyring {
+    EngineKeyring {
+        version: keyring.version,
+        owner_iv: keyring.owner.iv.to_vec(),
+        owner_ciphertext: keyring.owner.ciphertext.clone(),
+        devices: keyring
+            .devices
+            .iter()
+            .map(|w| EngineAccountKeyWrap {
+                key_id: w.key_id.clone(),
+                ephemeral_public: w.ephemeral_public.to_vec(),
+                iv: w.iv.to_vec(),
+                ciphertext: w.ciphertext.clone(),
+                kem_ciphertext: w.kem_ciphertext.clone(),
+            })
+            .collect(),
     }
 }
 
@@ -297,12 +421,13 @@ fn to_grant(grant: &EngineEnrollmentGrant) -> Result<EnrollmentGrant> {
         key_id: grant.key_id.clone(),
         identity_fp: grant.identity_fp.clone(),
         endorsed_at: grant.endorsed_at,
+        key_version: grant.key_version,
         ephemeral_public: to_array::<65>(
             &grant.ephemeral_public,
             "an ephemeral public must be 65 bytes",
         )?,
         iv: to_array::<NONCE_LEN>(&grant.iv, "an aead nonce must be 12 bytes")?,
-        encrypted_identity: grant.encrypted_identity.clone(),
+        encrypted_account_key: grant.encrypted_account_key.clone(),
         kem_ciphertext: grant.kem_ciphertext.clone(),
     })
 }

@@ -173,7 +173,7 @@ fn signing_fp_of(e: &Engine) -> String {
 fn issuer_keys_for(
     bundle: &EngineBundle,
     resolved: &[EngineResolvedIdentity],
-) -> Vec<(String, String)> {
+) -> Vec<(String, Vec<String>)> {
     let evidence = verify_readings(resolved, bundle.created_at, &BTreeMap::new()).unwrap();
     let live: Vec<Vec<&str>> = evidence
         .readings
@@ -212,13 +212,22 @@ fn an_issuer_key_is_the_engines_own_finding_and_survives_a_device_change() {
     let bundle = provision(&mut alice, vec![am.clone(), bm.clone()]);
     let readings = vec![reading_of(&alice, &am), reading_of(&bob, &bm)];
 
-    // ⓘ Each member's own signing key, and nothing anybody handed in.
+    // ⓘ Each member's own keys, and nothing anybody handed in. ⚡ The identity fingerprint is first
+    // and the member's live device keys follow — see `wisy_protocol::delegation::acting_keys`, which
+    // keeps the identity outside the ordering because it is not a device and never expires.
+    let found = issuer_keys_for(&bundle, &readings);
     assert_eq!(
-        issuer_keys_for(&bundle, &readings),
-        vec![
-            ("did:plc:alice".to_string(), signing_fp_of(&alice)),
-            ("did:plc:bob".to_string(), signing_fp_of(&bob)),
-        ]
+        found.iter().map(|(did, _)| did.clone()).collect::<Vec<_>>(),
+        vec!["did:plc:alice".to_string(), "did:plc:bob".to_string()]
+    );
+    assert_eq!(found[0].1[0], signing_fp_of(&alice));
+    assert_eq!(found[1].1[0], signing_fp_of(&bob));
+    // ⚡⚡ **And Bob's own device is in his set**, which is the whole of delegated admission: an
+    // invitation his second browser signed is checked against this list and stands.
+    assert_eq!(
+        found[1].1.len(),
+        2,
+        "the identity key and one live device key"
     );
 
     // ⚡ **Bob adds a device.** A different identity record — different id, different `identitySeq` —
@@ -241,11 +250,14 @@ fn an_issuer_key_is_the_engines_own_finding_and_survives_a_device_change() {
         vec![am.clone(), grown.clone()],
     );
     let with_phone = vec![reading_of(&alice, &am), reading_of(&bob, &grown)];
+    let grown_keys = issuer_keys_for(&after, &with_phone);
     assert_eq!(
-        issuer_keys_for(&after, &with_phone)[1].1,
+        grown_keys[1].1[0],
         signing_fp_of(&bob),
         "a device change is not a rotation"
     );
+    // ⓘ And the phone joined the set rather than replacing anything in it.
+    assert_eq!(grown_keys[1].1.len(), 3);
 }
 
 #[test]
@@ -268,10 +280,11 @@ fn an_unconfirmed_record_contributes_no_issuer_key_at_all() {
     let keys = issuer_keys_for(&bundle, &[reading_of(&alice, &am), reading_of(&bob, &bm)]);
 
     assert_eq!(
-        keys,
-        vec![("did:plc:alice".to_string(), signing_fp_of(&alice))],
+        keys.iter().map(|(did, _)| did.clone()).collect::<Vec<_>>(),
+        vec!["did:plc:alice".to_string()],
         "an unverified member is absent, not present with an unconfirmed key"
     );
+    assert_eq!(keys[0].1[0], signing_fp_of(&alice));
 }
 
 #[test]
@@ -296,11 +309,10 @@ fn a_rotation_moves_the_issuer_key_and_a_retired_one_is_never_offered() {
     let second = provision_at(&mut alice2, 2, Some(&first), vec![am2, bm.clone()]);
     let keys = issuer_keys_for(&second, &[alices, bobs]);
 
-    assert_eq!(keys[0].1, signing_fp_of(&alice2));
-    assert_ne!(
-        keys[0].1,
-        signing_fp_of(&alice),
-        "the key she replaced authorises no new admission"
+    assert_eq!(keys[0].1[0], signing_fp_of(&alice2));
+    assert!(
+        !keys[0].1.contains(&signing_fp_of(&alice)),
+        "the key she replaced authorises no new admission, and is in no part of the set"
     );
 }
 

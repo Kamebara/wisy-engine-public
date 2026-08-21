@@ -382,7 +382,7 @@ impl Engine {
                 "bundle signing public must be 32 bytes",
             )?,
             &minter.did,
-            &minter.signing,
+            &minter.acting,
         )
         .map_err(coverage_refused)?;
 
@@ -433,9 +433,9 @@ impl Engine {
         // [`confirmed_signing_keys`] says what that means and why it is derived rather than accepted.
         let signing_keys = confirmed_signing_keys(&readings, &verified);
         let fps = issuer_signing_fps(&signing_keys);
-        let issuer_fps: BTreeMap<&str, &str> = fps
+        let issuer_fps: BTreeMap<&str, Vec<String>> = fps
             .iter()
-            .map(|(did, fp)| (did.as_str(), fp.as_str()))
+            .map(|(did, fp)| (did.as_str(), fp.clone()))
             .collect();
 
         let delta = match &parent {
@@ -456,9 +456,9 @@ impl Engine {
         // against are the ones the rule established are the right ones to check against, and checking
         // a signature before knowing whose it should be is checking that a forger can sign.
         if let Some(previous) = &parent {
-            let keys: BTreeMap<&str, &[u8; 32]> = signing_keys
+            let keys: BTreeMap<&str, &[[u8; 32]]> = signing_keys
                 .iter()
-                .map(|(did, k)| (did.as_str(), k))
+                .map(|(did, k)| (did.as_str(), k.as_slice()))
                 .collect();
             verify_admission_signatures(
                 &to_admissions(&bundle.admissions)?,

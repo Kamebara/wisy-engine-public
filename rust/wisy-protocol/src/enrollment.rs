@@ -14,35 +14,44 @@
 //! deliberate: a reader who could tell an enrolled device from a self-minted one would be reading a
 //! fact about somebody's furniture out of their identity record.
 //!
-//! ## ⛔⛔ The identity travels, and pretending otherwise would have built the wrong thing
+//! ## ⛔⛔ No seed crosses, and the first cut of this module got that wrong
 //!
-//! The obvious design is *the new device gets a device key and nothing else*. Under protocol 5 that
-//! device can receive epoch wraps and seal messages — and it can do nothing else at all, because the
-//! identity signing key is what signs an epoch bundle, an admission capability, a fork vote, a Space
-//! record and every identity record, and the identity ECDH scalar is what seals this account's own
-//! private state to itself: the self-index that says which channels are its, the channel-name key, the
-//! acceptance checkpoint. ⇒ a device without the identity cannot mint, cannot admit, cannot publish,
-//! cannot rotate its own key when the 21 days are up, and **cannot even find out which channels it is
-//! in**. It is not a second device; it is a screen.
+//! The first version of this ceremony sealed a [`crate::dna::DnaBackup`] — both of the account's
+//! seeds — into the grant, on the argument that a device holding only a device key can receive epoch
+//! wraps and do nothing else: it could not mint, admit, or even find out which channels it was in.
+//! The argument was true about that engine and it justified the wrong fix. **Copying the recovery
+//! authority onto a second machine makes every machine a full account**, so a stolen browser is a
+//! stolen identity, a revoke is a request rather than a withdrawal, and the DNA — the one secret whose
+//! whole design is that it is written down once and kept somewhere else — is now in two browsers'
+//! storage.
 //!
-//! ⇒ so the ceremony's payload is the account itself — the same two seeds a [`crate::dna`] code
-//! carries, because a machine given only the `identitySeed` still could not open its History Vault or
-//! seal a local row. Every rule here exists because of that:
+//! ⇒ what a device is short of is **authority** and **a key to the account's own private state**, and
+//! both have answers that can be taken back:
 //!
-//! - it is **never in a code a person can read**, only in a hybrid wrap addressed to two public keys
-//!   that were generated on the receiving device and never left it;
-//! - the wrap is bound to that one claim's nonce, so an endorsement captured off a screen opens
-//!   nothing else, ever;
-//! - the endorsing side proves the *account* is the one being asked for before it seals anything;
-//! - the receiving side proves the seed it opened really is the published identity's before it
-//!   installs anything.
+//! - [`crate::delegation`] — the device's own signing key, the one already inside its package, is
+//!   accepted wherever the identity key is, at a named list of surfaces. Nothing is copied: the device
+//!   signs with a key it generated, and a reader accepts it because the identity signed the package
+//!   that names it. ⇒ minting and admitting work, and stop working the instant the package is revoked.
+//! - [`crate::keyring`] — the self-index is sealed under a **drawn** account key rather than one
+//!   derived from the identity scalar, and that key is wrapped to each live device. Revoking a device
+//!   re-draws it. ⇒ the device can find its own channels, and can be stopped from finding the next
+//!   ones.
 //!
-//! ⓘ What that leaves standing is exactly what the DNA code leaves standing, because it is the same
-//! secret: an account is its two seeds, and a machine that holds them is that account. The ceremony
-//! is worth having over reading the DNA code aloud because the DNA code is a **transferable bearer
-//! secret** — anybody who sees it once has the account for ever — whereas a claim is useless to
-//! everyone except the device that made it, and a grant is useless to everyone except the device that
-//! made that claim.
+//! ⇒ **the grant carries one wrap of the current account key and nothing else.** No identity seed, no
+//! identity scalar, no vault seed, no DNA. What it buys the receiving device is exactly what the two
+//! modules above define, and what it does not buy is stated in [`crate::delegation`]'s table: a
+//! device may act inside the account, and may not change what the account is.
+//!
+//! ⚠⚠ **And that is what makes this different from reading a DNA code aloud**, which was previously
+//! true only of the *transport*. A DNA code is a transferable bearer secret and whoever sees it once
+//! is the account for ever. What crosses here opens for one device, is scoped to what a device may do,
+//! and is withdrawable — so the ceremony is not a safer way to hand over the account, it hands over
+//! something else.
+//!
+//! ⓘ The residuals it inherits are named where they live: a compromised device holds every epoch key
+//! already delivered to it and every account-key version it has already opened, and a revoke reaches
+//! neither. See [`crate::keyring`] on what a rotation does not do, and [`crate::delegation`] on the
+//! backdating window.
 //!
 //! ## Possession, and the half that cannot be proved in one message
 //!
@@ -56,10 +65,9 @@
 //! opens for that somebody, who never asked for it and cannot use it without the signing half either.
 
 use crate::device::{DeviceKeyPair, DEVICE_SEED_LEN};
-use crate::dna::{DnaBackup, SEED_LEN};
-use crate::identity::Identity;
 use crate::info::enrollment_wrap_info;
 use crate::instant::representable;
+use crate::keyring::AccountKey;
 use crate::wire::{enrollment_claim_transcript, verify_enrollment_claim, EnrollmentClaimHeader};
 use crate::wrap::hybrid_wrapping_key;
 use wisy_crypto::aead::{self, NONCE_LEN};
@@ -127,29 +135,37 @@ impl EnrollmentClaim {
     }
 }
 
-/// What comes back: a device key package's id, and the identity sealed to the keys that asked for it.
+/// What comes back: a device key package's id, and one wrap of the account key.
 ///
 /// ⚡⚡ **The package itself is not in here, and that is a check rather than an economy.** The
 /// proposing device reads the account's *published* identity record and finds its package there, so
 /// what it verifies is what the world can see — not a copy handed to it by the same channel that
 /// handed it everything else. ⇒ a grant that was never published endorses nothing, and the device
 /// finds that out before it installs a key.
+///
+/// ⚠ The one secret in here is a **scoped, versioned** key — see [`crate::keyring`]. It is not a seed,
+/// nothing is derived from it that reaches the identity, and the next revoke replaces it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EnrollmentGrant {
     /// Base64 of the answered claim's nonce, echoed back.
     pub nonce: String,
     /// The key id of the package the endorsing device signed and published.
     pub key_id: String,
-    /// The identity fingerprint being handed over — checked against the opened seed.
+    /// The identity fingerprint of the account doing the endorsing.
+    ///
+    /// ⚡ Compared against what the *published record* says, never trusted from here. It is in the
+    /// wrap's HKDF context as well, so a grant cannot be replayed across a re-key of the account.
     pub identity_fp: String,
     /// When the endorsement was made (milliseconds since the Unix epoch).
     pub endorsed_at: u64,
+    /// Which version of the account key this carries.
+    pub key_version: u32,
     /// Raw uncompressed SEC1 ephemeral ECDH public point.
     pub ephemeral_public: [u8; 65],
     /// AES-GCM nonce.
     pub iv: [u8; NONCE_LEN],
-    /// AES-GCM `ciphertext ‖ tag` of the 32-byte identity seed.
-    pub encrypted_identity: Vec<u8>,
+    /// AES-GCM `ciphertext ‖ tag` of the 32-byte account key.
+    pub encrypted_account_key: Vec<u8>,
     /// ML-KEM ciphertext. ⚠ Never optional: a device key has both halves by construction, so an
     /// absent one can only mean somebody stripped it.
     pub kem_ciphertext: Vec<u8>,
@@ -332,22 +348,20 @@ pub fn verify_claim(
     Ok(())
 }
 
-/// Seal an account's two seeds to the keys a verified claim asked with.
+/// Seal the account key to the keys a verified claim asked with.
 ///
-/// ⚡⚡ **Both seeds, because a device that holds one of them is still not a device.** The
-/// `identitySeed` is what signs and what seals this account's own private state; the `vaultSeed` is
-/// the archival key and this browser's own storage secret ([`crate::archive`]). A machine given only
-/// the first cannot open its History Vault and cannot seal a local row — ⇒ what crosses is exactly
-/// what a [`crate::dna`] code carries, which is also the plainest way to say what this ceremony is.
+/// ⚡⚡ **This is the whole payload, and what is *not* in it is the point.** No identity seed, no
+/// identity scalar, no vault seed. The account key opens this account's own index
+/// ([`crate::keyring`]); the authority to mint and admit comes from the *package* the endorsing device
+/// publishes, not from anything sealed here ([`crate::delegation`]).
 ///
 /// ⚠ Takes a claim that [`verify_claim`] has already accepted — this function does no checking, it
-/// only encrypts, and calling it on an unverified claim is sealing an account to whatever was in the
-/// bytes.
+/// only encrypts, and calling it on an unverified claim is sealing a key to whatever was in the bytes.
 pub fn seal_grant(
     claim: &EnrollmentClaim,
     key_id: &str,
     identity_fp: &str,
-    account: &DnaBackup,
+    account_key: &AccountKey,
     endorsed_at: u64,
 ) -> CryptoResult<EnrollmentGrant> {
     let ephemeral = EcdhKeyPair::generate()?;
@@ -358,42 +372,41 @@ pub fn seal_grant(
     let wrapping_key =
         hybrid_wrapping_key(ecdh_shared.as_slice(), Some(kem_shared.as_slice()), &info);
 
-    // ⓘ Concatenated in the order they are named, and fixed-width, so there is nothing to frame: two
-    // seeds of a length this crate fixes, inside one AEAD whose tag covers both.
-    let mut plaintext = Zeroizing::new([0u8; SEED_LEN * 2]);
-    plaintext[..SEED_LEN].copy_from_slice(account.identity_seed.as_slice());
-    plaintext[SEED_LEN..].copy_from_slice(account.vault_seed.as_slice());
-
     let mut iv = [0u8; NONCE_LEN];
     random::fill(&mut iv)?;
-    let encrypted_identity = aead::seal(&wrapping_key, &iv, plaintext.as_slice(), &[]);
+    let encrypted_account_key = aead::seal(&wrapping_key, &iv, account_key.raw(), &[]);
 
     Ok(EnrollmentGrant {
         nonce: claim.nonce.clone(),
         key_id: key_id.to_string(),
         identity_fp: identity_fp.to_string(),
         endorsed_at,
+        key_version: account_key.version(),
         ephemeral_public: ephemeral.public_raw(),
         iv,
-        encrypted_identity,
+        encrypted_account_key,
         kem_ciphertext,
     })
 }
 
-/// Open a grant with the staged device pair, and hand back the account it carried.
+/// Open a grant with the staged device pair, and hand back the account key it carried.
 ///
 /// ⚡⚡ **Opening *is* the proof of possession the claim could not carry**, and it is also the whole of
 /// what a proposing device can check on its own: the wrapping key is derived from this device's two
 /// private halves and from the claim's own nonce, so a grant made for another claim, or for another
 /// device, or by somebody guessing, produces no plaintext rather than a wrong one.
 ///
-/// ⚠ It does **not** check that the seed is the account's — that needs the published record, and it
-/// is [`grant_matches_identity`]'s job.
+/// ⚠ It does **not** establish that the endorser was the account. That needs the published record and
+/// is [`grant_matches_identity`]'s job — and unlike the seed this once carried, the key that comes out
+/// of here cannot be checked against a fingerprint, because a symmetric key is not derived from
+/// anything the world can see. ⇒ the fingerprint check moved onto the *published record*, where it can
+/// be made, and the honest statement about this function alone is that somebody who knew the account
+/// key answered this claim.
 pub fn open_grant(
     staged: &DeviceKeyPair,
     claim: &EnrollmentClaim,
     grant: &EnrollmentGrant,
-) -> Result<DnaBackup, EnrollmentRefusal> {
+) -> Result<AccountKey, EnrollmentRefusal> {
     if grant.nonce != claim.nonce {
         return Err(EnrollmentRefusal::AnotherClaim);
     }
@@ -409,36 +422,24 @@ pub fn open_grant(
         hybrid_wrapping_key(ecdh_shared.as_slice(), Some(kem_shared.as_slice()), &info);
 
     let raw = Zeroizing::new(
-        aead::open(&wrapping_key, &grant.iv, &grant.encrypted_identity, &[])
+        aead::open(&wrapping_key, &grant.iv, &grant.encrypted_account_key, &[])
             .map_err(|_| EnrollmentRefusal::DoesNotOpen)?,
     );
-    if raw.len() != SEED_LEN * 2 {
-        return Err(EnrollmentRefusal::DoesNotOpen);
-    }
-    let mut identity_seed = Zeroizing::new([0u8; SEED_LEN]);
-    let mut vault_seed = Zeroizing::new([0u8; SEED_LEN]);
-    identity_seed.copy_from_slice(&raw[..SEED_LEN]);
-    vault_seed.copy_from_slice(&raw[SEED_LEN..]);
-    Ok(DnaBackup {
-        did: claim.did.clone(),
-        identity_seed,
-        vault_seed,
-    })
+    AccountKey::from_bytes(grant.key_version, &raw).map_err(|_| EnrollmentRefusal::DoesNotOpen)
 }
 
-/// Whether an opened seed really is the identity whose fingerprint the account publishes.
+/// Whether the grant was made by the identity the account currently publishes.
 ///
-/// ⚡⚡ **The check that stops the ceremony from being *trust whatever came back*.** Everything up to
-/// here proves the grant was made for this claim by somebody who knew a secret; this proves the secret
-/// is the account's. ⓘ Derived rather than compared byte-for-byte: the seed is not a fingerprint, and
-/// the only honest way to ask is to build the identity from it and see whose it is.
+/// ⚡⚡ **The check that stops the ceremony from being *trust whatever came back*.** The fingerprint is
+/// inside the wrap's HKDF context, so a grant that opens at all was sealed under the fingerprint it
+/// claims; this compares that claim with the record the receiving device fetched **itself**. ⇒ an
+/// endorsement made by a key the account has since rotated away from is refused, and so is one made
+/// for a different account's fingerprint.
 pub fn grant_matches_identity(
-    seed: &[u8; 32],
-    did: &str,
+    grant: &EnrollmentGrant,
     published_identity_fp: &str,
 ) -> Result<(), EnrollmentRefusal> {
-    let identity = Identity::from_seed(seed).map_err(|_| EnrollmentRefusal::NotTheIdentity)?;
-    if identity.fingerprints(did).identity != published_identity_fp {
+    if grant.identity_fp != published_identity_fp {
         return Err(EnrollmentRefusal::NotTheIdentity);
     }
     Ok(())
@@ -448,23 +449,20 @@ pub fn grant_matches_identity(
 mod tests {
     use super::*;
     use crate::device::{package_over, verify_device_set};
+    use crate::identity::Identity;
+    use crate::keyring::{AccountKey, FIRST_VERSION};
 
     const T0: u64 = 1_721_800_000_000;
     const DID: &str = "did:plc:alice";
     const SEED: [u8; 32] = [5u8; 32];
-    const VAULT: [u8; 32] = [8u8; 32];
 
     fn identity() -> Identity {
         Identity::from_seed(&SEED).unwrap()
     }
 
-    /// The account being handed over — the same value a DNA code carries.
-    fn account(identity_seed: [u8; 32]) -> DnaBackup {
-        DnaBackup {
-            did: DID.into(),
-            identity_seed: Zeroizing::new(identity_seed),
-            vault_seed: Zeroizing::new(VAULT),
-        }
+    /// The one secret the ceremony hands over: a scoped, versioned account key.
+    fn account_key() -> AccountKey {
+        AccountKey::generate(FIRST_VERSION).unwrap()
     }
 
     #[test]
@@ -511,7 +509,7 @@ mod tests {
     }
 
     #[test]
-    fn the_ceremony_carries_the_identity_to_the_device_that_asked_and_to_no_other() {
+    fn the_ceremony_carries_the_account_key_to_the_device_that_asked_and_to_no_other() {
         let (staged, _seed, claim) = propose(DID, "laptop", T0).unwrap();
         verify_claim(&claim, DID, T0).unwrap();
 
@@ -531,18 +529,16 @@ mod tests {
         );
 
         let fp = me.fingerprints(DID).identity;
-        let grant = seal_grant(&claim, &package.key_id, &fp, &account(SEED), T0).unwrap();
+        let key = account_key();
+        let grant = seal_grant(&claim, &package.key_id, &fp, &key, T0).unwrap();
 
+        // ⛔⛔ **What crosses, and what does not.** The plaintext is 32 bytes of scoped key — there is
+        // no seed in the grant, so there is nothing in it to compare against the account's own.
+        assert_eq!(grant.encrypted_account_key.len(), 32 + 16);
         let opened = open_grant(&staged, &claim, &grant).unwrap();
-        // ⚡ Both seeds, because one of them is not an account: without the vault seed the machine
-        // could sign and could not open its own History Vault or seal a local row.
-        assert_eq!(*opened.identity_seed, SEED);
-        assert_eq!(*opened.vault_seed, VAULT);
-        assert_eq!(opened.did, DID);
-        assert_eq!(
-            grant_matches_identity(&opened.identity_seed, DID, &fp),
-            Ok(())
-        );
+        assert_eq!(opened.version(), key.version());
+        assert_eq!(*opened.index_key(), *key.index_key());
+        assert_eq!(grant_matches_identity(&grant, &fp), Ok(()));
 
         // ⚠⚠ **And to no other device.** A second machine holding the same claim bytes — which are
         // public and photographable — cannot open the grant, because the wrapping key is derived from
@@ -564,7 +560,7 @@ mod tests {
         assert_ne!(first.nonce, second.nonce);
 
         let fp = identity().fingerprints(DID).identity;
-        let grant = seal_grant(&first, "key-id", &fp, &account(SEED), T0).unwrap();
+        let grant = seal_grant(&first, "key-id", &fp, &account_key(), T0).unwrap();
 
         let mut replayed = grant.clone();
         replayed.nonce = second.nonce.clone();
@@ -580,18 +576,23 @@ mod tests {
     }
 
     #[test]
-    fn a_seed_that_is_not_the_published_identity_is_refused() {
-        // ⚠⚠ Somebody who can seal a grant is not thereby the account. This is the check that says so
-        // — and it is the last one before the receiving device installs anything.
+    fn an_endorsement_by_an_identity_the_account_no_longer_publishes_is_refused() {
+        // ⚠⚠ Somebody who can seal a grant is not thereby the account. The receiving device fetches
+        // the record itself and compares — this is the last check before it installs anything.
         let (staged, _, claim) = propose(DID, "laptop", T0).unwrap();
         let real = identity().fingerprints(DID).identity;
-        let other = [6u8; 32];
+        let stale = Identity::from_seed(&[6u8; 32])
+            .unwrap()
+            .fingerprints(DID)
+            .identity;
+        assert_ne!(real, stale);
 
-        let grant = seal_grant(&claim, "key-id", &real, &account(other), T0).unwrap();
-        let opened = open_grant(&staged, &claim, &grant).unwrap();
-        assert_eq!(*opened.identity_seed, other);
+        let grant = seal_grant(&claim, "key-id", &stale, &account_key(), T0).unwrap();
+        // ⚡ It opens — the endorser knew an account key and sealed correctly under their own
+        // fingerprint. What refuses it is that the fingerprint is not the one the account publishes.
+        assert!(open_grant(&staged, &claim, &grant).is_ok());
         assert_eq!(
-            grant_matches_identity(&opened.identity_seed, DID, &real),
+            grant_matches_identity(&grant, &real),
             Err(EnrollmentRefusal::NotTheIdentity)
         );
     }

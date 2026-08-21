@@ -37,6 +37,28 @@ fn self_index_key(scalar: &[u8; 32]) -> Zeroizing<[u8; KEY_LEN]> {
     key
 }
 
+/// Seal a short value under a **drawn** account key rather than the identity's scalar.
+///
+/// ⚡⚡ **The same envelope, a key that can be taken back.** The scalar-derived key below cannot be
+/// withdrawn from anyone who has ever held it, which is exactly what stops it being given to a second
+/// device; [`crate::keyring`] draws one instead and re-draws it when a device is revoked. ⓘ The two
+/// produce identical bytes on the wire — a record says which key it wants in a plaintext `keyVersion`
+/// field, because a version inside the seal it selects is a version nobody can read.
+pub fn seal_with(key: &[u8; KEY_LEN], plaintext: &str) -> Result<SealedField> {
+    let mut iv = [0u8; NONCE_LEN];
+    random::fill(&mut iv)?;
+    Ok(SealedField {
+        iv,
+        ciphertext: aead::seal(key, &iv, plaintext.as_bytes(), &[]),
+    })
+}
+
+/// Recover a value sealed under a drawn account key.
+pub fn open_with(key: &[u8; KEY_LEN], field: &SealedField) -> Result<String> {
+    let plaintext = aead::open(key, &field.iv, &field.ciphertext, &[])?;
+    String::from_utf8(plaintext).map_err(|_| CryptoError::InvalidEncoding)
+}
+
 /// Seal a short value — a channel address — so that only this identity can read it back.
 ///
 /// A fresh random nonce per call, so re-asserting the same membership produces different bytes. ⚠ A
