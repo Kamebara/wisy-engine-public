@@ -255,6 +255,29 @@ impl Engine {
         )
     }
 
+    /// Withdraw one device: the record that says so and the keyring that stops addressing it, built
+    /// together (JSON in, JSON out). ⚠⚠ Publish the `keyring` first, then the `record`.
+    ///
+    /// ⛔ Two of three — a successor epoch is still owed in every channel the account is in.
+    pub fn revoke_device(
+        &self,
+        current_json: String,
+        keyring_json: String,
+        key_id: String,
+        revoked_at: u64,
+        created_at: String,
+    ) -> Result<String, WisyError> {
+        let current: engine::EngineIdentityRecord = parse(&current_json)?;
+        let keyring: engine::EngineKeyring = parse(&keyring_json)?;
+        dump(&self.inner.lock().revoke_device(
+            &current,
+            &keyring,
+            &key_id,
+            revoked_at,
+            &created_at,
+        )?)
+    }
+
     /// Take up the account key a published keyring carries, and answer with the version now in force.
     ///
     /// ⛔ `record_key_version` is the `keyVersion` off the account's **signed** identity record; a

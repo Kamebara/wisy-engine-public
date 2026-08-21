@@ -245,6 +245,35 @@ impl WasmEngine {
         )
     }
 
+    /// Withdraw one device: the record that says so and the keyring that stops addressing it, built
+    /// together.
+    ///
+    /// ⚠⚠ **Publish the `keyring` first, then the `record`** — a record naming a version whose
+    /// material does not exist yet locks out every device that is staying.
+    ///
+    /// ⛔ **Two of three.** Every channel the account is in still hands this device an epoch root
+    /// until that channel mints a successor. That is one write per channel, on a list the client
+    /// holds, and a surface that reported this call as *revoked completely* would be lying.
+    #[wasm_bindgen(js_name = revokeDevice)]
+    pub fn revoke_device(
+        &self,
+        current: JsValue,
+        keyring: JsValue,
+        key_id: &str,
+        revoked_at: f64,
+        created_at: &str,
+    ) -> Result<JsValue, JsError> {
+        let current: EngineIdentityRecord = from_js(current)?;
+        let keyring: EngineKeyring = from_js(keyring)?;
+        to_js(&self.inner.revoke_device(
+            &current,
+            &keyring,
+            key_id,
+            revoked_at as u64,
+            created_at,
+        )?)
+    }
+
     /// Take up the account key a published keyring carries, and return the version now in force.
     ///
     /// ⚡⚡ **Call this before reading or writing any account-private value once the account has a

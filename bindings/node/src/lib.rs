@@ -223,6 +223,30 @@ impl NodeEngine {
         )
     }
 
+    /// Withdraw one device: the record that says so and the keyring that stops addressing it, built
+    /// together. ⚠⚠ Publish the `keyring` first, then the `record`.
+    ///
+    /// ⛔ Two of three — a successor epoch is still owed in every channel the account is in.
+    #[napi(js_name = "revokeDevice")]
+    pub fn revoke_device(
+        &self,
+        env: Env,
+        current: JsUnknown,
+        keyring: JsUnknown,
+        key_id: String,
+        revoked_at: f64,
+        created_at: String,
+    ) -> Result<JsUnknown> {
+        let current: engine::EngineIdentityRecord = env.from_js_value(current)?;
+        let keyring: engine::EngineKeyring = env.from_js_value(keyring)?;
+        env.to_js_value(
+            &self
+                .inner
+                .revoke_device(&current, &keyring, &key_id, revoked_at as u64, &created_at)
+                .map_err(to_napi)?,
+        )
+    }
+
     /// Take up the account key a published keyring carries, and return the version now in force.
     ///
     /// ⛔ `recordKeyVersion` is the `keyVersion` off the account's **signed** identity record; a

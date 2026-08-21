@@ -1230,6 +1230,24 @@ pub struct EngineKeyring {
     pub devices: Vec<EngineAccountKeyWrap>,
 }
 
+/// The two documents a withdrawal is, built together so neither can ship without the other.
+///
+/// ⚠⚠ **Publish the keyring first, then the record.** The record states the version, so a record
+/// naming material that does not exist yet is a window in which every *remaining* device is locked
+/// out of the account's own state.
+///
+/// ⛔ **And this is two of three.** A successor epoch still has to be minted in every channel the
+/// account is in, or the withdrawn device keeps being handed roots — see [`Engine::revoke_device`],
+/// which says so rather than implying otherwise by answering.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineRevocation {
+    /// The next account key, addressed to every device but the withdrawn one. **Publish first.**
+    pub keyring: EngineKeyring,
+    /// The identity record marking the device revoked and stating the new key version.
+    pub record: EngineIdentityRecord,
+}
+
 /// What an endorsement produces: a package to publish, and an answer to carry back.
 ///
 /// ⚠⚠ **In that order, and the caller must keep it.** The grant is worth nothing until the package is

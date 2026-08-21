@@ -343,6 +343,78 @@ fn an_older_keyring_cannot_re_admit_a_withdrawn_device() {
 }
 
 #[test]
+fn a_revoke_is_one_call_producing_both_halves_of_the_statement() {
+    // ⚡⚡ **The two documents together, because either alone is worse than neither.** Record without
+    // keyring: the device cannot act and still reads everything written next. Keyring without record:
+    // it cannot read and still signs epochs every member accepts.
+    let d = two_devices();
+    let out = d
+        .laptop
+        .revoke_device(
+            &d.record,
+            &d.keyring,
+            &d.key_id,
+            NOW + 1,
+            "2026-08-22T00:00:00.000Z",
+        )
+        .unwrap();
+
+    // The record: this key withdrawn at that instant, the rest untouched, the sequence climbed, and
+    // the new key version stated.
+    assert!(verify_identity_record(&out.record).is_ok());
+    assert_eq!(out.record.identity_seq, d.record.identity_seq + 1);
+    assert_eq!(out.record.key_version, Some(out.keyring.version));
+    assert_eq!(out.keyring.version, d.keyring.version + 1);
+    let withdrawn = out
+        .record
+        .device_keys
+        .iter()
+        .find(|k| k.key_id == d.key_id)
+        .expect("the withdrawn key stays on the list, saying so");
+    assert_eq!(withdrawn.revoked_at, Some(NOW + 1));
+    assert!(out
+        .record
+        .device_keys
+        .iter()
+        .any(|k| k.key_id == d.own.key_id && k.revoked_at.is_none()));
+
+    // The keyring: addressed to what is left, and to nothing else.
+    assert_eq!(out.keyring.devices.len(), 1);
+    assert_eq!(out.keyring.devices[0].key_id, d.own.key_id);
+
+    // ⇒ And the withdrawn device can neither open a session nor reach the key.
+    assert!(
+        Engine::from_device_key(&out.record, &d.key_id, &d.seed, &out.keyring, NOW + 1).is_err()
+    );
+
+    // ⚠ Asking twice is refused rather than quietly drawing a third version and moving the instant
+    // this device was withdrawn at.
+    assert_eq!(
+        d.laptop
+            .revoke_device(
+                &out.record,
+                &out.keyring,
+                &d.key_id,
+                NOW + 2,
+                "2026-08-22T00:00:01.000Z"
+            )
+            .unwrap_err(),
+        EngineError::Invalid("that device is already withdrawn, so nothing here would change")
+    );
+}
+
+#[test]
+fn a_revoke_names_a_key_this_account_actually_lists() {
+    let d = two_devices();
+    assert_eq!(
+        d.laptop
+            .revoke_device(&d.record, &d.keyring, "not-a-key", NOW, AT)
+            .unwrap_err(),
+        EngineError::Invalid("this account's identity record does not list that device key")
+    );
+}
+
+#[test]
 fn a_seed_that_is_not_the_published_keys_installs_nothing() {
     // ⚠ A host that handed back the wrong stored seed would otherwise open a session that signs with
     // a key no reader accepts, and the fault would surface at the far end of somebody else's join.

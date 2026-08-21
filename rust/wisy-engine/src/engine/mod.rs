@@ -78,8 +78,8 @@ use crate::types::{
     EngineFingerprints, EngineForkStatement, EngineGate, EngineGateSecrets, EngineIdentityRecord,
     EngineKeyring, EngineMember, EngineMemberSetEntry, EngineNotWrapped, EnginePolicy,
     EngineProvisionParams, EngineRebase, EngineRecoveryFault, EngineRedemption,
-    EngineResolvedIdentity, EngineRotationProof, EngineSealedCode, EngineSealedField,
-    EngineSealedMessage, EngineSealedQuote, EngineSeqFloor, EngineShadowSeal,
+    EngineResolvedIdentity, EngineRevocation, EngineRotationProof, EngineSealedCode,
+    EngineSealedField, EngineSealedMessage, EngineSealedQuote, EngineSeqFloor, EngineShadowSeal,
     EngineTransitionDelta, EngineWrappedKey,
 };
 

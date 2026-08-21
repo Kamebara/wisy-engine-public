@@ -181,6 +181,95 @@ impl Engine {
         };
         Ok(to_engine_keyring(&ring))
     }
+
+    /// Withdraw one device: the record that says so and the keyring that stops addressing it, built
+    /// together.
+    ///
+    /// ⚡⚡ **One call because a revoke that is half published is worse than one that never started.**
+    /// The two documents are different halves of one statement — the record withdraws the device's
+    /// *authority* and the keyring withdraws its *reach* — and a client that built them from two calls
+    /// could ship either alone. Published record without a rotated keyring: the device cannot act and
+    /// still reads everything the account writes. Rotated keyring without the record: the device
+    /// cannot read and still signs epochs every member accepts.
+    ///
+    /// ⚠⚠ **The third effect is not here, and no surface may pretend it is.** Every channel the
+    /// account is in is still handing this device's key an epoch root until that channel mints a
+    /// successor over the same member set — on a quiet channel, for ever. That is one write per
+    /// channel, on a list the *client* holds, so it is reported per channel and resumable rather than
+    /// folded into this answer.
+    ///
+    /// ⓘ The publish order is the one the caller must keep: the **keyring first**, then the record. A
+    /// record naming a version whose material does not exist yet is a window in which every remaining
+    /// device is locked out ([`wisy_protocol::keyring::check_currentness`]).
+    ///
+    /// ⛔ Identity-only, and twice: writing the record and sealing the new key to the account's own
+    /// scalar are both acts a device cannot perform.
+    pub fn revoke_device(
+        &self,
+        current: &EngineIdentityRecord,
+        keyring: &EngineKeyring,
+        key_id: &str,
+        revoked_at: u64,
+        created_at: &str,
+    ) -> Result<EngineRevocation> {
+        // ⚠ Against the published record rather than against anything this session remembers: what a
+        // revoke removes is a line from a document, and the document is the one the account serves.
+        verify_identity_record(current)?;
+        if current.did != self.did {
+            return Err(EngineError::Invalid(
+                "that identity record belongs to a different account",
+            ));
+        }
+        if !current.device_keys.iter().any(|d| d.key_id == key_id) {
+            return Err(EngineError::Invalid(
+                "this account's identity record does not list that device key",
+            ));
+        }
+
+        // ⓘ A device already withdrawn keeps the instant it was withdrawn at. Overwriting it would
+        // move a fact about the past because somebody pressed a button twice.
+        let keys: Vec<EngineDeviceKey> = current
+            .device_keys
+            .iter()
+            .map(|d| match d.key_id == key_id && d.revoked_at.is_none() {
+                true => EngineDeviceKey {
+                    revoked_at: Some(revoked_at),
+                    ..d.clone()
+                },
+                false => d.clone(),
+            })
+            .collect();
+
+        // ⚡ The recipients are derived from the same list, at the same instant, by the same rule the
+        // epoch minter is held to — so a device cannot be current for traffic and stale for its own
+        // index.
+        let live: Vec<EngineDeviceKey> = to_device_packages(&keys)?
+            .iter()
+            .zip(keys.iter())
+            .filter(|(package, _)| package.is_live_at(revoked_at))
+            .map(|(_, key)| key.clone())
+            .collect();
+        let next = self.address_account_key(Some(keyring), &live)?;
+        if next.version == keyring.version {
+            return Err(EngineError::Invalid(
+                "that device is already withdrawn, so nothing here would change",
+            ));
+        }
+
+        let record = self.sign_identity_record(
+            created_at,
+            current.handle.as_deref(),
+            EngineDeviceList {
+                identity_seq: current.identity_seq.saturating_add(1),
+                keys,
+                key_version: Some(next.version),
+            },
+        )?;
+        Ok(EngineRevocation {
+            keyring: next,
+            record,
+        })
+    }
 }
 
 /// As the **proposing** device: make a device key that stays here, and the public request to carry.
