@@ -955,12 +955,15 @@ pub fn verify_space_profile(
     genesis: JsUnknown,
     policy: JsUnknown,
     succession: JsUnknown,
+    identity: JsUnknown,
 ) -> Result<()> {
     let profile: engine::EngineSpaceProfile = env.from_js_value(profile)?;
     let genesis: engine::EngineSpaceGenesis = env.from_js_value(genesis)?;
     let policy: Option<engine::EngineSpacePolicy> = env.from_js_value(policy)?;
     let succession: Vec<engine::EngineSpaceFounderTransition> = env.from_js_value(succession)?;
-    engine::verify_space_profile(&profile, &genesis, policy.as_ref(), &succession).map_err(to_napi)
+    let identity: Vec<engine::EngineIdentityRecord> = env.from_js_value(identity)?;
+    engine::verify_space_profile(&profile, &genesis, policy.as_ref(), &succession, &identity)
+        .map_err(to_napi)
 }
 
 /// Whether a display record is a well-formed profile signed by the key it carries, and which Space it
@@ -999,12 +1002,14 @@ pub fn verify_space_policy(
     genesis: JsUnknown,
     held: JsUnknown,
     succession: JsUnknown,
+    identity: JsUnknown,
 ) -> Result<()> {
     let policy: engine::EngineSpacePolicy = env.from_js_value(policy)?;
     let genesis: engine::EngineSpaceGenesis = env.from_js_value(genesis)?;
     let held: Vec<engine::EngineSpacePolicy> = env.from_js_value(held)?;
     let succession: Vec<engine::EngineSpaceFounderTransition> = env.from_js_value(succession)?;
-    engine::verify_space_policy(&policy, &genesis, &held, &succession).map_err(to_napi)
+    let identity: Vec<engine::EngineIdentityRecord> = env.from_js_value(identity)?;
+    engine::verify_space_policy(&policy, &genesis, &held, &succession, &identity).map_err(to_napi)
 }
 
 /// A display revision's own name — how a founder transition names the revision it pinned.
@@ -1025,13 +1030,21 @@ pub fn verify_space_founder_transition(
     genesis: JsUnknown,
     parent: JsUnknown,
     succession: JsUnknown,
+    identity: JsUnknown,
 ) -> Result<()> {
     let transition: engine::EngineSpaceFounderTransition = env.from_js_value(transition)?;
     let genesis: engine::EngineSpaceGenesis = env.from_js_value(genesis)?;
     let parent: Option<engine::EngineSpaceFounderTransition> = env.from_js_value(parent)?;
     let succession: Vec<engine::EngineSpaceFounderTransition> = env.from_js_value(succession)?;
-    engine::verify_space_founder_transition(&transition, &genesis, parent.as_ref(), &succession)
-        .map_err(to_napi)
+    let identity: Vec<engine::EngineIdentityRecord> = env.from_js_value(identity)?;
+    engine::verify_space_founder_transition(
+        &transition,
+        &genesis,
+        parent.as_ref(),
+        &succession,
+        &identity,
+    )
+    .map_err(to_napi)
 }
 
 /// Whether a record is a well-formed founder transition signed by the key it carries, and which Space
@@ -1053,21 +1066,40 @@ pub fn space_founder_transition_id(env: Env, transition: JsUnknown) -> Result<St
 ///
 /// ⚡⚡ **The one place this is computed.** Assembling it anywhere else authorises a retired key, and
 /// the mistake makes no noise — every signature still verifies.
+/// ⛔⛔ **`identity` is the founder DID's own identity records, the one continuing nothing first** —
+/// what settles a Space somebody has published a rival transition to. Where it cannot be proved and a
+/// transition asks to move the authority, this refuses rather than answering with the retired key.
 #[napi(js_name = "spaceFounderKey")]
-pub fn space_founder_key(env: Env, genesis: JsUnknown, held: JsUnknown) -> Result<Buffer> {
+pub fn space_founder_key(
+    env: Env,
+    genesis: JsUnknown,
+    held: JsUnknown,
+    identity: JsUnknown,
+) -> Result<Buffer> {
     let genesis: engine::EngineSpaceGenesis = env.from_js_value(genesis)?;
     let held: Vec<engine::EngineSpaceFounderTransition> = env.from_js_value(held)?;
-    Ok(engine::space_founder_key(&genesis, &held)
+    let identity: Vec<engine::EngineIdentityRecord> = env.from_js_value(identity)?;
+    Ok(engine::space_founder_key(&genesis, &held, &identity)
         .map_err(to_napi)?
         .into())
 }
 
-/// The succession in force, oldest first — what a host publishes against, and what it shows a person.
+/// The succession in force, oldest first, with the standing that says whether it is finished.
+///
+/// ⚡⚡ **`standing` is part of the answer.** `incomplete` means the account has moved past this
+/// Space: the key in force is one it has retired, so what that key wrote stands and it may write
+/// nothing more until the missing transition is published.
 #[napi(js_name = "spaceFounderChain")]
-pub fn space_founder_chain(env: Env, genesis: JsUnknown, held: JsUnknown) -> Result<JsUnknown> {
+pub fn space_founder_chain(
+    env: Env,
+    genesis: JsUnknown,
+    held: JsUnknown,
+    identity: JsUnknown,
+) -> Result<JsUnknown> {
     let genesis: engine::EngineSpaceGenesis = env.from_js_value(genesis)?;
     let held: Vec<engine::EngineSpaceFounderTransition> = env.from_js_value(held)?;
-    env.to_js_value(&engine::space_founder_chain(&genesis, &held).map_err(to_napi)?)
+    let identity: Vec<engine::EngineIdentityRecord> = env.from_js_value(identity)?;
+    env.to_js_value(&engine::space_founder_chain(&genesis, &held, &identity).map_err(to_napi)?)
 }
 
 /// Whether an authority record is a well-formed policy signed by the key it carries, and which Space
@@ -1109,9 +1141,13 @@ pub fn space_policy_head(
     genesis: JsUnknown,
     held: JsUnknown,
     succession: JsUnknown,
+    identity: JsUnknown,
 ) -> Result<JsUnknown> {
     let genesis: engine::EngineSpaceGenesis = env.from_js_value(genesis)?;
     let held: Vec<engine::EngineSpacePolicy> = env.from_js_value(held)?;
     let succession: Vec<engine::EngineSpaceFounderTransition> = env.from_js_value(succession)?;
-    env.to_js_value(&engine::space_policy_head(&genesis, &held, &succession).map_err(to_napi)?)
+    let identity: Vec<engine::EngineIdentityRecord> = env.from_js_value(identity)?;
+    env.to_js_value(
+        &engine::space_policy_head(&genesis, &held, &succession, &identity).map_err(to_napi)?,
+    )
 }

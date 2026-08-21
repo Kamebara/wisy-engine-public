@@ -328,19 +328,16 @@ pub enum SpaceRefusal {
     },
     /// A founder transition hands authority to the key that signed it, which settles nothing.
     SucceedsItself,
-    /// Two admissible transitions answer one step and name **different** successors.
+    /// A transition asks to move this Space's founding authority, and the founder DID's own identity
+    /// line — the authority that decides which of two signed statements the account meant — could not
+    /// be read or could not be proved.
     ///
-    /// ⛔⛔ **Not settled by arithmetic, and this is the one place in the crate where that is true.**
-    /// A policy fork is two *different* authorised keys both answering one parent, and picking the
-    /// lowest id is fair because neither of them can produce a third. A succession fork is one key
-    /// answering itself: `rotated_at` is free-form and inside the transcript, so the signer can mint
-    /// siblings until one lands below any target. ⇒ a rule that picks would be a rule the retired key
-    /// wins, and the only safe answer is that the founder authority is **unavailable** until the
-    /// contest is not one.
+    /// ⛔⛔ **Answering with the key in force *before* the transition would be answering with the
+    /// retired one**, silently and with every signature still verifying. A succession that cannot be
+    /// judged is unavailable, exactly as an unreadable policy chain is.
     ///
-    /// ⓘ Two transitions naming the *same* successor are not a contest — one founder, two machines,
-    /// one intention — and those settle by lowest id as everything else does.
-    SuccessionContested,
+    /// ⓘ Asked only where it is needed: a Space with no transition to weigh needs no line at all.
+    SuccessionUnresolved,
     /// A display revision signed by a retired key sits at the revision its transition pinned, and is
     /// not that revision.
     ///
@@ -394,8 +391,8 @@ impl SpaceRefusal {
             SpaceRefusal::SucceedsItself => {
                 "a space founder transition hands authority to the key that signed it"
             }
-            SpaceRefusal::SuccessionContested => {
-                "this space's founding authority is contested and cannot be settled"
+            SpaceRefusal::SuccessionUnresolved => {
+                "this space's founding identity line cannot be read from the records held"
             }
             SpaceRefusal::NotThePinnedRevision => {
                 "a retired key wrote this beside the revision its succession pinned"
@@ -438,7 +435,7 @@ impl core::fmt::Display for SpaceRefusal {
             }
             SpaceRefusal::NotTheFounder
             | SpaceRefusal::SucceedsItself
-            | SpaceRefusal::SuccessionContested
+            | SpaceRefusal::SuccessionUnresolved
             | SpaceRefusal::NotThePinnedRevision
             | SpaceRefusal::ForkedBelowThePin
             | SpaceRefusal::PolicyChainUnavailable => f.write_str(self.reason()),
@@ -1148,6 +1145,23 @@ mod tests {
         t
     }
 
+    /// The identity line `moved_at` names, so the walk can settle what it built.
+    fn moved_line(
+        signer: &Ed25519KeyPair,
+        next: &Ed25519KeyPair,
+    ) -> Vec<crate::founding::FounderIdentityStep> {
+        vec![
+            crate::founding::FounderIdentityStep {
+                identity_fp: "fp-before".to_string(),
+                signing_public: signer.public_bytes(),
+            },
+            crate::founding::FounderIdentityStep {
+                identity_fp: "fp-after".to_string(),
+                signing_public: next.public_bytes(),
+            },
+        ]
+    }
+
     fn manager(k: &Ed25519KeyPair, did: &str) -> SpaceManager {
         SpaceManager {
             did: did.to_string(),
@@ -1418,7 +1432,15 @@ mod tests {
             &id,
             Some(space_policy_id(&root)),
         )];
-        let chain = space_founder_chain(&id, &g.founder_signing_public, &transitions).unwrap();
+        let walked = moved_line(&founder, &successor);
+        let chain = space_founder_chain(
+            &id,
+            &g.founder_signing_public,
+            &transitions,
+            crate::founding::FounderLineage::Resolved(&walked),
+        )
+        .unwrap()
+        .chain;
         assert_eq!(
             space_founder_key(&g.founder_signing_public, &chain),
             successor.public_bytes()

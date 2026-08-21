@@ -1350,6 +1350,23 @@ pub struct EngineSpaceFounderTransition {
     pub next: EngineIdentityRecord,
 }
 
+/// A Space's founding succession as it stands, and whether it has caught up with the account.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineSpaceSuccession {
+    /// The settled transitions, oldest first.
+    pub chain: Vec<EngineSpaceFounderTransition>,
+    /// `"current"`, `"incomplete"` or `"unknown"`.
+    ///
+    /// ⛔⛔ **`incomplete` is not a warning to log — it is the answer.** The founder's identity has
+    /// moved past what this Space carries, so the key in force is one the account has retired: what
+    /// it wrote already stands, and it is entitled to write nothing more. ⓘ `unknown` is the third
+    /// sentence: nothing needed weighing and no line was proved, so this says nothing either way.
+    pub standing: String,
+    /// The founder authority in force at the end of the chain.
+    pub founder_signing_public: Vec<u8>,
+}
+
 /// What a host supplies to sign a founder transition.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

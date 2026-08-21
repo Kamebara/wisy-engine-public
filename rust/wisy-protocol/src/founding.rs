@@ -56,16 +56,37 @@
 //! shorter chain, because a shorter chain is exactly the forgery the pin exists to refuse — and
 //! *unavailable* has to stay a different sentence from *there is no policy*.
 //!
-//! ## ⚡⚡ Two successors are settled, never refused
+//! ## ⛔⛔ Two successors are settled by the identity, and by nothing this crate can compute
 //!
-//! A founder who signs two transitions — two machines, one intention, or one of them lost — has
-//! forked their own succession, and both are legitimately signed. ⇒ the chain is walked exactly the
-//! way the policy chain is: from the root, taking the admissible successor with the **lowest**
-//! [`space_founder_transition_id`] at each step. Every reader in the network lands on the same key,
-//! whatever order the records arrived in, and a rebuilt index agrees with a live one.
+//! A fork here is not the fork the policy chain has. There, two *different* keys the parent
+//! authorised answer one node, neither can produce a third, and taking the lowest
+//! [`space_founder_transition_id`] is fair arithmetic. Here every rival at a step is signed by the
+//! **same** key — the founder in force — and [`SpaceFounderTransition::rotated_at`] is free-form text
+//! *inside* the transcript. ⇒ that key can re-sign until an id lands below any target, in about two
+//! tries on average, and **whoever holds it wins whatever the arithmetic is**. That key is precisely
+//! the one the record exists to retire.
 //!
-//! ⓘ Which means the loser of a fork is not punished and not remembered. It is simply not on the
-//! chain, and the founder may sign another transition on top of the winner.
+//! ⇒ **the deciding authority is outside these records, and it already exists**: the founder DID's own
+//! identity line, read from the DID's server and proved step by step by [`crate::identity`]. A
+//! transition is a step of a Space *following* an identity handover, so it is on the chain only if the
+//! pair it names — [`SpaceFounderTransition::prev_identity_fp`] to
+//! [`SpaceFounderTransition::next_identity_fp`] — is an **adjacent pair on that line**.
+//!
+//! - A rival naming a key the identity never handed over to is an off-line claim. It moves the
+//!   founder authority and it freezes nothing — it is simply not a step this account took.
+//! - Two rivals naming the same step are one intention on two machines, and lowest id settles them,
+//!   as everywhere else.
+//! - A line that cannot be read or cannot be proved is [`SpaceRefusal::SuccessionUnresolved`], never
+//!   a quiet fall back to the key in force before the transition — which is the retired one.
+//!
+//! ⚠ **The line must be complete, genesis first.** A partial one cannot tell *not on this account's
+//! line* from *further back than I can see*, and the second read as the first is how a genuine old
+//! succession would be dropped and a retired key left holding the Space.
+//!
+//! ⓘ A Space may lag its identity by any number of steps: the walk follows what it holds and reports
+//! [`SpaceFounderStanding::Incomplete`] when the account has moved past it. Lagging is not a licence —
+//! the key in force is still a key the identity has retired, and what it may write is what it already
+//! wrote.
 
 use crate::framing::transcript;
 use crate::info::{space_founder_domain, space_founder_id_domain};
@@ -247,7 +268,68 @@ pub fn verify_space_founder_transition(
     Ok(())
 }
 
-/// The succession in force, computed from every transition held for the Space.
+/// One identity a DID has been, as the succession walk needs it.
+///
+/// ⓘ The signing key is here as well as the fingerprint because a fingerprint hashes two keys: a
+/// reader holding only the hash can say *this identity* but not *this key*, and the Space's authority
+/// is a key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FounderIdentityStep {
+    /// This identity's fingerprint.
+    pub identity_fp: String,
+    /// This identity's Ed25519 signing public key.
+    pub signing_public: [u8; 32],
+}
+
+/// The founder DID's own identity line — the authority that decides which signed statement the
+/// account meant.
+#[derive(Clone, Copy, Debug)]
+pub enum FounderLineage<'a> {
+    /// It could not be read from the DID's server, or could not be proved from the records held.
+    Unresolved,
+    /// Every identity this DID has been, **genesis first and current last**, each step proved.
+    ///
+    /// ⚠ Complete or it is [`FounderLineage::Unresolved`]. A partial line cannot tell *off this
+    /// account's line* from *further back than I can see*.
+    Resolved(&'a [FounderIdentityStep]),
+}
+
+/// Whether the Space's founding authority has caught up with the identity that holds it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpaceFounderStanding {
+    /// The key in force is the identity's current one.
+    Current,
+    /// The account has moved on past what this Space's transitions carry.
+    ///
+    /// ⚠ **Not a licence for the key in force.** It is a key the identity has retired; what it may
+    /// write is what it already wrote, and the missing step is a step somebody has to publish.
+    Incomplete,
+    /// There was nothing to weigh and no line to weigh it against, so this says nothing.
+    ///
+    /// ⓘ A separate word rather than [`SpaceFounderStanding::Current`], because *the key in force is
+    /// the account's* and *I did not look* are two different sentences and only one of them is a
+    /// claim.
+    Unknown,
+}
+
+/// The succession in force, and whether it has caught up.
+#[derive(Clone, Debug)]
+pub struct SpaceSuccession<'a> {
+    /// The settled transitions, oldest first.
+    pub chain: Vec<&'a SpaceFounderTransition>,
+    /// Where the chain's end stands against the identity line.
+    pub standing: SpaceFounderStanding,
+}
+
+/// Whether `(prev, next)` is a step this account actually took, on a line given genesis first.
+fn adjacent_on(line: &[FounderIdentityStep], t: &SpaceFounderTransition) -> Option<usize> {
+    line.windows(2).position(|pair| {
+        pair[0].identity_fp == t.prev_identity_fp && pair[1].identity_fp == t.next_identity_fp
+    })
+}
+
+/// The succession in force, computed from every transition held for the Space and settled against
+/// the founder DID's identity line.
 ///
 /// ⚡⚡ **A walk over the set, never a memory of arrival order** — the same shape as
 /// [`crate::space::space_policy_head`], and the same reason. Start at the root and take the
@@ -256,29 +338,24 @@ pub fn verify_space_founder_transition(
 ///
 /// ## ⛔⛔ Where this stops being the policy walk
 ///
-/// The policy chain settles a fork by lowest id, and that is fair there: the rivals were signed by
-/// **different** keys the parent authorised, and none of them can produce a third. Here every rival
-/// at a step is signed by the **same** key — the founder in force — and [`SpaceFounderTransition`]
-/// carries a free-form `rotated_at` inside its transcript. ⇒ a few hundred re-signings buy an id
-/// below any target, so *whoever holds that key wins whatever the arithmetic is*. A retired or
-/// compromised founding key would simply take the Space back, and the record would have moved
-/// nothing.
+/// See the module note for why lowest id cannot settle a step here: every rival at one is signed by
+/// the same key, and that key can grind ids. ⇒ a rival is on the chain only if the identity pair it
+/// names is an **adjacent pair on `lineage`**, so the deciding fact is one the founder's key cannot
+/// manufacture — the account's own published, proved succession.
 ///
-/// ⇒ **rivals that name the same successor settle; rivals that name different successors are a
-/// contest, and a contest has no answer.** The first case is one founder on two machines with one
-/// intention, and picking either lands every reader on the same key. The second is two intentions,
-/// and choosing between them is choosing the forgery half the time.
-///
-/// ⚠ **The honest residual, and it is real: a compromised founding key can freeze a Space.** It can
-/// publish one rival transition naming a key of its own, and the founder authority becomes
-/// unreadable for everybody. That is a denial, not a theft, and the alternative on offer was theft —
-/// but it is a residual, not a solved problem, and settling it needs an authority outside these
-/// records to say which of two signatures the account meant.
+/// - No admissible rival stands on the line ⇒ the walk stops, and the authority is what it was. An
+///   off-line claim moves nothing and **freezes nothing**.
+/// - Several rivals name one step ⇒ one intention, two machines; lowest id.
+/// - Several rivals name *different* steps of the same line ⇒ the earliest one, because a Space
+///   follows the identity step by step and cannot skip one it has not been handed.
+/// - [`FounderLineage::Unresolved`] with anything to weigh ⇒ [`SpaceRefusal::SuccessionUnresolved`].
+///   ⛔ Never the key in force before the transition, which is the retired one.
 pub fn space_founder_chain<'a>(
     space_id: &str,
     genesis_key: &[u8; 32],
     held: &'a [SpaceFounderTransition],
-) -> Result<Vec<&'a SpaceFounderTransition>> {
+    lineage: FounderLineage<'_>,
+) -> Result<SpaceSuccession<'a>> {
     let mut chain: Vec<&'a SpaceFounderTransition> = Vec::new();
     let mut founder = *genesis_key;
     // Bounded by the records held, and each step consumes at least one. A cycle is impossible anyway:
@@ -291,26 +368,46 @@ pub fn space_founder_chain<'a>(
                     .is_ok()
             })
             .collect();
-        let Some(first) = admissible.first() else {
+        if admissible.is_empty() {
             break;
-        };
-        // ⓘ The identity fingerprint is compared as well as the key, so two transitions handing to
-        // one signing key under two different identities are still two intentions.
-        let meant = (first.next_signing_public, first.next_identity_fp.as_str());
-        if admissible
-            .iter()
-            .any(|c| (c.next_signing_public, c.next_identity_fp.as_str()) != meant)
-        {
-            return Err(SpaceRefusal::SuccessionContested);
         }
+        // ⚠ Asked only once there is something to weigh: a Space whose founder never moved needs no
+        // identity line at all, and demanding one would make every ordinary read depend on a network
+        // call that can fail.
+        let FounderLineage::Resolved(line) = lineage else {
+            return Err(SpaceRefusal::SuccessionUnresolved);
+        };
+        // ⓘ The step's position on the line is the sort key, then the id — so a Space that holds two
+        // steps at once takes them in the order the account took them, and two records of one step
+        // settle by arithmetic because they are the same answer.
         let step = admissible
             .into_iter()
-            .min_by_key(|c| space_founder_transition_id(c))
-            .expect("checked non-empty");
+            .filter_map(|c| adjacent_on(line, c).map(|at| (at, c)))
+            .min_by_key(|(at, c)| (*at, space_founder_transition_id(c)));
+        let Some((_, step)) = step else {
+            break;
+        };
         founder = step.next_signing_public;
         chain.push(step);
     }
-    Ok(chain)
+    let standing = match lineage {
+        FounderLineage::Resolved(line) => match (line.last(), chain.last()) {
+            // ⓘ Compared by fingerprint once the Space has moved at all: two identities of one
+            // account can share a signing key, and *the same key* would then read as *the same
+            // identity*. Before the first step there is only the genesis key to compare.
+            (Some(head), Some(last)) if head.identity_fp == last.next_identity_fp => {
+                SpaceFounderStanding::Current
+            }
+            (Some(head), None) if head.signing_public == founder => SpaceFounderStanding::Current,
+            // ⓘ Includes a founder key that is nowhere on the line — a Space founded under a key the
+            // account has since retired without ever moving the Space. Which is the lag, exactly.
+            (Some(_), _) => SpaceFounderStanding::Incomplete,
+            (None, _) => SpaceFounderStanding::Unknown,
+        },
+        // Nothing was weighed, or the walk would have refused above.
+        FounderLineage::Unresolved => SpaceFounderStanding::Unknown,
+    };
+    Ok(SpaceSuccession { chain, standing })
 }
 
 /// The founder authority in force: the genesis key until a settled transition moves it.
@@ -385,6 +482,29 @@ mod tests {
 
     fn key(byte: u8) -> Ed25519KeyPair {
         Ed25519KeyPair::from_seed(&[byte; 32])
+    }
+
+    /// The account's identity line, in the order it lived them — the same synthetic fingerprints
+    /// [`transition_at`] writes into a record.
+    fn line(keys: &[&Ed25519KeyPair]) -> Vec<FounderIdentityStep> {
+        keys.iter()
+            .map(|k| FounderIdentityStep {
+                identity_fp: format!("fp-{}", k.public_bytes()[0]),
+                signing_public: k.public_bytes(),
+            })
+            .collect()
+    }
+
+    /// The settled chain, for the tests that are not about the line itself.
+    fn settle<'a>(
+        id: &str,
+        genesis_key: &[u8; 32],
+        held: &'a [SpaceFounderTransition],
+        line: &[FounderIdentityStep],
+    ) -> Vec<&'a SpaceFounderTransition> {
+        space_founder_chain(id, genesis_key, held, FounderLineage::Resolved(line))
+            .unwrap()
+            .chain
     }
 
     fn genesis_by(k: &Ed25519KeyPair) -> SpaceGenesis {
@@ -499,7 +619,12 @@ mod tests {
             "2026-08-21T00:00:00.000Z",
         );
         let held = [t.clone()];
-        let chain = space_founder_chain(&id, &g.founder_signing_public, &held).unwrap();
+        let chain = settle(
+            &id,
+            &g.founder_signing_public,
+            &held,
+            &line(&[&founder, &successor]),
+        );
         assert_eq!(chain.len(), 1);
 
         let now = space_founder_key(&g.founder_signing_public, &chain);
@@ -546,9 +671,13 @@ mod tests {
             verify_space_founder_transition(&grab, &id, &g.founder_signing_public, None),
             Err(SpaceRefusal::NotTheFounder)
         );
-        assert!(space_founder_chain(&id, &g.founder_signing_public, &[grab])
-            .unwrap()
-            .is_empty());
+        assert!(settle(
+            &id,
+            &g.founder_signing_public,
+            &[grab],
+            &line(&[&founder, &manager, &stranger]),
+        )
+        .is_empty());
     }
 
     #[test]
@@ -577,7 +706,12 @@ mod tests {
             "2026-08-21T01:00:00.000Z",
         );
         let held = [first.clone(), again.clone()];
-        let chain = space_founder_chain(&id, &g.founder_signing_public, &held).unwrap();
+        let chain = settle(
+            &id,
+            &g.founder_signing_public,
+            &held,
+            &line(&[&founder, &successor, &stranger]),
+        );
         assert_eq!(chain, vec![&first]);
         assert_eq!(
             space_founder_key(&g.founder_signing_public, &chain),
@@ -603,7 +737,12 @@ mod tests {
             "2026-08-21T00:00:00.000Z",
         );
         let held = [t];
-        let chain = space_founder_chain(&id, &g.founder_signing_public, &held).unwrap();
+        let chain = settle(
+            &id,
+            &g.founder_signing_public,
+            &held,
+            &line(&[&founder, &successor]),
+        );
 
         for seq in 0..5 {
             assert_eq!(
@@ -652,27 +791,173 @@ mod tests {
     }
 
     #[test]
-    fn two_successors_are_a_contest_and_a_contest_is_not_settled() {
-        // ⚡⚡ This test used to assert the opposite — lowest id wins — and that was the defect. Both
-        // rivals are signed by *one* key, so that key can mint siblings until one lands below any
-        // target, and an arithmetic rule is a rule its holder wins. Named here as well as at
-        // `space_founder_chain` because the wrong version of it read perfectly reasonably.
+    fn two_successors_are_settled_by_the_line_the_account_actually_walked() {
+        // ⚡⚡ This test has now been wrong twice, in opposite directions, and both wrong versions read
+        // perfectly reasonably. First it asserted lowest id — which is a rule the key that signs both
+        // rivals simply wins. Then it asserted that a contest has no answer — which handed that same
+        // key a permanent freeze instead of a theft. ⇒ neither answer is in these records: the
+        // account's own identity line is, and it says which of the two happened.
+        let founder = key(1);
+        let real = key(2);
+        let invented = key(3);
+        let g = genesis_by(&founder);
+        let id = verify_space_genesis(&g).unwrap();
+
+        let phone = transition(&founder, &real, &id, None, 5, "2026-08-21T00:00:00.000Z");
+        let claim = transition(
+            &founder,
+            &invented,
+            &id,
+            None,
+            5,
+            "2026-08-21T00:00:01.000Z",
+        );
+        let walked = line(&[&founder, &real]);
+
+        for held in [
+            [phone.clone(), claim.clone()],
+            [claim.clone(), phone.clone()],
+        ] {
+            let chain = settle(&id, &g.founder_signing_public, &held, &walked);
+            assert_eq!(chain, vec![&phone], "read in either order");
+            assert_eq!(
+                space_founder_key(&g.founder_signing_public, &chain),
+                real.public_bytes()
+            );
+        }
+    }
+
+    #[test]
+    fn a_claim_off_the_line_is_not_a_freeze_and_not_a_transfer() {
+        // ⛔ The residual the previous shape left standing: publish one rival and the Space's founding
+        // authority is unreadable for everybody. Here the only rival is off the line, so it is not a
+        // step this account took — the authority stays exactly where it was, and nothing is stuck.
         let founder = key(1);
         let g = genesis_by(&founder);
         let id = verify_space_genesis(&g).unwrap();
 
-        let phone = transition(&founder, &key(2), &id, None, 5, "2026-08-21T00:00:00.000Z");
-        let laptop = transition(&founder, &key(3), &id, None, 5, "2026-08-21T00:00:01.000Z");
+        let claim = transition(&founder, &key(9), &id, None, 5, "2026-08-21T00:00:00.000Z");
+        let held = [claim];
+        let never_moved = line(&[&founder]);
 
-        for held in [
-            [phone.clone(), laptop.clone()],
-            [laptop.clone(), phone.clone()],
-        ] {
-            assert_eq!(
-                space_founder_chain(&id, &g.founder_signing_public, &held),
-                Err(SpaceRefusal::SuccessionContested)
-            );
+        let succession = space_founder_chain(
+            &id,
+            &g.founder_signing_public,
+            &held,
+            FounderLineage::Resolved(&never_moved),
+        )
+        .unwrap();
+        assert!(succession.chain.is_empty());
+        assert_eq!(succession.standing, SpaceFounderStanding::Current);
+        assert_eq!(
+            space_founder_key(&g.founder_signing_public, &succession.chain),
+            g.founder_signing_public,
+        );
+    }
+
+    #[test]
+    fn a_line_that_cannot_be_read_is_unresolved_and_never_the_retired_key() {
+        // ⛔⛔ The failure this refusal exists for is the quiet one: with no line to judge against, a
+        // walk that simply dropped what it could not weigh would answer with the key in force *before*
+        // the transition — which is the key the transition retires — and every signature would still
+        // verify.
+        let founder = key(1);
+        let successor = key(2);
+        let g = genesis_by(&founder);
+        let id = verify_space_genesis(&g).unwrap();
+
+        let t = transition(
+            &founder,
+            &successor,
+            &id,
+            None,
+            5,
+            "2026-08-21T00:00:00.000Z",
+        );
+        assert_eq!(
+            space_founder_chain(
+                &id,
+                &g.founder_signing_public,
+                &[t],
+                FounderLineage::Unresolved
+            )
+            .err(),
+            Some(SpaceRefusal::SuccessionUnresolved),
+        );
+
+        // ⓘ And a Space with nothing to weigh does not need the line at all, so an unreadable identity
+        // does not take every ordinary Space down with it.
+        let quiet = space_founder_chain(
+            &id,
+            &g.founder_signing_public,
+            &[],
+            FounderLineage::Unresolved,
+        )
+        .unwrap();
+        assert!(quiet.chain.is_empty());
+        assert_eq!(quiet.standing, SpaceFounderStanding::Unknown);
+    }
+
+    #[test]
+    fn a_space_follows_the_identity_step_by_step_and_may_lag_behind_it() {
+        // ⚡⚡ Two handovers, and the Space holding one of them. The key in force is the one it was
+        // handed, and the standing says out loud that the account has moved on — because *the key in
+        // force is the account's* and *the Space has not caught up* must not read the same.
+        let first = key(1);
+        let second = key(2);
+        let third = key(3);
+        let g = genesis_by(&first);
+        let id = verify_space_genesis(&g).unwrap();
+        let walked = line(&[&first, &second, &third]);
+
+        let one = transition(&first, &second, &id, None, 5, "2026-08-21T00:00:00.000Z");
+        let two = transition(
+            &second,
+            &third,
+            &id,
+            Some(&one),
+            9,
+            "2026-08-22T00:00:00.000Z",
+        );
+
+        let lagging = [one.clone()];
+        let behind = space_founder_chain(
+            &id,
+            &g.founder_signing_public,
+            &lagging,
+            FounderLineage::Resolved(&walked),
+        )
+        .unwrap();
+        assert_eq!(behind.chain, vec![&one]);
+        assert_eq!(behind.standing, SpaceFounderStanding::Incomplete);
+        assert_eq!(
+            space_founder_key(&g.founder_signing_public, &behind.chain),
+            second.public_bytes(),
+        );
+
+        for held in [[one.clone(), two.clone()], [two.clone(), one.clone()]] {
+            let caught_up = space_founder_chain(
+                &id,
+                &g.founder_signing_public,
+                &held,
+                FounderLineage::Resolved(&walked),
+            )
+            .unwrap();
+            assert_eq!(caught_up.chain, vec![&one, &two]);
+            assert_eq!(caught_up.standing, SpaceFounderStanding::Current);
         }
+
+        // ⚠ A Space founded and never moved, by an account that has: the key in force is a key the
+        // identity has retired, and saying so is the whole of the answer.
+        let never_moved = space_founder_chain(
+            &id,
+            &g.founder_signing_public,
+            &[],
+            FounderLineage::Resolved(&walked),
+        )
+        .unwrap();
+        assert!(never_moved.chain.is_empty());
+        assert_eq!(never_moved.standing, SpaceFounderStanding::Incomplete);
     }
 
     #[test]
@@ -737,7 +1022,12 @@ mod tests {
             "2026-08-21T00:00:00.000Z",
         );
         let held = [t];
-        let chain = space_founder_chain(&id, &g.founder_signing_public, &held).unwrap();
+        let chain = settle(
+            &id,
+            &g.founder_signing_public,
+            &held,
+            &line(&[&founder, &successor]),
+        );
         assert_eq!(chain.len(), 1);
 
         let mut first = SpacePolicy {
@@ -797,14 +1087,16 @@ mod tests {
         }
         let rival = ground.expect("a lower id is a few hundred tries away, which is the point");
 
-        // ⚠ It does not settle onto the real successor either. Two signed statements naming two
-        // different keys is a contested succession, and picking one of them is picking a forgery half
-        // the time — so the Space's founding authority is **unavailable** until it is not contested.
+        // ⇒ the grinding buys nothing, because the sort never reaches the id: the thief's key is not
+        // one this account's identity ever handed over to, so its record is not a step and is not
+        // weighed against the real one at all.
+        let walked = line(&[&founder, &successor]);
         for held in [[real.clone(), rival.clone()], [rival.clone(), real.clone()]] {
+            let chain = settle(&id, &g.founder_signing_public, &held, &walked);
+            assert_eq!(chain, vec![&real], "read in either order");
             assert_eq!(
-                space_founder_chain(&id, &g.founder_signing_public, &held),
-                Err(SpaceRefusal::SuccessionContested),
-                "a contested step refuses rather than choosing a side",
+                space_founder_key(&g.founder_signing_public, &chain),
+                successor.public_bytes(),
             );
         }
     }
@@ -840,11 +1132,12 @@ mod tests {
             laptop.clone()
         };
 
+        let walked = line(&[&founder, &successor]);
         for held in [
             [phone.clone(), laptop.clone()],
             [laptop.clone(), phone.clone()],
         ] {
-            let chain = space_founder_chain(&id, &g.founder_signing_public, &held).unwrap();
+            let chain = settle(&id, &g.founder_signing_public, &held, &walked);
             assert_eq!(chain, vec![&winner]);
             assert_eq!(
                 space_founder_key(&g.founder_signing_public, &chain),
@@ -880,7 +1173,12 @@ mod tests {
             "2026-08-21T00:00:00.000Z",
         );
         let held = [t.clone()];
-        let chain = space_founder_chain(&id, &g.founder_signing_public, &held).unwrap();
+        let chain = settle(
+            &id,
+            &g.founder_signing_public,
+            &held,
+            &line(&[&founder, &successor]),
+        );
 
         let target = space_profile_id(&real);
         let mut ground = None;

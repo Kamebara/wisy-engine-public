@@ -34,6 +34,7 @@ const {
   spacePolicyHead,
   verifySpaceFounderTransition,
   spaceFounderKey,
+  spaceFounderChain,
 } = require('../index.js');
 
 // ⚡ The catalog crossing to JS unchanged. What this adds over the Rust test is exactly that — the
@@ -77,26 +78,30 @@ test('a Space is founded, replicated and spoken for through the binding', () => 
   // ⓘ No founder transition has been signed for this Space, so every call below hands in an empty
   // succession — the ordinary case, which says *the genesis key still holds it*.
   const unmoved = [];
+  // ⓘ …and with nothing to weigh, no identity line is needed either: a Space that never moved is not
+  // made unreadable by a DID nobody can resolve right now.
+  const unread = [];
 
   const profile = founder.signSpaceProfile({
     spaceId, seq: 1, updatedAt: '2026-08-13T00:00:01.000Z',
     name: 'Kamebara', description: null, logo: null,
   });
-  verifySpaceProfile(profile, genesis, null, unmoved);
+  verifySpaceProfile(profile, genesis, null, unmoved, unread);
 
   // A stranger's profile is refused until the founder's policy names their key.
   const outsider = manager.signSpaceProfile({
     spaceId, seq: 2, updatedAt: '2026-08-13T00:00:02.000Z',
     name: 'Taken', description: null, logo: null,
   });
-  assert.throws(() => verifySpaceProfile(outsider, genesis, null, unmoved), /does not authorise/);
+  assert.throws(
+    () => verifySpaceProfile(outsider, genesis, null, unmoved, unread), /does not authorise/);
 
   const policy = founder.signSpacePolicy({
     spaceId, prev: null, updatedAt: '2026-08-13T00:00:03.000Z',
     managers: [{ did: 'did:plc:manager', signingPublic: manager.signingPublic() }],
   });
-  verifySpacePolicy(policy, genesis, [policy], unmoved);
-  verifySpaceProfile(outsider, genesis, policy, unmoved);
+  verifySpacePolicy(policy, genesis, [policy], unmoved, unread);
+  verifySpaceProfile(outsider, genesis, policy, unmoved, unread);
 
   // ⚡⚡ **The fault this replaced.** Two managers both answering one parent is a fork, and both of
   // them were entitled to write it — so what must never decide is which copy a reader saw first.
@@ -107,13 +112,14 @@ test('a Space is founded, replicated and spoken for through the binding', () => 
   const mine = child(founder, '2026-08-13T01:00:00.000Z');
   const theirs = child(manager, '2026-08-13T01:00:01.000Z');
   assert.deepEqual(
-    spacePolicyHead(genesis, [policy, mine, theirs], unmoved),
-    spacePolicyHead(genesis, [theirs, mine, policy], unmoved),
+    spacePolicyHead(genesis, [policy, mine, theirs], unmoved, unread),
+    spacePolicyHead(genesis, [theirs, mine, policy], unmoved, unread),
   );
 
   // ⚠ A policy whose parent is not held cannot be placed at all — which is unavailability, and has
   // to read as unavailability rather than as *this Space has no policy*.
-  assert.throws(() => verifySpacePolicy(mine, genesis, [], unmoved), /cannot be read/);
+  assert.throws(
+    () => verifySpacePolicy(mine, genesis, [], unmoved, unread), /cannot be read/);
 
   // ⛔⛔ The founder moves the Space onto a successor key. The retired key is authority no longer:
   // a revision below the pin still stands, one at it needs the successor, and a manager cannot sign
@@ -134,23 +140,35 @@ test('a Space is founded, replicated and spoken for through the binding', () => 
     fromProfileSeq: 3, rotatedAt,
     previous: previousIdentity, next: nextIdentity,
   });
-  verifySpaceFounderTransition(moved, genesis, null, unmoved);
+  // ⛔⛔ The account's own identity line — the authority that settles this, and the only one that
+  // can. Both rivals in a contest would be signed by the same key, and that key can grind ids until
+  // any arithmetic rule goes its way. ⚠ Complete and genesis first, or it is no line at all.
+  const line = [previousIdentity, nextIdentity];
+  verifySpaceFounderTransition(moved, genesis, null, unmoved, line);
   assert.deepEqual(
-    Buffer.from(spaceFounderKey(genesis, [moved])),
+    Buffer.from(spaceFounderKey(genesis, [moved], line)),
     Buffer.from(successor.signingPublic()),
   );
-  verifySpaceProfile(profile, genesis, policy, [moved]);
+  // ⛔ With no line there is no answer — never a quiet fall back to the key being retired.
+  assert.throws(
+    () => spaceFounderKey(genesis, [moved], unread), /identity line cannot be read/);
+  // ⚡ And the standing says whether the Space has caught up with the account, which the chain alone
+  // cannot: an empty succession under a line that has moved is *behind*, not *held by its founder*.
+  assert.equal(spaceFounderChain(genesis, [moved], line).standing, 'current');
+  assert.equal(spaceFounderChain(genesis, [], line).standing, 'incomplete');
+  verifySpaceProfile(profile, genesis, policy, [moved], line);
 
   const stale = founder.signSpaceProfile({
     spaceId, seq: 3, updatedAt: '2026-08-21T00:01:00.000Z',
     name: 'Still mine', description: null, logo: null,
   });
-  assert.throws(() => verifySpaceProfile(stale, genesis, policy, [moved]), /does not authorise/);
+  assert.throws(
+    () => verifySpaceProfile(stale, genesis, policy, [moved], line), /does not authorise/);
   const fresh = successor.signSpaceProfile({
     spaceId, seq: 3, updatedAt: '2026-08-21T00:02:00.000Z',
     name: 'Carried over', description: null, logo: null,
   });
-  verifySpaceProfile(fresh, genesis, policy, [moved]);
+  verifySpaceProfile(fresh, genesis, policy, [moved], line);
 
   // ⛔ A manager cannot even sign one: the key this handover retires is not theirs.
   assert.throws(

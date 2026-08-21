@@ -12,7 +12,7 @@ use super::*;
 use crate::types::{
     EngineSpaceFounderTransition, EngineSpaceFounderTransitionDraft, EngineSpaceGenesis,
     EngineSpaceManager, EngineSpacePolicy, EngineSpacePolicyDraft, EngineSpaceProfile,
-    EngineSpaceProfileDraft,
+    EngineSpaceProfileDraft, EngineSpaceSuccession,
 };
 use wisy_crypto::random;
 use wisy_protocol::founding::{self, SpaceFounderTransition};
@@ -220,17 +220,22 @@ pub fn verify_space_genesis(genesis: &EngineSpaceGenesis) -> Result<String> {
 ///
 /// ⚠ Handing in an empty succession where one exists authorises a **retired** key. It is a fact about
 /// the set, so a caller that has not read the transitions has not read the Space.
+///
+/// ⛔ `identity` is the founder DID's own record chain, genesis first — see [`founder_line`]. It is
+/// what settles a succession somebody has published a rival to, and without it such a Space reads as
+/// unavailable rather than as its old key's.
 pub fn verify_space_profile(
     profile: &EngineSpaceProfile,
     genesis: &EngineSpaceGenesis,
     policy: Option<&EngineSpacePolicy>,
     succession: &[EngineSpaceFounderTransition],
+    identity: &[EngineIdentityRecord],
 ) -> Result<()> {
     let genesis = to_genesis(genesis)?;
     let space_id = space::verify_space_genesis(&genesis).map_err(space_refused)?;
     let policy = policy.map(to_policy).transpose()?;
     let profile = to_profile(profile)?;
-    let chain = settled(&space_id, &genesis, succession)?;
+    let chain = settled_chain(&space_id, &genesis, succession, identity)?;
     space::space_profile_admissible(
         &profile,
         &space_id,
@@ -284,11 +289,12 @@ pub fn verify_space_policy(
     genesis: &EngineSpaceGenesis,
     held: &[EngineSpacePolicy],
     succession: &[EngineSpaceFounderTransition],
+    identity: &[EngineIdentityRecord],
 ) -> Result<()> {
     let genesis = to_genesis(genesis)?;
     let space_id = space::verify_space_genesis(&genesis).map_err(space_refused)?;
     let policies: Vec<SpacePolicy> = held.iter().map(to_policy).collect::<Result<_>>()?;
-    let chain = settled(&space_id, &genesis, succession)?;
+    let chain = settled_chain(&space_id, &genesis, succession, identity)?;
     space::space_policy_admissible(
         &to_policy(policy)?,
         &space_id,
@@ -312,12 +318,13 @@ pub fn verify_space_founder_transition(
     genesis: &EngineSpaceGenesis,
     parent: Option<&EngineSpaceFounderTransition>,
     succession: &[EngineSpaceFounderTransition],
+    identity: &[EngineIdentityRecord],
 ) -> Result<()> {
     bond_holds(transition)?;
     let genesis = to_genesis(genesis)?;
     let space_id = space::verify_space_genesis(&genesis).map_err(space_refused)?;
     let parent = parent.map(to_transition).transpose()?;
-    let chain = settled(&space_id, &genesis, succession)?;
+    let chain = settled_chain(&space_id, &genesis, succession, identity)?;
     founding::verify_space_founder_transition(
         &to_transition(transition)?,
         &space_id,
@@ -351,16 +358,17 @@ pub fn space_founder_transition_id(transition: &EngineSpaceFounderTransition) ->
 ///
 /// ⚡⚡ **The one place this is computed.** Assembling it anywhere else is how a caller ends up
 /// authorising a retired key, and the mistake makes no noise: every signature still verifies.
-/// ⚠ Contested is a refusal, not a key. Two transitions naming different successors cannot be
-/// settled by arithmetic — see [`wisy_protocol::founding::space_founder_chain`] — and answering with
-/// the key in force *before* the contest would be answering with the retired one.
+/// ⚠ An unreadable identity line is a refusal, not a key. Where a transition asks to move the
+/// authority and the founder DID's line cannot be proved, answering with the key in force *before*
+/// the transition would be answering with the retired one.
 pub fn space_founder_key(
     genesis: &EngineSpaceGenesis,
     held: &[EngineSpaceFounderTransition],
+    identity: &[EngineIdentityRecord],
 ) -> Result<Vec<u8>> {
     let g = to_genesis(genesis)?;
     let space_id = space::verify_space_genesis(&g).map_err(space_refused)?;
-    let chain = settled(&space_id, &g, held)?;
+    let chain = settled_chain(&space_id, &g, held, identity)?;
     Ok(
         founding::space_founder_key(&g.founder_signing_public, &chain.iter().collect::<Vec<_>>())
             .to_vec(),
@@ -368,17 +376,23 @@ pub fn space_founder_key(
 }
 
 /// The succession in force, oldest first — what a host publishes against, and what it shows a person.
+///
+/// ⚡⚡ **The standing travels with it, because the chain alone cannot say whether it is finished.** A
+/// Space may lag its founder's identity by any number of handovers, and *this is the account's key*
+/// and *this is a key the account has retired and not yet moved off* are two different answers a host
+/// has to be able to tell apart.
 pub fn space_founder_chain(
     genesis: &EngineSpaceGenesis,
     held: &[EngineSpaceFounderTransition],
-) -> Result<Vec<EngineSpaceFounderTransition>> {
+    identity: &[EngineIdentityRecord],
+) -> Result<EngineSpaceSuccession> {
     let g = to_genesis(genesis)?;
     let space_id = space::verify_space_genesis(&g).map_err(space_refused)?;
-    let chain = settled(&space_id, &g, held)?;
+    let (chain, standing) = settled(&space_id, &g, held, identity)?;
     // ⓘ Answered as the records that were handed in — in chain order, so a caller applying the
     // positions in sequence gets them in the sequence they happened — and so the identity evidence
     // travels back out with them.
-    chain
+    let chain: Vec<EngineSpaceFounderTransition> = chain
         .iter()
         .map(|step| {
             let want = founding::space_founder_transition_id(step);
@@ -389,7 +403,16 @@ pub fn space_founder_chain(
                     "a settled transition is not among the records it was settled from",
                 ))
         })
-        .collect()
+        .collect::<Result<_>>()?;
+    let founder_signing_public = chain
+        .last()
+        .map(|t| t.next_signing_public.clone())
+        .unwrap_or_else(|| g.founder_signing_public.to_vec());
+    Ok(EngineSpaceSuccession {
+        chain,
+        standing: standing_word(standing).to_string(),
+        founder_signing_public,
+    })
 }
 
 fn transition_id_of(t: &EngineSpaceFounderTransition) -> Option<String> {
@@ -430,11 +453,12 @@ pub fn space_policy_head(
     genesis: &EngineSpaceGenesis,
     held: &[EngineSpacePolicy],
     succession: &[EngineSpaceFounderTransition],
+    identity: &[EngineIdentityRecord],
 ) -> Result<Option<EngineSpacePolicy>> {
     let genesis = to_genesis(genesis)?;
     let space_id = space::verify_space_genesis(&genesis).map_err(space_refused)?;
     let policies: Vec<SpacePolicy> = held.iter().map(to_policy).collect::<Result<_>>()?;
-    let chain = settled(&space_id, &genesis, succession)?;
+    let chain = settled_chain(&space_id, &genesis, succession, identity)?;
     Ok(space::space_policy_head(
         &space_id,
         &genesis.founder_signing_public,
@@ -444,8 +468,47 @@ pub fn space_policy_head(
     .map(from_policy))
 }
 
+/// The founder DID's identity line, or `None` where it cannot be proved from what was handed in.
+///
+/// ⛔⛔ **A caller's raw fingerprint would not do, and that is the point of taking records.** The line
+/// is what settles a contested succession, so a value the caller could type is a value an attacker
+/// could type. What is accepted here is the DID's current identity record and its verified
+/// predecessors, checked link by link in this engine.
+///
+/// ⚠ **Complete, genesis first, or nothing.** A partial line cannot tell *not this account's* from
+/// *further back than I hold*, and reading the second as the first would drop a genuine old
+/// succession and leave a retired key holding the Space. The first record must therefore be the one
+/// that continues nothing.
+///
+/// ⓘ Where the records came from stays the reader's fact, exactly as on every other identity path —
+/// this proves the line is real, not that it was fetched from the right server.
+fn founder_line(
+    founder_did: &str,
+    identity: &[EngineIdentityRecord],
+) -> Option<Vec<founding::FounderIdentityStep>> {
+    let first = identity.first()?;
+    if first.rotation.is_some() {
+        return None;
+    }
+    let mut line = Vec::with_capacity(identity.len());
+    for (at, record) in identity.iter().enumerate() {
+        if record.did != founder_did {
+            return None;
+        }
+        let fp = match at {
+            0 => verify_identity_record(record).ok()?,
+            _ => verify_identity_successor(&identity[at - 1], record).ok()?,
+        };
+        line.push(founding::FounderIdentityStep {
+            identity_fp: fp.identity,
+            signing_public: to_array::<32>(&record.signing_public, "an identity key").ok()?,
+        });
+    }
+    Some(line)
+}
+
 /// The succession in force: every transition whose identity handover holds, walked to a settled
-/// chain, or a refusal if the chain is contested.
+/// chain against the founder's identity line — or a refusal where that line cannot be read.
 ///
 /// ⚡⚡ **One place, because getting it wrong is silent.** A caller that assembled this itself and
 /// dropped a transition would authorise a retired key while every signature still verified.
@@ -458,15 +521,43 @@ fn settled(
     space_id: &str,
     genesis: &SpaceGenesis,
     succession: &[EngineSpaceFounderTransition],
-) -> Result<Vec<SpaceFounderTransition>> {
+    identity: &[EngineIdentityRecord],
+) -> Result<(Vec<SpaceFounderTransition>, founding::SpaceFounderStanding)> {
     let held: Vec<SpaceFounderTransition> = succession
         .iter()
         .filter(|t| bond_holds(t).is_ok())
         .map(to_transition)
         .collect::<Result<_>>()?;
-    let chain = founding::space_founder_chain(space_id, &genesis.founder_signing_public, &held)
-        .map_err(space_refused)?;
-    Ok(chain.into_iter().cloned().collect())
+    let line = founder_line(&genesis.founder_did, identity);
+    let lineage = match &line {
+        Some(steps) => founding::FounderLineage::Resolved(steps),
+        None => founding::FounderLineage::Unresolved,
+    };
+    let settled =
+        founding::space_founder_chain(space_id, &genesis.founder_signing_public, &held, lineage)
+            .map_err(space_refused)?;
+    Ok((
+        settled.chain.into_iter().cloned().collect(),
+        settled.standing,
+    ))
+}
+
+/// The settled chain alone, for the calls that only need to measure a record against it.
+fn settled_chain(
+    space_id: &str,
+    genesis: &SpaceGenesis,
+    succession: &[EngineSpaceFounderTransition],
+    identity: &[EngineIdentityRecord],
+) -> Result<Vec<SpaceFounderTransition>> {
+    Ok(settled(space_id, genesis, succession, identity)?.0)
+}
+
+fn standing_word(standing: founding::SpaceFounderStanding) -> &'static str {
+    match standing {
+        founding::SpaceFounderStanding::Current => "current",
+        founding::SpaceFounderStanding::Incomplete => "incomplete",
+        founding::SpaceFounderStanding::Unknown => "unknown",
+    }
 }
 
 fn space_refused(refusal: SpaceRefusal) -> EngineError {
