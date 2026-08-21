@@ -750,6 +750,7 @@ mod dna_code;
 mod enrolling;
 mod epoch;
 mod fork;
+mod history;
 mod identity;
 mod messaging;
 mod naming;

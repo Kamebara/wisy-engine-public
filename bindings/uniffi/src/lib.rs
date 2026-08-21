@@ -255,6 +255,49 @@ impl Engine {
         )
     }
 
+    /// Every branch of one channel whose root this session holds — what a history transfer is chosen
+    /// from (JSON in, JSON out).
+    pub fn shareable_history(&self, channel_json: String) -> Result<String, WisyError> {
+        let channel: engine::EngineChannelIdentity = parse(&channel_json)?;
+        dump(&self.inner.lock().shareable_history(&channel))
+    }
+
+    /// Wrap the roots of `branch_ids` to one device this account **currently publishes**.
+    ///
+    /// ⛔⛔ Enrolling a device does not give it the past; this is the separate act that does. No
+    /// identity seed, no vault seed, no account key. ⚠ Branches this session does not hold are
+    /// skipped, so `partial history` is reported rather than guessed.
+    pub fn share_history(
+        &self,
+        channel_json: String,
+        branch_ids: Vec<String>,
+        published_json: String,
+        key_id: String,
+        now_ms: u64,
+    ) -> Result<String, WisyError> {
+        let channel: engine::EngineChannelIdentity = parse(&channel_json)?;
+        let published: engine::EngineIdentityRecord = parse(&published_json)?;
+        dump(&self.inner.lock().share_history(
+            &channel,
+            &branch_ids,
+            &published,
+            &key_id,
+            now_ms,
+        )?)
+    }
+
+    /// Take up roots a sibling device shared, each against the record this engine has already
+    /// accepted. Answers with the branches whose roots came up.
+    pub fn take_history(
+        &self,
+        channel_json: String,
+        shared_json: String,
+    ) -> Result<String, WisyError> {
+        let channel: engine::EngineChannelIdentity = parse(&channel_json)?;
+        let shared: Vec<engine::EngineSharedEpoch> = parse(&shared_json)?;
+        dump(&self.inner.lock().take_history(&channel, &shared)?)
+    }
+
     /// Withdraw one device: the record that says so and the keyring that stops addressing it, built
     /// together (JSON in, JSON out). ⚠⚠ Publish the `keyring` first, then the `record`.
     ///

@@ -223,6 +223,58 @@ impl NodeEngine {
         )
     }
 
+    /// Every branch of one channel whose root this session holds — what a history transfer is chosen
+    /// from.
+    #[napi(js_name = "shareableHistory")]
+    pub fn shareable_history(&self, env: Env, channel: JsUnknown) -> Result<JsUnknown> {
+        let channel: engine::EngineChannelIdentity = env.from_js_value(channel)?;
+        env.to_js_value(&self.inner.shareable_history(&channel))
+    }
+
+    /// Wrap the roots of `branchIds` to one device this account **currently publishes**.
+    ///
+    /// ⛔⛔ Enrolling a device does not give it the past; this is the separate act that does. No
+    /// identity seed, no vault seed, no account key. ⚠ Branches this session does not hold are
+    /// skipped, so `partial history` is reported rather than guessed.
+    #[napi(js_name = "shareHistory")]
+    pub fn share_history(
+        &self,
+        env: Env,
+        channel: JsUnknown,
+        branch_ids: Vec<String>,
+        published: JsUnknown,
+        key_id: String,
+        now_ms: f64,
+    ) -> Result<JsUnknown> {
+        let channel: engine::EngineChannelIdentity = env.from_js_value(channel)?;
+        let published: engine::EngineIdentityRecord = env.from_js_value(published)?;
+        env.to_js_value(
+            &self
+                .inner
+                .share_history(&channel, &branch_ids, &published, &key_id, now_ms as u64)
+                .map_err(to_napi)?,
+        )
+    }
+
+    /// Take up roots a sibling device shared, each against the record this engine has already
+    /// accepted. Answers with the branches whose roots came up.
+    #[napi(js_name = "takeHistory")]
+    pub fn take_history(
+        &mut self,
+        env: Env,
+        channel: JsUnknown,
+        shared: JsUnknown,
+    ) -> Result<JsUnknown> {
+        let channel: engine::EngineChannelIdentity = env.from_js_value(channel)?;
+        let shared: Vec<engine::EngineSharedEpoch> = env.from_js_value(shared)?;
+        env.to_js_value(
+            &self
+                .inner
+                .take_history(&channel, &shared)
+                .map_err(to_napi)?,
+        )
+    }
+
     /// Withdraw one device: the record that says so and the keyring that stops addressing it, built
     /// together. ⚠⚠ Publish the `keyring` first, then the `record`.
     ///

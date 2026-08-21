@@ -1230,6 +1230,38 @@ pub struct EngineKeyring {
     pub devices: Vec<EngineAccountKeyWrap>,
 }
 
+/// One branch of a channel whose root this session holds, and could therefore share.
+///
+/// ⓘ Public metadata only. Whether a person *wants* to share it is the question this list exists to
+/// be asked; the answer travels as [`EngineSharedEpoch`].
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineHistoryOffer {
+    /// The record's own derived name.
+    pub branch_id: String,
+    /// The `epochId` its minter chose. ⚠ Display only — two rivals can share one.
+    pub epoch_id: String,
+    /// How far up the chain it sits.
+    pub epoch_number: u64,
+}
+
+/// One past epoch root, wrapped to one of this account's own devices.
+///
+/// ⚡⚡ **Ciphertext, addressed, and useless to anyone else** — including to the account's other
+/// devices, because the wrap is bound to the recipient's key id in its HKDF context. ⇒ this may cross
+/// any channel a person likes, and a host that keeps a copy has kept a copy of nothing.
+///
+/// ⛔ It carries no identity seed, no vault seed and no account key. It is one epoch's root and the
+/// name of the record that root belongs to.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineSharedEpoch {
+    /// Which accepted record this root belongs to.
+    pub branch_id: String,
+    /// The wrap, in exactly the shape a bundle's own device wraps take.
+    pub wrap: EngineWrappedKey,
+}
+
 /// The two documents a withdrawal is, built together so neither can ship without the other.
 ///
 /// ⚠⚠ **Publish the keyring first, then the record.** The record states the version, so a record

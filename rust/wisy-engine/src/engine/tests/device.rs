@@ -343,6 +343,138 @@ fn an_older_keyring_cannot_re_admit_a_withdrawn_device() {
 }
 
 #[test]
+fn a_new_device_gets_the_past_only_when_a_sibling_shares_it() {
+    // ⚡⚡ **Enrolling is not inheriting**, and this is the whole of §7 in one test: the phone walks the
+    // chain, accepts every record, and holds the root of none of them — because an epoch minted before
+    // it existed was never addressed to it. Then the laptop shares, explicitly, per branch.
+    let mut d = two_devices();
+    let mut bob = engine("did:plc:bob", 2);
+    let bm = member_of(&mut bob, false);
+    let am = cited(
+        &d.laptop,
+        EngineMember {
+            did: ALICE.to_string(),
+            is_operator: true,
+            identity_record_id: String::new(),
+            identity_seq: 1,
+            device_keys: vec![d.own.clone()],
+        },
+    );
+    let resolved = vec![
+        EngineResolvedIdentity {
+            record: reading_of(&d.laptop, &am).record,
+            chain: Vec::new(),
+        },
+        reading_of(&bob, &bm),
+    ];
+
+    // ⓘ An epoch minted by the laptop, wrapped for the laptop's key and Bob's — and not for the
+    // phone, whose package did not exist when Alice's record was read.
+    let past = provision(&mut d.laptop, vec![am.clone(), bm.clone()]);
+    accept(&mut d.laptop, &past, resolved.clone()).unwrap();
+    let branch = bid(&past);
+
+    // The phone walks the same chain and reaches the same record.
+    accept(&mut d.phone, &past, resolved).unwrap();
+    assert!(
+        !d.phone.holds_branch(&chan(), &branch),
+        "the record is accepted and the root is not here — which is forward secrecy, not a fault"
+    );
+    assert!(d.laptop.holds_branch(&chan(), &branch));
+
+    // ⇒ The explicit act. The laptop offers what it holds, and shares the branch it is asked for.
+    let offers = d.laptop.shareable_history(&chan());
+    assert!(offers.iter().any(|o| o.branch_id == branch));
+    let shared = d
+        .laptop
+        .share_history(
+            &chan(),
+            std::slice::from_ref(&branch),
+            &d.record,
+            &d.key_id,
+            NOW,
+        )
+        .unwrap();
+    assert_eq!(shared.len(), 1);
+
+    assert_eq!(
+        d.phone.take_history(&chan(), &shared).unwrap(),
+        vec![branch.clone()]
+    );
+    assert!(d.phone.holds_branch(&chan(), &branch));
+
+    // ⚠ And the phone can now read what was said before it arrived — which is the point, and the
+    // reason this is a separate consented act rather than a consequence of enrolling.
+    let line = d
+        .laptop
+        .seal_message(&chan(), &device_of(&past, ALICE), b"before the phone")
+        .unwrap();
+    assert!(d.phone.open_message(&chan(), &line).is_ok());
+
+    // ⓘ Idempotent: the same transfer twice is not an event.
+    assert_eq!(
+        d.phone.take_history(&chan(), &shared).unwrap(),
+        vec![branch]
+    );
+}
+
+#[test]
+fn history_is_shared_only_with_a_device_this_account_currently_publishes() {
+    // ⛔⛔ The recipient is resolved in the account's **own signed record**. A caller that could pass
+    // public halves straight in could pass a stranger's, and this call would seal the channel's whole
+    // past to them with the account's blessing.
+    let mut d = two_devices();
+    let mut bob = engine("did:plc:bob", 2);
+    let bm = member_of(&mut bob, false);
+    let am = cited(
+        &d.laptop,
+        EngineMember {
+            did: ALICE.to_string(),
+            is_operator: true,
+            identity_record_id: String::new(),
+            identity_seq: 1,
+            device_keys: vec![d.own.clone()],
+        },
+    );
+    let past = provision(&mut d.laptop, vec![am.clone(), bm.clone()]);
+    let resolved = vec![
+        EngineResolvedIdentity {
+            record: reading_of(&d.laptop, &am).record,
+            chain: Vec::new(),
+        },
+        reading_of(&bob, &bm),
+    ];
+    accept(&mut d.laptop, &past, resolved).unwrap();
+    let branch = bid(&past);
+
+    assert_eq!(
+        d.laptop
+            .share_history(
+                &chan(),
+                std::slice::from_ref(&branch),
+                &d.record,
+                "not-a-key",
+                NOW,
+            )
+            .unwrap_err(),
+        EngineError::Invalid("this account's identity record does not list that device key")
+    );
+
+    // ⚠ And a device the account has withdrawn is given nothing, however live its keys are.
+    let mut withdrawn = d.key.clone();
+    withdrawn.revoked_at = Some(NOW);
+    let after = publish(&d.laptop, vec![d.own.clone(), withdrawn], &d.keyring);
+    assert_eq!(
+        d.laptop
+            .share_history(&chan(), &[branch], &after, &d.key_id, NOW)
+            .unwrap_err(),
+        EngineError::Invalid(
+            "that device's key has been revoked or has expired, so nothing is shared with it"
+        )
+    );
+}
+
+#[test]
 fn a_revoke_is_one_call_producing_both_halves_of_the_statement() {
     // ⚡⚡ **The two documents together, because either alone is worse than neither.** Record without
     // keyring: the device cannot act and still reads everything written next. Keyring without record:

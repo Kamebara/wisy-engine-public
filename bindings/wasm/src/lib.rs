@@ -19,7 +19,7 @@ use wisy_engine::{
     EngineDeviceList, EngineEncryptedRef, EngineEnrollmentClaim, EngineEnrollmentGrant,
     EngineEpochRef, EngineForkStatement, EngineIdentityRecord, EngineKeyring, EngineMember,
     EngineProvisionParams, EngineRotationProof, EngineSealedField, EngineSealedGateSeed,
-    EngineSealedMessage, EngineSignedCapability, EngineSpaceAuthorityFloor,
+    EngineSealedMessage, EngineSharedEpoch, EngineSignedCapability, EngineSpaceAuthorityFloor,
     EngineSpaceFounderTransition, EngineSpaceFounderTransitionDraft, EngineSpaceGenesis,
     EngineSpacePolicy, EngineSpacePolicyDraft, EngineSpaceProfile, EngineSpaceProfileDraft,
     MAX_INSTANT,
@@ -243,6 +243,52 @@ impl WasmEngine {
                 .inner
                 .address_account_key(current.as_ref(), &recipients)?,
         )
+    }
+
+    /// Every branch of one channel whose root this session holds — what a history transfer is chosen
+    /// from.
+    #[wasm_bindgen(js_name = shareableHistory)]
+    pub fn shareable_history(&self, channel: JsValue) -> Result<JsValue, JsError> {
+        let channel: EngineChannelIdentity = from_js(channel)?;
+        to_js(&self.inner.shareable_history(&channel))
+    }
+
+    /// Wrap the roots of `branchIds` to one device this account **currently publishes**.
+    ///
+    /// ⛔⛔ **Enrolling a device does not give it the past, and this is the separate act that does.**
+    /// It carries no identity seed, no vault seed and no account key — one epoch root per branch,
+    /// addressed to one device key, useless to anybody else including this account's other devices.
+    ///
+    /// ⚠ Branches this session does not hold are **skipped**, so a caller comparing what it asked for
+    /// against what came back is how `partial history` gets reported instead of guessed.
+    #[wasm_bindgen(js_name = shareHistory)]
+    pub fn share_history(
+        &self,
+        channel: JsValue,
+        branch_ids: JsValue,
+        published: JsValue,
+        key_id: &str,
+        now_ms: f64,
+    ) -> Result<JsValue, JsError> {
+        let channel: EngineChannelIdentity = from_js(channel)?;
+        let branch_ids: Vec<String> = from_js(branch_ids)?;
+        let published: EngineIdentityRecord = from_js(published)?;
+        to_js(&self.inner.share_history(
+            &channel,
+            &branch_ids,
+            &published,
+            key_id,
+            now_ms as u64,
+        )?)
+    }
+
+    /// Take up roots a sibling device shared, each against the record this engine has already
+    /// accepted. Answers with the branches whose roots came up.
+    #[wasm_bindgen(js_name = takeHistory)]
+    pub fn take_history(&mut self, channel: JsValue, shared: JsValue) -> Result<JsValue, JsError> {
+        let channel: EngineChannelIdentity = from_js(channel)?;
+        let shared: Vec<EngineSharedEpoch> = from_js(shared)?;
+        to_js(&self.inner.take_history(&channel, &shared)?)
     }
 
     /// Withdraw one device: the record that says so and the keyring that stops addressing it, built
