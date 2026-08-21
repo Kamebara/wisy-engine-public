@@ -61,6 +61,7 @@
 //! other for ever. That is arrival order deciding who speaks for a Space, and no amount of care
 //! elsewhere recovers from it.
 
+use crate::founding::SpaceFounderTransition;
 use crate::framing::transcript;
 use crate::info::{
     space_genesis_domain, space_id_domain, space_policy_domain, space_policy_id_domain,
@@ -305,6 +306,28 @@ pub enum SpaceRefusal {
         /// How many it names.
         count: usize,
     },
+    /// A founder transition is signed by a key that is not the founder authority in force.
+    ///
+    /// ⛔⛔ Distinct from [`SpaceRefusal::NotAuthorised`] on purpose. A manager **is** authorised to
+    /// speak for the Space and is still not entitled to hand it away, and collapsing the two would
+    /// make the difference invisible in the one place it decides everything.
+    NotTheFounder,
+    /// The founder transition does not succeed the transition it was checked against.
+    SuccessionDidNotFollow {
+        /// The predecessor the record names, or `None` if it claims to be the first.
+        claimed: Option<String>,
+        /// The predecessor it was checked against, or `None` at the root.
+        expected: Option<String>,
+    },
+    /// A founder transition names a display revision its predecessor had already passed.
+    SuccessionWentBackwards {
+        /// The revision the record names.
+        claimed: u64,
+        /// The lowest it may name.
+        at_least: u64,
+    },
+    /// A founder transition hands authority to the key that signed it, which settles nothing.
+    SucceedsItself,
 }
 
 impl SpaceRefusal {
@@ -327,6 +350,18 @@ impl SpaceRefusal {
             }
             SpaceRefusal::TooManyTags { .. } => {
                 "a space profile names more topics than the protocol allows"
+            }
+            SpaceRefusal::NotTheFounder => {
+                "a space founder transition is not signed by the founder authority in force"
+            }
+            SpaceRefusal::SuccessionDidNotFollow { .. } => {
+                "a space founder transition does not succeed the one it was checked against"
+            }
+            SpaceRefusal::SuccessionWentBackwards { .. } => {
+                "a space founder transition reaches back past its predecessor"
+            }
+            SpaceRefusal::SucceedsItself => {
+                "a space founder transition hands authority to the key that signed it"
             }
         }
     }
@@ -357,6 +392,25 @@ impl core::fmt::Display for SpaceRefusal {
             }
             SpaceRefusal::TooManyTags { count } => {
                 write!(f, "space profile names {count} topics")
+            }
+            SpaceRefusal::NotTheFounder | SpaceRefusal::SucceedsItself => {
+                f.write_str(self.reason())
+            }
+            SpaceRefusal::SuccessionDidNotFollow { claimed, expected } => {
+                let name =
+                    |v: &Option<String>| v.clone().unwrap_or_else(|| "the first".to_string());
+                write!(
+                    f,
+                    "space founder transition succeeds {}, checked against {}",
+                    name(claimed),
+                    name(expected)
+                )
+            }
+            SpaceRefusal::SuccessionWentBackwards { claimed, at_least } => {
+                write!(
+                    f,
+                    "space founder transition names revision {claimed}, and may not name below {at_least}"
+                )
             }
         }
     }
@@ -615,16 +669,26 @@ pub fn sign_space_policy(signing: &Ed25519KeyPair, p: &SpacePolicy) -> [u8; 64] 
     signing.sign(&space_policy_transcript(&with_key))
 }
 
-/// The keys a Space authorises: the genesis key, plus whatever its current verified policy names.
+/// The keys a Space authorises: the **founder authority in force**, plus whatever its current
+/// verified policy names.
 ///
-/// ⚡⚡ **The genesis key is in here unconditionally, and that is the succession rule, not an
-/// oversight.** A policy that dropped the founder's own key could be published by a manager the
-/// founder had added — which would be an account taking a Space away from the person who made it, and
-/// nothing on the network could undo it. ⚠ The honest residual: a founder therefore cannot resign,
-/// and a compromised founding key cannot be rotated out. Both need a signed transition the founder
-/// themself authors, and that is a later record, not a policy field.
-pub fn space_authority(genesis_key: &[u8; 32], policy: Option<&SpacePolicy>) -> Vec<[u8; 32]> {
-    let mut keys = vec![*genesis_key];
+/// ⚡⚡ **The founder key is in here unconditionally, and that is the succession rule, not an
+/// oversight.** A policy that dropped it could be published by a manager the founder had added —
+/// which would be an account taking a Space away from the person who made it, and nothing on the
+/// network could undo it. ⇒ managers are added by policy and the founder is never removed by one.
+///
+/// ⚡⚡ **`founder_key` is the genesis key only until a signed transition moves it.** That is
+/// [`crate::founding`], and it is what this function's residual used to be: *a founder cannot resign,
+/// and a compromised founding key cannot be rotated out*. Both are now a record the founder
+/// themself signs — and the third case nobody had listed, a founder who **moves their identity to a
+/// new key**, is the same record and the reason it exists.
+///
+/// ⚠ **So the caller decides which key this is, and getting that wrong is silent.** Passing the
+/// genesis key where a succession has been published authorises a retired key; passing the successor
+/// where none has been authorises nobody. Both are computed in one place —
+/// [`crate::founding::space_founder_key`] — and no caller here should assemble it any other way.
+pub fn space_authority(founder_key: &[u8; 32], policy: Option<&SpacePolicy>) -> Vec<[u8; 32]> {
+    let mut keys = vec![*founder_key];
     if let Some(p) = policy {
         for m in &p.managers {
             if !keys.contains(&m.signing_public) {
@@ -684,13 +748,18 @@ pub fn verify_space_policy_record(p: &SpacePolicy) -> Result<String> {
 /// Verify a Space policy as the successor of the parent it names.
 ///
 /// A policy is admissible when it is signed by a key its **parent** authorised — which, at the root,
-/// is the genesis key alone — and when the parent it names is the one it is being checked against.
+/// is the founder key alone — and when the parent it names is the one it is being checked against.
 /// That is the chain: authority is only ever handed on by somebody who already had it, to a record
 /// that says which hand it came from.
+///
+/// ⚠ `founder_key` is the founder authority **at this point on the chain**, not necessarily the one in
+/// force today: a link signed before a succession was signed while the old key still held the Space.
+/// [`space_policy_head`] is what works that out; a caller checking one link in isolation has to say
+/// which position it is asking about.
 pub fn verify_space_policy(
     p: &SpacePolicy,
     space_id: &str,
-    genesis_key: &[u8; 32],
+    founder_key: &[u8; 32],
     parent: Option<&SpacePolicy>,
 ) -> Result<()> {
     let claimed = verify_space_policy_record(p)?;
@@ -708,7 +777,7 @@ pub fn verify_space_policy(
             expected,
         });
     }
-    if !space_authority(genesis_key, parent).contains(&p.signer_signing_public) {
+    if !space_authority(founder_key, parent).contains(&p.signer_signing_public) {
         return Err(SpaceRefusal::NotAuthorised);
     }
     Ok(())
@@ -724,18 +793,59 @@ pub fn verify_space_policy(
 /// ⚠ A record that fails [`verify_space_policy`] against the node it hangs off is simply not walked
 /// into. Holding it costs nothing: it names a parent, and either that parent is on the chain or it is
 /// not.
+///
+/// ## ⛔⛔ What `succession` is for, and why it cannot be left out
+///
+/// A founder transition ([`crate::founding`]) retires the key that founded the Space — but the walk
+/// above would still admit that key at every node **below** the transition, because it was genuinely
+/// authority there. ⇒ a retired or compromised founding key could publish a rival successor to an old
+/// node, win the lowest-id comparison, name itself a manager on that branch, and be back inside
+/// [`space_authority`] with every rule satisfied. The succession would have moved nothing.
+///
+/// ⇒ each transition names the head it happened at, and that link becomes a **waypoint the walk is
+/// required to pass through**. Because a policy id covers the parent it names, and that parent's id
+/// covers its own parent, naming one link pins the whole chain beneath it — so there is nothing left
+/// for a rival to attach to.
+///
+/// ⚠⚠ **A pinned link that is not held makes the answer `None`, not a shorter chain.** Falling back
+/// would return precisely the chain the pin exists to refuse. *We do not hold the policy* and *this
+/// Space has no policy* are different sentences and a reader has to be able to tell them apart —
+/// which it can, because this returns `None` for the second only when nothing is held at all.
 pub fn space_policy_head<'a>(
     space_id: &str,
     genesis_key: &[u8; 32],
     held: &'a [SpacePolicy],
+    succession: &[&SpaceFounderTransition],
 ) -> Option<&'a SpacePolicy> {
+    // The deepest waypoint, whose ancestry covers every earlier one.
+    let pin = succession.iter().rev().find_map(|t| t.at_policy.as_deref());
+    let (prefix, mut founder) = match pin {
+        None => (Vec::new(), *genesis_key),
+        Some(id) => (pinned_prefix(held, id)?, *genesis_key),
+    };
+
+    // ⚡ The prefix is verified rather than trusted. It is named by a signature, but the *records* it
+    // names are ordinary held records, and one that does not follow its parent is not a chain.
     let mut current: Option<&'a SpacePolicy> = None;
-    // Bounded by the records held, and each step consumes at least one — a cycle is impossible anyway,
-    // since a policy's id covers the parent it names.
+    for link in &prefix {
+        if verify_space_policy(link, space_id, &founder, current).is_err() {
+            return None;
+        }
+        // Any transition that happened *at* this link retires its signer from here on.
+        let here = space_policy_id(link);
+        for t in succession {
+            if t.at_policy.as_deref() == Some(here.as_str()) {
+                founder = t.next_signing_public;
+            }
+        }
+        current = Some(link);
+    }
+
+    // Past the pin, the founder in force today is the only one, and the walk is the ordinary one.
     for _ in 0..=held.len() {
         let next = held
             .iter()
-            .filter(|c| verify_space_policy(c, space_id, genesis_key, current).is_ok())
+            .filter(|c| verify_space_policy(c, space_id, &founder, current).is_ok())
             .min_by_key(|c| space_policy_id(c));
         match next {
             Some(step) => current = Some(step),
@@ -743,6 +853,27 @@ pub fn space_policy_head<'a>(
         }
     }
     current
+}
+
+/// The links from the root down to `id`, root first, or `None` if one of them is not held.
+///
+/// ⓘ Walked backwards, because that is the direction the records point: each names its parent, and a
+/// child is found by search while a parent is found by name.
+fn pinned_prefix<'a>(held: &'a [SpacePolicy], id: &str) -> Option<Vec<&'a SpacePolicy>> {
+    let mut back: Vec<&'a SpacePolicy> = Vec::new();
+    let mut want = Some(id.to_string());
+    while let Some(name) = want {
+        let link = held.iter().find(|p| space_policy_id(p) == name)?;
+        back.push(link);
+        want = link.prev.clone();
+        // A policy id covers the parent it names, so a cycle cannot be constructed — but the bound is
+        // written down rather than reasoned about, because the input is a stranger's repository.
+        if back.len() > held.len() {
+            return None;
+        }
+    }
+    back.reverse();
+    Some(back)
 }
 
 #[cfg(test)]
@@ -1041,20 +1172,14 @@ mod tests {
             "2026-08-13T01:00:01.000Z",
         );
 
-        let one = space_policy_head(
-            &id,
-            &g.founder_signing_public,
-            &[root.clone(), mine.clone(), theirs.clone()],
-        )
-        .unwrap()
-        .clone();
-        let other = space_policy_head(
-            &id,
-            &g.founder_signing_public,
-            &[theirs.clone(), mine.clone(), root.clone()],
-        )
-        .unwrap()
-        .clone();
+        let forwards = [root.clone(), mine.clone(), theirs.clone()];
+        let backwards = [theirs.clone(), mine.clone(), root.clone()];
+        let one = space_policy_head(&id, &g.founder_signing_public, &forwards, &[])
+            .unwrap()
+            .clone();
+        let other = space_policy_head(&id, &g.founder_signing_public, &backwards, &[])
+            .unwrap()
+            .clone();
 
         assert_eq!(one, other);
         let winner = if space_policy_id(&mine) < space_policy_id(&theirs) {
@@ -1076,19 +1201,124 @@ mod tests {
         let c = policy_at(&founder, &id, Some(&b), vec![], "2026-08-13T03:00:00.000Z");
 
         // Held out of order, and with the middle link missing the answer stops where the chain does.
+        let all = [c.clone(), a.clone(), b.clone()];
+        let gapped = [c.clone(), a.clone()];
         assert_eq!(
-            space_policy_head(
-                &id,
-                &g.founder_signing_public,
-                &[c.clone(), a.clone(), b.clone()]
-            ),
+            space_policy_head(&id, &g.founder_signing_public, &all, &[]),
             Some(&c)
         );
         assert_eq!(
-            space_policy_head(&id, &g.founder_signing_public, &[c.clone(), a.clone()]),
+            space_policy_head(&id, &g.founder_signing_public, &gapped, &[]),
             Some(&a)
         );
-        assert_eq!(space_policy_head(&id, &g.founder_signing_public, &[]), None);
+        assert_eq!(
+            space_policy_head(&id, &g.founder_signing_public, &[], &[]),
+            None
+        );
+    }
+
+    /// ⛔⛔ The attack the waypoint exists for. A retired founding key was legitimate authority at
+    /// every node below the transition — so without the pin it could publish a rival successor there,
+    /// win the lowest-id comparison, put itself in the managers of the branch it had just created, and
+    /// walk back into [`space_authority`] with every existing rule satisfied.
+    #[test]
+    fn a_retired_founder_cannot_fork_the_chain_under_the_transition() {
+        use crate::founding::{
+            sign_space_founder_transition, space_founder_chain, space_founder_key,
+            SpaceFounderTransition, SPACE_FOUNDER_VERSION,
+        };
+
+        let founder = key(1);
+        let successor = key(2);
+        let g = genesis_by(&founder, "did:plc:founder");
+        let id = verify_space_genesis(&g).unwrap();
+
+        let root = policy_for(&founder, &id, None, vec![]);
+        let mut moved = SpaceFounderTransition {
+            version: SPACE_FOUNDER_VERSION,
+            space_id: id.clone(),
+            prev: None,
+            at_policy: Some(space_policy_id(&root)),
+            from_profile_seq: 1,
+            rotated_at: "2026-08-21T00:00:00.000Z".to_string(),
+            next_did: "did:plc:founder".to_string(),
+            next_signing_public: successor.public_bytes(),
+            signer_did: "did:plc:founder".to_string(),
+            signer_signing_public: founder.public_bytes(),
+            signature: [0u8; 64],
+        };
+        moved.signature = sign_space_founder_transition(&founder, &moved);
+        let transitions = [moved];
+        let chain = space_founder_chain(&id, &g.founder_signing_public, &transitions);
+        assert_eq!(
+            space_founder_key(&g.founder_signing_public, &chain),
+            successor.public_bytes()
+        );
+
+        // The retired key answers the pinned link, naming itself a manager of the branch.
+        let grab = policy_at(
+            &founder,
+            &id,
+            Some(&root),
+            vec![manager(&founder, "did:plc:founder")],
+            "2026-08-21T01:00:00.000Z",
+        );
+        let held = [root.clone(), grab.clone()];
+        let head = space_policy_head(&id, &g.founder_signing_public, &held, &chain);
+        assert_eq!(head, Some(&root), "the retired key extended the chain");
+        assert!(
+            !space_authority(&space_founder_key(&g.founder_signing_public, &chain), head)
+                .contains(&founder.public_bytes())
+        );
+
+        // …and the successor's own link is taken, from the same set.
+        let carried = policy_at(
+            &successor,
+            &id,
+            Some(&root),
+            vec![],
+            "2026-08-21T02:00:00.000Z",
+        );
+        let held = [root.clone(), grab, carried.clone()];
+        assert_eq!(
+            space_policy_head(&id, &g.founder_signing_public, &held, &chain),
+            Some(&carried)
+        );
+    }
+
+    /// ⚠⚠ *We do not hold the policy* is not *this Space has no policy*, and answering the second for
+    /// the first would hand back the shorter chain the pin exists to refuse.
+    #[test]
+    fn a_waypoint_that_is_not_held_leaves_the_head_unknown() {
+        use crate::founding::{
+            sign_space_founder_transition, SpaceFounderTransition, SPACE_FOUNDER_VERSION,
+        };
+
+        let founder = key(1);
+        let g = genesis_by(&founder, "did:plc:founder");
+        let id = verify_space_genesis(&g).unwrap();
+        let root = policy_for(&founder, &id, None, vec![]);
+
+        let mut moved = SpaceFounderTransition {
+            version: SPACE_FOUNDER_VERSION,
+            space_id: id.clone(),
+            prev: None,
+            at_policy: Some(space_policy_id(&root)),
+            from_profile_seq: 1,
+            rotated_at: "2026-08-21T00:00:00.000Z".to_string(),
+            next_did: "did:plc:founder".to_string(),
+            next_signing_public: key(2).public_bytes(),
+            signer_did: "did:plc:founder".to_string(),
+            signer_signing_public: founder.public_bytes(),
+            signature: [0u8; 64],
+        };
+        moved.signature = sign_space_founder_transition(&founder, &moved);
+        let chain = [&moved];
+
+        assert_eq!(
+            space_policy_head(&id, &g.founder_signing_public, &[], &chain),
+            None
+        );
     }
 
     #[test]

@@ -673,6 +673,8 @@ const TRANSCRIPT_HEADS: Record<string, string> = {
   'space-profile-id': 'wisy|v5|space-profile-id',
   'space-policy': 'wisy|v5|space-policy',
   'space-policy-id': 'wisy|v5|space-policy-id',
+  'space-founder': 'wisy|v5|space-founder',
+  'space-founder-id': 'wisy|v5|space-founder-id',
 };
 
 const catalog = JSON.parse(readFileSync(join(here, 'catalog.json'), 'utf8')) as {

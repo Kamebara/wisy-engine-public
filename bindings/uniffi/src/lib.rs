@@ -557,6 +557,16 @@ impl Engine {
         dump(&self.inner.lock().sign_space_policy(&draft)?)
     }
 
+    /// Sign a step of a Space's **founding** authority onto a successor key.
+    ///
+    /// ⛔⛔ **A move, not an addition.** Once the result is published, the key that signed it is
+    /// retired and only the successor may sign what comes next — including the next transition. There
+    /// is no undo, and a surface offering this owes somebody that sentence before the press.
+    pub fn sign_space_founder_transition(&self, draft_json: String) -> Result<String, WisyError> {
+        let draft: engine::EngineSpaceFounderTransitionDraft = parse(&draft_json)?;
+        dump(&self.inner.lock().sign_space_founder_transition(&draft)?)
+    }
+
     /// Every branch of this channel the engine can read, as a JSON array of `{ branchId, epochId,
     /// epochNumber, channelTag, branchTag }` — what to ask an index for, and what its answers will
     /// be filed under.
@@ -954,20 +964,26 @@ pub fn verify_space_genesis(genesis_json: String) -> Result<String, WisyError> {
 ///
 /// ⚡⚡ **No revision already held is consulted**, so two readers seeing a pair of rival revisions in
 /// opposite orders admit the same pair. Which one is *current* is `space_profile_current`.
+/// ⚡⚡ **`succession_json` is what keeps a name on a Space whose founder moved.** A revision below a
+/// transition's pin is measured against the key that held the Space when it was written; one at or
+/// above it needs the successor. ⚠ An empty list where transitions exist authorises a retired key.
 #[uniffi::export]
 pub fn verify_space_profile(
     profile_json: String,
     genesis_json: String,
     policy_json: Option<String>,
+    succession_json: String,
 ) -> Result<(), WisyError> {
     let profile: engine::EngineSpaceProfile = parse(&profile_json)?;
     let genesis: engine::EngineSpaceGenesis = parse(&genesis_json)?;
     let policy: Option<engine::EngineSpacePolicy> =
         policy_json.as_deref().map(parse).transpose()?;
+    let succession: Vec<engine::EngineSpaceFounderTransition> = parse(&succession_json)?;
     Ok(engine::verify_space_profile(
         &profile,
         &genesis,
         policy.as_ref(),
+        &succession,
     )?)
 }
 
@@ -997,21 +1013,88 @@ pub fn space_profile_current(held_json: String) -> Result<String, WisyError> {
 ///
 /// Authority is only ever handed on by somebody who already had it: the root policy is signed by the
 /// genesis key, and every later one by a key its parent authorised.
+///
+/// ⚠⚠ **It answers *may this link be written now*.** The founder key it measures against is the one in
+/// force today; whether a link signed before a founder transition is on the chain is
+/// `space_policy_head`'s question and only its.
 #[uniffi::export]
 pub fn verify_space_policy(
     policy_json: String,
     genesis_json: String,
     parent_json: Option<String>,
+    succession_json: String,
 ) -> Result<(), WisyError> {
     let policy: engine::EngineSpacePolicy = parse(&policy_json)?;
     let genesis: engine::EngineSpaceGenesis = parse(&genesis_json)?;
     let parent: Option<engine::EngineSpacePolicy> =
         parent_json.as_deref().map(parse).transpose()?;
+    let succession: Vec<engine::EngineSpaceFounderTransition> = parse(&succession_json)?;
     Ok(engine::verify_space_policy(
         &policy,
         &genesis,
         parent.as_ref(),
+        &succession,
     )?)
+}
+
+/// Verify a founder transition as the successor of the one it names, signed by the founder in force.
+///
+/// ⛔⛔ The signer is compared against the **founder key alone**, never the authority set. A manager
+/// who could sign one would be able to hand the Space to themselves.
+#[uniffi::export]
+pub fn verify_space_founder_transition(
+    transition_json: String,
+    genesis_json: String,
+    parent_json: Option<String>,
+    succession_json: String,
+) -> Result<(), WisyError> {
+    let transition: engine::EngineSpaceFounderTransition = parse(&transition_json)?;
+    let genesis: engine::EngineSpaceGenesis = parse(&genesis_json)?;
+    let parent: Option<engine::EngineSpaceFounderTransition> =
+        parent_json.as_deref().map(parse).transpose()?;
+    let succession: Vec<engine::EngineSpaceFounderTransition> = parse(&succession_json)?;
+    Ok(engine::verify_space_founder_transition(
+        &transition,
+        &genesis,
+        parent.as_ref(),
+        &succession,
+    )?)
+}
+
+/// Whether a record is a well-formed founder transition signed by the key it carries, and which Space
+/// it names — with no genesis and no predecessor consulted.
+#[uniffi::export]
+pub fn verify_space_founder_transition_record(
+    transition_json: String,
+) -> Result<String, WisyError> {
+    let transition: engine::EngineSpaceFounderTransition = parse(&transition_json)?;
+    Ok(engine::verify_space_founder_transition_record(&transition)?)
+}
+
+/// A transition's own id — what the next one names as `prev`, and the rkey it is published at.
+#[uniffi::export]
+pub fn space_founder_transition_id(transition_json: String) -> Result<String, WisyError> {
+    let transition: engine::EngineSpaceFounderTransition = parse(&transition_json)?;
+    Ok(engine::space_founder_transition_id(&transition)?)
+}
+
+/// The founder authority in force, as raw key bytes: the genesis key until a transition moves it.
+///
+/// ⚡⚡ **The one place this is computed.** Assembling it anywhere else authorises a retired key, and
+/// the mistake makes no noise — every signature still verifies.
+#[uniffi::export]
+pub fn space_founder_key(genesis_json: String, held_json: String) -> Result<Vec<u8>, WisyError> {
+    let genesis: engine::EngineSpaceGenesis = parse(&genesis_json)?;
+    let held: Vec<engine::EngineSpaceFounderTransition> = parse(&held_json)?;
+    Ok(engine::space_founder_key(&genesis, &held)?)
+}
+
+/// The succession in force, oldest first — what a host publishes against, and what it shows a person.
+#[uniffi::export]
+pub fn space_founder_chain(genesis_json: String, held_json: String) -> Result<String, WisyError> {
+    let genesis: engine::EngineSpaceGenesis = parse(&genesis_json)?;
+    let held: Vec<engine::EngineSpaceFounderTransition> = parse(&held_json)?;
+    dump(&engine::space_founder_chain(&genesis, &held)?)
 }
 
 /// Whether an authority record is a well-formed policy signed by the key it carries, and which Space
@@ -1039,9 +1122,19 @@ pub fn space_policy_id(policy_json: String) -> Result<String, WisyError> {
 /// ⚡⚡ **A walk over the set, never a memory of arrival order.** A fork — two authorised keys both
 /// answering one parent, which both of them were entitled to do — is settled identically by every
 /// reader and by a rebuilt index.
+///
+/// ⛔⛔ **`succession_json` pins the walk.** Each founder transition names the head it happened at, and
+/// that link becomes a waypoint the walk must pass through — otherwise a retired founding key could
+/// fork the chain at a node where it genuinely was authority. ⚠ A waypoint that is not held answers
+/// `null`, because a shorter chain is exactly what the pin refuses.
 #[uniffi::export]
-pub fn space_policy_head(genesis_json: String, held_json: String) -> Result<String, WisyError> {
+pub fn space_policy_head(
+    genesis_json: String,
+    held_json: String,
+    succession_json: String,
+) -> Result<String, WisyError> {
     let genesis: engine::EngineSpaceGenesis = parse(&genesis_json)?;
     let held: Vec<engine::EngineSpacePolicy> = parse(&held_json)?;
-    dump(&engine::space_policy_head(&genesis, &held)?)
+    let succession: Vec<engine::EngineSpaceFounderTransition> = parse(&succession_json)?;
+    dump(&engine::space_policy_head(&genesis, &held, &succession)?)
 }

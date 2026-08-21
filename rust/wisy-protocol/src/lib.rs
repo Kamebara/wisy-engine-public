@@ -21,6 +21,7 @@ pub mod device;
 pub mod dna;
 pub mod epoch;
 pub mod fork;
+pub mod founding;
 mod framing;
 pub mod gate;
 pub mod identity;

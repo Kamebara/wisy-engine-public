@@ -31,6 +31,8 @@ const {
   spaceProfileCurrent,
   spacePolicyId,
   spacePolicyHead,
+  verifySpaceFounderTransition,
+  spaceFounderKey,
 } = require('../index.js');
 
 // ⚡ The catalog crossing to JS unchanged. What this adds over the Rust test is exactly that — the
@@ -71,25 +73,29 @@ test('a Space is founded, replicated and spoken for through the binding', () => 
   const tampered = { ...genesis, createdAt: '2026-08-13T00:00:00.001Z' };
   assert.throws(() => verifySpaceGenesis(tampered), /not signed by its own key/);
 
+  // ⓘ No founder transition has been signed for this Space, so every call below hands in an empty
+  // succession — the ordinary case, which says *the genesis key still holds it*.
+  const unmoved = [];
+
   const profile = founder.signSpaceProfile({
     spaceId, seq: 1, updatedAt: '2026-08-13T00:00:01.000Z',
     name: 'Kamebara', description: null, logo: null,
   });
-  verifySpaceProfile(profile, genesis, null);
+  verifySpaceProfile(profile, genesis, null, unmoved);
 
   // A stranger's profile is refused until the founder's policy names their key.
   const outsider = manager.signSpaceProfile({
     spaceId, seq: 2, updatedAt: '2026-08-13T00:00:02.000Z',
     name: 'Taken', description: null, logo: null,
   });
-  assert.throws(() => verifySpaceProfile(outsider, genesis, null), /does not authorise/);
+  assert.throws(() => verifySpaceProfile(outsider, genesis, null, unmoved), /does not authorise/);
 
   const policy = founder.signSpacePolicy({
     spaceId, prev: null, updatedAt: '2026-08-13T00:00:03.000Z',
     managers: [{ did: 'did:plc:manager', signingPublic: manager.signingPublic() }],
   });
-  verifySpacePolicy(policy, genesis, null);
-  verifySpaceProfile(outsider, genesis, policy);
+  verifySpacePolicy(policy, genesis, null, unmoved);
+  verifySpaceProfile(outsider, genesis, policy, unmoved);
 
   // ⚡⚡ **The fault this replaced.** Two managers both answering one parent is a fork, and both of
   // them were entitled to write it — so what must never decide is which copy a reader saw first.
@@ -100,13 +106,50 @@ test('a Space is founded, replicated and spoken for through the binding', () => 
   const mine = child(founder, '2026-08-13T01:00:00.000Z');
   const theirs = child(manager, '2026-08-13T01:00:01.000Z');
   assert.deepEqual(
-    spacePolicyHead(genesis, [policy, mine, theirs]),
-    spacePolicyHead(genesis, [theirs, mine, policy]),
+    spacePolicyHead(genesis, [policy, mine, theirs], unmoved),
+    spacePolicyHead(genesis, [theirs, mine, policy], unmoved),
   );
 
   // ⚠ And a policy naming a parent other than the one it is checked against is refused rather than
   // spliced on — a fork is two records with the *same* parent, which is a different thing.
-  assert.throws(() => verifySpacePolicy(mine, genesis, null), /does not succeed/);
+  assert.throws(() => verifySpacePolicy(mine, genesis, null, unmoved), /does not succeed/);
+
+  // ⛔⛔ The founder moves the Space onto a successor key. The retired key is authority no longer:
+  // a revision below the pin still stands, one at it needs the successor, and a manager cannot sign
+  // a transition at all — which is the attack the founder's unconditional place exists to refuse.
+  const successor = Engine.fromIdentitySeed('did:plc:successor', identitySeed(3));
+  const moved = founder.signSpaceFounderTransition({
+    spaceId, prev: null, atPolicy: parent, fromProfileSeq: 3,
+    rotatedAt: '2026-08-21T00:00:00.000Z',
+    nextDid: 'did:plc:successor', nextSigningPublic: successor.signingPublic(),
+  });
+  verifySpaceFounderTransition(moved, genesis, null, unmoved);
+  assert.deepEqual(
+    Buffer.from(spaceFounderKey(genesis, [moved])),
+    Buffer.from(successor.signingPublic()),
+  );
+  verifySpaceProfile(profile, genesis, policy, [moved]);
+
+  const stale = founder.signSpaceProfile({
+    spaceId, seq: 3, updatedAt: '2026-08-21T00:01:00.000Z',
+    name: 'Still mine', description: null, logo: null,
+  });
+  assert.throws(() => verifySpaceProfile(stale, genesis, policy, [moved]), /does not authorise/);
+  const fresh = successor.signSpaceProfile({
+    spaceId, seq: 3, updatedAt: '2026-08-21T00:02:00.000Z',
+    name: 'Carried over', description: null, logo: null,
+  });
+  verifySpaceProfile(fresh, genesis, policy, [moved]);
+
+  const grab = manager.signSpaceFounderTransition({
+    spaceId, prev: null, atPolicy: parent, fromProfileSeq: 3,
+    rotatedAt: '2026-08-21T00:03:00.000Z',
+    nextDid: 'did:plc:manager', nextSigningPublic: successor.signingPublic(),
+  });
+  assert.throws(
+    () => verifySpaceFounderTransition(grab, genesis, null, unmoved),
+    /not signed by the founder authority/,
+  );
 
   // The same rule for two rival display revisions: admissible both, current one, whatever the order.
   assert.deepEqual(

@@ -177,12 +177,18 @@ fn a_space_is_founded_and_replicated_across_the_bridge() {
         .unwrap()
     };
 
+    // ⓘ No founder transition has been signed for this Space, so every call below hands in an empty
+    // succession — which is the ordinary case and says *the genesis key still holds it*.
+    let unmoved = "[]".to_string();
+
     let mine = founder.sign_space_profile(draft(1)).unwrap();
-    verify_space_profile(mine.clone(), genesis_json.clone(), None).unwrap();
+    verify_space_profile(mine.clone(), genesis_json.clone(), None, unmoved.clone()).unwrap();
 
     // A stranger cannot speak for the Space until the founder's policy names their key.
     let theirs = manager.sign_space_profile(draft(2)).unwrap();
-    assert!(verify_space_profile(theirs.clone(), genesis_json.clone(), None).is_err());
+    assert!(
+        verify_space_profile(theirs.clone(), genesis_json.clone(), None, unmoved.clone()).is_err()
+    );
 
     let policy = founder
         .sign_space_policy(
@@ -198,8 +204,14 @@ fn a_space_is_founded_and_replicated_across_the_bridge() {
             .unwrap(),
         )
         .unwrap();
-    verify_space_policy(policy.clone(), genesis_json.clone(), None).unwrap();
-    verify_space_profile(theirs.clone(), genesis_json.clone(), Some(policy.clone())).unwrap();
+    verify_space_policy(policy.clone(), genesis_json.clone(), None, unmoved.clone()).unwrap();
+    verify_space_profile(
+        theirs.clone(),
+        genesis_json.clone(),
+        Some(policy.clone()),
+        unmoved.clone(),
+    )
+    .unwrap();
 
     // ⚡⚡ Two managers answering one parent is a fork, and both records are admissible. What must not
     // depend on anything is which of them a reader lands on — so the same set is walked in both
@@ -223,12 +235,14 @@ fn a_space_is_founded_and_replicated_across_the_bridge() {
     assert_eq!(
         space_policy_head(
             genesis_json.clone(),
-            held(&policy, &mine_next, &theirs_next)
+            held(&policy, &mine_next, &theirs_next),
+            unmoved.clone()
         )
         .unwrap(),
         space_policy_head(
             genesis_json.clone(),
-            held(&theirs_next, &mine_next, &policy)
+            held(&theirs_next, &mine_next, &policy),
+            unmoved.clone()
         )
         .unwrap(),
         "a fork must not be settled by which copy was read first"

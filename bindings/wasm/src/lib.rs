@@ -18,7 +18,8 @@ use wisy_engine::{
     self as engine, EngineAcceptParams, EngineBundle, EngineChannelIdentity, EngineDeviceList,
     EngineEncryptedRef, EngineEpochRef, EngineForkStatement, EngineIdentityRecord, EngineMember,
     EngineProvisionParams, EngineRotationProof, EngineSealedField, EngineSealedGateSeed,
-    EngineSealedMessage, EngineSignedCapability, EngineSpaceGenesis, EngineSpacePolicy,
+    EngineSealedMessage, EngineSignedCapability, EngineSpaceFounderTransition,
+    EngineSpaceFounderTransitionDraft, EngineSpaceGenesis, EngineSpacePolicy,
     EngineSpacePolicyDraft, EngineSpaceProfile, EngineSpaceProfileDraft, MAX_INSTANT,
 };
 
@@ -488,6 +489,21 @@ impl WasmEngine {
         to_js(&self.inner.sign_space_policy(&draft)?)
     }
 
+    /// Sign a step of a Space's **founding** authority onto a successor key.
+    ///
+    /// ⛔⛔ **A move, not an addition.** Once the result is published, the key that signed it is
+    /// retired and only the successor may sign what comes next — including the next transition. There
+    /// is no undo, and a surface offering this owes somebody that sentence before the press.
+    ///
+    /// ⚡ It exists because an account can move its identity to a new key. Channels follow, because
+    /// they are addressed by DID; a Space is addressed by key, and without this record its founder
+    /// would arrive on the new machine unable to touch it ever again.
+    #[wasm_bindgen(js_name = signSpaceFounderTransition)]
+    pub fn sign_space_founder_transition(&self, draft: JsValue) -> Result<JsValue, JsError> {
+        let draft: EngineSpaceFounderTransitionDraft = from_js(draft)?;
+        to_js(&self.inner.sign_space_founder_transition(&draft)?)
+    }
+
     /// Every branch of this channel the engine can read, as `{ branchId, epochId, epochNumber,
     /// channelTag, branchTag }` — what to ask an index for, and what its answers will be filed under.
     ///
@@ -869,19 +885,26 @@ pub fn verify_space_genesis(genesis: JsValue) -> Result<String, JsError> {
 ///
 /// ⚡⚡ **No revision already held is consulted**, so two readers seeing a pair of rival revisions in
 /// opposite orders admit the same pair. Which one is *current* is `spaceProfileCurrent`.
+/// ⚡⚡ **`succession` is what keeps a name on a Space whose founder moved.** A revision below a
+/// transition's pin is measured against the key that held the Space when it was written; one at or
+/// above it needs the successor. ⚠ Passing an empty list where transitions exist authorises a retired
+/// key — it is a fact about the set, and a caller that has not read them has not read the Space.
 #[wasm_bindgen(js_name = verifySpaceProfile)]
 pub fn verify_space_profile(
     profile: JsValue,
     genesis: JsValue,
     policy: JsValue,
+    succession: JsValue,
 ) -> Result<(), JsError> {
     let profile: EngineSpaceProfile = from_js(profile)?;
     let genesis: EngineSpaceGenesis = from_js(genesis)?;
     let policy: Option<EngineSpacePolicy> = from_js(policy)?;
+    let succession: Vec<EngineSpaceFounderTransition> = from_js(succession)?;
     Ok(engine::verify_space_profile(
         &profile,
         &genesis,
         policy.as_ref(),
+        &succession,
     )?)
 }
 
@@ -909,20 +932,84 @@ pub fn space_profile_current(held: JsValue) -> Result<JsValue, JsError> {
 ///
 /// Authority is only ever handed on by somebody who already had it: the root policy is signed by the
 /// genesis key, and every later one by a key its parent authorised.
+///
+/// ⚠⚠ **It answers *may this link be written now*.** The founder key it measures against is the one
+/// in force today, so a link signed before a founder transition — legitimately, by the key that then
+/// held the Space — is refused here. Whether it is on the chain is `spacePolicyHead`'s question.
 #[wasm_bindgen(js_name = verifySpacePolicy)]
 pub fn verify_space_policy(
     policy: JsValue,
     genesis: JsValue,
     parent: JsValue,
+    succession: JsValue,
 ) -> Result<(), JsError> {
     let policy: EngineSpacePolicy = from_js(policy)?;
     let genesis: EngineSpaceGenesis = from_js(genesis)?;
     let parent: Option<EngineSpacePolicy> = from_js(parent)?;
+    let succession: Vec<EngineSpaceFounderTransition> = from_js(succession)?;
     Ok(engine::verify_space_policy(
         &policy,
         &genesis,
         parent.as_ref(),
+        &succession,
     )?)
+}
+
+/// Verify a founder transition as the successor of the one it names, signed by the founder in force.
+///
+/// ⛔⛔ The signer is compared against the **founder key alone**, never the authority set. A manager
+/// who could sign one would be able to hand the Space to themselves.
+#[wasm_bindgen(js_name = verifySpaceFounderTransition)]
+pub fn verify_space_founder_transition(
+    transition: JsValue,
+    genesis: JsValue,
+    parent: JsValue,
+    succession: JsValue,
+) -> Result<(), JsError> {
+    let transition: EngineSpaceFounderTransition = from_js(transition)?;
+    let genesis: EngineSpaceGenesis = from_js(genesis)?;
+    let parent: Option<EngineSpaceFounderTransition> = from_js(parent)?;
+    let succession: Vec<EngineSpaceFounderTransition> = from_js(succession)?;
+    Ok(engine::verify_space_founder_transition(
+        &transition,
+        &genesis,
+        parent.as_ref(),
+        &succession,
+    )?)
+}
+
+/// Whether a record is a well-formed founder transition signed by the key it carries, and which Space
+/// it names — with no genesis and no predecessor consulted.
+#[wasm_bindgen(js_name = verifySpaceFounderTransitionRecord)]
+pub fn verify_space_founder_transition_record(transition: JsValue) -> Result<String, JsError> {
+    let transition: EngineSpaceFounderTransition = from_js(transition)?;
+    Ok(engine::verify_space_founder_transition_record(&transition)?)
+}
+
+/// A transition's own id — what the next one names as `prev`, and the rkey it is published at.
+#[wasm_bindgen(js_name = spaceFounderTransitionId)]
+pub fn space_founder_transition_id(transition: JsValue) -> Result<String, JsError> {
+    let transition: EngineSpaceFounderTransition = from_js(transition)?;
+    Ok(engine::space_founder_transition_id(&transition)?)
+}
+
+/// The founder authority in force: the genesis key until a settled transition moves it.
+///
+/// ⚡⚡ **The one place this is computed.** Assembling it anywhere else is how a caller authorises a
+/// retired key, and the mistake makes no noise — every signature still verifies.
+#[wasm_bindgen(js_name = spaceFounderKey)]
+pub fn space_founder_key(genesis: JsValue, held: JsValue) -> Result<Vec<u8>, JsError> {
+    let genesis: EngineSpaceGenesis = from_js(genesis)?;
+    let held: Vec<EngineSpaceFounderTransition> = from_js(held)?;
+    Ok(engine::space_founder_key(&genesis, &held)?)
+}
+
+/// The succession in force, oldest first — what a host publishes against, and what it shows a person.
+#[wasm_bindgen(js_name = spaceFounderChain)]
+pub fn space_founder_chain(genesis: JsValue, held: JsValue) -> Result<JsValue, JsError> {
+    let genesis: EngineSpaceGenesis = from_js(genesis)?;
+    let held: Vec<EngineSpaceFounderTransition> = from_js(held)?;
+    to_js(&engine::space_founder_chain(&genesis, &held)?)
 }
 
 /// Whether an authority record is a well-formed policy signed by the key it carries, and which Space
@@ -950,11 +1037,22 @@ pub fn space_policy_id(policy: JsValue) -> Result<String, JsError> {
 /// ⚡⚡ **A walk over the set, never a memory of arrival order.** A fork — two authorised keys both
 /// answering one parent, which both of them were entitled to do — is settled identically by every
 /// reader and by a rebuilt index.
+///
+/// ⛔⛔ **`succession` pins the walk.** Each founder transition names the head it happened at, and that
+/// link becomes a waypoint the walk must pass through — otherwise a retired founding key, which was
+/// real authority at every node below it, could fork the chain there and name itself a manager on the
+/// branch. ⚠ A waypoint that is not held answers `null`, because a shorter chain is exactly what the
+/// pin refuses.
 #[wasm_bindgen(js_name = spacePolicyHead)]
-pub fn space_policy_head(genesis: JsValue, held: JsValue) -> Result<JsValue, JsError> {
+pub fn space_policy_head(
+    genesis: JsValue,
+    held: JsValue,
+    succession: JsValue,
+) -> Result<JsValue, JsError> {
     let genesis: EngineSpaceGenesis = from_js(genesis)?;
     let held: Vec<EngineSpacePolicy> = from_js(held)?;
-    to_js(&engine::space_policy_head(&genesis, &held)?)
+    let succession: Vec<EngineSpaceFounderTransition> = from_js(succession)?;
+    to_js(&engine::space_policy_head(&genesis, &held, &succession)?)
 }
 
 // The binding is exercised on its real target (wasm) via `wasm-pack test --node`; these tests are
@@ -1079,15 +1177,22 @@ mod tests {
             listed: true,
             filing: None,
         };
+        // ⓘ No founder transition has been signed for this Space, so every call below hands in an
+        // empty succession — the ordinary case, which says *the genesis key still holds it*.
+        let unmoved = || JsValue::from(js_sys::Array::new());
+
         let mine = founder
             .sign_space_profile(to_js(&draft(&space_id, 1)).unwrap())
             .unwrap();
-        verify_space_profile(mine.clone(), genesis.clone(), JsValue::NULL).unwrap();
+        verify_space_profile(mine.clone(), genesis.clone(), JsValue::NULL, unmoved()).unwrap();
 
         let theirs = manager
             .sign_space_profile(to_js(&draft(&space_id, 2)).unwrap())
             .unwrap();
-        assert!(verify_space_profile(theirs.clone(), genesis.clone(), JsValue::NULL).is_err());
+        assert!(
+            verify_space_profile(theirs.clone(), genesis.clone(), JsValue::NULL, unmoved())
+                .is_err()
+        );
 
         let policy = founder
             .sign_space_policy(
@@ -1103,8 +1208,8 @@ mod tests {
                 .unwrap(),
             )
             .unwrap();
-        verify_space_policy(policy.clone(), genesis.clone(), JsValue::NULL).unwrap();
-        verify_space_profile(theirs.clone(), genesis.clone(), policy.clone()).unwrap();
+        verify_space_policy(policy.clone(), genesis.clone(), JsValue::NULL, unmoved()).unwrap();
+        verify_space_profile(theirs.clone(), genesis.clone(), policy.clone(), unmoved()).unwrap();
 
         // ⚡⚡ Two authorised keys answering one parent is a fork, and both were entitled to write it.
         // What must never depend on anything is which one a reader lands on.
@@ -1132,10 +1237,60 @@ mod tests {
             JsValue::from(out)
         };
         let one: EngineSpacePolicy =
-            from_js(space_policy_head(genesis.clone(), held(&policy, &a, &b)).unwrap()).unwrap();
+            from_js(space_policy_head(genesis.clone(), held(&policy, &a, &b), unmoved()).unwrap())
+                .unwrap();
         let other: EngineSpacePolicy =
-            from_js(space_policy_head(genesis.clone(), held(&b, &a, &policy)).unwrap()).unwrap();
+            from_js(space_policy_head(genesis.clone(), held(&b, &a, &policy), unmoved()).unwrap())
+                .unwrap();
         assert_eq!(one, other, "a fork must not be settled by arrival order");
+
+        // ⛔⛔ And the founder moves the Space onto a successor key. The retired key stops being
+        // authority; a display revision at or past the pin needs the successor, one below it does not.
+        let successor =
+            WasmEngine::from_identity_seed("did:plc:successor".into(), &identity_seed(3)).unwrap();
+        let moved = founder
+            .sign_space_founder_transition(
+                to_js(&EngineSpaceFounderTransitionDraft {
+                    space_id: space_id.clone(),
+                    prev: None,
+                    at_policy: Some(space_policy_id(policy.clone()).unwrap()),
+                    from_profile_seq: 3,
+                    rotated_at: "2026-08-21T00:00:00.000Z".into(),
+                    next_did: "did:plc:successor".into(),
+                    next_signing_public: successor.signing_public(),
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        let succession = || {
+            let out = js_sys::Array::new();
+            out.push(&moved);
+            JsValue::from(out)
+        };
+        verify_space_founder_transition(
+            moved.clone(),
+            genesis.clone(),
+            JsValue::NULL,
+            JsValue::from(js_sys::Array::new()),
+        )
+        .unwrap();
+        assert_eq!(
+            space_founder_key(genesis.clone(), succession()).unwrap(),
+            successor.signing_public(),
+        );
+        // Below the pin the old revision still stands…
+        verify_space_profile(mine.clone(), genesis.clone(), policy.clone(), succession()).unwrap();
+        // …and at it, the retired key writes nothing while the successor does.
+        let stale = founder
+            .sign_space_profile(to_js(&draft(&space_id, 3)).unwrap())
+            .unwrap();
+        assert!(
+            verify_space_profile(stale, genesis.clone(), policy.clone(), succession()).is_err()
+        );
+        let fresh = successor
+            .sign_space_profile(to_js(&draft(&space_id, 3)).unwrap())
+            .unwrap();
+        verify_space_profile(fresh, genesis.clone(), policy.clone(), succession()).unwrap();
 
         // The same for two rival display revisions.
         let pair = |x: &JsValue, y: &JsValue| {

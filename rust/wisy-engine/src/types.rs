@@ -1286,3 +1286,69 @@ pub struct EngineSpacePolicyDraft {
     /// The keys to authorise. The genesis key is authorised by construction and need not be listed.
     pub managers: Vec<EngineSpaceManager>,
 }
+
+/// One step of a Space's **founding** authority from one key to the next.
+///
+/// ⛔⛔ **Not a policy, and a manager can neither sign one nor be created by one.** A policy adds keys
+/// beside the founder; this retires the founder's own key in favour of a successor. It exists because
+/// an account can move its identity to a new key — channels follow, because they are addressed by DID,
+/// and a Space would not have, because it is addressed by key.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineSpaceFounderTransition {
+    /// Record schema version.
+    pub version: u16,
+    /// Which Space this is about.
+    pub space_id: String,
+    /// The id of the transition this one succeeds, or absent for the first. Also the record's rkey.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev: Option<String>,
+    /// The authority chain's head when this was signed, or absent if the Space had no policy yet.
+    ///
+    /// ⛔⛔ **A waypoint the head walk is required to pass through.** Without it the retired key could
+    /// fork the policy chain at any node below this point — where it genuinely was authority — and
+    /// name itself a manager on the branch it had just made.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_policy: Option<String>,
+    /// The first display revision the retired key may no longer sign.
+    pub from_profile_seq: u64,
+    /// When the signer says they signed it (ISO-8601). ⚠ Display only; no rule reads it.
+    pub rotated_at: String,
+    /// The successor's DID, as claimed. Display only.
+    pub next_did: String,
+    /// The raw Ed25519 key that becomes the founder authority.
+    #[serde(with = "serde_bytes")]
+    pub next_signing_public: Vec<u8>,
+    /// Who signed it, as claimed. Display only.
+    pub signer_did: String,
+    /// The raw Ed25519 key that signed it — the founder authority in force, and nothing else.
+    #[serde(with = "serde_bytes")]
+    pub signer_signing_public: Vec<u8>,
+    /// Ed25519 signature over the transition transcript (64 bytes).
+    #[serde(with = "serde_bytes")]
+    pub signature: Vec<u8>,
+}
+
+/// What a host supplies to sign a founder transition.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineSpaceFounderTransitionDraft {
+    /// Which Space this is about.
+    pub space_id: String,
+    /// The id of the transition being succeeded, or absent to found the succession.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev: Option<String>,
+    /// The authority chain's head right now, or absent if the Space has no policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_policy: Option<String>,
+    /// One past the highest display revision this Space has, so nothing published stops being
+    /// admissible and nothing new can be signed by the key being retired.
+    pub from_profile_seq: u64,
+    /// When it was written (ISO-8601).
+    pub rotated_at: String,
+    /// The successor's DID, as claimed.
+    pub next_did: String,
+    /// The raw Ed25519 key that is to become the founder authority.
+    #[serde(with = "serde_bytes")]
+    pub next_signing_public: Vec<u8>,
+}

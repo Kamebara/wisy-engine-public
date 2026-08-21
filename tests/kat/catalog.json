@@ -341,5 +341,17 @@
     "feeds": "transcript",
     "introducedIn": 5,
     "bytesHex": "17000000776973797c76357c73706163652d706f6c6963792d6964"
+  },
+  {
+    "name": "space-founder",
+    "feeds": "transcript",
+    "introducedIn": 5,
+    "bytesHex": "15000000776973797c76357c73706163652d666f756e646572"
+  },
+  {
+    "name": "space-founder-id",
+    "feeds": "transcript",
+    "introducedIn": 5,
+    "bytesHex": "18000000776973797c76357c73706163652d666f756e6465722d6964"
   }
 ]

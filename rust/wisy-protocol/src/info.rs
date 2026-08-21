@@ -772,6 +772,26 @@ pub const LABELS: &[Label] = &[
         introduced_in: 5,
         retired_in: None,
     },
+    Label {
+        name: "space-founder",
+        head: "wisy|v5|space-founder",
+        feeds: Feeds::Transcript,
+        purpose: "the bytes a Space founder-authority transition signs — the founder retiring their \
+                  own key in favour of a named successor (crate::founding)",
+        inputs: &[],
+        introduced_in: 5,
+        retired_in: None,
+    },
+    Label {
+        name: "space-founder-id",
+        head: "wisy|v5|space-founder-id",
+        feeds: Feeds::Transcript,
+        purpose: "derivation of a founder transition's own name — what the next transition names as \
+                  its predecessor, and what settles two rivals (crate::founding)",
+        inputs: &[],
+        introduced_in: 5,
+        retired_in: None,
+    },
 ];
 
 /// Look a row up by [`Label::name`]. Panics if the name is not registered, or is registered for the
@@ -1313,6 +1333,20 @@ pub fn space_policy_domain() -> &'static str {
 /// turned up in.
 pub fn space_policy_id_domain() -> &'static str {
     domain("space-policy-id")
+}
+
+/// Head of the transcript a Space founder-authority transition signs.
+///
+/// ⚡⚡ **Its own domain, and never the policy one.** A transition and a policy both say *who may
+/// speak for this Space*, and they say it with different force: a policy adds managers, a transition
+/// retires the founder. Sharing a domain would let bytes signed as one be read as the other.
+pub fn space_founder_domain() -> &'static str {
+    domain("space-founder")
+}
+
+/// Head of the derivation of a founder transition's own name.
+pub fn space_founder_id_domain() -> &'static str {
+    domain("space-founder-id")
 }
 
 #[cfg(test)]
