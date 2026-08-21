@@ -30,6 +30,7 @@ const {
   verifySpacePolicy,
   spaceProfileCurrent,
   spacePolicyId,
+  spaceProfileRef,
   spacePolicyHead,
   verifySpaceFounderTransition,
   spaceFounderKey,
@@ -94,7 +95,7 @@ test('a Space is founded, replicated and spoken for through the binding', () => 
     spaceId, prev: null, updatedAt: '2026-08-13T00:00:03.000Z',
     managers: [{ did: 'did:plc:manager', signingPublic: manager.signingPublic() }],
   });
-  verifySpacePolicy(policy, genesis, null, unmoved);
+  verifySpacePolicy(policy, genesis, [policy], unmoved);
   verifySpaceProfile(outsider, genesis, policy, unmoved);
 
   // ⚡⚡ **The fault this replaced.** Two managers both answering one parent is a fork, and both of
@@ -110,18 +111,28 @@ test('a Space is founded, replicated and spoken for through the binding', () => 
     spacePolicyHead(genesis, [theirs, mine, policy], unmoved),
   );
 
-  // ⚠ And a policy naming a parent other than the one it is checked against is refused rather than
-  // spliced on — a fork is two records with the *same* parent, which is a different thing.
-  assert.throws(() => verifySpacePolicy(mine, genesis, null, unmoved), /does not succeed/);
+  // ⚠ A policy whose parent is not held cannot be placed at all — which is unavailability, and has
+  // to read as unavailability rather than as *this Space has no policy*.
+  assert.throws(() => verifySpacePolicy(mine, genesis, [], unmoved), /cannot be read/);
 
   // ⛔⛔ The founder moves the Space onto a successor key. The retired key is authority no longer:
   // a revision below the pin still stands, one at it needs the successor, and a manager cannot sign
   // a transition at all — which is the attack the founder's unconditional place exists to refuse.
-  const successor = Engine.fromIdentitySeed('did:plc:successor', identitySeed(3));
+  //
+  // ⛔⛔ And the successor is the *same account* on a new key. There is no field to type a key into:
+  // the draft carries the two identity records and the engine reads the key off the proved one.
+  const successor = Engine.fromIdentitySeed('did:plc:founder', identitySeed(3));
+  const rotatedAt = '2026-08-21T00:00:00.000Z';
+  const previousIdentity = founder.signIdentityRecord(
+    '2026-08-20T00:00:00.000Z', null, { identitySeq: 1, keys: [] });
+  const nextIdentity = successor.signRotatedIdentityRecord(
+    rotatedAt, null, rotatedAt,
+    founder.attestSuccessor(successor.fingerprints().identity, rotatedAt),
+    { identitySeq: 2, keys: [] });
   const moved = founder.signSpaceFounderTransition({
-    spaceId, prev: null, atPolicy: parent, fromProfileSeq: 3,
-    rotatedAt: '2026-08-21T00:00:00.000Z',
-    nextDid: 'did:plc:successor', nextSigningPublic: successor.signingPublic(),
+    spaceId, prev: null, atPolicy: parent, atProfile: spaceProfileRef(outsider),
+    fromProfileSeq: 3, rotatedAt,
+    previous: previousIdentity, next: nextIdentity,
   });
   verifySpaceFounderTransition(moved, genesis, null, unmoved);
   assert.deepEqual(
@@ -141,14 +152,14 @@ test('a Space is founded, replicated and spoken for through the binding', () => 
   });
   verifySpaceProfile(fresh, genesis, policy, [moved]);
 
-  const grab = manager.signSpaceFounderTransition({
-    spaceId, prev: null, atPolicy: parent, fromProfileSeq: 3,
-    rotatedAt: '2026-08-21T00:03:00.000Z',
-    nextDid: 'did:plc:manager', nextSigningPublic: successor.signingPublic(),
-  });
+  // ⛔ A manager cannot even sign one: the key this handover retires is not theirs.
   assert.throws(
-    () => verifySpaceFounderTransition(grab, genesis, null, unmoved),
-    /not signed by the founder authority/,
+    () => manager.signSpaceFounderTransition({
+      spaceId, prev: null, atPolicy: parent, atProfile: spaceProfileRef(outsider),
+      fromProfileSeq: 3, rotatedAt: '2026-08-21T00:03:00.000Z',
+      previous: previousIdentity, next: nextIdentity,
+    }),
+    /not the one this handover retires/,
   );
 
   // The same rule for two rival display revisions: admissible both, current one, whatever the order.

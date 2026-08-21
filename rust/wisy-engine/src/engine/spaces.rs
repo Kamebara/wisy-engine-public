@@ -104,30 +104,94 @@ impl Engine {
     /// ⚠ **It cannot be undone by signing another one.** Once this is published the key that signed it
     /// is retired, and only the successor may sign what comes next. A caller offering this to somebody
     /// owes them that sentence before the press, not after it.
+    ///
+    /// ⛔⛔ **The successor is read off a proved succession, never off a field.** The draft carries the
+    /// two identity records and this refuses to sign until [`verify_identity_successor`] holds over
+    /// the pair — which is what keeps this the Space half of an identity handover instead of a
+    /// generic transfer of ownership to whatever key was typed in.
     pub fn sign_space_founder_transition(
         &self,
         draft: &EngineSpaceFounderTransitionDraft,
     ) -> Result<EngineSpaceFounderTransition> {
+        let bond = identity_bond(&draft.previous, &draft.next)?;
+        // ⚠ Signing somebody else's handover would be signing a statement about a Space this engine
+        // does not hold the founder key for. It would be refused on reading; refusing to write it is
+        // where a person can still be told why.
+        if bond.signer != self.identity.signing_public() {
+            return Err(EngineError::Invalid(
+                "this device's key is not the one this handover retires",
+            ));
+        }
         let mut transition = SpaceFounderTransition {
             version: founding::SPACE_FOUNDER_VERSION,
             space_id: draft.space_id.clone(),
             prev: draft.prev.clone(),
             at_policy: draft.at_policy.clone(),
+            at_profile: draft.at_profile.clone(),
             from_profile_seq: draft.from_profile_seq,
             rotated_at: draft.rotated_at.clone(),
-            next_did: draft.next_did.clone(),
-            next_signing_public: to_array::<32>(
-                &draft.next_signing_public,
-                "a space successor key must be 32 bytes",
-            )?,
-            signer_did: self.did.clone(),
+            did: bond.did,
+            prev_identity_fp: bond.prev_identity_fp,
+            next_identity_fp: bond.next_identity_fp,
+            next_signing_public: bond.next,
             signer_signing_public: self.identity.signing_public(),
             signature: [0u8; 64],
         };
         transition.signature =
             founding::sign_space_founder_transition(self.identity.signing(), &transition);
-        Ok(from_transition(&transition))
+        Ok(from_transition(&transition, &draft.previous, &draft.next))
     }
+}
+
+/// What the identity records say, once they have been proved to be a succession.
+struct IdentityBond {
+    did: String,
+    prev_identity_fp: String,
+    next_identity_fp: String,
+    signer: [u8; 32],
+    next: [u8; 32],
+}
+
+/// Prove that `next` is the identity `previous` handed over to, and read the two keys off the records
+/// rather than off anybody's claim about them.
+fn identity_bond(
+    previous: &EngineIdentityRecord,
+    next: &EngineIdentityRecord,
+) -> Result<IdentityBond> {
+    let before = verify_identity_record(previous)?;
+    let after = verify_identity_successor(previous, next)?;
+    if previous.did != next.did {
+        return Err(EngineError::Invalid(
+            "a continuing identity record must carry the same DID",
+        ));
+    }
+    Ok(IdentityBond {
+        did: previous.did.clone(),
+        prev_identity_fp: before.identity,
+        next_identity_fp: after.identity,
+        signer: to_array::<32>(&previous.signing_public, "an identity key must be 32 bytes")?,
+        next: to_array::<32>(&next.signing_public, "an identity key must be 32 bytes")?,
+    })
+}
+
+/// Whether the transition's own fields are the handover the records beside it prove.
+///
+/// ⚠ The signature covers the fields, so this is not *do the records agree with the signer* — it is
+/// *is the thing the signer signed the thing these records are*. A swapped record fails here rather
+/// than being believed.
+fn bond_holds(t: &EngineSpaceFounderTransition) -> Result<()> {
+    let bond = identity_bond(&t.previous, &t.next)?;
+    let matches = bond.did == t.did
+        && bond.prev_identity_fp == t.prev_identity_fp
+        && bond.next_identity_fp == t.next_identity_fp
+        && bond.signer.as_slice() == t.signer_signing_public.as_slice()
+        && bond.next.as_slice() == t.next_signing_public.as_slice();
+    if !matches {
+        return Err(EngineError::Invalid(
+            "a space founder transition does not name the handover the records beside it prove",
+        ));
+    }
+    Ok(())
 }
 
 /// Verify a Space genesis and return the id it derives to.
@@ -166,15 +230,20 @@ pub fn verify_space_profile(
     let space_id = space::verify_space_genesis(&genesis).map_err(space_refused)?;
     let policy = policy.map(to_policy).transpose()?;
     let profile = to_profile(profile)?;
-    let held = to_transitions(succession)?;
-    let chain = founding::space_founder_chain(&space_id, &genesis.founder_signing_public, &held);
-    let founder = founding::space_founder_key_at_profile_seq(
+    let chain = settled(&space_id, &genesis, succession)?;
+    space::space_profile_admissible(
+        &profile,
+        &space_id,
         &genesis.founder_signing_public,
-        &chain,
-        profile.seq,
-    );
-    let authority = space::space_authority(&founder, policy.as_ref());
-    space::verify_space_profile(&profile, &space_id, &authority).map_err(space_refused)
+        &chain.iter().collect::<Vec<_>>(),
+        policy.as_ref(),
+    )
+    .map_err(space_refused)
+}
+
+/// A display revision's own name — how a founder transition names the revision it pinned.
+pub fn space_profile_ref(profile: &EngineSpaceProfile) -> Result<String> {
+    Ok(space::space_profile_ref(&to_profile(profile)?))
 }
 
 /// Whether a display record is a well-formed profile signed by the key it carries, and which Space it
@@ -202,26 +271,30 @@ pub fn space_profile_current(held: &[EngineSpaceProfile]) -> Result<Option<Engin
 /// Authority is only ever handed on by somebody who already had it: the root policy is signed by the
 /// genesis key, and every later one by a key its parent authorised.
 ///
-/// ⚠⚠ **This answers *may this link be written now*, and only that.** The founder key it measures
-/// against is the one in force today, so a link signed before a founder transition — legitimately, by
-/// the key that then held the Space — is refused here. Whether such a link is on the chain is a
-/// question about the whole set, and [`space_policy_head`] is the only thing that answers it.
+/// ⛔⛔ **It takes the whole set of policies, not the parent, and that is a correctness point.** The
+/// founder key a link is measured against is the one that held the Space **where that link sits** —
+/// so the earlier shape, which measured every link against the key in force *today*, refused a
+/// Space's entire history the moment its founder handed it on. A succession that erases what it
+/// succeeds is not a succession.
+///
+/// ⚠ A link hanging off a node above the pinned waypoint is refused rather than merely left off the
+/// head: the retired key was genuine authority at every one of those nodes.
 pub fn verify_space_policy(
     policy: &EngineSpacePolicy,
     genesis: &EngineSpaceGenesis,
-    parent: Option<&EngineSpacePolicy>,
+    held: &[EngineSpacePolicy],
     succession: &[EngineSpaceFounderTransition],
 ) -> Result<()> {
     let genesis = to_genesis(genesis)?;
     let space_id = space::verify_space_genesis(&genesis).map_err(space_refused)?;
-    let parent = parent.map(to_policy).transpose()?;
-    let held = to_transitions(succession)?;
-    let chain = founding::space_founder_chain(&space_id, &genesis.founder_signing_public, &held);
-    space::verify_space_policy(
+    let policies: Vec<SpacePolicy> = held.iter().map(to_policy).collect::<Result<_>>()?;
+    let chain = settled(&space_id, &genesis, succession)?;
+    space::space_policy_admissible(
         &to_policy(policy)?,
         &space_id,
-        &founding::space_founder_key(&genesis.founder_signing_public, &chain),
-        parent.as_ref(),
+        &genesis.founder_signing_public,
+        &policies,
+        &chain.iter().collect::<Vec<_>>(),
     )
     .map_err(space_refused)
 }
@@ -231,21 +304,27 @@ pub fn verify_space_policy(
 /// ⛔⛔ The signer is compared against the **founder key alone**. A manager who could sign one would be
 /// able to hand the Space to themselves, which is the exact attack the founder's unconditional place
 /// in the authority exists to prevent.
+///
+/// ⛔⛔ **And the identity handover it names is re-proved here**, from the two records the transition
+/// carries. Trusting the signer to have checked would be trusting the very key this record retires.
 pub fn verify_space_founder_transition(
     transition: &EngineSpaceFounderTransition,
     genesis: &EngineSpaceGenesis,
     parent: Option<&EngineSpaceFounderTransition>,
     succession: &[EngineSpaceFounderTransition],
 ) -> Result<()> {
+    bond_holds(transition)?;
     let genesis = to_genesis(genesis)?;
     let space_id = space::verify_space_genesis(&genesis).map_err(space_refused)?;
     let parent = parent.map(to_transition).transpose()?;
-    let held = to_transitions(succession)?;
-    let chain = founding::space_founder_chain(&space_id, &genesis.founder_signing_public, &held);
+    let chain = settled(&space_id, &genesis, succession)?;
     founding::verify_space_founder_transition(
         &to_transition(transition)?,
         &space_id,
-        &founding::space_founder_key(&genesis.founder_signing_public, &chain),
+        &founding::space_founder_key(
+            &genesis.founder_signing_public,
+            &chain.iter().collect::<Vec<_>>(),
+        ),
         parent.as_ref(),
     )
     .map_err(space_refused)
@@ -256,6 +335,7 @@ pub fn verify_space_founder_transition(
 pub fn verify_space_founder_transition_record(
     transition: &EngineSpaceFounderTransition,
 ) -> Result<String> {
+    bond_holds(transition)?;
     founding::verify_space_founder_transition_record(&to_transition(transition)?)
         .map_err(space_refused)
 }
@@ -271,15 +351,20 @@ pub fn space_founder_transition_id(transition: &EngineSpaceFounderTransition) ->
 ///
 /// ⚡⚡ **The one place this is computed.** Assembling it anywhere else is how a caller ends up
 /// authorising a retired key, and the mistake makes no noise: every signature still verifies.
+/// ⚠ Contested is a refusal, not a key. Two transitions naming different successors cannot be
+/// settled by arithmetic — see [`wisy_protocol::founding::space_founder_chain`] — and answering with
+/// the key in force *before* the contest would be answering with the retired one.
 pub fn space_founder_key(
     genesis: &EngineSpaceGenesis,
     held: &[EngineSpaceFounderTransition],
 ) -> Result<Vec<u8>> {
-    let genesis = to_genesis(genesis)?;
-    let space_id = space::verify_space_genesis(&genesis).map_err(space_refused)?;
-    let held = to_transitions(held)?;
-    let chain = founding::space_founder_chain(&space_id, &genesis.founder_signing_public, &held);
-    Ok(founding::space_founder_key(&genesis.founder_signing_public, &chain).to_vec())
+    let g = to_genesis(genesis)?;
+    let space_id = space::verify_space_genesis(&g).map_err(space_refused)?;
+    let chain = settled(&space_id, &g, held)?;
+    Ok(
+        founding::space_founder_key(&g.founder_signing_public, &chain.iter().collect::<Vec<_>>())
+            .to_vec(),
+    )
 }
 
 /// The succession in force, oldest first — what a host publishes against, and what it shows a person.
@@ -287,15 +372,30 @@ pub fn space_founder_chain(
     genesis: &EngineSpaceGenesis,
     held: &[EngineSpaceFounderTransition],
 ) -> Result<Vec<EngineSpaceFounderTransition>> {
-    let genesis = to_genesis(genesis)?;
-    let space_id = space::verify_space_genesis(&genesis).map_err(space_refused)?;
-    let held = to_transitions(held)?;
-    Ok(
-        founding::space_founder_chain(&space_id, &genesis.founder_signing_public, &held)
-            .into_iter()
-            .map(from_transition)
-            .collect(),
-    )
+    let g = to_genesis(genesis)?;
+    let space_id = space::verify_space_genesis(&g).map_err(space_refused)?;
+    let chain = settled(&space_id, &g, held)?;
+    // ⓘ Answered as the records that were handed in — in chain order, so a caller applying the
+    // positions in sequence gets them in the sequence they happened — and so the identity evidence
+    // travels back out with them.
+    chain
+        .iter()
+        .map(|step| {
+            let want = founding::space_founder_transition_id(step);
+            held.iter()
+                .find(|t| transition_id_of(t).as_deref() == Some(want.as_str()))
+                .cloned()
+                .ok_or(EngineError::Invalid(
+                    "a settled transition is not among the records it was settled from",
+                ))
+        })
+        .collect()
+}
+
+fn transition_id_of(t: &EngineSpaceFounderTransition) -> Option<String> {
+    to_transition(t)
+        .ok()
+        .map(|t| founding::space_founder_transition_id(&t))
 }
 
 /// Whether an authority record is a well-formed policy signed by the key it carries, and which Space
@@ -334,16 +434,39 @@ pub fn space_policy_head(
     let genesis = to_genesis(genesis)?;
     let space_id = space::verify_space_genesis(&genesis).map_err(space_refused)?;
     let policies: Vec<SpacePolicy> = held.iter().map(to_policy).collect::<Result<_>>()?;
-    let transitions = to_transitions(succession)?;
-    let chain =
-        founding::space_founder_chain(&space_id, &genesis.founder_signing_public, &transitions);
+    let chain = settled(&space_id, &genesis, succession)?;
     Ok(space::space_policy_head(
         &space_id,
         &genesis.founder_signing_public,
         &policies,
-        &chain,
+        &chain.iter().collect::<Vec<_>>(),
     )
     .map(from_policy))
+}
+
+/// The succession in force: every transition whose identity handover holds, walked to a settled
+/// chain, or a refusal if the chain is contested.
+///
+/// ⚡⚡ **One place, because getting it wrong is silent.** A caller that assembled this itself and
+/// dropped a transition would authorise a retired key while every signature still verified.
+///
+/// ⚠ A transition whose carried records do not prove the handover it names is **not on the chain**,
+/// the same way one signed by the wrong key is not — holding a record is not honouring it. It is not
+/// an error, because making it one would let a single junk record in a repository brick every Space
+/// its owner ever founded.
+fn settled(
+    space_id: &str,
+    genesis: &SpaceGenesis,
+    succession: &[EngineSpaceFounderTransition],
+) -> Result<Vec<SpaceFounderTransition>> {
+    let held: Vec<SpaceFounderTransition> = succession
+        .iter()
+        .filter(|t| bond_holds(t).is_ok())
+        .map(to_transition)
+        .collect::<Result<_>>()?;
+    let chain = founding::space_founder_chain(space_id, &genesis.founder_signing_public, &held)
+        .map_err(space_refused)?;
+    Ok(chain.into_iter().cloned().collect())
 }
 
 fn space_refused(refusal: SpaceRefusal) -> EngineError {
@@ -455,14 +578,16 @@ fn to_transition(t: &EngineSpaceFounderTransition) -> Result<SpaceFounderTransit
         space_id: t.space_id.clone(),
         prev: t.prev.clone(),
         at_policy: t.at_policy.clone(),
+        at_profile: t.at_profile.clone(),
         from_profile_seq: t.from_profile_seq,
         rotated_at: t.rotated_at.clone(),
-        next_did: t.next_did.clone(),
+        did: t.did.clone(),
+        prev_identity_fp: t.prev_identity_fp.clone(),
+        next_identity_fp: t.next_identity_fp.clone(),
         next_signing_public: to_array::<32>(
             &t.next_signing_public,
             "a space successor key must be 32 bytes",
         )?,
-        signer_did: t.signer_did.clone(),
         signer_signing_public: to_array::<32>(
             &t.signer_signing_public,
             "a space signer key must be 32 bytes",
@@ -471,24 +596,28 @@ fn to_transition(t: &EngineSpaceFounderTransition) -> Result<SpaceFounderTransit
     })
 }
 
-fn from_transition(t: &SpaceFounderTransition) -> EngineSpaceFounderTransition {
+fn from_transition(
+    t: &SpaceFounderTransition,
+    previous: &EngineIdentityRecord,
+    next: &EngineIdentityRecord,
+) -> EngineSpaceFounderTransition {
     EngineSpaceFounderTransition {
         version: t.version,
         space_id: t.space_id.clone(),
         prev: t.prev.clone(),
         at_policy: t.at_policy.clone(),
+        at_profile: t.at_profile.clone(),
         from_profile_seq: t.from_profile_seq,
         rotated_at: t.rotated_at.clone(),
-        next_did: t.next_did.clone(),
+        did: t.did.clone(),
+        prev_identity_fp: t.prev_identity_fp.clone(),
+        next_identity_fp: t.next_identity_fp.clone(),
         next_signing_public: t.next_signing_public.to_vec(),
-        signer_did: t.signer_did.clone(),
         signer_signing_public: t.signer_signing_public.to_vec(),
         signature: t.signature.to_vec(),
+        previous: previous.clone(),
+        next: next.clone(),
     }
-}
-
-fn to_transitions(held: &[EngineSpaceFounderTransition]) -> Result<Vec<SpaceFounderTransition>> {
-    held.iter().map(to_transition).collect()
 }
 
 fn to_managers(managers: &[EngineSpaceManager]) -> Result<Vec<SpaceManager>> {

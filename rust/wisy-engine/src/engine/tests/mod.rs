@@ -25,6 +25,7 @@ mod quotes;
 mod recovery;
 mod restart;
 mod self_index;
+mod spaces;
 mod transition;
 
 /// The ordinary channel these tests run in: [`default_policy`] with the door open.

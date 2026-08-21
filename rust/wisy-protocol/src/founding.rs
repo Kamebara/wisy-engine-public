@@ -92,9 +92,18 @@ pub struct SpaceFounderTransition {
     /// ⛔⛔ **A waypoint the head walk must pass through**, which is what stops the retired key from
     /// forking the chain below this point. See the module note.
     pub at_policy: Option<String>,
+    /// The display revision current when this was signed, by [`crate::space::space_profile_id`], or
+    /// `None` if the Space had no profile yet.
+    ///
+    /// ⛔⛔ **The same waypoint for the other chain, and it is not optional reasoning.**
+    /// [`Self::from_profile_seq`] protects every revision *above* the transition and nothing *at* it
+    /// — the current revision sits one below, which is still the retired key's own seq to sign. So
+    /// the retired key publishes a rival at that seq and the display tiebreak decides what the Space
+    /// is called, for ever, with every other rule satisfied.
+    pub at_profile: Option<String>,
     /// The first display revision the retired key may no longer sign.
     ///
-    /// ⚡ Set by the signer to one past the highest `seq` they know of, so nothing already published
+    /// ⚡ Set by the signer to one past [`Self::at_profile`]'s `seq`, so nothing already published
     /// stops being admissible and nothing new can be signed by the key being retired.
     ///
     /// ⚠ Never decreases along the chain — a later transition that reached backwards would hand the
@@ -105,12 +114,26 @@ pub struct SpaceFounderTransition {
     /// ⚠ Display only, exactly like every other timestamp in this crate. No rule reads it; a
     /// signed clock is a claim by the signer, and both positions above are checkable instead.
     pub rotated_at: String,
-    /// The successor's DID, as claimed. ⚠ Display only — authority here is a key.
-    pub next_did: String,
-    /// The key that becomes the founder authority.
+    /// The account this moves **within**.
+    ///
+    /// ⛔⛔ **One DID, not a giver and a receiver.** This record is the Space half of an identity
+    /// handover ([`crate::identity`]) and nothing else: the account keeps its DID and changes its
+    /// key, and the Space has to follow. A second DID here would be a Space *sale* — a different
+    /// feature, with a different consent question, that nobody has asked for and that this record
+    /// must not quietly become.
+    pub did: String,
+    /// The identity fingerprint being retired — the `prevIdentityFp` of the very rotation this
+    /// continues.
+    pub prev_identity_fp: String,
+    /// The identity fingerprint taking over.
+    ///
+    /// ⚡ Together with [`Self::prev_identity_fp`] this names the exact handover, so a reader holding
+    /// the two identity records can check that this transition is the Space half of *that* rotation
+    /// rather than a key the signer simply typed in.
+    pub next_identity_fp: String,
+    /// The key that becomes the founder authority. **Read off the successor's identity record**, and
+    /// never a free choice — see the module note.
     pub next_signing_public: [u8; 32],
-    /// Who signed it, as claimed. Display only.
-    pub signer_did: String,
     /// The key that signed. **Must be the founder authority in force**, and nothing else.
     pub signer_signing_public: [u8; 32],
     /// The signature over [`space_founder_transcript`].
@@ -124,11 +147,13 @@ pub fn space_founder_transcript(t: &SpaceFounderTransition) -> Vec<u8> {
         .text(&t.space_id)
         .opt_text(t.prev.as_deref())
         .opt_text(t.at_policy.as_deref())
+        .opt_text(t.at_profile.as_deref())
         .u64(t.from_profile_seq)
         .text(&t.rotated_at)
-        .text(&t.next_did)
+        .text(&t.did)
+        .text(&t.prev_identity_fp)
+        .text(&t.next_identity_fp)
         .field(&t.next_signing_public)
-        .text(&t.signer_did)
         .field(&t.signer_signing_public)
         .into_bytes()
 }
@@ -225,35 +250,67 @@ pub fn verify_space_founder_transition(
 /// The succession in force, computed from every transition held for the Space.
 ///
 /// ⚡⚡ **A walk over the set, never a memory of arrival order** — the same shape as
-/// [`crate::space::space_policy_head`], and the same reason. Start at the root, and at each step take
-/// the admissible successor with the lowest [`space_founder_transition_id`]. Returned oldest first,
-/// so a caller can apply the positions in order.
+/// [`crate::space::space_policy_head`], and the same reason. Start at the root and take the
+/// admissible successor at each step. Returned oldest first, so a caller can apply the positions in
+/// order.
+///
+/// ## ⛔⛔ Where this stops being the policy walk
+///
+/// The policy chain settles a fork by lowest id, and that is fair there: the rivals were signed by
+/// **different** keys the parent authorised, and none of them can produce a third. Here every rival
+/// at a step is signed by the **same** key — the founder in force — and [`SpaceFounderTransition`]
+/// carries a free-form `rotated_at` inside its transcript. ⇒ a few hundred re-signings buy an id
+/// below any target, so *whoever holds that key wins whatever the arithmetic is*. A retired or
+/// compromised founding key would simply take the Space back, and the record would have moved
+/// nothing.
+///
+/// ⇒ **rivals that name the same successor settle; rivals that name different successors are a
+/// contest, and a contest has no answer.** The first case is one founder on two machines with one
+/// intention, and picking either lands every reader on the same key. The second is two intentions,
+/// and choosing between them is choosing the forgery half the time.
+///
+/// ⚠ **The honest residual, and it is real: a compromised founding key can freeze a Space.** It can
+/// publish one rival transition naming a key of its own, and the founder authority becomes
+/// unreadable for everybody. That is a denial, not a theft, and the alternative on offer was theft —
+/// but it is a residual, not a solved problem, and settling it needs an authority outside these
+/// records to say which of two signatures the account meant.
 pub fn space_founder_chain<'a>(
     space_id: &str,
     genesis_key: &[u8; 32],
     held: &'a [SpaceFounderTransition],
-) -> Vec<&'a SpaceFounderTransition> {
+) -> Result<Vec<&'a SpaceFounderTransition>> {
     let mut chain: Vec<&'a SpaceFounderTransition> = Vec::new();
     let mut founder = *genesis_key;
     // Bounded by the records held, and each step consumes at least one. A cycle is impossible anyway:
     // a transition's id covers the parent it names.
     for _ in 0..held.len() {
-        let next = held
+        let admissible: Vec<&'a SpaceFounderTransition> = held
             .iter()
             .filter(|c| {
                 verify_space_founder_transition(c, space_id, &founder, chain.last().copied())
                     .is_ok()
             })
-            .min_by_key(|c| space_founder_transition_id(c));
-        match next {
-            Some(step) => {
-                founder = step.next_signing_public;
-                chain.push(step);
-            }
-            None => break,
+            .collect();
+        let Some(first) = admissible.first() else {
+            break;
+        };
+        // ⓘ The identity fingerprint is compared as well as the key, so two transitions handing to
+        // one signing key under two different identities are still two intentions.
+        let meant = (first.next_signing_public, first.next_identity_fp.as_str());
+        if admissible
+            .iter()
+            .any(|c| (c.next_signing_public, c.next_identity_fp.as_str()) != meant)
+        {
+            return Err(SpaceRefusal::SuccessionContested);
         }
+        let step = admissible
+            .into_iter()
+            .min_by_key(|c| space_founder_transition_id(c))
+            .expect("checked non-empty");
+        founder = step.next_signing_public;
+        chain.push(step);
     }
-    chain
+    Ok(chain)
 }
 
 /// The founder authority in force: the genesis key until a settled transition moves it.
@@ -281,6 +338,24 @@ pub fn space_founder_key_at_profile_seq(
         }
     }
     key
+}
+
+/// Each transition on the chain paired with the key it **retired**, oldest first.
+///
+/// ⚡ The pair is what a positional rule needs and what a caller cannot assemble from the chain
+/// alone: a transition names the key it hands *to*, and every rule about what a retired key may still
+/// have written is about the key it took *from*.
+pub fn space_founder_steps<'a>(
+    genesis_key: &[u8; 32],
+    chain: &[&'a SpaceFounderTransition],
+) -> Vec<(&'a SpaceFounderTransition, [u8; 32])> {
+    let mut retired = *genesis_key;
+    let mut steps = Vec::with_capacity(chain.len());
+    for t in chain {
+        steps.push((*t, retired));
+        retired = t.next_signing_public;
+    }
+    steps
 }
 
 /// Every key that has held this Space's founding authority, genesis first, current last.
@@ -339,21 +414,73 @@ mod tests {
         from_profile_seq: u64,
         rotated_at: &str,
     ) -> SpaceFounderTransition {
+        transition_at(
+            signer,
+            next,
+            space_id,
+            parent,
+            from_profile_seq,
+            None,
+            rotated_at,
+        )
+    }
+
+    fn transition_at(
+        signer: &Ed25519KeyPair,
+        next: &Ed25519KeyPair,
+        space_id: &str,
+        parent: Option<&SpaceFounderTransition>,
+        from_profile_seq: u64,
+        at_profile: Option<String>,
+        rotated_at: &str,
+    ) -> SpaceFounderTransition {
         let mut t = SpaceFounderTransition {
             version: SPACE_FOUNDER_VERSION,
             space_id: space_id.to_string(),
             prev: parent.map(space_founder_transition_id),
             at_policy: None,
+            at_profile,
             from_profile_seq,
             rotated_at: rotated_at.to_string(),
-            next_did: "did:plc:founder".to_string(),
+            did: "did:plc:founder".to_string(),
+            prev_identity_fp: format!("fp-{}", signer.public_bytes()[0]),
+            next_identity_fp: format!("fp-{}", next.public_bytes()[0]),
             next_signing_public: next.public_bytes(),
-            signer_did: "did:plc:founder".to_string(),
             signer_signing_public: signer.public_bytes(),
             signature: [0u8; 64],
         };
         t.signature = sign_space_founder_transition(signer, &t);
         t
+    }
+
+    fn profile_by(
+        k: &Ed25519KeyPair,
+        space_id: &str,
+        seq: u64,
+        name: &str,
+        updated_at: &str,
+    ) -> crate::space::SpaceProfile {
+        let mut p = crate::space::SpaceProfile {
+            version: crate::space::SPACE_PROFILE_VERSION,
+            space_id: space_id.to_string(),
+            seq,
+            updated_at: updated_at.to_string(),
+            name: name.to_string(),
+            description: None,
+            logo: None,
+            about: None,
+            cover: None,
+            accent: None,
+            tags: Vec::new(),
+            language: None,
+            listed: true,
+            filing: crate::space::SpaceFiling::Open,
+            signer_did: "did:plc:founder".to_string(),
+            signer_signing_public: k.public_bytes(),
+            signature: [0u8; 64],
+        };
+        p.signature = crate::space::sign_space_profile(k, &p);
+        p
     }
 
     #[test]
@@ -372,7 +499,7 @@ mod tests {
             "2026-08-21T00:00:00.000Z",
         );
         let held = [t.clone()];
-        let chain = space_founder_chain(&id, &g.founder_signing_public, &held);
+        let chain = space_founder_chain(&id, &g.founder_signing_public, &held).unwrap();
         assert_eq!(chain.len(), 1);
 
         let now = space_founder_key(&g.founder_signing_public, &chain);
@@ -419,7 +546,9 @@ mod tests {
             verify_space_founder_transition(&grab, &id, &g.founder_signing_public, None),
             Err(SpaceRefusal::NotTheFounder)
         );
-        assert!(space_founder_chain(&id, &g.founder_signing_public, &[grab]).is_empty());
+        assert!(space_founder_chain(&id, &g.founder_signing_public, &[grab])
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -448,7 +577,7 @@ mod tests {
             "2026-08-21T01:00:00.000Z",
         );
         let held = [first.clone(), again.clone()];
-        let chain = space_founder_chain(&id, &g.founder_signing_public, &held);
+        let chain = space_founder_chain(&id, &g.founder_signing_public, &held).unwrap();
         assert_eq!(chain, vec![&first]);
         assert_eq!(
             space_founder_key(&g.founder_signing_public, &chain),
@@ -474,7 +603,7 @@ mod tests {
             "2026-08-21T00:00:00.000Z",
         );
         let held = [t];
-        let chain = space_founder_chain(&id, &g.founder_signing_public, &held);
+        let chain = space_founder_chain(&id, &g.founder_signing_public, &held).unwrap();
 
         for seq in 0..5 {
             assert_eq!(
@@ -523,31 +652,27 @@ mod tests {
     }
 
     #[test]
-    fn two_successors_land_on_one_key_whichever_order_they_are_read_in() {
-        // ⚡⚡ A founder signing twice — two machines, or one of them lost — has forked their own
-        // succession, and both signatures are real. Settlement is arithmetic, not arrival order.
+    fn two_successors_are_a_contest_and_a_contest_is_not_settled() {
+        // ⚡⚡ This test used to assert the opposite — lowest id wins — and that was the defect. Both
+        // rivals are signed by *one* key, so that key can mint siblings until one lands below any
+        // target, and an arithmetic rule is a rule its holder wins. Named here as well as at
+        // `space_founder_chain` because the wrong version of it read perfectly reasonably.
         let founder = key(1);
         let g = genesis_by(&founder);
         let id = verify_space_genesis(&g).unwrap();
 
         let phone = transition(&founder, &key(2), &id, None, 5, "2026-08-21T00:00:00.000Z");
         let laptop = transition(&founder, &key(3), &id, None, 5, "2026-08-21T00:00:01.000Z");
-        let winner = if space_founder_transition_id(&phone) < space_founder_transition_id(&laptop) {
-            &phone
-        } else {
-            &laptop
-        };
 
-        let forwards = [phone.clone(), laptop.clone()];
-        let backwards = [laptop.clone(), phone.clone()];
-        assert_eq!(
-            space_founder_chain(&id, &g.founder_signing_public, &forwards),
-            vec![winner]
-        );
-        assert_eq!(
-            space_founder_chain(&id, &g.founder_signing_public, &backwards),
-            vec![winner]
-        );
+        for held in [
+            [phone.clone(), laptop.clone()],
+            [laptop.clone(), phone.clone()],
+        ] {
+            assert_eq!(
+                space_founder_chain(&id, &g.founder_signing_public, &held),
+                Err(SpaceRefusal::SuccessionContested)
+            );
+        }
     }
 
     #[test]
@@ -588,6 +713,206 @@ mod tests {
         assert_eq!(
             verify_space_founder_transition_record(&moved),
             Err(SpaceRefusal::NotSignedByItsOwnKey)
+        );
+    }
+
+    #[test]
+    fn a_successor_can_write_the_first_policy_a_space_ever_had() {
+        // ⛔⛔ A Space founded and never configured, then handed on. There is no policy to pin, so the
+        // transition names none — and the head walk has to apply it at the root anyway, or the
+        // successor owns a Space they can never name a manager in.
+        use crate::space::{space_policy_head, SpaceManager, SpacePolicy, SPACE_POLICY_VERSION};
+
+        let founder = key(1);
+        let successor = key(2);
+        let g = genesis_by(&founder);
+        let id = verify_space_genesis(&g).unwrap();
+
+        let t = transition(
+            &founder,
+            &successor,
+            &id,
+            None,
+            1,
+            "2026-08-21T00:00:00.000Z",
+        );
+        let held = [t];
+        let chain = space_founder_chain(&id, &g.founder_signing_public, &held).unwrap();
+        assert_eq!(chain.len(), 1);
+
+        let mut first = SpacePolicy {
+            version: SPACE_POLICY_VERSION,
+            space_id: id.clone(),
+            prev: None,
+            updated_at: "2026-08-21T01:00:00.000Z".to_string(),
+            managers: vec![SpaceManager {
+                did: "did:plc:helper".to_string(),
+                signing_public: key(4).public_bytes(),
+            }],
+            signer_did: "did:plc:founder".to_string(),
+            signer_signing_public: successor.public_bytes(),
+            signature: [0u8; 64],
+        };
+        first.signature = crate::space::sign_space_policy(&successor, &first);
+
+        let policies = [first.clone()];
+        assert_eq!(
+            space_policy_head(&id, &g.founder_signing_public, &policies, &chain),
+            Some(&first),
+            "the successor holds the Space, so the first policy it writes is the chain's root",
+        );
+    }
+
+    #[test]
+    fn a_retired_key_cannot_ground_a_lower_id_sibling_and_take_the_space_back() {
+        // ⛔⛔ Settling siblings by lowest id is safe where every sibling was signed by *different*
+        // authorised keys — a fork among equals. Here both siblings are signed by the same key, and
+        // that key can mint as many as it likes: `rotated_at` is free-form and inside the transcript,
+        // so a few hundred tries buy an id below any target. ⇒ arithmetic cannot settle this, and
+        // agreeing on the successor is the only thing that makes two siblings the same answer.
+        let founder = key(1);
+        let successor = key(2);
+        let thief = key(9);
+        let g = genesis_by(&founder);
+        let id = verify_space_genesis(&g).unwrap();
+
+        let real = transition(
+            &founder,
+            &successor,
+            &id,
+            None,
+            5,
+            "2026-08-21T00:00:00.000Z",
+        );
+        let target = space_founder_transition_id(&real);
+
+        let mut ground = None;
+        for n in 0..4096u32 {
+            let stamp = format!("2026-08-21T00:00:00.{n:03}Z");
+            let rival = transition(&founder, &thief, &id, None, 5, &stamp);
+            if space_founder_transition_id(&rival) < target {
+                ground = Some(rival);
+                break;
+            }
+        }
+        let rival = ground.expect("a lower id is a few hundred tries away, which is the point");
+
+        // ⚠ It does not settle onto the real successor either. Two signed statements naming two
+        // different keys is a contested succession, and picking one of them is picking a forgery half
+        // the time — so the Space's founding authority is **unavailable** until it is not contested.
+        for held in [[real.clone(), rival.clone()], [rival.clone(), real.clone()]] {
+            assert_eq!(
+                space_founder_chain(&id, &g.founder_signing_public, &held),
+                Err(SpaceRefusal::SuccessionContested),
+                "a contested step refuses rather than choosing a side",
+            );
+        }
+    }
+
+    #[test]
+    fn two_identical_intentions_still_settle() {
+        // ⚡ The legitimate fork the settlement rule exists for: one founder, two machines, one
+        // successor. They agree about the key, so they are the same answer and the walk takes one.
+        let founder = key(1);
+        let successor = key(2);
+        let g = genesis_by(&founder);
+        let id = verify_space_genesis(&g).unwrap();
+
+        let phone = transition(
+            &founder,
+            &successor,
+            &id,
+            None,
+            5,
+            "2026-08-21T00:00:00.000Z",
+        );
+        let laptop = transition(
+            &founder,
+            &successor,
+            &id,
+            None,
+            5,
+            "2026-08-21T00:00:01.000Z",
+        );
+        let winner = if space_founder_transition_id(&phone) < space_founder_transition_id(&laptop) {
+            phone.clone()
+        } else {
+            laptop.clone()
+        };
+
+        for held in [
+            [phone.clone(), laptop.clone()],
+            [laptop.clone(), phone.clone()],
+        ] {
+            let chain = space_founder_chain(&id, &g.founder_signing_public, &held).unwrap();
+            assert_eq!(chain, vec![&winner]);
+            assert_eq!(
+                space_founder_key(&g.founder_signing_public, &chain),
+                successor.public_bytes()
+            );
+        }
+    }
+
+    #[test]
+    fn a_retired_key_cannot_rename_the_space_by_rivalling_the_revision_it_left_behind() {
+        // ⛔⛔ `from_profile_seq` alone protects everything *above* the transition and nothing at it.
+        // The current revision sits at `from_profile_seq - 1`, which is still the retired key's to
+        // sign — so it publishes a rival at that same seq, grinds the id below the real one, and
+        // `space_profile_current` breaks the tie in the thief's favour. The Space keeps its old key's
+        // name for ever, and the successor cannot outbid it without raising the seq.
+        use crate::space::{
+            space_profile_admissible, space_profile_current, space_profile_id, space_profile_ref,
+        };
+
+        let founder = key(1);
+        let successor = key(2);
+        let g = genesis_by(&founder);
+        let id = verify_space_genesis(&g).unwrap();
+
+        let real = profile_by(&founder, &id, 4, "Sound Garden", "2026-08-20T00:00:00.000Z");
+        let t = transition_at(
+            &founder,
+            &successor,
+            &id,
+            None,
+            5,
+            Some(space_profile_ref(&real)),
+            "2026-08-21T00:00:00.000Z",
+        );
+        let held = [t.clone()];
+        let chain = space_founder_chain(&id, &g.founder_signing_public, &held).unwrap();
+
+        let target = space_profile_id(&real);
+        let mut ground = None;
+        for n in 0..4096u32 {
+            let stamp = format!("2026-08-20T00:00:00.{n:03}Z");
+            let rival = profile_by(&founder, &id, 4, "Seized", &stamp);
+            if space_profile_id(&rival) < target {
+                ground = Some(rival);
+                break;
+            }
+        }
+        let rival = ground.expect("a lower id is a few hundred tries away");
+
+        space_profile_admissible(&real, &id, &g.founder_signing_public, &chain, None)
+            .expect("the pinned revision is one the retired key really wrote");
+        assert_eq!(
+            space_profile_admissible(&rival, &id, &g.founder_signing_public, &chain, None).err(),
+            Some(SpaceRefusal::NotThePinnedRevision),
+            "the retired key's history is what it already wrote, not what it can write beside it",
+        );
+
+        // ⓘ And once the rival is refused rather than merely out-ranked, the tiebreak never sees it —
+        // which matters because the tiebreak would have handed it the Space's name.
+        let admitted: Vec<_> = [real.clone(), rival]
+            .into_iter()
+            .filter(|p| {
+                space_profile_admissible(p, &id, &g.founder_signing_public, &chain, None).is_ok()
+            })
+            .collect();
+        assert_eq!(
+            space_profile_current(&admitted).map(space_profile_id),
+            Some(target),
         );
     }
 

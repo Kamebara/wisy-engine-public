@@ -1014,27 +1014,34 @@ pub fn space_profile_current(held_json: String) -> Result<String, WisyError> {
 /// Authority is only ever handed on by somebody who already had it: the root policy is signed by the
 /// genesis key, and every later one by a key its parent authorised.
 ///
-/// ⚠⚠ **It answers *may this link be written now*.** The founder key it measures against is the one in
-/// force today; whether a link signed before a founder transition is on the chain is
-/// `space_policy_head`'s question and only its.
+/// ⛔⛔ **It takes every policy held, not the parent.** The founder key a link is measured against is
+/// the one that held the Space *where that link sits*, so passing the parent alone forced the caller
+/// to guess — and guessing the key in force today refuses a Space's whole history the moment its
+/// founder hands it on.
 #[uniffi::export]
 pub fn verify_space_policy(
     policy_json: String,
     genesis_json: String,
-    parent_json: Option<String>,
+    held_json: String,
     succession_json: String,
 ) -> Result<(), WisyError> {
     let policy: engine::EngineSpacePolicy = parse(&policy_json)?;
     let genesis: engine::EngineSpaceGenesis = parse(&genesis_json)?;
-    let parent: Option<engine::EngineSpacePolicy> =
-        parent_json.as_deref().map(parse).transpose()?;
+    let held: Vec<engine::EngineSpacePolicy> = parse(&held_json)?;
     let succession: Vec<engine::EngineSpaceFounderTransition> = parse(&succession_json)?;
     Ok(engine::verify_space_policy(
         &policy,
         &genesis,
-        parent.as_ref(),
+        &held,
         &succession,
     )?)
+}
+
+/// A display revision's own name — how a founder transition names the revision it pinned.
+#[uniffi::export]
+pub fn space_profile_ref(profile_json: String) -> Result<String, WisyError> {
+    let profile: engine::EngineSpaceProfile = parse(&profile_json)?;
+    Ok(engine::space_profile_ref(&profile)?)
 }
 
 /// Verify a founder transition as the successor of the one it names, signed by the founder in force.

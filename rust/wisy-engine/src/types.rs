@@ -1310,23 +1310,44 @@ pub struct EngineSpaceFounderTransition {
     /// name itself a manager on the branch it had just made.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at_policy: Option<String>,
+    /// The display revision current when this was signed, or absent if the Space had none.
+    ///
+    /// ⛔⛔ **The same waypoint for the display chain.** `fromProfileSeq` protects every revision
+    /// above the transition and nothing at it — the current one sits one below, still the retired
+    /// key's own seq — so without naming it the retired key publishes a rival beside it and the
+    /// display tiebreak decides what the Space is called.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_profile: Option<String>,
     /// The first display revision the retired key may no longer sign.
     pub from_profile_seq: u64,
     /// When the signer says they signed it (ISO-8601). ⚠ Display only; no rule reads it.
     pub rotated_at: String,
-    /// The successor's DID, as claimed. Display only.
-    pub next_did: String,
+    /// The account this moves **within** — one DID, because this is the Space half of an identity
+    /// handover and never a sale.
+    pub did: String,
+    /// The identity fingerprint being retired.
+    pub prev_identity_fp: String,
+    /// The identity fingerprint taking over.
+    pub next_identity_fp: String,
     /// The raw Ed25519 key that becomes the founder authority.
     #[serde(with = "serde_bytes")]
     pub next_signing_public: Vec<u8>,
-    /// Who signed it, as claimed. Display only.
-    pub signer_did: String,
     /// The raw Ed25519 key that signed it — the founder authority in force, and nothing else.
     #[serde(with = "serde_bytes")]
     pub signer_signing_public: Vec<u8>,
     /// Ed25519 signature over the transition transcript (64 bytes).
     #[serde(with = "serde_bytes")]
     pub signature: Vec<u8>,
+    /// The identity record being retired, carried with the transition.
+    ///
+    /// ⛔⛔ **Evidence, not a claim.** The signature above covers the two fingerprints and the two
+    /// keys, so swapping these records makes the transition fail rather than lie. They are here
+    /// because *one record can never settle a succession*: `prevIdentityFp` is a field of the very
+    /// claim making the claim, and only the predecessor's own record carries the keys it is computed
+    /// from. ⇒ every reader re-asks the question instead of trusting that the signer asked it.
+    pub previous: EngineIdentityRecord,
+    /// The identity record taking over. See [`Self::previous`].
+    pub next: EngineIdentityRecord,
 }
 
 /// What a host supplies to sign a founder transition.
@@ -1341,14 +1362,21 @@ pub struct EngineSpaceFounderTransitionDraft {
     /// The authority chain's head right now, or absent if the Space has no policy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at_policy: Option<String>,
+    /// The display revision current right now, by `spaceProfileRef`, or absent if the Space has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_profile: Option<String>,
     /// One past the highest display revision this Space has, so nothing published stops being
     /// admissible and nothing new can be signed by the key being retired.
     pub from_profile_seq: u64,
     /// When it was written (ISO-8601).
     pub rotated_at: String,
-    /// The successor's DID, as claimed.
-    pub next_did: String,
-    /// The raw Ed25519 key that is to become the founder authority.
-    #[serde(with = "serde_bytes")]
-    pub next_signing_public: Vec<u8>,
+    /// This identity's record as it stands — the one being retired.
+    pub previous: EngineIdentityRecord,
+    /// The successor's identity record.
+    ///
+    /// ⛔⛔ **There is no `nextSigningPublic` here, and that is the point.** The successor key is read
+    /// off a record whose succession from `previous` the engine has verified, so a founder cannot be
+    /// talked into handing a Space to a key that is nobody's, and a stolen signing key cannot name
+    /// itself while the account's own identity chain says nothing of the kind.
+    pub next: EngineIdentityRecord,
 }

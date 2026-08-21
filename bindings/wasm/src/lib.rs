@@ -933,26 +933,34 @@ pub fn space_profile_current(held: JsValue) -> Result<JsValue, JsError> {
 /// Authority is only ever handed on by somebody who already had it: the root policy is signed by the
 /// genesis key, and every later one by a key its parent authorised.
 ///
-/// ⚠⚠ **It answers *may this link be written now*.** The founder key it measures against is the one
-/// in force today, so a link signed before a founder transition — legitimately, by the key that then
-/// held the Space — is refused here. Whether it is on the chain is `spacePolicyHead`'s question.
+/// ⛔⛔ **It takes every policy held, not the parent.** The founder key a link is measured against is
+/// the one that held the Space *where that link sits* — so passing the parent alone forced the caller
+/// to guess, and guessing the key in force today refuses a Space's entire history the moment its
+/// founder hands it on.
 #[wasm_bindgen(js_name = verifySpacePolicy)]
 pub fn verify_space_policy(
     policy: JsValue,
     genesis: JsValue,
-    parent: JsValue,
+    held: JsValue,
     succession: JsValue,
 ) -> Result<(), JsError> {
     let policy: EngineSpacePolicy = from_js(policy)?;
     let genesis: EngineSpaceGenesis = from_js(genesis)?;
-    let parent: Option<EngineSpacePolicy> = from_js(parent)?;
+    let held: Vec<EngineSpacePolicy> = from_js(held)?;
     let succession: Vec<EngineSpaceFounderTransition> = from_js(succession)?;
     Ok(engine::verify_space_policy(
         &policy,
         &genesis,
-        parent.as_ref(),
+        &held,
         &succession,
     )?)
+}
+
+/// A display revision's own name — how a founder transition names the revision it pinned.
+#[wasm_bindgen(js_name = spaceProfileRef)]
+pub fn space_profile_ref(profile: JsValue) -> Result<String, JsError> {
+    let profile: EngineSpaceProfile = from_js(profile)?;
+    Ok(engine::space_profile_ref(&profile)?)
 }
 
 /// Verify a founder transition as the successor of the one it names, signed by the founder in force.
@@ -1208,7 +1216,12 @@ mod tests {
                 .unwrap(),
             )
             .unwrap();
-        verify_space_policy(policy.clone(), genesis.clone(), JsValue::NULL, unmoved()).unwrap();
+        let only = |x: &JsValue| {
+            let out = js_sys::Array::new();
+            out.push(x);
+            JsValue::from(out)
+        };
+        verify_space_policy(policy.clone(), genesis.clone(), only(&policy), unmoved()).unwrap();
         verify_space_profile(theirs.clone(), genesis.clone(), policy.clone(), unmoved()).unwrap();
 
         // ⚡⚡ Two authorised keys answering one parent is a fork, and both were entitled to write it.
@@ -1246,18 +1259,53 @@ mod tests {
 
         // ⛔⛔ And the founder moves the Space onto a successor key. The retired key stops being
         // authority; a display revision at or past the pin needs the successor, one below it does not.
+        // ⓘ The successor is the *same account* on a new key, and the two identity records are what
+        // proves it. There is no field to type a key into.
         let successor =
-            WasmEngine::from_identity_seed("did:plc:successor".into(), &identity_seed(3)).unwrap();
+            WasmEngine::from_identity_seed("did:plc:founder".into(), &identity_seed(3)).unwrap();
+        let rotated_at = "2026-08-21T00:00:00.000Z";
+        let no_devices = to_js(&EngineDeviceList {
+            identity_seq: 1,
+            keys: vec![],
+        })
+        .unwrap();
+        let previous = founder
+            .sign_identity_record("2026-08-20T00:00:00.000Z".into(), None, no_devices.clone())
+            .unwrap();
+        let next_devices = to_js(&EngineDeviceList {
+            identity_seq: 2,
+            keys: vec![],
+        })
+        .unwrap();
+        let next = successor
+            .sign_rotated_identity_record(
+                rotated_at.into(),
+                None,
+                rotated_at.into(),
+                founder
+                    .attest_successor(
+                        from_js::<wisy_engine::EngineFingerprints>(
+                            successor.fingerprints().unwrap(),
+                        )
+                        .unwrap()
+                        .identity,
+                        rotated_at.into(),
+                    )
+                    .unwrap(),
+                next_devices,
+            )
+            .unwrap();
         let moved = founder
             .sign_space_founder_transition(
                 to_js(&EngineSpaceFounderTransitionDraft {
                     space_id: space_id.clone(),
                     prev: None,
                     at_policy: Some(space_policy_id(policy.clone()).unwrap()),
+                    at_profile: Some(space_profile_ref(theirs.clone()).unwrap()),
                     from_profile_seq: 3,
-                    rotated_at: "2026-08-21T00:00:00.000Z".into(),
-                    next_did: "did:plc:successor".into(),
-                    next_signing_public: successor.signing_public(),
+                    rotated_at: rotated_at.into(),
+                    previous: from_js(previous).unwrap(),
+                    next: from_js(next).unwrap(),
                 })
                 .unwrap(),
             )

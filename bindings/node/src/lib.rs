@@ -988,22 +988,30 @@ pub fn space_profile_current(env: Env, held: JsUnknown) -> Result<JsUnknown> {
 /// Authority is only ever handed on by somebody who already had it: the root policy is signed by the
 /// genesis key, and every later one by a key its parent authorised.
 ///
-/// ⚠⚠ **It answers *may this link be written now*.** The founder key it measures against is the one in
-/// force today; whether a link signed before a founder transition is on the chain is
-/// `spacePolicyHead`'s question and only its.
+/// ⛔⛔ **It takes every policy held, not the parent.** The founder key a link is measured against is
+/// the one that held the Space *where that link sits*, so passing the parent alone forced the caller
+/// to guess — and guessing the key in force today refuses a Space's whole history the moment its
+/// founder hands it on.
 #[napi(js_name = "verifySpacePolicy")]
 pub fn verify_space_policy(
     env: Env,
     policy: JsUnknown,
     genesis: JsUnknown,
-    parent: JsUnknown,
+    held: JsUnknown,
     succession: JsUnknown,
 ) -> Result<()> {
     let policy: engine::EngineSpacePolicy = env.from_js_value(policy)?;
     let genesis: engine::EngineSpaceGenesis = env.from_js_value(genesis)?;
-    let parent: Option<engine::EngineSpacePolicy> = env.from_js_value(parent)?;
+    let held: Vec<engine::EngineSpacePolicy> = env.from_js_value(held)?;
     let succession: Vec<engine::EngineSpaceFounderTransition> = env.from_js_value(succession)?;
-    engine::verify_space_policy(&policy, &genesis, parent.as_ref(), &succession).map_err(to_napi)
+    engine::verify_space_policy(&policy, &genesis, &held, &succession).map_err(to_napi)
+}
+
+/// A display revision's own name — how a founder transition names the revision it pinned.
+#[napi(js_name = "spaceProfileRef")]
+pub fn space_profile_ref(env: Env, profile: JsUnknown) -> Result<String> {
+    let profile: engine::EngineSpaceProfile = env.from_js_value(profile)?;
+    engine::space_profile_ref(&profile).map_err(to_napi)
 }
 
 /// Verify a founder transition as the successor of the one it names, signed by the founder in force.

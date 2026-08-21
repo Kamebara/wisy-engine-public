@@ -204,7 +204,13 @@ fn a_space_is_founded_and_replicated_across_the_bridge() {
             .unwrap(),
         )
         .unwrap();
-    verify_space_policy(policy.clone(), genesis_json.clone(), None, unmoved.clone()).unwrap();
+    verify_space_policy(
+        policy.clone(),
+        genesis_json.clone(),
+        format!("[{policy}]"),
+        unmoved.clone(),
+    )
+    .unwrap();
     verify_space_profile(
         theirs.clone(),
         genesis_json.clone(),
