@@ -119,6 +119,58 @@ impl Engine {
         }))
     }
 
+    /// Open a session on an **endorsed device**: this device's own seed, the account's published
+    /// identity record, and the published keyring that addresses the account key to it.
+    ///
+    /// ⛔⛔ **No identity seed goes in and none exists here.** Delegated surfaces only — see
+    /// `wisy_protocol::delegation` for the list and, more to the point, the refusals.
+    #[uniffi::constructor]
+    pub fn from_device_key(
+        published_json: String,
+        key_id: String,
+        device_seed: Vec<u8>,
+        keyring_json: String,
+        now_ms: u64,
+    ) -> Result<Arc<Self>, WisyError> {
+        let published: engine::EngineIdentityRecord = parse(&published_json)?;
+        let keyring: engine::EngineKeyring = parse(&keyring_json)?;
+        Ok(Arc::new(Self {
+            inner: Mutex::new(engine::Engine::from_device_key(
+                &published,
+                &key_id,
+                &device_seed,
+                &keyring,
+                now_ms,
+            )?),
+        }))
+    }
+
+    /// Finish the enrollment ceremony **and open the session it produced**, in one call.
+    ///
+    /// ⚡ The grant is the bootstrap for one window only — between publishing the record and
+    /// re-publishing the keyring. From the next session on this is `from_device_key`.
+    #[uniffi::constructor]
+    pub fn from_device_enrollment(
+        staged_seed: Vec<u8>,
+        claim_json: String,
+        grant_json: String,
+        published_json: String,
+        now_ms: u64,
+    ) -> Result<Arc<Self>, WisyError> {
+        let claim: engine::EngineEnrollmentClaim = parse(&claim_json)?;
+        let grant: engine::EngineEnrollmentGrant = parse(&grant_json)?;
+        let published: engine::EngineIdentityRecord = parse(&published_json)?;
+        Ok(Arc::new(Self {
+            inner: Mutex::new(engine::Engine::from_device_enrollment(
+                &staged_seed,
+                &claim,
+                &grant,
+                &published,
+                now_ms,
+            )?),
+        }))
+    }
+
     // --- identity ----------------------------------------------------------
 
     /// This identity's DID.
@@ -203,25 +255,40 @@ impl Engine {
         )
     }
 
-    /// Seal one of this account's own private values under the account key its keyring carries.
-    pub fn seal_account_index(
+    /// Take up the account key a published keyring carries, and answer with the version now in force.
+    ///
+    /// ⛔ `record_key_version` is the `keyVersion` off the account's **signed** identity record; a
+    /// keyring below it is refused, which is what stops a host undoing a revoke by serving an old one.
+    pub fn adopt_account_key(
         &self,
         keyring_json: String,
-        plaintext: String,
-    ) -> Result<String, WisyError> {
+        record_key_version: Option<u32>,
+    ) -> Result<u32, WisyError> {
         let keyring: engine::EngineKeyring = parse(&keyring_json)?;
-        dump(&self.inner.lock().seal_account_index(&keyring, &plaintext)?)
+        Ok(self
+            .inner
+            .lock()
+            .adopt_account_key(&keyring, record_key_version)?)
     }
 
-    /// Recover a value sealed under the account key of the keyring's version.
-    pub fn open_account_index(
-        &self,
-        keyring_json: String,
-        field_json: String,
-    ) -> Result<String, WisyError> {
-        let keyring: engine::EngineKeyring = parse(&keyring_json)?;
-        let field: engine::EngineSealedField = parse(&field_json)?;
-        Ok(self.inner.lock().open_account_index(&keyring, &field)?)
+    /// Which version of the account key this session seals and opens under.
+    pub fn account_key_version(&self) -> u32 {
+        self.inner.lock().account_key_version()
+    }
+
+    /// Whether this session holds the account's identity key rather than one device's.
+    pub fn is_account(&self) -> bool {
+        self.inner.lock().is_account()
+    }
+
+    /// The device key id this session acts under, or `None` on the account itself.
+    pub fn acting_key_id(&self) -> Option<String> {
+        self.inner.lock().acting_key_id()
+    }
+
+    /// The key this session signs epochs, capabilities, redemptions and fork statements with.
+    pub fn acting_signing_public(&self) -> Vec<u8> {
+        self.inner.lock().acting_signing_public()
     }
 
     /// Reproduce a device key from the seed the host stored, and hold it under `key_id`, and answer
@@ -261,7 +328,7 @@ impl Engine {
             &self
                 .inner
                 .lock()
-                .sign_identity_record(&created_at, handle.as_deref(), devices),
+                .sign_identity_record(&created_at, handle.as_deref(), devices)?,
         )
     }
 
@@ -283,7 +350,7 @@ impl Engine {
             &rotated_at,
             rotation,
             devices,
-        ))
+        )?)
     }
 
     /// As the PREVIOUS identity, attest to a successor identity fingerprint (rotation continuity, JSON).
@@ -296,7 +363,7 @@ impl Engine {
             &self
                 .inner
                 .lock()
-                .attest_successor(&new_identity_fp, &rotated_at),
+                .attest_successor(&new_identity_fp, &rotated_at)?,
         )
     }
 
@@ -615,7 +682,7 @@ impl Engine {
     /// is what decides, and every reader applies it, including this author's own next session.
     pub fn sign_space_profile(&self, draft_json: String) -> Result<String, WisyError> {
         let draft: engine::EngineSpaceProfileDraft = parse(&draft_json)?;
-        dump(&self.inner.lock().sign_space_profile(&draft))
+        dump(&self.inner.lock().sign_space_profile(&draft)?)
     }
 
     /// Sign a Space's authority record — which keys may speak for it — under this identity's key.

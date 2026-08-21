@@ -187,7 +187,7 @@ fn resigned(minter: &Engine, mut bundle: EngineBundle) -> EngineBundle {
 
     let policy = to_policy(&bundle.policy).unwrap();
     let signature = wire::sign_device_bundle(
-        minter.identity.signing(),
+        minter.identity_signing_key(),
         &DeviceBundleHeader {
             protocol_version: bundle.protocol_version,
             channel_id: &bundle.channel_id,
@@ -465,11 +465,14 @@ fn a_checkpoint_written_in_a_shape_this_engine_does_not_know_is_refused() {
     // answers exactly when the shape did not change and goes quiet the moment it does: the later
     // format would come back as *does not parse*, and a host would be told its own checkpoint was
     // corrupt. ⓘ Since format 7 the number is four leading bytes, so it is **looked at**.
-    let scalar = bob.identity.ecdh().scalar_bytes();
+    // ⓘ Bob's *next* session is the one that has to refuse these, and it derives the same account key
+    // — version 0, from the same identity seed — so an exhibit sealed here opens there. What it must
+    // not do is *parse*.
+    let key = bob.checkpoint_key();
     let stamped = |version: u32, body: &str| {
         let mut bytes = version.to_le_bytes().to_vec();
         bytes.extend_from_slice(body.as_bytes());
-        let sealed = checkpoint::seal_checkpoint(&scalar, &bytes).unwrap();
+        let sealed = checkpoint::seal_checkpoint(&key, &bytes).unwrap();
         EngineSealedField {
             iv: b64(&sealed.iv),
             ciphertext: b64(&sealed.ciphertext),
@@ -492,7 +495,7 @@ fn a_checkpoint_written_in_a_shape_this_engine_does_not_know_is_refused() {
     // ⚠ And a blob too short to carry a number is the same refusal rather than a slice panic —
     // the bytes are authenticated, so this is only reachable by this identity, and it is still not
     // a reason for the engine to index past the end of a buffer.
-    let short = checkpoint::seal_checkpoint(&scalar, b"ab").unwrap();
+    let short = checkpoint::seal_checkpoint(&key, b"ab").unwrap();
     assert_eq!(
         next_session
             .import_channel_checkpoint(&EngineSealedField {
@@ -525,9 +528,8 @@ fn a_checkpoints_bytes_do_not_carry_whether_a_key_was_held() {
     assert!(accept(&mut bob, &bundle, readings).unwrap().held);
 
     let sealed = bob.export_channel_checkpoint(&chan()).unwrap();
-    let scalar = bob.identity.ecdh().scalar_bytes();
     let bytes = checkpoint::open_checkpoint(
-        &scalar,
+        &bob.checkpoint_key(),
         &sealing::SealedField {
             iv: to_array::<12>(&b64_decode(&sealed.iv).unwrap(), "iv").unwrap(),
             ciphertext: b64_decode(&sealed.ciphertext).unwrap(),

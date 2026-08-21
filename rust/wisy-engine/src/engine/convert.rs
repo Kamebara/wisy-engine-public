@@ -430,6 +430,21 @@ pub(super) fn to_array<const N: usize>(bytes: &[u8], err: &'static str) -> Resul
     bytes.try_into().map_err(|_| EngineError::Invalid(err))
 }
 
+/// The host's sealed envelope as the protocol's, with the nonce length checked rather than assumed.
+///
+/// ⓘ One conversion for every account-private seal — the self-index field, a channel checkpoint, a
+/// Space authority floor. They were three copies of these six lines, and three copies of a length
+/// check is three chances for one of them to be a `[..12]` slice instead.
+pub(super) fn to_sealed(field: &EngineSealedField) -> Result<sealing::SealedField> {
+    Ok(sealing::SealedField {
+        iv: to_array::<NONCE_LEN>(
+            &b64_decode(&field.iv).map_err(EngineError::from)?,
+            "a sealed field iv must be 12 bytes",
+        )?,
+        ciphertext: b64_decode(&field.ciphertext).map_err(EngineError::from)?,
+    })
+}
+
 pub(super) fn to_engine_fp(fp: Fingerprints) -> EngineFingerprints {
     EngineFingerprints {
         ecdh: fp.ecdh,

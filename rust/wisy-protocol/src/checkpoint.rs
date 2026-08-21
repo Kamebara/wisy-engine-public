@@ -15,16 +15,19 @@
 //! its power. What the seal removes is everyone else: nobody but the identity can *craft* a state and
 //! have the engine adopt it.
 //!
-//! Keyed on the identity scalar, like [`crate::self_index`], and for the same reason: the person who
-//! restores their DNA on a new machine is the person whose channels these are, and the checkpoint must
-//! come back with them. The label is its own ([`acceptance_checkpoint_info`]), so a sealed checkpoint
-//! and a sealed self-index field can never open as each other.
+//! ⚡⚡ **Keyed on the *account key*, which is what makes a second device possible.** Both seals used to
+//! derive from the identity ECDH scalar directly — correct for one person on one machine, and the
+//! reason an endorsed device could act in a channel and then forget everything accepting it had
+//! established. The key comes from [`crate::keyring::AccountKey`] now: version 0 *is* the scalar under
+//! these same two labels, so nothing already written moved, and every later version is drawn, wrapped
+//! per device, and re-drawn by a revoke.
+//!
+//! ⚠ Each has its own label, so a sealed checkpoint, a sealed authority floor and a sealed self-index
+//! field can never open as each other.
 
-use crate::info::{acceptance_checkpoint_info, space_authority_checkpoint_info};
 use crate::sealing::SealedField;
 use wisy_crypto::aead::{self, KEY_LEN, NONCE_LEN};
 use wisy_crypto::error::Result;
-use wisy_crypto::kdf::hkdf_sha256;
 use wisy_crypto::random;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -121,24 +124,14 @@ impl std::io::Write for SecretBuffer {
     }
 }
 
-/// AES-256-GCM key for a channel checkpoint, derived from the ECDH private scalar alone.
-fn key_for(scalar: &[u8; 32], info: &[u8]) -> Zeroizing<[u8; KEY_LEN]> {
-    let derived = hkdf_sha256(scalar, &[], info, KEY_LEN);
-    let mut key = Zeroizing::new([0u8; KEY_LEN]);
-    key.copy_from_slice(derived.as_slice());
-    key
-}
-
-fn checkpoint_key(scalar: &[u8; 32]) -> Zeroizing<[u8; KEY_LEN]> {
-    key_for(scalar, &acceptance_checkpoint_info())
-}
-
-/// Seal a serialized acceptance state so that only this identity can load it back.
-pub fn seal_checkpoint(scalar: &[u8; 32], payload: &[u8]) -> Result<SealedField> {
-    let key = checkpoint_key(scalar);
+/// Seal a serialized acceptance state so that only this account can load it back.
+///
+/// ⓘ `key` is [`crate::keyring::AccountKey::checkpoint_key`] — the derivation belongs to the version
+/// that owns it, so this function seals and does not decide.
+pub fn seal_checkpoint(key: &[u8; KEY_LEN], payload: &[u8]) -> Result<SealedField> {
     let mut iv = [0u8; NONCE_LEN];
     random::fill(&mut iv)?;
-    let ciphertext = aead::seal(&key, &iv, payload, &[]);
+    let ciphertext = aead::seal(key, &iv, payload, &[]);
     Ok(SealedField { iv, ciphertext })
 }
 
@@ -150,10 +143,9 @@ pub fn seal_checkpoint(scalar: &[u8; 32], payload: &[u8]) -> Result<SealedField>
 /// message chain keys in both directions and the wrap the head's root is opened from — so a caller that
 /// dropped this buffer without wiping it would leave every one of those in freed memory, on every
 /// restore, for the lifetime of the process.
-pub fn open_checkpoint(scalar: &[u8; 32], field: &SealedField) -> Result<Zeroizing<Vec<u8>>> {
-    let key = checkpoint_key(scalar);
+pub fn open_checkpoint(key: &[u8; KEY_LEN], field: &SealedField) -> Result<Zeroizing<Vec<u8>>> {
     Ok(Zeroizing::new(aead::open(
-        &key,
+        key,
         &field.iv,
         &field.ciphertext,
         &[],
@@ -172,23 +164,22 @@ pub fn open_checkpoint(scalar: &[u8; 32], field: &SealedField) -> Result<Zeroizi
 /// ⚠ Sealed for the same reason [`seal_checkpoint`] is, and it matters more here: a floor a host could
 /// **write** would be a host choosing which revisions a retired key gets to have signed. Nothing in it
 /// is secret; the seal is about authorship, not confidentiality.
-pub fn seal_space_authority(scalar: &[u8; 32], payload: &[u8]) -> Result<SealedField> {
-    let key = key_for(scalar, &space_authority_checkpoint_info());
+pub fn seal_space_authority(key: &[u8; KEY_LEN], payload: &[u8]) -> Result<SealedField> {
     let mut iv = [0u8; NONCE_LEN];
     random::fill(&mut iv)?;
-    let ciphertext = aead::seal(&key, &iv, payload, &[]);
+    let ciphertext = aead::seal(key, &iv, payload, &[]);
     Ok(SealedField { iv, ciphertext })
 }
 
-/// Recover a sealed Space authority floor. Fails closed on another identity's and on any altered byte.
-pub fn open_space_authority(scalar: &[u8; 32], field: &SealedField) -> Result<Vec<u8>> {
-    let key = key_for(scalar, &space_authority_checkpoint_info());
-    aead::open(&key, &field.iv, &field.ciphertext, &[])
+/// Recover a sealed Space authority floor. Fails closed on another account's and on any altered byte.
+pub fn open_space_authority(key: &[u8; KEY_LEN], field: &SealedField) -> Result<Vec<u8>> {
+    aead::open(key, &field.iv, &field.ciphertext, &[])
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::keyring::AccountKey;
     use wisy_crypto::error::CryptoError;
 
     fn scalar(seed: u8) -> [u8; 32] {
@@ -199,63 +190,95 @@ mod tests {
         s
     }
 
+    /// The checkpoint key of one account at version 0 — the derivation these seals had before the
+    /// keyring existed, reached through the type that now owns it.
+    fn ck(seed: u8) -> Zeroizing<[u8; KEY_LEN]> {
+        AccountKey::legacy(&scalar(seed)).checkpoint_key()
+    }
+
+    fn ak(seed: u8) -> Zeroizing<[u8; KEY_LEN]> {
+        AccountKey::legacy(&scalar(seed)).authority_key()
+    }
+
     #[test]
-    fn a_checkpoint_comes_back_under_the_same_scalar() {
-        let sealed = seal_checkpoint(&scalar(1), b"{\"channelId\":\"chan\"}").unwrap();
+    fn a_checkpoint_comes_back_under_the_same_account_key() {
+        let sealed = seal_checkpoint(&ck(1), b"{\"channelId\":\"chan\"}").unwrap();
         assert_eq!(
-            open_checkpoint(&scalar(1), &sealed).unwrap().as_slice(),
+            open_checkpoint(&ck(1), &sealed).unwrap().as_slice(),
             b"{\"channelId\":\"chan\"}"
         );
     }
 
     #[test]
-    fn another_identity_cannot_load_it() {
-        let sealed = seal_checkpoint(&scalar(1), b"state").unwrap();
+    fn another_account_cannot_load_it() {
+        let sealed = seal_checkpoint(&ck(1), b"state").unwrap();
         assert_eq!(
-            open_checkpoint(&scalar(2), &sealed).err(),
+            open_checkpoint(&ck(2), &sealed).err(),
             Some(CryptoError::Decryption)
         );
     }
 
     #[test]
     fn an_altered_checkpoint_fails_closed() {
-        let mut sealed = seal_checkpoint(&scalar(1), b"state").unwrap();
+        let mut sealed = seal_checkpoint(&ck(1), b"state").unwrap();
         sealed.ciphertext[0] ^= 0x01;
         assert_eq!(
-            open_checkpoint(&scalar(1), &sealed).err(),
+            open_checkpoint(&ck(1), &sealed).err(),
             Some(CryptoError::Decryption)
         );
     }
 
     #[test]
     fn the_label_separates_it_from_the_self_index_key() {
-        // Same scalar, same construction — the label is the only thing keeping these two keys two.
-        let sealed = seal_checkpoint(&scalar(1), b"state").unwrap();
+        // Same account key, same construction — the label is the only thing keeping these two two.
+        let sealed = seal_checkpoint(&ck(1), b"state").unwrap();
         assert!(crate::self_index::open_self_index(&scalar(1), &sealed).is_err());
     }
 
     #[test]
-    fn an_authority_floor_and_an_acceptance_state_never_open_as_each_other() {
-        // ⛔⛔ Two states of one identity, sealed under one scalar, and only the label keeps them
-        // apart. A channel's acceptance state read as an authority floor would raise a floor nobody
-        // established — which is the one thing this artefact must never be able to do.
-        let floor = seal_space_authority(&scalar(1), b"floor").unwrap();
+    fn a_checkpoint_sealed_under_one_key_version_does_not_open_under_the_next() {
+        // ⛔⛔ The revoke reaching a device's *memory* and not only its delivery. A withdrawn device
+        // keeps whatever it already opened — that is stated and unavoidable — but every checkpoint the
+        // account writes afterwards is beyond it, because the key it derives from moved.
+        use crate::keyring::{rotate, LEGACY_VERSION};
+        let (v1, _) = rotate("did:plc:alice", &scalar(1), LEGACY_VERSION, &[]).unwrap();
+        let (v2, _) = rotate("did:plc:alice", &scalar(1), v1.version(), &[]).unwrap();
+
+        let sealed = seal_checkpoint(&v2.checkpoint_key(), b"state").unwrap();
         assert_eq!(
-            open_checkpoint(&scalar(1), &floor).err(),
+            open_checkpoint(&v1.checkpoint_key(), &sealed).err(),
             Some(CryptoError::Decryption)
         );
-        let state = seal_checkpoint(&scalar(1), b"state").unwrap();
         assert_eq!(
-            open_space_authority(&scalar(1), &state).err(),
+            open_checkpoint(&v2.checkpoint_key(), &sealed)
+                .unwrap()
+                .as_slice(),
+            b"state"
+        );
+    }
+
+    #[test]
+    fn an_authority_floor_and_an_acceptance_state_never_open_as_each_other() {
+        // ⛔⛔ Two states of one account, sealed under one key, and only the label keeps them apart. A
+        // channel's acceptance state read as an authority floor would raise a floor nobody
+        // established — which is the one thing this artefact must never be able to do.
+        let floor = seal_space_authority(&ak(1), b"floor").unwrap();
+        assert_eq!(
+            open_checkpoint(&ck(1), &floor).err(),
+            Some(CryptoError::Decryption)
+        );
+        let state = seal_checkpoint(&ck(1), b"state").unwrap();
+        assert_eq!(
+            open_space_authority(&ak(1), &state).err(),
             Some(CryptoError::Decryption)
         );
 
         assert_eq!(
-            open_space_authority(&scalar(1), &floor).unwrap().as_slice(),
+            open_space_authority(&ak(1), &floor).unwrap().as_slice(),
             b"floor"
         );
         assert_eq!(
-            open_space_authority(&scalar(2), &floor).err(),
+            open_space_authority(&ak(2), &floor).err(),
             Some(CryptoError::Decryption)
         );
     }
@@ -289,7 +312,7 @@ mod tests {
         // ⚡ The nonce is the only draw here, and a checkpoint sealed under a nonce that was never
         // drawn would be a checkpoint sealed under twelve zero bytes — twice, under one key.
         wisy_crypto::random::fault::fail_after(0);
-        let sealed = seal_checkpoint(&scalar(1), b"state");
+        let sealed = seal_checkpoint(&ck(1), b"state");
         wisy_crypto::random::fault::restore();
         assert_eq!(sealed.err(), Some(CryptoError::RandomnessUnavailable));
     }

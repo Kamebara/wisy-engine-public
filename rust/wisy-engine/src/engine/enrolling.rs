@@ -66,10 +66,15 @@ impl Engine {
         // `DnaBackup` argument, and the difference is the whole correction: no seed enters this call,
         // no seed leaves it, and what the endorsed device receives is a scoped key the next revoke
         // re-draws ([`wisy_protocol::keyring`]).
-        let mine = self.identity.fingerprints(&self.did);
+        //
+        // ⛔ Identity-only: signing the package is signing a device key package, which
+        // [`wisy_protocol::delegation`] refuses to a device outright — a device that could take
+        // another device in could take one in for somebody else.
+        let identity = self.as_account()?;
+        let mine = identity.fingerprints(&self.did);
         let account_key = keyring::open_for_owner(
             &self.did,
-            &self.identity.ecdh().scalar_bytes(),
+            &identity.ecdh().scalar_bytes(),
             &to_keyring(keyring)?,
         )
         .map_err(|r| EngineError::Invalid(r.reason()))?;
@@ -110,7 +115,7 @@ impl Engine {
             "a device key is minted at an instant this protocol can carry",
         )?;
         let package = device::package_over(
-            self.identity.signing(),
+            identity.signing(),
             &self.did,
             &claim.device_id,
             &claim.ecdh_public,
@@ -148,78 +153,33 @@ impl Engine {
     /// ⚠⚠ **A new version does not reach back**, and no surface may say otherwise. Values already
     /// sealed under the old one stay readable to whoever held it, and epoch keys already delivered are
     /// not touched at all — those are rotated per channel, which is a separate, visible act.
+    /// ⛔ Identity-only, and structurally so: every version has to be sealed to the account's own
+    /// scalar as well as to the devices, or a DNA restore would find an index it cannot open. A device
+    /// has no scalar, so it cannot produce a keyring even if it wanted to.
     pub fn address_account_key(
         &self,
         current: Option<&EngineKeyring>,
         recipients: &[EngineDeviceKey],
     ) -> Result<EngineKeyring> {
         let packages = to_device_packages(recipients)?;
-        let scalar = self.identity.ecdh().scalar_bytes();
+        let scalar = self.as_account()?.ecdh().scalar_bytes();
         let ring = match current {
             None => keyring::rotate(&self.did, &scalar, keyring::LEGACY_VERSION, &packages)?.1,
             Some(published) => {
+                let held = keyring::open_for_owner(&self.did, &scalar, &to_keyring(published)?)
+                    .map_err(|r| EngineError::Invalid(r.reason()))?;
                 let kept = published
                     .devices
                     .iter()
                     .all(|w| packages.iter().any(|p| p.key_id == w.key_id));
                 if kept {
-                    keyring::readdress(
-                        &self.did,
-                        &scalar,
-                        &self.account_key(published)?,
-                        &packages,
-                    )?
+                    keyring::readdress(&self.did, &scalar, &held, &packages)?
                 } else {
-                    keyring::rotate(&self.did, &scalar, published.version, &packages)?.1
+                    keyring::rotate(&self.did, &scalar, held.version(), &packages)?.1
                 }
             }
         };
         Ok(to_engine_keyring(&ring))
-    }
-
-    /// Seal one of this account's own private values under the account key its keyring carries.
-    ///
-    /// ⚡ The replacement for [`Engine::seal_self_index`], whose key is derived from the identity
-    /// scalar and therefore cannot be taken back from anybody who has ever held it. ⚠ The caller
-    /// records `keyring.version` **outside** the seal, because a version inside the ciphertext it
-    /// selects is a version nobody can read.
-    pub fn seal_account_index(
-        &self,
-        keyring: &EngineKeyring,
-        plaintext: &str,
-    ) -> Result<EngineSealedField> {
-        let key = self.account_key(keyring)?;
-        let sealed = self_index::seal_with(&key.index_key(), plaintext)?;
-        Ok(EngineSealedField {
-            iv: b64(&sealed.iv),
-            ciphertext: b64(&sealed.ciphertext),
-        })
-    }
-
-    /// Recover a value sealed under the account key of `keyring`'s version.
-    pub fn open_account_index(
-        &self,
-        keyring: &EngineKeyring,
-        field: &EngineSealedField,
-    ) -> Result<String> {
-        let key = self.account_key(keyring)?;
-        let iv = b64_decode(&field.iv).map_err(EngineError::from)?;
-        let ciphertext = b64_decode(&field.ciphertext).map_err(EngineError::from)?;
-        let sealed = sealing::SealedField {
-            iv: to_array::<NONCE_LEN>(&iv, "sealed field iv must be 12 bytes")?,
-            ciphertext,
-        };
-        Ok(self_index::open_with(&key.index_key(), &sealed)?)
-    }
-
-    /// The account key of a published keyring, opened with this engine's own identity scalar.
-    fn account_key(&self, ring: &EngineKeyring) -> Result<keyring::AccountKey> {
-        keyring::open_for_owner(
-            &self.did,
-            &self.identity.ecdh().scalar_bytes(),
-            &to_keyring(ring)?,
-        )
-        .map_err(|r| EngineError::Invalid(r.reason()))
     }
 }
 
@@ -323,6 +283,19 @@ pub fn complete_device_enrollment(
     })
 }
 
+/// The account key a grant carries, opened with the pair the arriving device staged.
+///
+/// ⓘ Separate from [`complete_device_enrollment`] because the two answer different questions: that
+/// one says *was I really taken in*, and this one hands over the key that lets the session act. The
+/// verdict is worth having on its own — a host may want to check before it writes anything to disk.
+pub(super) fn open_enrollment_key(
+    staged: &DeviceKeyPair,
+    claim: &EngineEnrollmentClaim,
+    grant: &EngineEnrollmentGrant,
+) -> Result<keyring::AccountKey> {
+    open_grant(staged, &to_claim(claim)?, &to_grant(grant)?).map_err(refused)
+}
+
 fn to_engine_claim(claim: &EnrollmentClaim) -> EngineEnrollmentClaim {
     EngineEnrollmentClaim {
         did: claim.did.clone(),
@@ -369,7 +342,7 @@ fn to_engine_grant(grant: &EnrollmentGrant) -> EngineEnrollmentGrant {
 }
 
 /// The host's keyring as the protocol's, with every length checked rather than assumed.
-fn to_keyring(keyring: &EngineKeyring) -> Result<keyring::Keyring> {
+pub(super) fn to_keyring(keyring: &EngineKeyring) -> Result<keyring::Keyring> {
     Ok(keyring::Keyring {
         version: keyring.version,
         owner: keyring::OwnerSeal {

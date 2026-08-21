@@ -10,15 +10,31 @@ const AT: &str = "2026-08-21T00:00:00.000Z";
 /// ⛔ **No DNA here, and that is the correction.** The endorsing call used to take her whole backup so
 /// it could seal it into the grant; it takes her published keyring now, opens it with a scalar it
 /// derives, and hands on one wrap of a scoped key.
-fn alice() -> (Engine, EngineKeyring) {
-    let engine = Engine::from_identity_seed(ALICE, &identity_seed(1)).unwrap();
+fn alice() -> (Account, EngineKeyring) {
+    let engine = engine(ALICE, 1);
     let keyring = engine.address_account_key(None, &[]).unwrap();
     (engine, keyring)
 }
 
-/// What Alice publishes today.
-fn published(alice: &Engine, keys: Vec<EngineDeviceKey>) -> EngineIdentityRecord {
-    alice.sign_identity_record(AT, None, devices(1, keys))
+/// What Alice publishes today: her device list, and the account key version it goes with.
+///
+/// ⚠⚠ **The two travel together on purpose.** A record that listed a device and stated an older
+/// `keyVersion` than the keyring beside it would be an account contradicting itself, and the reader
+/// that resolves the contradiction gets to choose which key is current — which is exactly the
+/// decision [`wisy_protocol::keyring::check_currentness`] takes away from it.
+fn published(
+    alice: &Account,
+    keys: Vec<EngineDeviceKey>,
+    keyring: &EngineKeyring,
+) -> EngineIdentityRecord {
+    alice.sign_identity_record(
+        AT,
+        None,
+        EngineDeviceList {
+            key_version: Some(keyring.version),
+            ..devices(1, keys)
+        },
+    )
 }
 
 /// The whole ceremony, from an empty second browser to an installed identity.
@@ -28,14 +44,14 @@ fn ceremony() -> (
     EngineIdentityRecord,
 ) {
     let (laptop, keyring) = alice();
-    let record = published(&laptop, vec![]);
+    let record = published(&laptop, vec![], &keyring);
     let proposal = begin_device_enrollment(ALICE, "phone", NOW).unwrap();
     let enrollment = laptop
         .endorse_device_enrollment(&keyring, &proposal.claim, &record, NOW)
         .unwrap();
     // ⚡ The publish step, which is the host's: the endorsed package is *merged* into the list, and
     // the proposing device reads it back from the account's own server.
-    let after = published(&laptop, vec![enrollment.key.clone()]);
+    let after = published(&laptop, vec![enrollment.key.clone()], &keyring);
     (proposal, enrollment, after)
 }
 
@@ -113,7 +129,7 @@ fn a_grant_whose_package_was_never_published_installs_nothing() {
     // arrived down the same hand-carried path; the record is read by this device from the account's
     // own server, so an endorsement that was never published is refused before any key is installed.
     let (laptop, keyring) = alice();
-    let record = published(&laptop, vec![]);
+    let record = published(&laptop, vec![], &keyring);
     let proposal = begin_device_enrollment(ALICE, "phone", NOW).unwrap();
     let enrollment = laptop
         .endorse_device_enrollment(&keyring, &proposal.claim, &record, NOW)
@@ -135,7 +151,7 @@ fn a_grant_whose_package_was_never_published_installs_nothing() {
 #[test]
 fn a_revoked_endorsement_is_an_endorsement_taken_back() {
     let (laptop, keyring) = alice();
-    let record = published(&laptop, vec![]);
+    let record = published(&laptop, vec![], &keyring);
     let proposal = begin_device_enrollment(ALICE, "phone", NOW).unwrap();
     let enrollment = laptop
         .endorse_device_enrollment(&keyring, &proposal.claim, &record, NOW)
@@ -143,7 +159,7 @@ fn a_revoked_endorsement_is_an_endorsement_taken_back() {
 
     let mut withdrawn = enrollment.key.clone();
     withdrawn.revoked_at = Some(NOW);
-    let after = published(&laptop, vec![withdrawn]);
+    let after = published(&laptop, vec![withdrawn], &keyring);
 
     assert_eq!(
         complete_device_enrollment(
@@ -164,12 +180,12 @@ fn one_claim_is_endorsed_once() {
     // for one device, each an obligation on every minter in every channel for a month. The published
     // list is what says it has already happened.
     let (laptop, keyring) = alice();
-    let record = published(&laptop, vec![]);
+    let record = published(&laptop, vec![], &keyring);
     let proposal = begin_device_enrollment(ALICE, "phone", NOW).unwrap();
     let first = laptop
         .endorse_device_enrollment(&keyring, &proposal.claim, &record, NOW)
         .unwrap();
-    let after = published(&laptop, vec![first.key]);
+    let after = published(&laptop, vec![first.key], &keyring);
 
     assert_eq!(
         laptop
@@ -182,7 +198,7 @@ fn one_claim_is_endorsed_once() {
 #[test]
 fn an_account_endorses_only_claims_made_for_it_and_only_inside_the_window() {
     let (laptop, keyring) = alice();
-    let record = published(&laptop, vec![]);
+    let record = published(&laptop, vec![], &keyring);
 
     let elsewhere = begin_device_enrollment("did:plc:bob", "phone", NOW).unwrap();
     assert_eq!(
@@ -211,7 +227,7 @@ fn an_edited_claim_is_not_endorsed() {
     // ⚠⚠ The claim crosses between two screens, so every field in it is one an attacker in the middle
     // would otherwise be free to move — most of all the keys the identity is about to be sealed to.
     let (laptop, keyring) = alice();
-    let record = published(&laptop, vec![]);
+    let record = published(&laptop, vec![], &keyring);
     let mut proposal = begin_device_enrollment(ALICE, "phone", NOW).unwrap();
     let elsewhere = begin_device_enrollment(ALICE, "phone", NOW).unwrap();
 
@@ -231,7 +247,7 @@ fn a_device_that_is_no_longer_the_identity_cannot_take_one_in() {
     // key no reader accepts, and the device would be enrolled into nothing.
     let (laptop, keyring) = alice();
     let successor = engine(ALICE, 9);
-    let theirs = published(&successor, vec![]);
+    let theirs = published(&successor, vec![], &keyring);
     let proposal = begin_device_enrollment(ALICE, "phone", NOW).unwrap();
 
     assert_eq!(
@@ -249,8 +265,8 @@ fn a_keyring_that_is_not_this_accounts_seals_nothing() {
     // ⚡ The argument used to be the account's DNA, and this test asked whether the right seed had been
     // handed in. There is no seed to hand in now — what a caller could still get wrong is the
     // *keyring*, and a stranger's does not open under this engine's own scalar.
-    let (laptop, _) = alice();
-    let record = published(&laptop, vec![]);
+    let (laptop, keyring) = alice();
+    let record = published(&laptop, vec![], &keyring);
     let proposal = begin_device_enrollment(ALICE, "phone", NOW).unwrap();
     let stranger = engine(ALICE, 2).address_account_key(None, &[]).unwrap();
 

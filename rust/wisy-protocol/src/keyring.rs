@@ -56,7 +56,11 @@
 //! selects. ⓘ Every write moves a record onto the current version, so version 0 empties itself.
 
 use crate::device::{DeviceKeyPackage, DeviceKeyPair};
-use crate::info::{account_index_key_info, account_key_owner_info, account_key_wrap_info};
+use crate::info::{
+    acceptance_checkpoint_info, account_authority_key_info, account_checkpoint_key_info,
+    account_index_key_info, account_key_owner_info, account_key_wrap_info, self_index_key_info,
+    space_authority_checkpoint_info,
+};
 use crate::wrap::hybrid_wrapping_key;
 use wisy_crypto::aead::{self, KEY_LEN, NONCE_LEN};
 use wisy_crypto::ecdh::EcdhKeyPair;
@@ -75,13 +79,39 @@ pub const LEGACY_VERSION: u32 = 0;
 /// The first drawn version.
 pub const FIRST_VERSION: u32 = 1;
 
-/// One version of the account key.
+/// One version of the account key: the single answer to *what does this account seal its own private
+/// state under*.
+///
+/// ⚡⚡ **Three kinds of state and one key, because they are one question.** The self-index, a
+/// channel's acceptance checkpoint and a proved Space authority floor were three separate derivations
+/// off the identity scalar; each is now a labelled derivation off this ([`Self::index_key`],
+/// [`Self::checkpoint_key`], [`Self::authority_key`]). ⇒ a device given this key can keep all three,
+/// and a revoke takes all three back in one act rather than in three that can disagree.
 ///
 /// ⚠ Never leaves the engine. The bindings carry [`Keyring`], which is ciphertext, and the derived
 /// content keys are made and used inside one call.
 pub struct AccountKey {
     version: u32,
-    secret: Zeroizing<[u8; KEY_LEN]>,
+    secret: Secret,
+}
+
+/// Where a version's key material comes from.
+///
+/// ⚡⚡ **[`LEGACY_VERSION`] is not a missing key, it is a different derivation, and this is where that
+/// stops being a comment.** Version 0's state is sealed under keys HKDF'd from the identity ECDH
+/// scalar under the pre-keyring labels; every later version is a drawn secret under the versioned
+/// ones. A caller never chooses between them — it holds an [`AccountKey`] and asks for the content key
+/// it wants — so the one place the two shapes are distinguished is here, on the data.
+///
+/// ⛔ And the distinction has teeth: [`seal_for_device`] and [`seal_for_owner`] refuse a
+/// [`Secret::Scalar`] outright. A scalar-derived key is a pure function of a seed that never changes,
+/// so wrapping one to a device would publish something no revoke could ever take back — the exact
+/// mistake this module was written to end.
+enum Secret {
+    /// Version 0: the identity's own ECDH scalar, feeding the pre-keyring labels.
+    Scalar(Zeroizing<[u8; KEY_LEN]>),
+    /// Version ≥ 1: a key drawn from the CSPRNG, feeding the versioned labels.
+    Drawn(Zeroizing<[u8; KEY_LEN]>),
 }
 
 /// ⚠ Hand-written, and it prints the version alone. A derived `Debug` on a struct holding 32 secret
@@ -102,7 +132,24 @@ impl AccountKey {
     pub fn generate(version: u32) -> Result<Self> {
         let mut secret = Zeroizing::new([0u8; KEY_LEN]);
         random::fill(secret.as_mut_slice())?;
-        Ok(Self { version, secret })
+        Ok(Self {
+            version,
+            secret: Secret::Drawn(secret),
+        })
+    }
+
+    /// Version 0: the account key an identity has before it has ever published a keyring.
+    ///
+    /// ⓘ Takes the identity ECDH scalar, which only an engine built from the seed can produce — so
+    /// this constructor is unreachable on a device by the same argument that makes the whole module
+    /// necessary.
+    pub fn legacy(scalar: &[u8; 32]) -> Self {
+        let mut secret = Zeroizing::new([0u8; KEY_LEN]);
+        secret.copy_from_slice(scalar);
+        Self {
+            version: LEGACY_VERSION,
+            secret: Secret::Scalar(secret),
+        }
     }
 
     /// Rebuild one from raw bytes a wrap has already opened.
@@ -111,13 +158,19 @@ impl AccountKey {
     /// **grant**, whose wrap is under a different label from a keyring's on purpose, so it cannot go
     /// through [`open_wrap`]. Not public — an `AccountKey` built from bytes a host supplied is the one
     /// construction this type has no way to check.
+    ///
+    /// ⚠ Always [`Secret::Drawn`]: bytes that came out of a wrap are by construction a key somebody
+    /// drew and addressed, and a caller cannot reach the scalar shape through here.
     pub(crate) fn from_bytes(version: u32, raw: &[u8]) -> Result<Self> {
         if raw.len() != KEY_LEN {
             return Err(CryptoError::InvalidInput);
         }
         let mut secret = Zeroizing::new([0u8; KEY_LEN]);
         secret.copy_from_slice(raw);
-        Ok(Self { version, secret })
+        Ok(Self {
+            version,
+            secret: Secret::Drawn(secret),
+        })
     }
 
     /// Which version this is.
@@ -125,12 +178,26 @@ impl AccountKey {
         self.version
     }
 
-    /// The raw key, for the one caller in this crate that seals it under a different label.
+    /// Whether this key can be published to anybody — which version 0 cannot.
+    ///
+    /// ⚡ A question about the key rather than a flag on a call: a caller asking *may I address this*
+    /// is asking whether it is a drawn secret, and the type is what knows.
+    pub fn is_shareable(&self) -> bool {
+        matches!(self.secret, Secret::Drawn(_))
+    }
+
+    /// The raw key, for the callers in this crate that seal it under a different label.
+    ///
+    /// ⛔ `None` for [`LEGACY_VERSION`], and that is the withdrawal rule in the type system: the
+    /// scalar is a value no rotation can ever make unreadable, so nothing may put it in a wrap.
     ///
     /// ⚠ Crate-visible and staying that way. A public accessor would be a second exit for a secret —
     /// the rule [`crate::device::DeviceKeyPair`] states in full, one type over.
-    pub(crate) fn raw(&self) -> &[u8] {
-        self.secret.as_slice()
+    pub(crate) fn shareable_raw(&self) -> Option<&[u8]> {
+        match &self.secret {
+            Secret::Drawn(bytes) => Some(bytes.as_slice()),
+            Secret::Scalar(_) => None,
+        }
     }
 
     /// The AES-256-GCM key that seals this account's own index at this version.
@@ -138,12 +205,36 @@ impl AccountKey {
     /// ⓘ Derived rather than used directly, so that a second kind of account-private state can be
     /// added later under its own label without either being able to open the other's bytes.
     pub fn index_key(&self) -> Zeroizing<[u8; KEY_LEN]> {
-        let derived = hkdf_sha256(
-            self.secret.as_slice(),
-            &[],
-            &account_index_key_info(self.version as u64),
-            KEY_LEN,
-        );
+        self.content_key(self_index_key_info, account_index_key_info)
+    }
+
+    /// The key a channel's acceptance checkpoint is sealed under at this version.
+    pub fn checkpoint_key(&self) -> Zeroizing<[u8; KEY_LEN]> {
+        self.content_key(acceptance_checkpoint_info, account_checkpoint_key_info)
+    }
+
+    /// The key a proved Space authority floor is sealed under at this version.
+    pub fn authority_key(&self) -> Zeroizing<[u8; KEY_LEN]> {
+        self.content_key(space_authority_checkpoint_info, account_authority_key_info)
+    }
+
+    /// One content key, under the label its version's shape calls for.
+    ///
+    /// ⚠⚠ **The legacy labels take no version and the drawn ones must.** Version 0 exists exactly once
+    /// per account, so a number in its label would be a number that is always the same; every drawn
+    /// version can be followed by another, so a value sealed under one must be unopenable under the
+    /// next — otherwise a rotation would produce a new wrap around an unchanged content key and take
+    /// nothing back.
+    fn content_key(
+        &self,
+        legacy: fn() -> Vec<u8>,
+        drawn: fn(u64) -> Vec<u8>,
+    ) -> Zeroizing<[u8; KEY_LEN]> {
+        let (secret, info) = match &self.secret {
+            Secret::Scalar(scalar) => (scalar, legacy()),
+            Secret::Drawn(key) => (key, drawn(self.version as u64)),
+        };
+        let derived = hkdf_sha256(secret.as_slice(), &[], &info, KEY_LEN);
         let mut key = Zeroizing::new([0u8; KEY_LEN]);
         key.copy_from_slice(derived.as_slice());
         key
@@ -207,6 +298,14 @@ pub enum KeyringRefusal {
     DuplicateRecipient,
     /// A version this build has no derivation for.
     UnknownVersion,
+    /// The keyring offered is older than one this reader has already established as current.
+    ///
+    /// ⛔⛔ **The whole of the rollback defence, and it is a refusal rather than a preference.** A
+    /// keyring is unsigned, so a host cannot forge one — but it can serve *an older real one*, and an
+    /// older one is addressed to a device the account has since withdrawn. A reader that took it would
+    /// seal everything it wrote next under a key the withdrawn device holds, which is the revoke
+    /// undone by whoever stores the bytes.
+    RolledBack,
 }
 
 impl KeyringRefusal {
@@ -221,8 +320,48 @@ impl KeyringRefusal {
             KeyringRefusal::UnknownVersion => {
                 "that account key is a version this build cannot read"
             }
+            KeyringRefusal::RolledBack => {
+                "this account has published a newer key than the one being offered, so the offered \
+                 one is out of date"
+            }
         }
     }
+}
+
+/// The account key version this account's **own signed record** says its private state is at.
+///
+/// ⚡⚡ **The keyring is unsigned and this is what stands behind it.** The version — four bytes, not a
+/// wrap — travels on the identity record, which is signed, CAS-swapped and monotonic in
+/// `identity_seq`. So the ordering nobody can forge and nobody can withhold their way around is the
+/// record's, and the keyring is only ever *material* for a version the account has already stated.
+///
+/// ⓘ `None` is [`LEGACY_VERSION`], and truthfully: a record written before this field existed is a
+/// record of an account whose state is sealed under the identity scalar.
+pub fn stated_version(record_key_version: Option<u32>) -> u32 {
+    record_key_version.unwrap_or(LEGACY_VERSION)
+}
+
+/// Whether a keyring may be taken up by a reader that has already established `floor`.
+///
+/// ⚡ **Ahead is accepted, behind is refused, and the asymmetry is the publish order.** A rotation
+/// writes the keyring *first* and the record second, because a record naming a version whose material
+/// does not exist yet is a window in which every device is locked out. ⇒ between the two writes an
+/// honest reader legitimately meets `keyring.version > floor`, and taking it is safe: a host cannot
+/// forge a keyring, so a higher version is one this account really published.
+///
+/// ⛔ Below the floor there is no such reading. The floor is the maximum of what the account's signed
+/// record states, what a device's own grant carried, and what this session has already accepted — each
+/// of which is a positive statement by the account. A keyring under any of them is stale material,
+/// whether it got there by a slow mirror or by a host choosing which one to serve, and the two are not
+/// distinguishable from here.
+pub fn check_currentness(
+    keyring: &Keyring,
+    floor: u32,
+) -> core::result::Result<(), KeyringRefusal> {
+    if keyring.version < floor {
+        return Err(KeyringRefusal::RolledBack);
+    }
+    Ok(())
 }
 
 impl core::fmt::Display for KeyringRefusal {
@@ -232,11 +371,17 @@ impl core::fmt::Display for KeyringRefusal {
 }
 
 /// Seal `key` to one device key package.
+///
+/// ⛔ Refuses [`LEGACY_VERSION`] with [`CryptoError::InvalidInput`]: the scalar-derived key cannot be
+/// withdrawn from anybody who has held it, so there is no such thing as addressing it *to* somebody.
+/// ⓘ Unreachable through the engine, which either opens a drawn key out of a published keyring or
+/// draws the first one — this is the type saying so rather than a comment saying so.
 pub fn seal_for_device(
     key: &AccountKey,
     did: &str,
     package: &DeviceKeyPackage,
 ) -> Result<DeviceWrap> {
+    let raw = key.shareable_raw().ok_or(CryptoError::InvalidInput)?;
     let ephemeral = EcdhKeyPair::generate()?;
     let ecdh_shared = ephemeral.diffie_hellman(&package.ecdh_public)?;
     let (kem_ciphertext, kem_shared) = mlkem::encapsulate(&package.mlkem_public)?;
@@ -250,19 +395,23 @@ pub fn seal_for_device(
         key_id: package.key_id.clone(),
         ephemeral_public: ephemeral.public_raw(),
         iv,
-        ciphertext: aead::seal(&wrapping, &iv, key.secret.as_slice(), &[]),
+        ciphertext: aead::seal(&wrapping, &iv, raw, &[]),
         kem_ciphertext,
     })
 }
 
 /// Seal `key` to the identity's own ECDH scalar.
+///
+/// ⛔ Refuses [`LEGACY_VERSION`] for [`seal_for_device`]'s reason, and here it would also be circular:
+/// sealing the scalar under a key derived from the scalar.
 pub fn seal_for_owner(key: &AccountKey, did: &str, scalar: &[u8; 32]) -> Result<OwnerSeal> {
+    let raw = key.shareable_raw().ok_or(CryptoError::InvalidInput)?;
     let wrapping = owner_key(did, scalar, key.version);
     let mut iv = [0u8; NONCE_LEN];
     random::fill(&mut iv)?;
     Ok(OwnerSeal {
         iv,
-        ciphertext: aead::seal(&wrapping, &iv, key.secret.as_slice(), &[]),
+        ciphertext: aead::seal(&wrapping, &iv, raw, &[]),
     })
 }
 
@@ -531,6 +680,112 @@ mod tests {
             open_for_device(&laptop_pair, DID, &laptop.key_id, &edited).unwrap_err(),
             KeyringRefusal::DoesNotOpen
         );
+    }
+
+    #[test]
+    fn version_zero_is_the_identity_scalar_and_nothing_may_address_it() {
+        // ⛔⛔ The rule the whole module rests on, asserted rather than commented: a key that is a pure
+        // function of a seed which never changes cannot be given to anybody, because there is no later
+        // act that takes it back.
+        let me = account();
+        let scalar = me.ecdh().scalar_bytes();
+        let (_, laptop) = device(&me, "laptop");
+        let legacy = AccountKey::legacy(&scalar);
+
+        assert_eq!(legacy.version(), LEGACY_VERSION);
+        assert!(!legacy.is_shareable());
+        assert!(seal_for_device(&legacy, DID, &laptop).is_err());
+        assert!(seal_for_owner(&legacy, DID, &scalar).is_err());
+        assert!(readdress(DID, &scalar, &legacy, std::slice::from_ref(&laptop)).is_err());
+    }
+
+    #[test]
+    fn version_zero_derives_the_keys_the_pre_keyring_records_were_sealed_under() {
+        // ⚠⚠ Not a compatibility nicety — every self-index, checkpoint and floor written before this
+        // module existed is at version 0, and a build that derived something else for it would read
+        // an account's whole history as unopenable.
+        use wisy_crypto::kdf::hkdf_sha256;
+        let scalar = account().ecdh().scalar_bytes();
+        let legacy = AccountKey::legacy(&scalar);
+        let expect = |info: Vec<u8>| hkdf_sha256(scalar.as_slice(), &[], &info, KEY_LEN);
+
+        assert_eq!(
+            legacy.index_key().as_slice(),
+            expect(self_index_key_info()).as_slice()
+        );
+        assert_eq!(
+            legacy.checkpoint_key().as_slice(),
+            expect(acceptance_checkpoint_info()).as_slice()
+        );
+        assert_eq!(
+            legacy.authority_key().as_slice(),
+            expect(space_authority_checkpoint_info()).as_slice()
+        );
+    }
+
+    #[test]
+    fn one_key_answers_three_kinds_of_state_and_never_confuses_two() {
+        // ⚡ The reason all three hang off one key: a device is given the account's private state, not
+        // three unrelated permissions. ⚠ And the labels are what keep them three — a checkpoint opened
+        // as an authority floor would raise a floor nobody proved.
+        let me = account();
+        let (_, laptop) = device(&me, "laptop");
+        let (key, _) = rotate(
+            DID,
+            &me.ecdh().scalar_bytes(),
+            LEGACY_VERSION,
+            std::slice::from_ref(&laptop),
+        )
+        .unwrap();
+
+        let index = key.index_key();
+        let checkpoint = key.checkpoint_key();
+        let authority = key.authority_key();
+        assert_ne!(*index, *checkpoint);
+        assert_ne!(*index, *authority);
+        assert_ne!(*checkpoint, *authority);
+    }
+
+    #[test]
+    fn every_content_key_moves_when_the_version_does() {
+        // ⛔ The revoke reaching all three, in one assertion. A rotation that changed the index key and
+        // left the checkpoint key alone would leave a withdrawn device reading the chains it walked.
+        let me = account();
+        let scalar = me.ecdh().scalar_bytes();
+        let (_, laptop) = device(&me, "laptop");
+        let (v1, _) = rotate(DID, &scalar, LEGACY_VERSION, std::slice::from_ref(&laptop)).unwrap();
+        let (v2, _) = rotate(DID, &scalar, v1.version(), std::slice::from_ref(&laptop)).unwrap();
+
+        assert_ne!(*v1.index_key(), *v2.index_key());
+        assert_ne!(*v1.checkpoint_key(), *v2.checkpoint_key());
+        assert_ne!(*v1.authority_key(), *v2.authority_key());
+    }
+
+    #[test]
+    fn a_keyring_older_than_what_the_account_has_stated_is_refused() {
+        // ⛔⛔ The rollback, and the reason the version rides on the signed identity record: the
+        // keyring itself cannot say it is current, because an old one says the same thing just as
+        // convincingly.
+        let me = account();
+        let scalar = me.ecdh().scalar_bytes();
+        let (_, laptop) = device(&me, "laptop");
+        let (_, phone) = device(&me, "phone");
+        let (v1, first) = rotate(DID, &scalar, LEGACY_VERSION, &[laptop.clone(), phone]).unwrap();
+        let (_, second) =
+            rotate(DID, &scalar, v1.version(), std::slice::from_ref(&laptop)).unwrap();
+
+        // The record the account signed after the revoke states version 2.
+        let floor = stated_version(Some(second.version));
+        assert_eq!(check_currentness(&second, floor), Ok(()));
+        assert_eq!(
+            check_currentness(&first, floor),
+            Err(KeyringRefusal::RolledBack)
+        );
+        // ⚠ And ahead of the record is accepted: a rotation publishes the material first, so an honest
+        // reader meets exactly this between the two writes.
+        assert_eq!(check_currentness(&second, stated_version(Some(1))), Ok(()));
+        // ⓘ A record with no version at all is an account that has never had a keyring.
+        assert_eq!(stated_version(None), LEGACY_VERSION);
     }
 
     #[test]

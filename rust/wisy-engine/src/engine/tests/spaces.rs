@@ -12,8 +12,8 @@ use crate::types::{
 
 /// Alice, her Space, and the successor she is going to hand it to.
 struct Handover {
-    old: Engine,
-    new: Engine,
+    old: Account,
+    new: Account,
     genesis: crate::types::EngineSpaceGenesis,
     space_id: String,
     /// The two identity records that prove `new` continues `old` — the only evidence that separates
@@ -106,7 +106,7 @@ impl Handover {
         .unwrap()
     }
 
-    fn profile(&self, by: &Engine, seq: u64, name: &str) -> crate::types::EngineSpaceProfile {
+    fn profile(&self, by: &Account, seq: u64, name: &str) -> crate::types::EngineSpaceProfile {
         by.sign_space_profile(&EngineSpaceProfileDraft {
             space_id: self.space_id.clone(),
             seq,
@@ -127,7 +127,7 @@ impl Handover {
     /// What this reader had established while the Space still stood `current`.
     fn floor(
         &self,
-        by: &Engine,
+        by: &Account,
         profiles: &[crate::types::EngineSpaceProfile],
         policies: &[EngineSpacePolicy],
         succession: &[crate::types::EngineSpaceFounderTransition],

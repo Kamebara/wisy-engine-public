@@ -27,7 +27,8 @@ use super::*;
 use wisy_crypto::random;
 use wisy_crypto::sign::{Ed25519KeyPair, KEY_LEN as SIGN_SEED_LEN};
 use wisy_protocol::capability::{
-    capability_id, sign_capability, sign_redemption, CAPABILITY_VERSION, REDEMPTION_VERSION,
+    capability_id, capability_signing_transcript, redemption_signing_transcript,
+    CAPABILITY_VERSION, REDEMPTION_VERSION,
 };
 use wisy_protocol::passphrase::{self, PassphraseEnvelope};
 
@@ -148,7 +149,7 @@ pub fn issue_gate_capability(
         not_before,
         not_after,
     };
-    sign_with(&pair, capability)
+    sign_with(Signer::Identity(&pair), capability)
 }
 
 /// Why this capability could not be carried into an epoch minted on `previous` at `at` — or `None`
@@ -308,12 +309,16 @@ impl Engine {
             joiner_did: joiner_did.to_string(),
             mode: "invite".into(),
             issuer: self.did.clone(),
-            issuer_signing_fp: signing_fingerprint(&self.identity.signing_public()),
+            // ⚡ The key that is about to sign, which on a device is the **device's** — and a reader
+            // accepts it because the identity signed the package naming it
+            // ([`wisy_protocol::delegation`]). Naming the account's key here while a device key made
+            // the signature would produce a capability nobody can verify.
+            issuer_signing_fp: signing_fingerprint(&self.acting_public()),
             rules_version: previous.policy.rules_version,
             not_before,
             not_after,
         };
-        sign_with(self.identity.signing(), capability)
+        sign_with(self.acting(), capability)
     }
 
     /// Spend a capability: build the redemption for exactly one transition and sign it with this
@@ -359,8 +364,10 @@ impl Engine {
             epoch_number: previous.epoch_number + 1,
             next_member_set_hash,
         };
-        let signature =
-            sign_redemption(self.identity.signing(), &to_redemption(&redemption)).to_vec();
+        let signature = self
+            .acting()
+            .sign(&redemption_signing_transcript(&to_redemption(&redemption)))
+            .to_vec();
 
         Ok(EngineAdmission {
             capability: signed.capability.clone(),
@@ -405,11 +412,17 @@ fn same_channel(channel: &EngineChannelIdentity, previous: &EngineBundle) -> Res
 }
 
 /// Sign a capability over the same borrowed view every verifier reads it through.
+///
+/// ⓘ Takes a [`Signer`] rather than a key pair, because the three things that sign a capability are
+/// three different kinds of key: the account's identity key, an endorsed device's, and a gate seed
+/// standing in for a key the channel publishes.
 fn sign_with(
-    key: &Ed25519KeyPair,
+    signer: Signer<'_>,
     capability: EngineAdmitCapability,
 ) -> Result<EngineSignedCapability> {
-    let signature = sign_capability(key, &to_capability(&capability)?).to_vec();
+    let signature = signer
+        .sign(&capability_signing_transcript(&to_capability(&capability)?))
+        .to_vec();
     Ok(EngineSignedCapability {
         capability,
         signature,

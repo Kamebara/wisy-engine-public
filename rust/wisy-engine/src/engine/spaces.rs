@@ -42,11 +42,17 @@ impl Engine {
     ///
     /// ⓘ The engine keeps nothing. A Space is not a session, and the returned record is the only
     /// artefact; losing it before publication loses the Space, exactly as it should.
+    ///
+    /// ⛔ Identity-only. Founder authority is the one standing that outlives every device this account
+    /// ever has, and D68 settles a contested succession on the identity line — a Space founded by a
+    /// delegate would put that standing inside one browser's blast radius
+    /// ([`wisy_protocol::delegation`]).
     pub fn found_space(&self, created_at: &str) -> Result<EngineSpaceGenesis> {
+        let identity = self.as_account()?;
         let mut nonce = [0u8; SPACE_NONCE_LEN];
         random::fill(&mut nonce)?;
         let signature = space::sign_space_genesis(
-            self.identity.signing(),
+            identity.signing(),
             space::SPACE_GENESIS_VERSION,
             &self.did,
             created_at,
@@ -57,7 +63,7 @@ impl Engine {
             founder_did: self.did.clone(),
             created_at: created_at.to_string(),
             nonce: nonce.to_vec(),
-            founder_signing_public: self.identity.signing_public().to_vec(),
+            founder_signing_public: identity.signing_public().to_vec(),
             signature: signature.to_vec(),
         })
     }
@@ -67,7 +73,13 @@ impl Engine {
     /// ⚠ It does not check that this identity is authorised — nothing here can, because the authority
     /// lives in records this engine has not been handed. What decides is
     /// [`verify_space_profile`], applied by every reader including the author's own next session.
-    pub fn sign_space_profile(&self, draft: &EngineSpaceProfileDraft) -> EngineSpaceProfile {
+    ///
+    /// ⛔ Identity-only, for [`Engine::found_space`]'s reason.
+    pub fn sign_space_profile(
+        &self,
+        draft: &EngineSpaceProfileDraft,
+    ) -> Result<EngineSpaceProfile> {
+        let identity = self.as_account()?;
         let mut profile = SpaceProfile {
             version: space::SPACE_PROFILE_VERSION,
             space_id: draft.space_id.clone(),
@@ -84,15 +96,18 @@ impl Engine {
             listed: draft.listed,
             filing: space::SpaceFiling::from_word(draft.filing.as_deref().unwrap_or("open")),
             signer_did: self.did.clone(),
-            signer_signing_public: self.identity.signing_public(),
+            signer_signing_public: identity.signing_public(),
             signature: [0u8; 64],
         };
-        profile.signature = space::sign_space_profile(self.identity.signing(), &profile);
-        from_profile(&profile)
+        profile.signature = space::sign_space_profile(identity.signing(), &profile);
+        Ok(from_profile(&profile))
     }
 
     /// Sign a Space's authority record under this identity's key.
+    ///
+    /// ⛔ Identity-only, for [`Engine::found_space`]'s reason.
     pub fn sign_space_policy(&self, draft: &EngineSpacePolicyDraft) -> Result<EngineSpacePolicy> {
+        let identity = self.as_account()?;
         let mut policy = SpacePolicy {
             version: space::SPACE_POLICY_VERSION,
             space_id: draft.space_id.clone(),
@@ -100,10 +115,10 @@ impl Engine {
             updated_at: draft.updated_at.clone(),
             managers: to_managers(&draft.managers)?,
             signer_did: self.did.clone(),
-            signer_signing_public: self.identity.signing_public(),
+            signer_signing_public: identity.signing_public(),
             signature: [0u8; 64],
         };
-        policy.signature = space::sign_space_policy(self.identity.signing(), &policy);
+        policy.signature = space::sign_space_policy(identity.signing(), &policy);
         Ok(from_policy(&policy))
     }
 
@@ -131,11 +146,12 @@ impl Engine {
         &self,
         draft: &EngineSpaceFounderTransitionDraft,
     ) -> Result<EngineSpaceFounderTransition> {
+        let identity = self.as_account()?;
         let bond = identity_bond(&draft.previous, &draft.next)?;
         // ⚠ Signing somebody else's handover would be signing a statement about a Space this engine
         // does not hold the founder key for. It would be refused on reading; refusing to write it is
         // where a person can still be told why.
-        if bond.signer != self.identity.signing_public() {
+        if bond.signer != identity.signing_public() {
             return Err(EngineError::Invalid(
                 "this device's key is not the one this handover retires",
             ));
@@ -152,12 +168,12 @@ impl Engine {
             prev_identity_fp: bond.prev_identity_fp,
             next_identity_fp: bond.next_identity_fp,
             next_signing_public: bond.next,
-            signer_signing_public: self.identity.signing_public(),
+            signer_signing_public: identity.signing_public(),
             signature: [0u8; 64],
             next_signature: [0u8; 64],
         };
         transition.signature =
-            founding::sign_space_founder_transition(self.identity.signing(), &transition);
+            founding::sign_space_founder_transition(identity.signing(), &transition);
         Ok(from_transition(&transition, &draft.previous, &draft.next))
     }
 
@@ -176,8 +192,9 @@ impl Engine {
         &self,
         transition: &EngineSpaceFounderTransition,
     ) -> Result<EngineSpaceFounderTransition> {
+        let identity = self.as_account()?;
         let bond = identity_bond(&transition.previous, &transition.next)?;
-        if bond.next != self.identity.signing_public() {
+        if bond.next != identity.signing_public() {
             return Err(EngineError::Invalid(
                 "this device's key is not the one this handover hands authority to",
             ));
@@ -187,7 +204,7 @@ impl Engine {
         bond_holds(transition)?;
         let mut accepted = to_transition(transition)?;
         accepted.next_signature =
-            founding::accept_space_founder_transition(self.identity.signing(), &accepted);
+            founding::accept_space_founder_transition(identity.signing(), &accepted);
         Ok(from_transition(
             &accepted,
             &transition.previous,
@@ -265,8 +282,7 @@ impl Engine {
         let mut bytes = AUTHORITY_FLOOR_FORMAT.to_le_bytes().to_vec();
         serde_json::to_writer(&mut bytes, floor)
             .map_err(|_| EngineError::Invalid("an authority floor does not serialize"))?;
-        let scalar = self.identity.ecdh().scalar_bytes();
-        let sealed = checkpoint::seal_space_authority(&scalar, &bytes)?;
+        let sealed = checkpoint::seal_space_authority(&self.account_key.authority_key(), &bytes)?;
         Ok(EngineSealedField {
             iv: b64(&sealed.iv),
             ciphertext: b64(&sealed.ciphertext),
@@ -281,14 +297,8 @@ impl Engine {
         &self,
         field: &EngineSealedField,
     ) -> Result<EngineSpaceAuthorityFloor> {
-        let iv = b64_decode(&field.iv).map_err(EngineError::from)?;
-        let ciphertext = b64_decode(&field.ciphertext).map_err(EngineError::from)?;
-        let sealed = sealing::SealedField {
-            iv: to_array::<12>(&iv, "an authority floor iv must be 12 bytes")?,
-            ciphertext,
-        };
-        let scalar = self.identity.ecdh().scalar_bytes();
-        let bytes = checkpoint::open_space_authority(&scalar, &sealed)?;
+        let sealed = to_sealed(field)?;
+        let bytes = checkpoint::open_space_authority(&self.account_key.authority_key(), &sealed)?;
         // ⚡⚡ Looked at, not parsed out of the payload. A number a decoder has to succeed at to read is
         // a number that only works when it is not needed.
         let unknown = || {

@@ -439,6 +439,24 @@ pub const LABELS: &[Label] = &[
         retired_in: None,
     },
     Label {
+        name: "account-checkpoint",
+        head: "wisy|v5|account-checkpoint",
+        feeds: Feeds::Hkdf,
+        purpose: "a channel's acceptance state, sealed under one version of the account key",
+        inputs: &[num("version")],
+        introduced_in: 5,
+        retired_in: None,
+    },
+    Label {
+        name: "account-authority",
+        head: "wisy|v5|account-authority",
+        feeds: Feeds::Hkdf,
+        purpose: "a proved Space authority floor, sealed under one version of the account key",
+        inputs: &[num("version")],
+        introduced_in: 5,
+        retired_in: None,
+    },
+    Label {
         name: "vault-mlkem-seed",
         head: "wisy|v5|vault-mlkem-seed",
         feeds: Feeds::Hkdf,
@@ -1100,6 +1118,27 @@ pub fn account_key_owner_info(did: &str, version: u64) -> Vec<u8> {
 /// of the account's own history.
 pub fn account_index_key_info(version: u64) -> Vec<u8> {
     label("account-index").render(&[Seg::Num(version)])
+}
+
+/// The acceptance-checkpoint key, derived from one version of the account key.
+///
+/// ⚡⚡ **The versioned twin of [`acceptance_checkpoint_info`], and it exists because a checkpoint is
+/// account-private state like any other.** A device that could act in a channel but could not keep
+/// what accepting the chain established would re-walk from genesis on every reload — correct, and slow
+/// enough that a client would be tempted to cache the verdict somewhere nothing verifies.
+pub fn account_checkpoint_key_info(version: u64) -> Vec<u8> {
+    label("account-checkpoint").render(&[Seg::Num(version)])
+}
+
+/// The Space-authority-floor key, derived from one version of the account key.
+///
+/// ⚠⚠ **A floor is sealed for authorship, so a key more than one device holds is exactly the question
+/// worth asking.** It is answered by what the floor *is*: a monotonic memory of facts this account's
+/// engine already proved from signed records, which grants nothing on its own
+/// ([`crate::founding::SpaceFounderStanding`]). ⇒ every device of one account sharing it is every
+/// device of one account remembering the same thing, and the merge is forwards-only either way.
+pub fn account_authority_key_info(version: u64) -> Vec<u8> {
+    label("account-authority").render(&[Seg::Num(version)])
 }
 
 /// Identity-derived key that seals a channel's acceptance state across a restart (D48).

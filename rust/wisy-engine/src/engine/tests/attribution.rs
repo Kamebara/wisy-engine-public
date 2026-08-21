@@ -131,8 +131,8 @@ fn a_signature_does_not_carry_to_another_branch() {
 /// second epoch can be minted under a *new* identity for Alice.
 #[allow(clippy::type_complexity)]
 fn talking_with_records() -> (
-    Engine,
-    Engine,
+    Account,
+    Account,
     EngineBundle,
     (EngineMember, EngineMember),
     Vec<EngineResolvedIdentity>,
@@ -194,14 +194,8 @@ fn a_message_still_opens_after_its_package_leaves_the_current_record() {
     assert!(bob.open_message(&chan(), &mine).is_ok());
 
     // Alice publishes a record that no longer lists that package at all.
-    let pruned = alice.sign_identity_record(
-        "2026-08-26T00:00:00.000Z",
-        None,
-        EngineDeviceList {
-            identity_seq: 7,
-            keys: Vec::new(),
-        },
-    );
+    let pruned =
+        alice.sign_identity_record("2026-08-26T00:00:00.000Z", None, devices(7, Vec::new()));
     bob.identities
         .get_mut("did:plc:alice")
         .expect("Alice is established")
@@ -493,7 +487,7 @@ fn forgetting_an_epoch_takes_every_key_derived_from_it() {
     let iv = b64_decode(&sealed.iv).unwrap();
     let ciphertext = b64_decode(&sealed.ciphertext).unwrap();
     let bytes = checkpoint::open_checkpoint(
-        &bob.identity.ecdh().scalar_bytes(),
+        &bob.checkpoint_key(),
         &sealing::SealedField {
             iv: to_array::<12>(&iv, "iv").unwrap(),
             ciphertext,
@@ -572,7 +566,7 @@ fn chains_and_skipped_keys_grow_with_every_admitted_device_and_nothing_caps_them
     const GAP: u64 = 20;
 
     let mut alice = engine("did:plc:alice", 1);
-    let mut sybils: Vec<Engine> = (0..SYBILS)
+    let mut sybils: Vec<Account> = (0..SYBILS)
         .map(|i| engine(&format!("did:plc:sybil{i}"), 40 + i as u8))
         .collect();
     let mut members = vec![member_of(&mut alice, true)];

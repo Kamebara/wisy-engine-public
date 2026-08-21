@@ -13,6 +13,7 @@ mod acceptance;
 mod admission;
 mod attribution;
 mod bundle;
+mod device;
 mod dna;
 mod enrollment;
 mod epoch_keys;
@@ -53,12 +54,86 @@ fn identity_seed(seed: u8) -> [u8; 32] {
     s
 }
 
-fn engine(did: &str, seed: u8) -> Engine {
-    Engine::from_identity_seed(did, &identity_seed(seed)).unwrap()
+fn engine(did: &str, seed: u8) -> Account {
+    Account(Engine::from_identity_seed(did, &identity_seed(seed)).unwrap())
+}
+
+/// An [`Engine`] that is known to hold the account, with the account-only surfaces unwrapped.
+///
+/// ⚡⚡ **Test-only sugar over one real refusal, and it exists so the suite reads about what it is
+/// about.** [`Engine::sign_identity_record`] and the four calls beside it can fail for exactly one
+/// reason — this session is a device rather than the account
+/// ([`crate::engine::authority`]) — and every engine this helper builds is built *from an identity
+/// seed*, so that reason cannot arise. ⇒ an `.unwrap()` on each of two hundred call sites would be
+/// two hundred restatements of one fact.
+///
+/// ⓘ [`Deref`] rather than a wrapper with two hundred forwarding methods: everything else on the
+/// engine is reached unchanged, and `&Account` coerces to `&Engine` wherever a test hands one on.
+/// ⚠ The device-refusal itself is asserted directly, on a real device session — see the enrollment
+/// tests.
+struct Account(Engine);
+
+impl core::ops::Deref for Account {
+    type Target = Engine;
+
+    fn deref(&self) -> &Engine {
+        &self.0
+    }
+}
+
+impl core::ops::DerefMut for Account {
+    fn deref_mut(&mut self) -> &mut Engine {
+        &mut self.0
+    }
+}
+
+impl Account {
+    fn sign_identity_record(
+        &self,
+        created_at: &str,
+        handle: Option<&str>,
+        devices: EngineDeviceList,
+    ) -> EngineIdentityRecord {
+        self.0
+            .sign_identity_record(created_at, handle, devices)
+            .expect("a test engine holds the account")
+    }
+
+    fn sign_rotated_identity_record(
+        &self,
+        created_at: &str,
+        handle: Option<&str>,
+        rotated_at: &str,
+        rotation: EngineRotationProof,
+        devices: EngineDeviceList,
+    ) -> EngineIdentityRecord {
+        self.0
+            .sign_rotated_identity_record(created_at, handle, rotated_at, rotation, devices)
+            .expect("a test engine holds the account")
+    }
+
+    fn attest_successor(&self, new_identity_fp: &str, rotated_at: &str) -> EngineRotationProof {
+        self.0
+            .attest_successor(new_identity_fp, rotated_at)
+            .expect("a test engine holds the account")
+    }
+
+    fn sign_space_profile(
+        &self,
+        draft: &crate::types::EngineSpaceProfileDraft,
+    ) -> crate::types::EngineSpaceProfile {
+        self.0
+            .sign_space_profile(draft)
+            .expect("a test engine holds the account")
+    }
 }
 
 fn devices(identity_seq: u64, keys: Vec<EngineDeviceKey>) -> EngineDeviceList {
-    EngineDeviceList { identity_seq, keys }
+    EngineDeviceList {
+        identity_seq,
+        keys,
+        key_version: None,
+    }
 }
 
 const NOW: u64 = 1_721_800_000_000;
@@ -87,7 +162,7 @@ fn founded(founder: &str, id: &str) -> EngineChannelIdentity {
 ///
 /// ⓘ `&mut` because minting installs: the engine that owns the key is the engine that can open a
 /// wrap addressed to it, and a test that had to hand the seed back would be testing the host.
-fn member_of(e: &mut Engine, operator: bool) -> EngineMember {
+fn member_of(e: &mut Account, operator: bool) -> EngineMember {
     member_and_seed(e, operator).0
 }
 
@@ -97,7 +172,7 @@ fn member_of(e: &mut Engine, operator: bool) -> EngineMember {
 /// identity seed, so a second session of the same identity is a *different device* until it loads the
 /// one secret a real host stored — and a restart test that skipped that would be asserting about an
 /// engine which could no longer open any wrap addressed to it.
-fn member_and_seed(e: &mut Engine, operator: bool) -> (EngineMember, Vec<u8>) {
+fn member_and_seed(e: &mut Account, operator: bool) -> (EngineMember, Vec<u8>) {
     let mint = e.mint_device_key("dev", NOW).unwrap();
     let seed = mint.seed.clone();
     let mut m = EngineMember {
@@ -223,7 +298,7 @@ fn bid(bundle: &EngineBundle) -> String {
 /// ⚡ What a minter *cites* about a member is now a value derived from that member's record, so a
 /// test citing one thing and resolving another is expressing a real disagreement rather than a
 /// bookkeeping slip — which is exactly what several tests below are for.
-fn record_id_of(e: &Engine, m: &EngineMember) -> String {
+fn record_id_of(e: &Account, m: &EngineMember) -> String {
     verified_record_id(&reading_of(e, m).record).unwrap()
 }
 
@@ -233,7 +308,7 @@ fn record_id_of(e: &Engine, m: &EngineMember) -> String {
 /// different device list is a different record, so it is a different id. Under the old `bafy-…`
 /// convention every revision of a person shared one string, which is precisely the collapse D64
 /// removed.
-fn cited(e: &Engine, m: EngineMember) -> EngineMember {
+fn cited(e: &Account, m: EngineMember) -> EngineMember {
     EngineMember {
         identity_record_id: record_id_of(e, &m),
         ..m
@@ -246,15 +321,12 @@ fn cited(e: &Engine, m: EngineMember) -> EngineMember {
 /// ⓘ The record replaces what used to be a five-field summary — the engine now derives the
 /// signing key, the sequence and the live key ids from the record itself, so a test (like a
 /// caller) can no longer just assert them.
-fn reading_of(e: &Engine, m: &EngineMember) -> EngineResolvedIdentity {
+fn reading_of(e: &Account, m: &EngineMember) -> EngineResolvedIdentity {
     EngineResolvedIdentity {
         record: e.sign_identity_record(
             "2026-07-25T00:00:00.000Z",
             None,
-            EngineDeviceList {
-                identity_seq: m.identity_seq,
-                keys: m.device_keys.clone(),
-            },
+            devices(m.identity_seq, m.device_keys.clone()),
         ),
         chain: Vec::new(),
     }
@@ -314,7 +386,7 @@ fn sending(minter: &mut Engine, bundle: &EngineBundle, readings: &[EngineResolve
 }
 
 /// The ordinary two-member genesis, with everything a reader would have resolved about it.
-fn genesis() -> (Engine, Engine, EngineBundle, Vec<EngineResolvedIdentity>) {
+fn genesis() -> (Account, Account, EngineBundle, Vec<EngineResolvedIdentity>) {
     let mut alice = engine("did:plc:alice", 1);
     let mut bob = engine("did:plc:bob", 2);
     let (am, bm) = (member_of(&mut alice, true), member_of(&mut bob, false));

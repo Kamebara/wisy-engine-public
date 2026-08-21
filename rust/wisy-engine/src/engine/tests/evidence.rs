@@ -128,8 +128,8 @@ fn a_second_identity_under_a_did_the_chain_already_anchored_is_refused() {
 /// A re-keyed identity's record: the new identity's own device list, carrying the previous
 /// identity's attestation to exactly this handover.
 pub(super) fn rotate(
-    previous: &Engine,
-    next: &mut Engine,
+    previous: &Account,
+    next: &mut Account,
     seq: u64,
     at: &str,
 ) -> (EngineMember, EngineResolvedIdentity) {
@@ -143,10 +143,7 @@ pub(super) fn rotate(
         None,
         at,
         previous.attest_successor(&next.fingerprints().identity, at),
-        EngineDeviceList {
-            identity_seq: seq,
-            keys: member.device_keys.clone(),
-        },
+        devices(seq, member.device_keys.clone()),
     );
     // ⓘ Derived from the record just signed — a rotated record is not one `reading_of` can rebuild,
     // so this is the one place a test asks the verifier directly.

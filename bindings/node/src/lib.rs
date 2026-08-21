@@ -63,6 +63,62 @@ impl NodeEngine {
         })
     }
 
+    /// Open a session on an **endorsed device**: this device's own seed, the account's published
+    /// identity record, and the published keyring that addresses the account key to it.
+    ///
+    /// ⛔⛔ **No identity seed goes in and none exists here.** Delegated surfaces only — see
+    /// `wisy_protocol::delegation` for the list and, more to the point, the refusals.
+    #[napi(factory, js_name = "fromDeviceKey")]
+    pub fn from_device_key(
+        env: Env,
+        published: JsUnknown,
+        key_id: String,
+        device_seed: Buffer,
+        keyring: JsUnknown,
+        now_ms: f64,
+    ) -> Result<NodeEngine> {
+        let published: engine::EngineIdentityRecord = env.from_js_value(published)?;
+        let keyring: engine::EngineKeyring = env.from_js_value(keyring)?;
+        Ok(NodeEngine {
+            inner: engine::Engine::from_device_key(
+                &published,
+                &key_id,
+                &device_seed,
+                &keyring,
+                now_ms as u64,
+            )
+            .map_err(to_napi)?,
+        })
+    }
+
+    /// Finish the enrollment ceremony **and open the session it produced**, in one call.
+    ///
+    /// ⚡ The grant is the bootstrap for one window only — between publishing the record and
+    /// re-publishing the keyring. From the next session on this is `fromDeviceKey`.
+    #[napi(factory, js_name = "fromDeviceEnrollment")]
+    pub fn from_device_enrollment(
+        env: Env,
+        staged_seed: Buffer,
+        claim: JsUnknown,
+        grant: JsUnknown,
+        published: JsUnknown,
+        now_ms: f64,
+    ) -> Result<NodeEngine> {
+        let claim: engine::EngineEnrollmentClaim = env.from_js_value(claim)?;
+        let grant: engine::EngineEnrollmentGrant = env.from_js_value(grant)?;
+        let published: engine::EngineIdentityRecord = env.from_js_value(published)?;
+        Ok(NodeEngine {
+            inner: engine::Engine::from_device_enrollment(
+                &staged_seed,
+                &claim,
+                &grant,
+                &published,
+                now_ms as u64,
+            )
+            .map_err(to_napi)?,
+        })
+    }
+
     // --- identity ----------------------------------------------------------
 
     /// This identity's DID.
@@ -167,36 +223,45 @@ impl NodeEngine {
         )
     }
 
-    /// Seal one of this account's own private values under the account key its keyring carries.
-    #[napi(js_name = "sealAccountIndex")]
-    pub fn seal_account_index(
-        &self,
+    /// Take up the account key a published keyring carries, and return the version now in force.
+    ///
+    /// ⛔ `recordKeyVersion` is the `keyVersion` off the account's **signed** identity record; a
+    /// keyring below it is refused, which is what stops a host undoing a revoke by serving an old one.
+    #[napi(js_name = "adoptAccountKey")]
+    pub fn adopt_account_key(
+        &mut self,
         env: Env,
         keyring: JsUnknown,
-        plaintext: String,
-    ) -> Result<JsUnknown> {
+        record_key_version: Option<u32>,
+    ) -> Result<u32> {
         let keyring: engine::EngineKeyring = env.from_js_value(keyring)?;
-        env.to_js_value(
-            &self
-                .inner
-                .seal_account_index(&keyring, &plaintext)
-                .map_err(to_napi)?,
-        )
+        self.inner
+            .adopt_account_key(&keyring, record_key_version)
+            .map_err(to_napi)
     }
 
-    /// Recover a value sealed under the account key of `keyring`'s version.
-    #[napi(js_name = "openAccountIndex")]
-    pub fn open_account_index(
-        &self,
-        env: Env,
-        keyring: JsUnknown,
-        field: JsUnknown,
-    ) -> Result<String> {
-        let keyring: engine::EngineKeyring = env.from_js_value(keyring)?;
-        let field: engine::EngineSealedField = env.from_js_value(field)?;
-        self.inner
-            .open_account_index(&keyring, &field)
-            .map_err(to_napi)
+    /// Which version of the account key this session seals and opens under.
+    #[napi(js_name = "accountKeyVersion")]
+    pub fn account_key_version(&self) -> u32 {
+        self.inner.account_key_version()
+    }
+
+    /// Whether this session holds the account's identity key rather than one device's.
+    #[napi(js_name = "isAccount")]
+    pub fn is_account(&self) -> bool {
+        self.inner.is_account()
+    }
+
+    /// The device key id this session acts under, or `null` on the account itself.
+    #[napi(js_name = "actingKeyId")]
+    pub fn acting_key_id(&self) -> Option<String> {
+        self.inner.acting_key_id()
+    }
+
+    /// The key this session signs epochs, capabilities, redemptions and fork statements with.
+    #[napi(js_name = "actingSigningPublic")]
+    pub fn acting_signing_public(&self) -> Buffer {
+        self.inner.acting_signing_public().into()
     }
 
     /// Reproduce a device key from the seed the host stored, and hold it under `keyId`.
@@ -248,7 +313,8 @@ impl NodeEngine {
         env.to_js_value(
             &self
                 .inner
-                .sign_identity_record(&created_at, handle.as_deref(), devices),
+                .sign_identity_record(&created_at, handle.as_deref(), devices)
+                .map_err(to_napi)?,
         )
     }
 
@@ -266,13 +332,18 @@ impl NodeEngine {
     ) -> Result<JsUnknown> {
         let rotation: engine::EngineRotationProof = env.from_js_value(rotation)?;
         let devices: engine::EngineDeviceList = env.from_js_value(devices)?;
-        env.to_js_value(&self.inner.sign_rotated_identity_record(
-            &created_at,
-            handle.as_deref(),
-            &rotated_at,
-            rotation,
-            devices,
-        ))
+        env.to_js_value(
+            &self
+                .inner
+                .sign_rotated_identity_record(
+                    &created_at,
+                    handle.as_deref(),
+                    &rotated_at,
+                    rotation,
+                    devices,
+                )
+                .map_err(to_napi)?,
+        )
     }
 
     /// As the PREVIOUS identity, attest to a successor identity fingerprint (rotation continuity).
@@ -283,7 +354,12 @@ impl NodeEngine {
         new_identity_fp: String,
         rotated_at: String,
     ) -> Result<JsUnknown> {
-        env.to_js_value(&self.inner.attest_successor(&new_identity_fp, &rotated_at))
+        env.to_js_value(
+            &self
+                .inner
+                .attest_successor(&new_identity_fp, &rotated_at)
+                .map_err(to_napi)?,
+        )
     }
 
     // --- epoch lifecycle ---------------------------------------------------
@@ -598,7 +674,7 @@ impl NodeEngine {
     #[napi(js_name = "signSpaceProfile")]
     pub fn sign_space_profile(&self, env: Env, draft: JsUnknown) -> Result<JsUnknown> {
         let draft: engine::EngineSpaceProfileDraft = env.from_js_value(draft)?;
-        env.to_js_value(&self.inner.sign_space_profile(&draft))
+        env.to_js_value(&self.inner.sign_space_profile(&draft).map_err(to_napi)?)
     }
 
     /// Sign a Space's authority record — which keys may speak for it — under this identity's key.

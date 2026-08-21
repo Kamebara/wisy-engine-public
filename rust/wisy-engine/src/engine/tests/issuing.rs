@@ -32,8 +32,8 @@ fn gated_by(gate: EngineGate) -> EnginePolicy {
 
 /// Alice's channel at height 1, under the policy given, with Bob outside it.
 struct Outside {
-    alice: Engine,
-    bob: Engine,
+    alice: Account,
+    bob: Account,
     genesis: EngineBundle,
     am: EngineMember,
     bm: EngineMember,

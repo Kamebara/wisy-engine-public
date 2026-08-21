@@ -357,6 +357,10 @@ pub fn verify_claim(
 ///
 /// ⚠ Takes a claim that [`verify_claim`] has already accepted — this function does no checking, it
 /// only encrypts, and calling it on an unverified claim is sealing a key to whatever was in the bytes.
+///
+/// ⛔ Refuses a [`crate::keyring::LEGACY_VERSION`] account key: version 0 is the identity scalar, and
+/// an account still on it has to draw and publish a keyring **before** it can take a device in. ⓘ The
+/// engine does that in the same call, so the refusal is a floor rather than a step somebody performs.
 pub fn seal_grant(
     claim: &EnrollmentClaim,
     key_id: &str,
@@ -364,6 +368,9 @@ pub fn seal_grant(
     account_key: &AccountKey,
     endorsed_at: u64,
 ) -> CryptoResult<EnrollmentGrant> {
+    let raw = account_key
+        .shareable_raw()
+        .ok_or(wisy_crypto::error::CryptoError::InvalidInput)?;
     let ephemeral = EcdhKeyPair::generate()?;
     let ecdh_shared = ephemeral.diffie_hellman(&claim.ecdh_public)?;
     let (kem_ciphertext, kem_shared) = mlkem::encapsulate(&claim.mlkem_public)?;
@@ -374,7 +381,7 @@ pub fn seal_grant(
 
     let mut iv = [0u8; NONCE_LEN];
     random::fill(&mut iv)?;
-    let encrypted_account_key = aead::seal(&wrapping_key, &iv, account_key.raw(), &[]);
+    let encrypted_account_key = aead::seal(&wrapping_key, &iv, raw, &[]);
 
     Ok(EnrollmentGrant {
         nonce: claim.nonce.clone(),

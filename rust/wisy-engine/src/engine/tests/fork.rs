@@ -38,8 +38,8 @@ fn rival(
 
 /// The channel every test here forks: alice and bob at genesis, both able to mint.
 fn forked() -> (
-    Engine,
-    Engine,
+    Account,
+    Account,
     EngineBundle,
     Vec<EngineMember>,
     Vec<EngineResolvedIdentity>,
@@ -225,7 +225,7 @@ fn a_withdrawal_is_believed_only_from_the_key_the_did_it_names_is_established_on
         };
         EngineForkStatement {
             signing_public_key: mallory.signing_public().to_vec(),
-            signature: wisy_protocol::wire::sign_withdrawal(mallory.identity.signing(), &slot)
+            signature: wisy_protocol::wire::sign_withdrawal(mallory.identity_signing_key(), &slot)
                 .to_vec(),
             ..honest.clone()
         }
@@ -527,8 +527,8 @@ fn a_quorum_carries_a_rival_and_closes_nothing() {
 /// Alice and bob at genesis, each holding a rival at height 2 — the shape every standing test below
 /// argues about.
 fn arguing() -> (
-    Engine,
-    Engine,
+    Account,
+    Account,
     EngineBundle,
     EngineBundle,
     EngineBundle,
@@ -629,7 +629,8 @@ fn a_stated_slot_is_checked_against_the_parent_and_never_taken_from_the_statemen
         EngineForkStatement {
             height,
             parent: parent.map(str::to_string),
-            signature: wisy_protocol::wire::sign_withdrawal(bob.identity.signing(), &slot).to_vec(),
+            signature: wisy_protocol::wire::sign_withdrawal(bob.identity_signing_key(), &slot)
+                .to_vec(),
             ..honest.clone()
         }
     };
@@ -735,8 +736,9 @@ fn a_statement_by_somebody_the_slot_never_authorised_is_refused_rather_than_kept
         parent: Some(bid(&first)),
         target: None,
         by: "did:plc:carol".into(),
-        signing_public_key: carol.identity.signing_public().to_vec(),
-        signature: wisy_protocol::wire::sign_withdrawal(carol.identity.signing(), &slot).to_vec(),
+        signing_public_key: carol.signing_public().to_vec(),
+        signature: wisy_protocol::wire::sign_withdrawal(carol.identity_signing_key(), &slot)
+            .to_vec(),
     };
     assert_eq!(
         alice.accept_withdrawal(&forged).err(),

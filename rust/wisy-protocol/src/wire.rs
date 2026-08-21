@@ -487,6 +487,23 @@ pub struct IdentityHeader<'a> {
     pub identity_seq: u64,
     /// This identity's device list: which keys are its own, and which of them it has revoked.
     pub device_keys: &'a [DeviceListEntry<'a>],
+    /// Which version of the account key this account's private state is sealed under
+    /// ([`crate::keyring`]), or `None` on an account that has never published a keyring.
+    ///
+    /// ⚡⚡ **Four bytes here, and the keyring's kilobytes elsewhere, because they answer different
+    /// questions.** The wraps are material only this account's own devices fetch; *which version is
+    /// current* is an ordering claim, and an ordering claim carried on an unsigned record is a claim
+    /// whoever stores the bytes gets to make. ⇒ it rides on the one structure that is signed, CAS-
+    /// swapped and already monotonic in [`Self::identity_seq`], and a keyring below it is refused
+    /// ([`crate::keyring::check_currentness`]).
+    ///
+    /// ⚠⚠ **Absent writes nothing at all into the transcript**, rather than a present-flag. A record
+    /// from an account with no keyring therefore signs byte-for-byte what it signed before this field
+    /// existed, so nothing already published has to be re-signed and no reader has to be told to
+    /// expect two shapes. ⓘ The two forms cannot collide: the device count is length-prefixed ahead of
+    /// them, so a header with the field is strictly longer than the same header without it and never
+    /// equal to a header with a different device list.
+    pub key_version: Option<u32>,
 }
 
 /// One line of an identity record's device list.
@@ -532,6 +549,13 @@ pub fn identity_signing_transcript(h: &IdentityHeader) -> Vec<u8> {
     w = w.u64(h.identity_seq).u64(devices.len() as u64);
     for d in devices {
         w = w.text(d.key_id).opt_u64(d.revoked_at);
+    }
+    // ⚠⚠ Appended only when it is there — see [`IdentityHeader::key_version`]. This is the one place
+    // in the protocol where an absent field costs no byte, and it is deliberate rather than an
+    // oversight: it is what lets an account that has never had a keyring keep signing the bytes it
+    // always signed.
+    if let Some(version) = h.key_version {
+        w = w.flag(true).u64(version as u64);
     }
     w.into_bytes()
 }
@@ -992,6 +1016,7 @@ mod tests {
             rotation,
             identity_seq: 1,
             device_keys: &[],
+            key_version: None,
         }
     }
 

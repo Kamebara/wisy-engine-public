@@ -20,22 +20,39 @@ impl Engine {
     /// ⚠ **Not what peers wrap epoch keys to** — that has been a device key since D46. This is the
     /// published commitment to the key this account seals its own state with.
     pub fn ecdh_public(&self) -> Vec<u8> {
-        self.identity.ecdh_public_raw().to_vec()
+        self.identity_ecdh_public().to_vec()
     }
 
-    /// The raw Ed25519 signing public key (32 bytes) — verifies this identity's bundles and records.
+    /// The raw Ed25519 signing public key (32 bytes) — the **account's**, which verifies its identity
+    /// record.
+    ///
+    /// ⚠⚠ **Not the key this session's bundles carry.** On a device those are signed by the device's
+    /// own key ([`Engine::acting_signing_public`]), and a reader accepts them because the account
+    /// signed the package naming it. Confusing the two puts a key on a record that did not sign it.
     pub fn signing_public(&self) -> Vec<u8> {
-        self.identity.signing_public().to_vec()
+        self.identity_signing_public().to_vec()
+    }
+
+    /// The key this session actually signs epochs, capabilities, redemptions and fork statements
+    /// with — the account's own on an account session, this device's on a device session.
+    pub fn acting_signing_public(&self) -> Vec<u8> {
+        self.acting_public().to_vec()
     }
 
     /// The three identity fingerprints under this identity's DID.
+    ///
+    /// ⓘ A function of published values, so a device answers it exactly as the account does — which is
+    /// what lets a second browser show the same Shadow Seal a person already compared.
     pub fn fingerprints(&self) -> EngineFingerprints {
-        to_engine_fp(self.identity.fingerprints(&self.did))
+        to_engine_fp(self.identity_fingerprints())
     }
 
     /// This identity's Shadow Seal (readable code + QR) to compare out of band.
     pub fn shadow_seal(&self) -> EngineShadowSeal {
-        let seal = self.identity.shadow_seal(&self.did);
+        // ⓘ The fingerprint is Base64 this engine just derived, so the decode never fails.
+        let seal =
+            wisy_protocol::identity::shadow_seal(&self.identity_fingerprints().identity, &self.did)
+                .expect("a derived identity fingerprint is valid base64");
         EngineShadowSeal {
             code: seal.code,
             qr: seal.qr,
@@ -65,8 +82,16 @@ impl Engine {
             created_at.saturating_add(device::DEVICE_KEY_LIFETIME_MS),
             "a device key is minted at an instant this protocol can carry",
         )?;
+        // ⛔ Identity-only, and one of [`wisy_protocol::delegation`]'s four refusals: a device that
+        // could mint a package would sign its own successor for ever, so the 30-day window would stop
+        // being a window. A device renews itself by proposing a fresh enrollment the account endorses.
         let (pair, seed) = DeviceKeyPair::generate()?;
-        let package = pair.package(self.identity.signing(), &self.did, device_id, created_at);
+        let package = pair.package(
+            self.as_account()?.signing(),
+            &self.did,
+            device_id,
+            created_at,
+        );
         let key = to_engine_device_key(&package);
         self.device_keys.insert(package.key_id.clone(), pair);
         Ok(EngineDeviceKeyMint {
@@ -166,7 +191,7 @@ impl Engine {
         created_at: &str,
         handle: Option<&str>,
         devices: EngineDeviceList,
-    ) -> EngineIdentityRecord {
+    ) -> Result<EngineIdentityRecord> {
         self.build_identity_record(created_at, handle, None, None, devices)
     }
 
@@ -179,7 +204,7 @@ impl Engine {
         rotated_at: &str,
         rotation: EngineRotationProof,
         devices: EngineDeviceList,
-    ) -> EngineIdentityRecord {
+    ) -> Result<EngineIdentityRecord> {
         self.build_identity_record(
             created_at,
             handle,
@@ -192,51 +217,60 @@ impl Engine {
     /// As the PREVIOUS identity, attest to a successor identity fingerprint: sign the rotation proof so
     /// a verifier can chain trust from this identity to the new one. `new_identity_fp` is the successor's
     /// `fingerprints().identity`; `rotated_at` is an ISO-8601 string.
-    pub fn attest_successor(&self, new_identity_fp: &str, rotated_at: &str) -> EngineRotationProof {
-        let fp = self.identity.fingerprints(&self.did);
+    ///
+    /// ⛔ Identity-only. Attesting a successor is the account saying *this other key is me now*, which
+    /// is the one statement no delegate may make on its behalf.
+    pub fn attest_successor(
+        &self,
+        new_identity_fp: &str,
+        rotated_at: &str,
+    ) -> Result<EngineRotationProof> {
+        let identity = self.as_account()?;
+        let fp = identity.fingerprints(&self.did);
         let payload =
             wire::rotation_proof_payload(&self.did, &fp.identity, new_identity_fp, rotated_at);
-        let sig = self.identity.signing().sign(&payload);
-        EngineRotationProof {
+        let sig = identity.signing().sign(&payload);
+        Ok(EngineRotationProof {
             prev_identity_fp: fp.identity,
-            prev_signing_public_key: b64(&self.identity.signing_public()),
+            prev_signing_public_key: b64(&identity.signing_public()),
             proof: b64(&sig),
-        }
+        })
     }
 
-    /// Seal a short value so that only this identity can read it back — a channel address on the
+    /// Seal a short value so that only this **account** can read it back — a channel address on the
     /// member's own participation record, which is otherwise addressed opaquely.
     ///
-    /// ⚡ Keyed on the identity scalar and on nothing about the machine, so the same person recovers
-    /// the value after restoring their DNA backup somewhere else. See [`wisy_protocol::self_index`]
-    /// for what this does and does not hide.
+    /// ⚡⚡ **Keyed on the account key, at whatever version this session holds** ([`crate::keyring`]).
+    /// Version 0 is the identity scalar, so every field written before the keyring existed opens
+    /// unchanged; every later version is drawn, wrapped per device, and re-drawn by a revoke. ⇒ the
+    /// same person recovers this after restoring their DNA elsewhere, **and** an endorsed device can
+    /// read and write it, **and** a withdrawn one stops being able to.
+    ///
+    /// ⚠⚠ **The caller must record [`Engine::account_key_version`] beside the ciphertext**, in the
+    /// clear. A version inside the seal it selects is a version nobody can read.
     ///
     /// ⚠ A fresh nonce per call: the bytes differ every time over identical input, so a caller
     /// deciding whether a record needs rewriting must compare this field's presence, not its value.
     pub fn seal_self_index(&self, plaintext: &str) -> Result<EngineSealedField> {
-        let scalar = self.identity.ecdh().scalar_bytes();
-        let sealed = self_index::seal_self_index(&scalar, plaintext)?;
+        let sealed = self_index::seal_with(&self.account_key.index_key(), plaintext)?;
         Ok(EngineSealedField {
             iv: b64(&sealed.iv),
             ciphertext: b64(&sealed.ciphertext),
         })
     }
 
-    /// Recover a value this identity sealed to itself.
+    /// Recover a value this account sealed to itself at the version this session holds.
     ///
-    /// Fails on a value sealed by another identity, on tampered bytes and on a malformed envelope —
-    /// the same answer to a caller in each case, and an ordinary one: a repository swept after a
-    /// re-key holds fields the current scalar cannot open, and refusing them one at a time is what
-    /// lets the rest of the sweep succeed.
+    /// Fails on a value sealed by another account, on one sealed under a **different account key
+    /// version**, on tampered bytes and on a malformed envelope — the same answer to a caller in each
+    /// case, and an ordinary one: a repository swept after a re-key or a revoke holds fields the
+    /// current key cannot open, and refusing them one at a time is what lets the rest of the sweep
+    /// succeed.
     pub fn open_self_index(&self, field: &EngineSealedField) -> Result<String> {
-        let iv = b64_decode(&field.iv).map_err(EngineError::from)?;
-        let ciphertext = b64_decode(&field.ciphertext).map_err(EngineError::from)?;
-        let sealed = sealing::SealedField {
-            iv: to_array::<12>(&iv, "sealed field iv must be 12 bytes")?,
-            ciphertext,
-        };
-        let scalar = self.identity.ecdh().scalar_bytes();
-        Ok(self_index::open_self_index(&scalar, &sealed)?)
+        Ok(self_index::open_with(
+            &self.account_key.index_key(),
+            &to_sealed(field)?,
+        )?)
     }
 
     fn build_identity_record(
@@ -246,10 +280,14 @@ impl Engine {
         rotated_at: Option<&str>,
         rotation: Option<EngineRotationProof>,
         devices: EngineDeviceList,
-    ) -> EngineIdentityRecord {
-        let fp = self.identity.fingerprints(&self.did);
-        let ecdh = self.identity.ecdh_public_raw();
-        let signing = self.identity.signing_public();
+    ) -> Result<EngineIdentityRecord> {
+        // ⛔ The first of [`wisy_protocol::delegation`]'s refusals, and the one the others follow
+        // from: the record **is** the device list, so a device that could rewrite it could un-revoke
+        // itself and outlive any withdrawal.
+        let identity = self.as_account()?;
+        let fp = identity.fingerprints(&self.did);
+        let ecdh = identity.ecdh_public_raw();
+        let signing = identity.signing_public();
 
         let rotation_header = rotation.as_ref().map(|r| RotationHeader {
             prev_identity_fp: &r.prev_identity_fp,
@@ -277,11 +315,12 @@ impl Engine {
             rotation: rotation_header,
             identity_seq: devices.identity_seq,
             device_keys: &listed,
+            key_version: devices.key_version,
         };
-        let signature = wire::sign_identity(self.identity.signing(), &header).to_vec();
+        let signature = wire::sign_identity(identity.signing(), &header).to_vec();
         drop(listed);
 
-        EngineIdentityRecord {
+        Ok(EngineIdentityRecord {
             did: self.did.clone(),
             handle: handle.map(str::to_string),
             version: CRYPTO_IDENTITY_VERSION,
@@ -294,8 +333,9 @@ impl Engine {
             rotation,
             identity_seq: devices.identity_seq,
             device_keys: devices.keys,
+            key_version: devices.key_version,
             signature,
-        }
+        })
     }
 }
 
@@ -387,6 +427,7 @@ fn verified(record: &EngineIdentityRecord) -> Result<(EngineFingerprints, String
         rotation: rotation_header,
         identity_seq: record.identity_seq,
         device_keys: &listed,
+        key_version: record.key_version,
     };
     wire::verify_identity(&signing, &header, &signature)?;
     let record_id = wire::identity_record_id(&header);

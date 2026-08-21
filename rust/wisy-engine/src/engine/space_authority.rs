@@ -329,8 +329,10 @@ impl Engine {
         let bond = identity_bond(previous, next)?;
         // ⛔ The successor has to be *this* engine. Otherwise this is a signing oracle: hand it any
         // two linked records and it seals a floor for an identity that never proved a thing.
-        if bond.did != self.did || bond.next.as_slice() != self.identity.signing_public().as_slice()
-        {
+        // ⛔ Identity-only twice over: the handover has to name *this account's* current key, and a
+        // floor adoption is an act on the identity line rather than inside a channel.
+        let signing = self.as_account()?.signing_public();
+        if bond.did != self.did || bond.next.as_slice() != signing.as_slice() {
             return Err(EngineError::Invalid(
                 "an authority floor is only adopted onto the identity the handover names, and these \
                  records name another",

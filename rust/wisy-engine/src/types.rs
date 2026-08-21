@@ -998,6 +998,14 @@ pub struct EngineIdentityRecord {
     pub identity_seq: u64,
     /// This identity's device keys — the recipients an epoch key is wrapped to from protocol 5 on.
     pub device_keys: Vec<EngineDeviceKey>,
+    /// Which version of the account key this account's private state is currently sealed under, or
+    /// absent on an account that has never published a keyring.
+    ///
+    /// ⚡⚡ **Signed, and it is what makes an unsigned keyring safe to publish.** See
+    /// [`wisy_protocol::wire::IdentityHeader::key_version`] — a keyring below this is stale material,
+    /// and a host serving one is a host trying to undo a revoke.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_version: Option<u32>,
     /// Ed25519 signature over the record header (64 bytes).
     #[serde(with = "serde_bytes")]
     pub signature: Vec<u8>,
@@ -1055,6 +1063,13 @@ pub struct EngineDeviceList {
     pub identity_seq: u64,
     /// The device key packages this identity currently claims.
     pub keys: Vec<EngineDeviceKey>,
+    /// The account key version to state on the record, or absent while this account has no keyring.
+    ///
+    /// ⚠⚠ **It belongs on the same value as the device list because it is the same act.** A revoke
+    /// removes a package *and* re-draws the account key; publishing the two from separate arguments
+    /// would let a caller do one and not the other, and the half nobody notices is the second.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_version: Option<u32>,
 }
 
 /// A freshly minted device key: the seed the host must store, and the package it publishes.

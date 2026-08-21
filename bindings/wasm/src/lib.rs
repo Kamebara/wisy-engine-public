@@ -70,6 +70,70 @@ impl WasmEngine {
         })
     }
 
+    /// Open a session on an **endorsed device**: this device's own seed, the account's published
+    /// identity record, and the published keyring that addresses the account key to it.
+    ///
+    /// ⛔⛔ **No identity seed goes in and none exists here.** What this session can do is mint epochs,
+    /// issue and redeem admissions, take a side in a fork, and read and write the account's own
+    /// private state. What it cannot do is rewrite the identity record, endorse another device, sign
+    /// anything about a Space, or reach the DNA — every one of those refuses because the key is not
+    /// here, not because a flag says no.
+    ///
+    /// ⚠⚠ `published` must be the record fetched from the account's **own** server. This call verifies
+    /// it, finds `keyId` in its device list, refuses a package that has been revoked or has expired,
+    /// and refuses a seed that does not reproduce the published public halves.
+    ///
+    /// ⓘ Everything it needs is re-fetchable, so a reload is this call again: keep the device seed and
+    /// its key id, fetch the record and the keyring, and the session comes back.
+    #[wasm_bindgen(js_name = fromDeviceKey)]
+    pub fn from_device_key(
+        published: JsValue,
+        key_id: String,
+        device_seed: &[u8],
+        keyring: JsValue,
+        now_ms: f64,
+    ) -> Result<WasmEngine, JsError> {
+        let published: EngineIdentityRecord = from_js(published)?;
+        let keyring: EngineKeyring = from_js(keyring)?;
+        Ok(WasmEngine {
+            inner: engine::Engine::from_device_key(
+                &published,
+                &key_id,
+                device_seed,
+                &keyring,
+                now_ms as u64,
+            )?,
+        })
+    }
+
+    /// Finish the enrollment ceremony **and open the session it produced**, in one call.
+    ///
+    /// ⚡ The grant is the bootstrap for exactly one window: the package must be in the identity
+    /// record before anybody can address a wrap to it, so between publishing the record and
+    /// re-publishing the keyring the arriving device is listed and not yet addressed. From the next
+    /// session on this is `fromDeviceKey`, off the published keyring.
+    #[wasm_bindgen(js_name = fromDeviceEnrollment)]
+    pub fn from_device_enrollment(
+        staged_seed: &[u8],
+        claim: JsValue,
+        grant: JsValue,
+        published: JsValue,
+        now_ms: f64,
+    ) -> Result<WasmEngine, JsError> {
+        let claim: EngineEnrollmentClaim = from_js(claim)?;
+        let grant: EngineEnrollmentGrant = from_js(grant)?;
+        let published: EngineIdentityRecord = from_js(published)?;
+        Ok(WasmEngine {
+            inner: engine::Engine::from_device_enrollment(
+                staged_seed,
+                &claim,
+                &grant,
+                &published,
+                now_ms as u64,
+            )?,
+        })
+    }
+
     // --- identity ----------------------------------------------------------
 
     /// This identity's DID.
@@ -181,26 +245,57 @@ impl WasmEngine {
         )
     }
 
-    /// Seal one of this account's own private values under the account key its keyring carries.
+    /// Take up the account key a published keyring carries, and return the version now in force.
     ///
-    /// ⚠ The caller records `keyring.version` **outside** the seal — a version inside the ciphertext
-    /// it selects is a version nobody can read.
-    #[wasm_bindgen(js_name = sealAccountIndex)]
-    pub fn seal_account_index(
-        &self,
+    /// ⚡⚡ **Call this before reading or writing any account-private value once the account has a
+    /// keyring.** A session that skipped it is still at version 0 — the identity-scalar key — which is
+    /// right for an account that has never published one and locks every other account out of its own
+    /// devices' work.
+    ///
+    /// ⛔ `recordKeyVersion` is the `keyVersion` off the account's **signed** identity record. A
+    /// keyring below it is refused, which is what stops a host undoing a revoke by serving an older
+    /// one.
+    #[wasm_bindgen(js_name = adoptAccountKey)]
+    pub fn adopt_account_key(
+        &mut self,
         keyring: JsValue,
-        plaintext: &str,
-    ) -> Result<JsValue, JsError> {
+        record_key_version: Option<u32>,
+    ) -> Result<u32, JsError> {
         let keyring: EngineKeyring = from_js(keyring)?;
-        to_js(&self.inner.seal_account_index(&keyring, plaintext)?)
+        Ok(self.inner.adopt_account_key(&keyring, record_key_version)?)
     }
 
-    /// Recover a value sealed under the account key of `keyring`'s version.
-    #[wasm_bindgen(js_name = openAccountIndex)]
-    pub fn open_account_index(&self, keyring: JsValue, field: JsValue) -> Result<String, JsError> {
-        let keyring: EngineKeyring = from_js(keyring)?;
-        let field: EngineSealedField = from_js(field)?;
-        Ok(self.inner.open_account_index(&keyring, &field)?)
+    /// Which version of the account key this session seals and opens under.
+    ///
+    /// ⚠ The caller records this **outside** every sealed value — a version inside the ciphertext it
+    /// selects is a version nobody can read.
+    #[wasm_bindgen(js_name = accountKeyVersion)]
+    pub fn account_key_version(&self) -> u32 {
+        self.inner.account_key_version()
+    }
+
+    /// Whether this session holds the account's identity key rather than one device's.
+    ///
+    /// ⚡ For drawing a screen. ⚠ It is not the enforcement — every account-only call refuses on a
+    /// device because the key is absent, not because this said so.
+    #[wasm_bindgen(js_name = isAccount)]
+    pub fn is_account(&self) -> bool {
+        self.inner.is_account()
+    }
+
+    /// The device key id this session acts under, or `undefined` on the account itself.
+    #[wasm_bindgen(js_name = actingKeyId)]
+    pub fn acting_key_id(&self) -> Option<String> {
+        self.inner.acting_key_id()
+    }
+
+    /// The key this session signs epochs, capabilities, redemptions and fork statements with.
+    ///
+    /// ⚠⚠ Not `signingPublic`, which is the **account's**. On a device these differ, and putting the
+    /// account's key where this belongs names a signer that did not sign.
+    #[wasm_bindgen(js_name = actingSigningPublic)]
+    pub fn acting_signing_public(&self) -> Vec<u8> {
+        self.inner.acting_signing_public()
     }
 
     /// Reproduce a device key from the seed the host stored, and hold it under `keyId`.
@@ -241,7 +336,7 @@ impl WasmEngine {
         to_js(
             &self
                 .inner
-                .sign_identity_record(&created_at, handle.as_deref(), devices),
+                .sign_identity_record(&created_at, handle.as_deref(), devices)?,
         )
     }
 
@@ -264,7 +359,7 @@ impl WasmEngine {
             &rotated_at,
             rotation,
             devices,
-        ))
+        )?)
     }
 
     /// As the PREVIOUS identity, attest to a successor identity fingerprint (rotation continuity).
@@ -274,7 +369,7 @@ impl WasmEngine {
         new_identity_fp: String,
         rotated_at: String,
     ) -> Result<JsValue, JsError> {
-        to_js(&self.inner.attest_successor(&new_identity_fp, &rotated_at))
+        to_js(&self.inner.attest_successor(&new_identity_fp, &rotated_at)?)
     }
 
     // --- epoch lifecycle ---------------------------------------------------
@@ -558,7 +653,7 @@ impl WasmEngine {
     #[wasm_bindgen(js_name = signSpaceProfile)]
     pub fn sign_space_profile(&self, draft: JsValue) -> Result<JsValue, JsError> {
         let draft: EngineSpaceProfileDraft = from_js(draft)?;
-        to_js(&self.inner.sign_space_profile(&draft))
+        to_js(&self.inner.sign_space_profile(&draft)?)
     }
 
     /// Sign a Space's authority record — which keys may speak for it — under this identity's key.
@@ -1527,6 +1622,7 @@ mod tests {
                         to_js(&EngineDeviceList {
                             identity_seq: 1,
                             keys: Vec::new(),
+                            key_version: None,
                         })
                         .unwrap(),
                     )
@@ -1677,6 +1773,7 @@ mod tests {
         let no_devices = to_js(&EngineDeviceList {
             identity_seq: 1,
             keys: vec![],
+            key_version: None,
         })
         .unwrap();
         let previous = founder
@@ -1685,6 +1782,7 @@ mod tests {
         let next_devices = to_js(&EngineDeviceList {
             identity_seq: 2,
             keys: vec![],
+            key_version: None,
         })
         .unwrap();
         let next = successor
@@ -1935,6 +2033,7 @@ mod tests {
                 to_js(&EngineDeviceList {
                     identity_seq: m.identity_seq,
                     keys: m.device_keys.clone(),
+                    key_version: None,
                 })
                 .unwrap(),
             )
@@ -1956,30 +2055,39 @@ mod tests {
         }
     }
 
-    // The device half of the crossing: a second engine loads the stored seed and accepts the epoch
-    // that addressed that key id. This is the lifecycle a browser actually runs — the seed leaves as
-    // Base64 into an origin-private store and comes back next session — and acceptance is the only
-    // route by which a root gets held, so the whole decision crosses the boundary with it.
+    // The device half of the crossing, through the binding a browser actually calls: propose here,
+    // endorse there, and open a session on this machine that holds **no identity seed**.
     #[wasm_bindgen_test]
     fn a_second_device_is_enrolled_through_the_binding() {
         // ⚡ Three calls on two sides, and the shape of the problem is in the signatures: the proposing
         // half is a free function because the machine calling it has no engine to be a method of.
         let seed = identity_seed(7);
-        let account = engine::EngineDna {
-            did: "did:plc:alice".into(),
-            identity_seed: seed.clone(),
-            vault_seed: vec![9u8; 32],
-        };
         let laptop = WasmEngine::from_identity_seed("did:plc:alice".into(), &seed).unwrap();
+
+        // ⓘ An account has to publish a keyring before it can take anybody in: version 0 is the
+        // identity scalar, and there is no such thing as addressing that to a device.
+        let first_ring: EngineKeyring = serde_wasm_bindgen::from_value(
+            laptop
+                .address_account_key(
+                    JsValue::UNDEFINED,
+                    to_js(&Vec::<EngineDeviceKey>::new()).unwrap(),
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        let listing = |seq: u64, keys: Vec<EngineDeviceKey>, version: u32| {
+            to_js(&EngineDeviceList {
+                identity_seq: seq,
+                keys,
+                key_version: Some(version),
+            })
+            .unwrap()
+        };
         let record = laptop
             .sign_identity_record(
                 "2026-08-21T00:00:00.000Z".into(),
                 None,
-                to_js(&EngineDeviceList {
-                    identity_seq: 1,
-                    keys: vec![],
-                })
-                .unwrap(),
+                listing(1, vec![], first_ring.version),
             )
             .unwrap();
 
@@ -1990,7 +2098,7 @@ mod tests {
         let enrollment: wisy_engine::EngineEnrollment = serde_wasm_bindgen::from_value(
             laptop
                 .endorse_device_enrollment(
-                    to_js(&account).unwrap(),
+                    to_js(&first_ring).unwrap(),
                     to_js(&proposal.claim).unwrap(),
                     record.clone(),
                     NOW,
@@ -1999,47 +2107,61 @@ mod tests {
         )
         .unwrap();
 
-        // The host's step: the endorsed package is merged into the account's list and published.
+        // The host's step: the endorsed package is merged into the account's list and published, and
+        // the keyring is re-addressed to include it.
+        let keyring: EngineKeyring = serde_wasm_bindgen::from_value(
+            laptop
+                .address_account_key(
+                    to_js(&first_ring).unwrap(),
+                    to_js(&vec![enrollment.key.clone()]).unwrap(),
+                )
+                .unwrap(),
+        )
+        .unwrap();
         let after = laptop
             .sign_identity_record(
                 "2026-08-21T00:00:00.000Z".into(),
                 None,
-                to_js(&EngineDeviceList {
-                    identity_seq: 2,
-                    keys: vec![enrollment.key.clone()],
-                })
-                .unwrap(),
+                listing(2, vec![enrollment.key.clone()], keyring.version),
             )
             .unwrap();
 
-        let enrolled: wisy_engine::EngineEnrolled = serde_wasm_bindgen::from_value(
-            complete_device_enrollment(
-                &proposal.seed,
-                to_js(&proposal.claim).unwrap(),
-                to_js(&enrollment.grant).unwrap(),
-                after,
-                NOW,
-            )
-            .unwrap(),
+        // ⛔⛔ **What crossed is one wrap of a scoped key, and nothing else.** No identity seed, no
+        // identity scalar, no vault seed — so this session is a device of the account rather than a
+        // second copy of it, and a revoke takes it back.
+        let phone = WasmEngine::from_device_enrollment(
+            &proposal.seed,
+            to_js(&proposal.claim).unwrap(),
+            to_js(&enrollment.grant).unwrap(),
+            after.clone(),
+            NOW,
         )
         .unwrap();
 
-        // ⛔⛔ What crossed is the account — both seeds. A device key alone would leave this machine
-        // unable to mint, admit, publish or find its own channels, and the identity seed alone would
-        // leave it unable to open its History Vault. See `wisy_protocol::enrollment`.
-        assert_eq!(enrolled.account.vault_seed, account.vault_seed);
-        let mut phone =
-            WasmEngine::from_identity_seed("did:plc:alice".into(), &enrolled.account.identity_seed)
-                .unwrap();
+        assert!(!phone.is_account());
+        assert_eq!(phone.acting_key_id(), Some(enrollment.key.key_id.clone()));
         assert_eq!(
             phone.signing_public(),
             laptop.signing_public(),
-            "both machines are the same identity, because nothing rotated"
+            "in public both machines are the same account, because nothing rotated"
         );
-        assert!(phone
-            .load_device_key(enrolled.key_id.clone(), proposal.seed.clone())
-            .is_ok());
-        assert!(phone.holds_device_key(enrolled.key_id));
+        assert_ne!(
+            phone.acting_signing_public(),
+            phone.signing_public(),
+            "and what it signs with is its own key, which the account's record names"
+        );
+        assert!(phone.holds_device_key(enrollment.key.key_id.clone()));
+
+        // ⚡ A reload is the same two stored values plus the two published documents.
+        let again = WasmEngine::from_device_key(
+            after,
+            enrollment.key.key_id.clone(),
+            &proposal.seed,
+            to_js(&keyring).unwrap(),
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(again.account_key_version(), keyring.version);
 
         // ⚡ And the refusal crosses as a thrown error rather than as a value: a grant whose package
         // was never published installs nothing.
@@ -2420,6 +2542,7 @@ mod tests {
         let devices = to_js(&EngineDeviceList {
             identity_seq: 1,
             keys: vec![mint.key.clone()],
+            key_version: None,
         })
         .unwrap();
         let record = alice
@@ -2454,6 +2577,7 @@ mod tests {
             to_js(&EngineDeviceList {
                 identity_seq: n,
                 keys: vec![],
+                key_version: None,
             })
             .unwrap()
         };

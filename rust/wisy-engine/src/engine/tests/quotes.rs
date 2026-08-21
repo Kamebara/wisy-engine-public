@@ -10,9 +10,9 @@ use super::*;
 
 /// The scene: a two-member epoch with a message in it, then a third member, then a reply.
 struct Quoting {
-    alice: Engine,
-    bob: Engine,
-    carol: Engine,
+    alice: Account,
+    bob: Account,
+    carol: Account,
     /// Alice's line, written before Carol existed to the channel.
     parent: EngineSealedMessage,
     /// Bob's device on the second epoch, which is what he replies from.

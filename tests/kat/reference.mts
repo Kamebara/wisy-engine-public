@@ -721,7 +721,7 @@ for (const row of transcriptRows) {
 
 // --- the account keyring's three labels, rendered from the spec rather than from the engine --------
 //
-// ⚡⚡ **These three are what a device is given instead of the account**, so a second author matters
+// ⚡⚡ **These five are what a device is given instead of the account**, so a second author matters
 // here more than almost anywhere: get `account-key-wrap` wrong on one implementation and a device
 // enrolled by a browser cannot open its own index on a phone — silently, and only for the people who
 // use both. ⓘ Rendered over the catalog's own fixed inputs: a text segment is its own name, a number
@@ -730,6 +730,8 @@ const ACCOUNT_LABELS: Record<string, Uint8Array[]> = {
   'account-key-wrap': [text('wisy|v5|account-key-wrap'), text('did'), text('keyId'), u64(1)],
   'account-key-owner': [text('wisy|v5|account-key-owner'), text('did'), u64(1)],
   'account-index': [text('wisy|v5|account-index'), u64(1)],
+  'account-checkpoint': [text('wisy|v5|account-checkpoint'), u64(1)],
+  'account-authority': [text('wisy|v5|account-authority'), u64(1)],
 };
 for (const [name, parts] of Object.entries(ACCOUNT_LABELS)) {
   const row = catalog.find((e) => e.name === name);

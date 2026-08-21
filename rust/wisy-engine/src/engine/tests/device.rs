@@ -1,0 +1,370 @@
+//! A session on an endorsed device: what it can do, what it cannot, and what a revoke takes back.
+//!
+//! ⚡⚡ **The four claims the whole delegated path stands on, each asserted against a real session
+//! rather than a mock**: a device with no identity seed loads; it survives a reload; it acts inside a
+//! channel and strangers accept what it signed; and after a revoke it can neither act nor reach the
+//! account's private state.
+//!
+//! ⛔ And the refusals, one per row of [`wisy_protocol::delegation`]'s table, because that table is
+//! the security claim and a table nobody executes is a paragraph.
+
+use super::*;
+
+use crate::types::{EngineSpacePolicyDraft, EngineSpaceProfileDraft};
+
+const ALICE: &str = "did:plc:alice";
+const AT: &str = "2026-08-21T00:00:00.000Z";
+
+/// Alice's account with one device of her own, a keyring addressing it, and a phone taken in beside
+/// it — the ordinary two-device account every test here starts from.
+struct TwoDevices {
+    laptop: Account,
+    /// The phone's own session: no identity seed anywhere in it.
+    phone: Engine,
+    /// What the account publishes: both packages, and the account key version they go with.
+    record: EngineIdentityRecord,
+    keyring: EngineKeyring,
+    /// The phone's seed and key id — the two values a host stores so a reload can rebuild the session.
+    seed: Vec<u8>,
+    key_id: String,
+    /// The phone's package, for a test that wants to revoke it.
+    key: EngineDeviceKey,
+    /// Alice's own device package, which stays throughout.
+    own: EngineDeviceKey,
+}
+
+fn two_devices() -> TwoDevices {
+    let mut laptop = engine(ALICE, 1);
+    let own = laptop.mint_device_key("laptop", NOW).unwrap().key.clone();
+
+    // ⓘ The account has to have a keyring before it can take anybody in: version 0 is the identity
+    // scalar, and there is no such thing as addressing that to a device.
+    let first = laptop
+        .address_account_key(None, std::slice::from_ref(&own))
+        .unwrap();
+    let before = publish(&laptop, vec![own.clone()], &first);
+
+    let proposal = begin_device_enrollment(ALICE, "phone", NOW).unwrap();
+    let enrollment = laptop
+        .endorse_device_enrollment(&first, &proposal.claim, &before, NOW)
+        .unwrap();
+
+    // ⚡ The publish order the ceremony forces: the package must be in the record before a wrap can be
+    // addressed to it, so the record moves first and the keyring follows.
+    let keyring = laptop
+        .address_account_key(Some(&first), &[own.clone(), enrollment.key.clone()])
+        .unwrap();
+    let record = publish(&laptop, vec![own.clone(), enrollment.key.clone()], &keyring);
+
+    let phone = Engine::from_device_enrollment(
+        &proposal.seed,
+        &proposal.claim,
+        &enrollment.grant,
+        &record,
+        NOW,
+    )
+    .unwrap();
+
+    TwoDevices {
+        laptop,
+        phone,
+        record,
+        keyring,
+        seed: proposal.seed.clone(),
+        key_id: enrollment.key.key_id.clone(),
+        key: enrollment.key,
+        own,
+    }
+}
+
+fn publish(
+    laptop: &Account,
+    keys: Vec<EngineDeviceKey>,
+    keyring: &EngineKeyring,
+) -> EngineIdentityRecord {
+    laptop.sign_identity_record(
+        AT,
+        None,
+        EngineDeviceList {
+            key_version: Some(keyring.version),
+            ..devices(1, keys)
+        },
+    )
+}
+
+#[test]
+fn a_device_with_no_identity_seed_opens_a_session_and_is_the_account_in_public() {
+    let d = two_devices();
+
+    // ⛔⛔ The whole point, in one line: this session does not hold the account.
+    assert!(!d.phone.is_account());
+    assert_eq!(d.phone.acting_key_id().as_deref(), Some(d.key_id.as_str()));
+    assert_eq!(d.phone.did(), ALICE);
+
+    // ⚡ And in public it *is* Alice: the fingerprints and the Shadow Seal are functions of published
+    // keys, so a person comparing a seal out of band compares the account and not the machine.
+    assert_eq!(d.phone.fingerprints(), d.laptop.fingerprints());
+    assert_eq!(d.phone.shadow_seal().code, d.laptop.shadow_seal().code);
+    assert_eq!(d.phone.signing_public(), d.laptop.signing_public());
+
+    // ⚠⚠ The one public value that differs, and confusing it with the line above is what would put a
+    // key on a record that did not sign it.
+    assert_ne!(d.phone.acting_signing_public(), d.phone.signing_public());
+    assert_eq!(
+        d.phone.acting_signing_public(),
+        d.key.signing_public,
+        "the session signs with the key the account published for it"
+    );
+
+    // ⓘ And it holds the account key, at the version the record states.
+    assert_eq!(d.phone.account_key_version(), d.keyring.version);
+    assert_eq!(d.laptop.account_key_version(), keyring::LEGACY_VERSION);
+}
+
+#[test]
+fn a_device_may_not_change_what_the_account_is() {
+    // ⛔⛔ One assertion per row of `delegation`'s refusal table. Each fails for the same reason and it
+    // is not a check: the identity key is not in this session, so there is nothing to sign with.
+    let d = two_devices();
+    let refused = EngineError::Invalid(
+        "this session is a device of the account, not the account itself — the identity key is not \
+         here, and this is one of the acts only the account may sign",
+    );
+
+    // The identity record — which *is* the device list, so a device that could write it could
+    // un-revoke itself.
+    assert_eq!(
+        d.phone
+            .sign_identity_record(AT, None, devices(2, vec![]))
+            .unwrap_err(),
+        refused
+    );
+    assert_eq!(
+        d.phone
+            .attest_successor("some-fingerprint", AT)
+            .unwrap_err(),
+        refused
+    );
+
+    // A device key package — a device that could sign one would sign its own successor for ever.
+    let mut phone = two_devices().phone;
+    assert_eq!(phone.mint_device_key("another", NOW).unwrap_err(), refused);
+    let claim = begin_device_enrollment(ALICE, "tablet", NOW).unwrap();
+    assert_eq!(
+        d.phone
+            .endorse_device_enrollment(&d.keyring, &claim.claim, &d.record, NOW)
+            .unwrap_err(),
+        refused
+    );
+
+    // A Space — founder authority outlives every device this account will ever have (D68).
+    assert_eq!(d.phone.found_space(AT).unwrap_err(), refused);
+    assert_eq!(
+        d.phone
+            .sign_space_profile(&EngineSpaceProfileDraft {
+                space_id: "space".into(),
+                seq: 1,
+                updated_at: AT.into(),
+                name: "somewhere".into(),
+                description: None,
+                logo: None,
+                about: None,
+                cover: None,
+                accent: None,
+                tags: Vec::new(),
+                language: None,
+                listed: true,
+                filing: None,
+            })
+            .unwrap_err(),
+        refused
+    );
+    assert_eq!(
+        d.phone
+            .sign_space_policy(&EngineSpacePolicyDraft {
+                space_id: "space".into(),
+                prev: None,
+                updated_at: AT.into(),
+                managers: Vec::new(),
+            })
+            .unwrap_err(),
+        refused
+    );
+
+    // And publishing the account key, which needs the owner seal only the scalar can make.
+    assert_eq!(d.phone.address_account_key(None, &[]).unwrap_err(), refused);
+}
+
+#[test]
+fn a_reload_is_the_same_two_stored_values_and_the_published_documents() {
+    // ⚡⚡ **Nothing about a device session is durable state a host could tamper with.** What is kept
+    // is the seed and the key id; the record and the keyring are fetched. ⇒ a reload cannot be walked
+    // anywhere a fresh sign-in could not.
+    let d = two_devices();
+    let sealed = d.phone.seal_self_index("at://alice/chan").unwrap();
+
+    let reloaded = Engine::from_device_key(&d.record, &d.key_id, &d.seed, &d.keyring, NOW).unwrap();
+    assert_eq!(reloaded.account_key_version(), d.keyring.version);
+    assert_eq!(reloaded.acting_key_id().as_deref(), Some(d.key_id.as_str()));
+    assert_eq!(
+        reloaded.open_self_index(&sealed).unwrap(),
+        "at://alice/chan"
+    );
+
+    // ⚠ And the account itself reads what its device wrote, once it takes up the same keyring.
+    let mut laptop = engine(ALICE, 1);
+    assert_eq!(
+        laptop
+            .adopt_account_key(&d.keyring, d.record.key_version)
+            .unwrap(),
+        d.keyring.version
+    );
+    assert_eq!(laptop.open_self_index(&sealed).unwrap(), "at://alice/chan");
+}
+
+#[test]
+fn a_device_mints_an_epoch_and_a_stranger_accepts_it() {
+    // ⚡⚡ **The delegation, end to end and through a second party's verifier.** Bob has never heard of
+    // this device; what he checks is Alice's published record, and the package in it says the key that
+    // signed the bundle is one of hers.
+    let mut d = two_devices();
+    let mut bob = engine("did:plc:bob", 2);
+    let bm = member_of(&mut bob, false);
+
+    // Alice as a member, carrying both her packages — her laptop's and the phone's.
+    let am = cited(
+        &d.laptop,
+        EngineMember {
+            did: ALICE.to_string(),
+            is_operator: true,
+            identity_record_id: String::new(),
+            identity_seq: 1,
+            device_keys: vec![d.own.clone(), d.key.clone()],
+        },
+    );
+    let resolved = vec![
+        EngineResolvedIdentity {
+            record: reading_of(&d.laptop, &am).record,
+            chain: Vec::new(),
+        },
+        reading_of(&bob, &bm),
+    ];
+
+    // ⓘ Minted by the **phone**, so the bundle's `signingPublicKey` is the device's.
+    let bundle = provision(&mut d.phone, vec![am.clone(), bm.clone()]);
+    assert_eq!(bundle.signing_public_key, d.key.signing_public);
+    assert_ne!(bundle.signing_public_key, d.phone.signing_public());
+
+    // ⇒ And Bob takes it, holds the root, and is talking to Alice.
+    assert!(accept(&mut bob, &bundle, resolved.clone()).unwrap().held);
+
+    // ⚠ The positive control the refusal below needs: a key nobody's record names is refused, so the
+    // acceptance above is the *package* being honoured and not the check being absent.
+    let stranger = engine(ALICE, 77);
+    let mut forged = bundle.clone();
+    forged.signing_public_key = stranger.signing_public();
+    let mut carol = engine("did:plc:carol", 3);
+    assert!(accept(&mut carol, &forged, resolved).is_err());
+}
+
+#[test]
+fn revoking_the_package_stops_the_session_from_opening_at_all() {
+    // ⛔⛔ **The first of a revoke's three effects, and the one that reaches *authority*.** The
+    // device's keys are untouched and perfectly valid; what changed is that the account stopped
+    // saying they are its own.
+    let d = two_devices();
+    let mut withdrawn = d.key.clone();
+    withdrawn.revoked_at = Some(NOW);
+    let after = publish(&d.laptop, vec![d.own.clone(), withdrawn], &d.keyring);
+
+    assert_eq!(
+        Engine::from_device_key(&after, &d.key_id, &d.seed, &d.keyring, NOW).err(),
+        Some(EngineError::Invalid(
+            "this device's endorsement has been revoked or has expired, so it cannot act for this \
+             account"
+        ))
+    );
+}
+
+#[test]
+fn rotating_the_keyring_without_it_stops_it_reaching_the_account_key() {
+    // ⛔⛔ **The second effect**, and the one that reaches the account's private state. Even holding a
+    // still-live package, a device the next version was not addressed to opens nothing written after
+    // it.
+    let d = two_devices();
+    let next = d
+        .laptop
+        .address_account_key(Some(&d.keyring), std::slice::from_ref(&d.own))
+        .unwrap();
+    assert_eq!(next.version, d.keyring.version + 1);
+    let after = publish(&d.laptop, vec![d.own.clone(), d.key.clone()], &next);
+
+    assert_eq!(
+        Engine::from_device_key(&after, &d.key_id, &d.seed, &next, NOW).err(),
+        Some(EngineError::Invalid(
+            "this account no longer addresses this device"
+        ))
+    );
+}
+
+#[test]
+fn an_older_keyring_cannot_re_admit_a_withdrawn_device() {
+    // ⛔⛔ **The rollback, and why the version rides on the signed record.** The old keyring is a real
+    // document this account really published, and it still addresses the withdrawn device — so
+    // serving it is a revoke undone by whoever stores the bytes. The record says version 2 and that
+    // is signed.
+    let d = two_devices();
+    let next = d
+        .laptop
+        .address_account_key(Some(&d.keyring), std::slice::from_ref(&d.own))
+        .unwrap();
+    let after = publish(&d.laptop, vec![d.own.clone(), d.key.clone()], &next);
+
+    assert_eq!(
+        Engine::from_device_key(&after, &d.key_id, &d.seed, &d.keyring, NOW).err(),
+        Some(EngineError::Invalid(
+            "this account has published a newer key than the one being offered, so the offered one \
+             is out of date"
+        ))
+    );
+
+    // ⚠ And a live session cannot be walked backwards either: what it has taken up is its own floor.
+    let mut phone =
+        Engine::from_device_key(&d.record, &d.key_id, &d.seed, &d.keyring, NOW).unwrap();
+    assert_eq!(
+        phone
+            .adopt_account_key(&d.keyring, Some(next.version))
+            .unwrap_err(),
+        EngineError::Invalid(
+            "this account has published a newer key than the one being offered, so the offered one \
+             is out of date"
+        )
+    );
+}
+
+#[test]
+fn a_seed_that_is_not_the_published_keys_installs_nothing() {
+    // ⚠ A host that handed back the wrong stored seed would otherwise open a session that signs with
+    // a key no reader accepts, and the fault would surface at the far end of somebody else's join.
+    let d = two_devices();
+    let elsewhere = begin_device_enrollment(ALICE, "phone", NOW).unwrap();
+
+    assert_eq!(
+        Engine::from_device_key(&d.record, &d.key_id, &elsewhere.seed, &d.keyring, NOW).err(),
+        Some(EngineError::Invalid(
+            "this device seed does not reproduce the key the account published under that id"
+        ))
+    );
+}
+
+#[test]
+fn an_expired_package_stops_a_session_although_the_key_can_still_receive() {
+    // ⚠⚠ The erasure grace window keeps a device's private half alive so a wrap addressed just before
+    // expiry still opens. It must not also keep the session *acting* — a device renews itself by
+    // proposing a fresh enrollment the account endorses, which is the only path there is.
+    let d = two_devices();
+    let expiry = NOW + wisy_protocol::device::DEVICE_KEY_LIFETIME_MS;
+
+    assert!(Engine::from_device_key(&d.record, &d.key_id, &d.seed, &d.keyring, expiry - 1).is_ok());
+    assert!(Engine::from_device_key(&d.record, &d.key_id, &d.seed, &d.keyring, expiry).is_err());
+}

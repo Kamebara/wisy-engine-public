@@ -144,7 +144,7 @@ fn rotation_proof_from_the_wrong_previous_key_fails() {
 
     // Substitute a different previous key: the proof no longer verifies under it.
     let impostor = engine("did:plc:eve", 9);
-    proof.prev_signing_public_key = b64(&impostor.identity.signing_public());
+    proof.prev_signing_public_key = b64(&impostor.signing_public());
 
     let record = new.sign_rotated_identity_record(
         "2026-07-25T01:00:00.000Z",
@@ -193,8 +193,9 @@ fn resign(e: &Engine, record: &mut EngineIdentityRecord) {
         }),
         identity_seq: record.identity_seq,
         device_keys: &listed,
+        key_version: record.key_version,
     };
-    record.signature = wire::sign_identity(e.identity.signing(), &header).to_vec();
+    record.signature = wire::sign_identity(e.identity_signing_key(), &header).to_vec();
 }
 
 #[test]
@@ -302,10 +303,9 @@ fn one_record_cannot_prove_a_succession_and_two_can() {
     let alice_fp = alice.fingerprints().identity;
     let proof = EngineRotationProof {
         prev_identity_fp: alice_fp.clone(),
-        prev_signing_public_key: b64(&mallory.identity.signing_public()),
+        prev_signing_public_key: b64(&mallory.signing_public()),
         proof: b64(&mallory
-            .identity
-            .signing()
+            .identity_signing_key()
             .sign(&wire::rotation_proof_payload(
                 "did:plc:alice",
                 &alice_fp,

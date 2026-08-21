@@ -7,7 +7,7 @@
 use super::*;
 
 /// Genesis, with both sides ready to talk: Bob has accepted, Alice has accepted her own record.
-pub(super) fn talking() -> (Engine, Engine, EngineBundle, String) {
+pub(super) fn talking() -> (Account, Account, EngineBundle, String) {
     let (mut alice, mut bob, bundle, readings) = genesis();
     accept(&mut bob, &bundle, readings.clone()).unwrap();
     sending(&mut alice, &bundle, &readings);

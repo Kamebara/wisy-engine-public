@@ -777,6 +777,7 @@ fn which_capability_is_worth_spending_crosses_as_a_refusal_or_nothing() {
             serde_json::to_string(&wisy_engine::EngineDeviceList {
                 identity_seq: 1,
                 keys: params.members[0].device_keys.clone(),
+                key_version: None,
             })
             .unwrap(),
         )

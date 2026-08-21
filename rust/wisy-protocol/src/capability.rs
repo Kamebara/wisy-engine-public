@@ -382,6 +382,7 @@ mod tests {
                 rotation: None,
                 identity_seq: seq,
                 device_keys: devices,
+                key_version: None,
             })
         };
         let device = |key_id| DeviceListEntry {

@@ -32,6 +32,6 @@ fn a_malformed_self_index_envelope_is_refused_rather_than_panicking() {
     };
     assert_eq!(
         e.open_self_index(&short).err(),
-        Some(EngineError::Invalid("sealed field iv must be 12 bytes"))
+        Some(EngineError::Invalid("a sealed field iv must be 12 bytes"))
     );
 }

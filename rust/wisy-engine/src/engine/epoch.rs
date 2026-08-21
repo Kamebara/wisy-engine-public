@@ -159,7 +159,10 @@ impl Engine {
             device_claims_digest: &device_claims_digest,
             admissions_digest: &admissions_digest,
         };
-        let signature = wire::sign_device_bundle(self.identity.signing(), &header).to_vec();
+        let signature = self
+            .acting()
+            .sign(&wire::device_bundle_signing_transcript(&header))
+            .to_vec();
 
         // ⓘ Held without a branch: a branch id is a hash of a *signed* record, and the signature is
         // made on the line below — so at this instant the epoch genuinely has no name, and the only
@@ -189,7 +192,10 @@ impl Engine {
             admissions: params.admissions,
             admissions_digest,
             signature,
-            signing_public_key: self.identity.signing_public().to_vec(),
+            // ⚡ The acting key, which on a device is that device's own. Readers accept it because the
+            // account signed the package naming it ([`wisy_protocol::delegation`]) — nothing is
+            // borrowed and nothing is copied.
+            signing_public_key: self.acting_public().to_vec(),
             protocol_version: PROTOCOL_VERSION,
         })
     }

@@ -24,9 +24,7 @@
 use super::*;
 
 use wisy_protocol::fork::Standing;
-use wisy_protocol::wire::{
-    sign_fork_vote, sign_withdrawal, verify_fork_vote, verify_withdrawal, ForkSlot,
-};
+use wisy_protocol::wire::{verify_fork_vote, verify_withdrawal, ForkSlot};
 
 /// The slot a statement is signed under, written once. ⓘ Both kinds sign the same four coordinates
 /// and differ in their **domain** — see [`wisy_protocol::wire::withdrawal_transcript`].
@@ -69,8 +67,11 @@ impl Engine {
             parent: at.parent.clone(),
             target: None,
             by: self.did.clone(),
-            signing_public_key: self.identity.signing_public().to_vec(),
-            signature: sign_withdrawal(self.identity.signing(), &slot).to_vec(),
+            signing_public_key: self.acting_public().to_vec(),
+            signature: self
+                .acting()
+                .sign(&wire::withdrawal_transcript(&slot))
+                .to_vec(),
         };
         self.accept_withdrawal(&statement)?;
         Ok(statement)
@@ -95,8 +96,11 @@ impl Engine {
             parent: at.parent.clone(),
             target: Some(branch_id.to_string()),
             by: self.did.clone(),
-            signing_public_key: self.identity.signing_public().to_vec(),
-            signature: sign_fork_vote(self.identity.signing(), &slot, branch_id).to_vec(),
+            signing_public_key: self.acting_public().to_vec(),
+            signature: self
+                .acting()
+                .sign(&wire::fork_vote_transcript(&slot, branch_id))
+                .to_vec(),
         };
         self.accept_vote(&statement)?;
         Ok(statement)
@@ -245,7 +249,13 @@ impl Engine {
         // ⓘ This engine's own DID has no anchor and needs none: the key it would be compared against
         // is the one it just signed with.
         if did == self.did {
-            return if self.identity.signing_public() == *signing {
+            // ⓘ Either of this session's own two public keys: on a device the statement was signed by
+            // the device key, and the account key is still this account's. ⚠ A *sibling* device's
+            // statement is refused here, and that is the honest limit — a fork statement names no
+            // instant, and liveness at an instant is what [`wisy_protocol::delegation`] judges by, so
+            // there is nothing to judge a sibling's key against.
+            return if self.acting_public() == *signing || self.identity_signing_public() == *signing
+            {
                 Ok(())
             } else {
                 Err(EngineError::Invalid(

@@ -15,13 +15,19 @@ impl Engine {
             .map(|state| head_of(channel, state))
     }
 
-    /// Seal one channel's acceptance state to this identity, for reload after a restart.
+    /// Seal one channel's acceptance state to this account, for reload after a restart.
     ///
     /// ⚡ The alternative is re-walking the chain from genesis, which stays correct and stays
-    /// available; this is the honest shortcut. The seal is the identity's own
-    /// ([`wisy_protocol::checkpoint`]): another identity cannot load it and an altered byte fails
+    /// available; this is the honest shortcut. The seal is the account key's
+    /// ([`wisy_protocol::checkpoint`]): another account cannot load it and an altered byte fails
     /// closed. ⚠ It is authenticated, never fresh — see that module for what replaying an old one can
     /// and cannot do.
+    ///
+    /// ⚠⚠ **A revoke invalidates every checkpoint this account holds, and that is correct rather than
+    /// a cost worth avoiding.** The account key moves, so bytes sealed under the old version no longer
+    /// open — on *every* device, including the ones that stayed. What they lose is the shortcut: the
+    /// chain is re-walked from genesis and the same state comes back. What the withdrawn device loses
+    /// is the ability to keep up at all.
     pub fn export_channel_checkpoint(
         &self,
         channel: &EngineChannelIdentity,
@@ -66,8 +72,8 @@ impl Engine {
         let mut bytes = SecretBuffer::with_prefix(&CHECKPOINT_FORMAT.to_le_bytes());
         serde_json::to_writer(&mut bytes, &payload)
             .map_err(|_| EngineError::Invalid("checkpoint does not serialize"))?;
-        let scalar = self.identity.ecdh().scalar_bytes();
-        let sealed = checkpoint::seal_checkpoint(&scalar, bytes.as_slice())?;
+        let sealed =
+            checkpoint::seal_checkpoint(&self.account_key.checkpoint_key(), bytes.as_slice())?;
         Ok(EngineSealedField {
             iv: b64(&sealed.iv),
             ciphertext: b64(&sealed.ciphertext),
@@ -89,14 +95,8 @@ impl Engine {
         &mut self,
         field: &EngineSealedField,
     ) -> Result<EngineChannelHead> {
-        let iv = b64_decode(&field.iv).map_err(EngineError::from)?;
-        let ciphertext = b64_decode(&field.ciphertext).map_err(EngineError::from)?;
-        let sealed = sealing::SealedField {
-            iv: to_array::<12>(&iv, "checkpoint iv must be 12 bytes")?,
-            ciphertext,
-        };
-        let scalar = self.identity.ecdh().scalar_bytes();
-        let bytes = checkpoint::open_checkpoint(&scalar, &sealed)?;
+        let sealed = to_sealed(field)?;
+        let bytes = checkpoint::open_checkpoint(&self.account_key.checkpoint_key(), &sealed)?;
         // ⚡⚡ The version is **looked at**, not parsed out of the payload — four leading bytes, before
         // anything decides what shape the rest is. A number a decoder has to succeed at to read is a
         // number that only works when it is not needed.

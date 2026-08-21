@@ -127,6 +127,18 @@
     "bytesHex": "15000000776973797c76357c6163636f756e742d696e6465780100000000000000"
   },
   {
+    "name": "account-checkpoint",
+    "feeds": "hkdf",
+    "introducedIn": 5,
+    "bytesHex": "1a000000776973797c76357c6163636f756e742d636865636b706f696e740100000000000000"
+  },
+  {
+    "name": "account-authority",
+    "feeds": "hkdf",
+    "introducedIn": 5,
+    "bytesHex": "19000000776973797c76357c6163636f756e742d617574686f726974790100000000000000"
+  },
+  {
     "name": "vault-mlkem-seed",
     "feeds": "hkdf",
     "introducedIn": 5,

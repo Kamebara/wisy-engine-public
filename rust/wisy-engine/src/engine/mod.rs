@@ -83,10 +83,23 @@ use crate::types::{
     EngineTransitionDelta, EngineWrappedKey,
 };
 
-/// A session identity, the device keys it can open wraps with, and the epoch keys it holds.
+/// A session authority, the device keys it can open wraps with, and the epoch keys it holds.
 pub struct Engine {
-    identity: Identity,
+    /// Whose keys are in here: the account's, or one endorsed device's ([`authority`]).
+    authority: SessionAuthority,
     did: String,
+    /// The key this account seals its own private state under — its self-index, each channel's
+    /// acceptance checkpoint, each Space authority floor.
+    ///
+    /// ⚡⚡ **One key for all three, and it is the only secret an endorsed device is ever given.** On an
+    /// account that has never published a keyring it is [`keyring::LEGACY_VERSION`], which is a real
+    /// version derived from the identity scalar rather than an absence
+    /// ([`wisy_protocol::keyring::AccountKey`]). ⇒ nothing already sealed moved, and everything sealed
+    /// from here on is under a key a revoke can re-draw.
+    ///
+    /// ⚠ A device-scoped engine can only ever hold a drawn version: the legacy constructor takes the
+    /// identity scalar, which is exactly what a device does not have.
+    account_key: keyring::AccountKey,
     /// This device's key pairs, by key id.
     ///
     /// ⚡⚡ **More than one, and that is the design rather than a convenience.** A rotation does not
@@ -388,19 +401,216 @@ impl Engine {
     /// rather than handed in.
     pub fn from_identity_seed(did: impl Into<String>, identity_seed: &[u8]) -> Result<Self> {
         let seed = to_array::<32>(identity_seed, "identity seed must be 32 bytes")?;
-        Ok(Self::new(did.into(), Identity::from_seed(&seed)?))
+        let identity = Identity::from_seed(&seed)?;
+        // ⓘ Version 0 until the account adopts a published keyring
+        // ([`Engine::adopt_account_key`]) — which is not a fallback, it is what an account with no
+        // keyring genuinely is.
+        let account_key = keyring::AccountKey::legacy(&identity.ecdh().scalar_bytes());
+        Ok(Self::new(
+            did.into(),
+            SessionAuthority::Account(Box::new(identity)),
+            account_key,
+        ))
     }
 
-    fn new(did: String, identity: Identity) -> Self {
+    /// Build a session on an **endorsed device**: this device's own keys, the account's published
+    /// record, and one wrap of the account key.
+    ///
+    /// ⚡⚡ **No identity seed goes in and none exists here afterwards.** What this constructs can mint
+    /// epochs, admit, redeem and take a side in a fork, because [`wisy_protocol::delegation`] accepts a
+    /// live device key wherever it accepts the identity's; and it can open and re-seal the account's
+    /// own private state, because the keyring addressed the account key to it. Everything else refuses
+    /// — see [`crate::engine::authority`].
+    ///
+    /// ⚠⚠ **`published` must be the record read from the account's own server**, and every check here
+    /// is against it rather than against anything the caller assembled: the record's signature, its
+    /// device set, that this `key_id` is in it, that the package is **live right now**, and that its
+    /// public halves are the ones this seed reproduces. ⇒ a device whose endorsement has been revoked
+    /// or has expired cannot construct a session at all, rather than constructing one that quietly
+    /// signs artefacts nobody accepts.
+    ///
+    /// ⛔ And the keyring is checked for currentness against the version the record **signs**
+    /// ([`wisy_protocol::keyring::check_currentness`]), so a host cannot re-admit a withdrawn device to
+    /// the account's private state by serving it an older keyring.
+    ///
+    /// ⓘ This is the whole of what a reload needs: the host keeps the device seed and its key id, and
+    /// fetches the other two. Nothing about the session is durable state a host could tamper with.
+    pub fn from_device_key(
+        published: &EngineIdentityRecord,
+        key_id: &str,
+        device_seed: &[u8],
+        published_keyring: &EngineKeyring,
+        now_ms: u64,
+    ) -> Result<Self> {
+        let ring = to_keyring(published_keyring)?;
+        keyring::check_currentness(&ring, keyring::stated_version(published.key_version))
+            .map_err(|r| EngineError::Invalid(r.reason()))?;
+        Self::on_device(published, key_id, device_seed, now_ms, |pair| {
+            keyring::open_for_device(pair, &published.did, key_id, &ring)
+                .map_err(|r| EngineError::Invalid(r.reason()))
+        })
+    }
+
+    /// Finish the enrollment ceremony **and open the session it produced**, in one call.
+    ///
+    /// ⚡⚡ **The grant is the bootstrap, and this is the window it exists for.** A rotation publishes
+    /// the keyring before the record, but taking a device *in* is the other order — the package has to
+    /// be in the identity record before anybody can address a wrap to it — so between the two writes
+    /// the arriving device is listed and not yet addressed. The grant carries one wrap of the account
+    /// key under a label of its own so that window costs nothing.
+    ///
+    /// ⓘ From the next session on it is [`Engine::from_device_key`], off the published keyring, and
+    /// the grant is never used again. ⚠ Everything [`complete_device_enrollment`] refuses is refused
+    /// here, in the same order and before any private key is put anywhere.
+    pub fn from_device_enrollment(
+        staged_seed: &[u8],
+        claim: &EngineEnrollmentClaim,
+        grant: &EngineEnrollmentGrant,
+        published: &EngineIdentityRecord,
+        now_ms: u64,
+    ) -> Result<Self> {
+        let enrolled = complete_device_enrollment(staged_seed, claim, grant, published, now_ms)?;
+        Self::on_device(published, &enrolled.key_id, staged_seed, now_ms, |pair| {
+            open_enrollment_key(pair, claim, grant)
+        })
+    }
+
+    /// The checks and the construction both device constructors share; `key` is where the account key
+    /// comes from, which is the only thing that differs between them.
+    fn on_device(
+        published: &EngineIdentityRecord,
+        key_id: &str,
+        device_seed: &[u8],
+        now_ms: u64,
+        key: impl FnOnce(&DeviceKeyPair) -> Result<keyring::AccountKey>,
+    ) -> Result<Self> {
+        let fingerprints = verify_identity_record(published)?;
+        let identity_ecdh_public = to_array::<65>(
+            &published.ecdh_public,
+            "identity ecdh public must be 65 bytes",
+        )?;
+        let identity_signing_public = to_array::<32>(
+            &published.signing_public,
+            "identity signing public must be 32 bytes",
+        )?;
+
+        let listed = published
+            .device_keys
+            .iter()
+            .find(|d| d.key_id == key_id)
+            .ok_or(EngineError::Invalid(
+                "this account's identity record does not list this device key",
+            ))?;
+        let package = to_device_packages(std::slice::from_ref(listed))?
+            .pop()
+            .expect("one package in, one package out");
+        if !package.is_live_at(now_ms) {
+            return Err(EngineError::Invalid(
+                "this device's endorsement has been revoked or has expired, so it cannot act for \
+                 this account",
+            ));
+        }
+
+        let seed =
+            to_array::<{ device::DEVICE_SEED_LEN }>(device_seed, "a device seed must be 32 bytes")?;
+        let pair = DeviceKeyPair::from_seed(&seed)?;
+        if pair.public_halves()
+            != (
+                package.ecdh_public,
+                package.mlkem_public.clone(),
+                package.signing_public,
+            )
+        {
+            return Err(EngineError::Invalid(
+                "this device seed does not reproduce the key the account published under that id",
+            ));
+        }
+
+        let account_key = key(&pair)?;
+
+        // ⓘ The identity fingerprints are recomputed rather than read off the record — `verified` has
+        // already established they agree, and deriving here means this engine never carries a value it
+        // did not compute.
+        debug_assert_eq!(
+            fingerprints.identity,
+            fingerprints_from_public(
+                &published.did,
+                &identity_ecdh_public,
+                &identity_signing_public
+            )
+            .identity
+        );
+
+        let mut engine = Self::new(
+            published.did.clone(),
+            SessionAuthority::Device(Box::new(DeviceAuthority {
+                pair,
+                key_id: key_id.to_string(),
+                identity_ecdh_public,
+                identity_signing_public,
+            })),
+            account_key,
+        );
+        // ⚡ The same pair again, in the store that opens epoch wraps. A device that could act but
+        // could not read the keys addressed to it would be a device in name only, and there is exactly
+        // one seed behind both.
+        engine.load_device_key(key_id, &seed)?;
+        Ok(engine)
+    }
+
+    fn new(did: String, authority: SessionAuthority, account_key: keyring::AccountKey) -> Self {
         Self {
-            identity,
+            authority,
             did,
+            account_key,
             device_keys: HashMap::new(),
             epoch_keys: BTreeMap::new(),
             channels: BTreeMap::new(),
             identities: BTreeMap::new(),
             devices: BTreeMap::new(),
         }
+    }
+
+    /// Take up the account key a published keyring carries, so this session's private state is sealed
+    /// under the version the account is actually on.
+    ///
+    /// ⚡⚡ **The account's own call, and it is not optional once a keyring exists.** An account engine
+    /// starts at [`keyring::LEGACY_VERSION`], which is right for an account that has never had a
+    /// keyring and wrong for every other one: a checkpoint sealed at version 0 by the laptop is a
+    /// checkpoint the phone cannot read, and a self-index written there is one the account's own
+    /// devices are locked out of.
+    ///
+    /// ⛔ Monotonic in both directions it can be walked: a keyring below what the record signs, and a
+    /// keyring below what this session has already taken up, are both refused. ⇒ a host that answers
+    /// the same request twice with different vintages cannot walk a live session backwards.
+    ///
+    /// ⓘ Version 0 is never *adopted* — it is where an account starts. A keyring always carries a
+    /// drawn version, so this only ever moves forward off it.
+    pub fn adopt_account_key(
+        &mut self,
+        published_keyring: &EngineKeyring,
+        record_key_version: Option<u32>,
+    ) -> Result<u32> {
+        let ring = to_keyring(published_keyring)?;
+        let floor = keyring::stated_version(record_key_version).max(self.account_key.version());
+        keyring::check_currentness(&ring, floor).map_err(|r| EngineError::Invalid(r.reason()))?;
+        let key = match &self.authority {
+            SessionAuthority::Account(identity) => {
+                keyring::open_for_owner(&self.did, &identity.ecdh().scalar_bytes(), &ring)
+            }
+            SessionAuthority::Device(device) => {
+                keyring::open_for_device(&device.pair, &self.did, &device.key_id, &ring)
+            }
+        }
+        .map_err(|r| EngineError::Invalid(r.reason()))?;
+        let version = key.version();
+        self.account_key = key;
+        Ok(version)
+    }
+
+    /// Which version of the account key this session is sealing and opening under.
+    pub fn account_key_version(&self) -> u32 {
+        self.account_key.version()
     }
 
     // --- internals ---------------------------------------------------------
@@ -516,6 +726,7 @@ fn writes_a_readable_instant(ms: u64, refusal: &'static str) -> Result<()> {
 // every one of them — rather than ten `use` lists that drift apart and then disagree about which
 // `CryptoService` was meant.
 use acceptance::*;
+use authority::{DeviceAuthority, SessionAuthority, Signer};
 use branches::{may_mint_of, AcceptedBranch, Branches};
 use convert::*;
 pub use identity::verified_record_id;
@@ -532,6 +743,7 @@ use messaging::signed_view;
 // crate mean the wrapper instead of the protocol.
 mod acceptance;
 mod admission;
+mod authority;
 mod branches;
 mod convert;
 mod dna_code;
@@ -555,6 +767,7 @@ pub use admission::{capability_refusal, create_gate, issue_gate_capability};
 pub use convert::{branch_id, default_policy};
 pub use dna_code::{create_dna, decode_dna, encode_dna};
 pub use enrolling::{begin_device_enrollment, complete_device_enrollment};
+use enrolling::{open_enrollment_key, to_keyring};
 pub use identity::{verify_identity_record, verify_identity_successor};
 pub use naming::{derive_channel_ref, derive_invitee_ref, open_channel_field, seal_channel_field};
 pub use space_authority::merge_space_authority_floors;

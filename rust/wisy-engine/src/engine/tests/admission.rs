@@ -120,7 +120,7 @@ fn gate_admission(
         epoch_number: number,
         next_member_set_hash: next_member_set_hash.to_string(),
     };
-    signed_by(gate, joiner.identity.signing(), capability, redemption)
+    signed_by(gate, joiner.identity_signing_key(), capability, redemption)
 }
 
 /// Sign an exhibit's two documents with the two keys the engine will check them against.
@@ -131,8 +131,8 @@ fn signed(
     redemption: EngineRedemption,
 ) -> EngineAdmission {
     signed_by(
-        issuer.identity.signing(),
-        joiner.identity.signing(),
+        issuer.identity_signing_key(),
+        joiner.identity_signing_key(),
         capability,
         redemption,
     )
@@ -173,8 +173,8 @@ fn signing_fp_of(e: &Engine) -> String {
 
 /// Alice's channel under `invite`, with Bob waiting outside and everything a mint at height 2 needs.
 struct Waiting {
-    alice: Engine,
-    bob: Engine,
+    alice: Account,
+    bob: Account,
     genesis: EngineBundle,
     with_bob: Vec<EngineMember>,
     am: EngineMember,
