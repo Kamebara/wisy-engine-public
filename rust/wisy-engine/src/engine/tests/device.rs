@@ -268,6 +268,191 @@ fn a_device_mints_an_epoch_and_a_stranger_accepts_it() {
 }
 
 #[test]
+fn what_a_device_signs_declares_the_rule_and_what_the_account_signs_declares_nothing() {
+    // ⚡⚡ **The compatibility statement, asserted rather than described.** A single-key account keeps
+    // publishing exactly the record it always published — nothing declared, transcript unchanged,
+    // every deployed reader still reading it. Only the machine that genuinely needs the widened rule
+    // says so, and it says so in bytes its own signature covers.
+    let mut d = two_devices();
+    let mut bob = engine("did:plc:bob", 2);
+    let bm = member_of(&mut bob, false);
+    let am = cited(
+        &d.laptop,
+        EngineMember {
+            did: ALICE.to_string(),
+            is_operator: true,
+            identity_record_id: String::new(),
+            identity_seq: 1,
+            device_keys: vec![d.own.clone(), d.key.clone()],
+        },
+    );
+
+    let by_account = provision(&mut d.laptop, vec![am.clone(), bm.clone()]);
+    let by_device = provision(&mut d.phone, vec![am, bm]);
+
+    assert_eq!(by_account.authority_version, None);
+    assert_eq!(
+        by_device.authority_version,
+        Some(wisy_protocol::delegation::AUTHORITY_VERSION)
+    );
+}
+
+#[test]
+fn an_undeclared_bundle_is_refused_however_correctly_the_device_signed_it() {
+    // ⛔⛔⛔ **The whole of the P0, in one assertion.** This bundle is not malformed: a live device of
+    // Alice's signed it, over exactly the transcript its own bytes describe, and every digest
+    // matches. What it does **not** do is declare the rule under which a device may sign — so a
+    // reader implementing the identity-only rule and a reader implementing the delegated one give
+    // the *same* verdict about it, which is what a version number is for and what calling both
+    // readings "protocol 5" destroyed.
+    let mut d = two_devices();
+    let mut bob = engine("did:plc:bob", 2);
+    let bm = member_of(&mut bob, false);
+    let am = cited(
+        &d.laptop,
+        EngineMember {
+            did: ALICE.to_string(),
+            is_operator: true,
+            identity_record_id: String::new(),
+            identity_seq: 1,
+            device_keys: vec![d.own.clone(), d.key.clone()],
+        },
+    );
+    let resolved = vec![
+        EngineResolvedIdentity {
+            record: reading_of(&d.laptop, &am).record,
+            chain: Vec::new(),
+        },
+        reading_of(&bob, &bm),
+    ];
+
+    let declared = provision(&mut d.phone, vec![am.clone(), bm.clone()]);
+    // ⚡ The positive control: as published, a stranger takes it.
+    assert!(accept(&mut bob, &declared, resolved.clone()).unwrap().held);
+
+    // ⇒ The same epoch, re-signed by the same device over the undeclared transcript. Nothing here is
+    // forged and nothing is broken — it simply asks the old question, and the answer to the old
+    // question is no.
+    let mut carol = engine("did:plc:carol", 3);
+    let undeclared = resigned_by_device(
+        EngineBundle {
+            authority_version: None,
+            ..declared.clone()
+        },
+        &d.phone,
+    );
+    assert!(
+        accept(&mut carol, &undeclared, resolved.clone()).is_err(),
+        "a device signature is inadmissible where the delegated rule is not declared"
+    );
+}
+
+#[test]
+fn a_rule_this_build_does_not_implement_is_reported_as_that_and_not_as_a_forgery() {
+    // ⛔⛔ **The honest state.** A reader meeting a rule written after it has no opinion about the
+    // signature — the transcript it would rebuild is not the one that was signed — so verifying
+    // first would tell a person their peer had forged a record. It says the true thing instead.
+    let mut d = two_devices();
+    let mut bob = engine("did:plc:bob", 2);
+    let bm = member_of(&mut bob, false);
+    let am = cited(
+        &d.laptop,
+        EngineMember {
+            did: ALICE.to_string(),
+            is_operator: true,
+            identity_record_id: String::new(),
+            identity_seq: 1,
+            device_keys: vec![d.own.clone(), d.key.clone()],
+        },
+    );
+    let bundle = provision(&mut d.phone, vec![am, bm]);
+
+    let from_the_future = EngineBundle {
+        authority_version: Some(9),
+        ..bundle
+    };
+    assert_eq!(
+        verify_epoch_bundle(&from_the_future).err(),
+        Some(EngineError::UnsupportedAuthority(9)),
+    );
+    // ⚠ And version 0 is refused rather than read as a synonym for absence: two spellings of one
+    // rule are two rules the moment a second implementation writes only one of them.
+    assert!(matches!(
+        verify_epoch_bundle(&EngineBundle {
+            authority_version: Some(0),
+            ..from_the_future
+        }),
+        Err(EngineError::Invalid(_))
+    ));
+}
+
+#[test]
+fn an_identity_record_that_carries_a_key_version_declares_the_rule_that_introduced_it() {
+    let d = two_devices();
+    assert_eq!(d.record.key_version, Some(d.keyring.version));
+    assert_eq!(
+        d.record.authority_version,
+        Some(wisy_protocol::delegation::AUTHORITY_VERSION),
+    );
+
+    // ⛔ And the two cannot be separated. A record carrying the newer content without declaring the
+    // rule fails its signature on every older reader and is reported there as a forgery — so its own
+    // author is refused here, where the sentence can still be an accurate one.
+    let mut silent = d.record.clone();
+    silent.authority_version = None;
+    assert_eq!(
+        verify_identity_record(&silent).err(),
+        Some(EngineError::Invalid(
+            "this record carries an account key version without declaring the rule that introduced \
+             it"
+        ))
+    );
+
+    // ⚠ The positive control: an account that has never had a keyring declares nothing at all, and
+    // signs the bytes it has always signed.
+    let plain = engine(ALICE, 1).sign_identity_record(AT, None, devices(1, vec![]));
+    assert_eq!(plain.key_version, None);
+    assert_eq!(plain.authority_version, None);
+    verify_identity_record(&plain).unwrap();
+}
+
+/// Re-sign a bundle with the device key of `on`, so a test can change a signed field and still hand
+/// the verifier a document that is internally consistent.
+///
+/// ⚡ Without this a negative test proves only that a tampered byte breaks a signature, which is
+/// true of every field and says nothing about the rule under test.
+fn resigned_by_device(bundle: EngineBundle, on: &Engine) -> EngineBundle {
+    let policy = to_policy(&bundle.policy).unwrap();
+    let header = wire::DeviceBundleHeader {
+        protocol_version: bundle.protocol_version,
+        channel_id: &bundle.channel_id,
+        epoch_id: &bundle.epoch_id,
+        epoch_number: bundle.epoch_number,
+        previous_epoch_id: bundle.previous_epoch_id.as_deref(),
+        created_by: &bundle.created_by,
+        created_at: bundle.created_at,
+        member_set_hash: &bundle.member_set_hash,
+        previous_member_set_hash: bundle.previous_member_set_hash.as_deref(),
+        previous_branch_id: bundle.previous_branch_id.as_deref(),
+        epoch_key_commitment: &bundle.epoch_key_commitment,
+        policy: &policy,
+        device_wraps_digest: &bundle.device_wraps_digest,
+        device_claims_digest: &bundle.device_claims_digest,
+        admissions_digest: &bundle.admissions_digest,
+        authority_version: bundle.authority_version,
+    };
+    let signature = on
+        .acting()
+        .sign(&wire::device_bundle_signing_transcript(&header))
+        .to_vec();
+    EngineBundle {
+        signature,
+        signing_public_key: on.acting_public().to_vec(),
+        ..bundle
+    }
+}
+
+#[test]
 fn revoking_the_package_stops_the_session_from_opening_at_all() {
     // ⛔⛔ **The first of a revoke's three effects, and the one that reaches *authority*.** The
     // device's keys are untouched and perfectly valid; what changed is that the account stopped

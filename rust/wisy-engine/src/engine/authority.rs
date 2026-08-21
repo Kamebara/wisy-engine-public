@@ -157,6 +157,24 @@ impl Engine {
         self.acting().public()
     }
 
+    /// The signing-authority rule to stamp on what this engine signs, or `None` when there is
+    /// nothing to declare.
+    ///
+    /// ⚡⚡ **A function of which kind of session this is, and of nothing a caller can pass.** That is
+    /// what makes the declaration honest: an account signs with the one key every reader since the
+    /// first release has accepted and declares nothing, so its records stay byte-identical and every
+    /// deployed client keeps reading them. A device declares the rule it genuinely needs, and a
+    /// reader that does not implement it says so instead of calling the record forged.
+    ///
+    /// ⛔ There is deliberately no way to declare it *without* being a device: a stamp a caller could
+    /// choose would be a claim about the rule rather than a consequence of it.
+    pub(super) fn declared_authority(&self) -> Option<u16> {
+        match &self.authority {
+            SessionAuthority::Account(_) => None,
+            SessionAuthority::Device(_) => Some(delegation::AUTHORITY_VERSION),
+        }
+    }
+
     /// The **account's** Ed25519 signing public key, whichever kind of engine this is.
     ///
     /// ⚠⚠ Not [`Engine::acting_public`], and confusing the two is the one mistake this pair makes

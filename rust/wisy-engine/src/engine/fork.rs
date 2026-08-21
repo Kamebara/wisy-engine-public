@@ -70,8 +70,12 @@ impl Engine {
             signing_public_key: self.acting_public().to_vec(),
             signature: self
                 .acting()
-                .sign(&wire::withdrawal_transcript(&slot))
+                .sign(&wire::withdrawal_transcript(
+                    &slot,
+                    self.declared_authority(),
+                ))
                 .to_vec(),
+            authority_version: self.declared_authority(),
         };
         self.accept_withdrawal(&statement)?;
         Ok(statement)
@@ -99,8 +103,13 @@ impl Engine {
             signing_public_key: self.acting_public().to_vec(),
             signature: self
                 .acting()
-                .sign(&wire::fork_vote_transcript(&slot, branch_id))
+                .sign(&wire::fork_vote_transcript(
+                    &slot,
+                    branch_id,
+                    self.declared_authority(),
+                ))
                 .to_vec(),
+            authority_version: self.declared_authority(),
         };
         self.accept_vote(&statement)?;
         Ok(statement)
@@ -116,7 +125,7 @@ impl Engine {
         let (signing, signature) = Self::statement_keys(statement)?;
         let at = self.stated_slot(statement)?;
         let slot = fork_slot(&statement.channel, &at);
-        verify_withdrawal(&signing, &slot, &signature)
+        verify_withdrawal(&signing, &slot, statement.authority_version, &signature)
             .map_err(|_| EngineError::Crypto("this statement is not signed by the key it names"))?;
         self.admissible(statement, &signing, &at)?;
         self.chain_mut(&statement.channel)?
@@ -140,8 +149,14 @@ impl Engine {
             ));
         }
         let slot = fork_slot(&statement.channel, &at);
-        verify_fork_vote(&signing, &slot, target, &signature)
-            .map_err(|_| EngineError::Crypto("this statement is not signed by the key it names"))?;
+        verify_fork_vote(
+            &signing,
+            &slot,
+            target,
+            statement.authority_version,
+            &signature,
+        )
+        .map_err(|_| EngineError::Crypto("this statement is not signed by the key it names"))?;
         self.admissible(statement, &signing, &at)?;
         self.chain_mut(&statement.channel)?
             .branches
@@ -226,7 +241,7 @@ impl Engine {
         signing: &[u8; 32],
         at: &Standing,
     ) -> Result<()> {
-        self.bound_to_did(&statement.by, signing)?;
+        self.bound_to_did(&statement.by, signing, statement.authority_version)?;
         if !at.authorised.contains(&statement.by) {
             return Err(EngineError::Invalid(
                 "this statement is made by a DID the record below that slot did not authorise to mint there",
@@ -245,17 +260,23 @@ impl Engine {
     /// ⓘ Judged against the identity's **current** signing key, which is right here and not a Q21
     /// case: a fork statement is an act taken now, not a record being walked, so an identity that has
     /// been replaced does not get to make one.
-    fn bound_to_did(&self, did: &str, signing: &[u8; 32]) -> Result<()> {
+    fn bound_to_did(&self, did: &str, signing: &[u8; 32], declared: Option<u16>) -> Result<()> {
+        // ⛔⛔ Read before anything is compared, so a rule this build does not implement is a named
+        // refusal rather than a mismatched key.
+        let rule = delegation::rule_for(declared).map_err(authority_refused)?;
         // ⓘ This engine's own DID has no anchor and needs none: the key it would be compared against
         // is the one it just signed with.
         if did == self.did {
-            // ⓘ Either of this session's own two public keys: on a device the statement was signed by
-            // the device key, and the account key is still this account's. ⚠ A *sibling* device's
-            // statement is refused here, and that is the honest limit — a fork statement names no
-            // instant, and liveness at an instant is what [`wisy_protocol::delegation`] judges by, so
-            // there is nothing to judge a sibling's key against.
-            return if self.acting_public() == *signing || self.identity_signing_public() == *signing
-            {
+            // ⓘ The account's key is always this account's. The **acting** key is admitted only where
+            // the statement declares the delegated rule — a statement that declares nothing is judged
+            // the way every fork statement was before delegation existed. ⚠ A *sibling* device's
+            // statement is refused here either way, and that is the honest limit: a fork statement
+            // names no instant, and liveness at an instant is what [`wisy_protocol::delegation`]
+            // judges by, so there is nothing to judge a sibling's key against.
+            let mine = self.identity_signing_public() == *signing
+                || (rule == delegation::AuthorityRule::Delegated
+                    && self.acting_public() == *signing);
+            return if mine {
                 Ok(())
             } else {
                 Err(EngineError::Invalid(

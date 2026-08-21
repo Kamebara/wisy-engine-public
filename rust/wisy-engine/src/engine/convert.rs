@@ -282,6 +282,7 @@ pub(super) fn branch_id_of(bundle: &EngineBundle) -> Result<String> {
         device_wraps_digest: &bundle.device_wraps_digest,
         device_claims_digest: &bundle.device_claims_digest,
         admissions_digest: &bundle.admissions_digest,
+        authority_version: bundle.authority_version,
     }))
 }
 
@@ -401,6 +402,7 @@ pub(super) fn to_capability(c: &EngineAdmitCapability) -> Result<AdmitCapability
         rules_version: c.rules_version,
         not_before: c.not_before,
         not_after: c.not_after,
+        authority_version: c.authority_version,
     })
 }
 
@@ -416,6 +418,7 @@ pub(super) fn to_redemption(r: &EngineRedemption) -> Redemption<'_> {
         previous_branch_id: &r.previous_branch_id,
         epoch_number: r.epoch_number,
         next_member_set_hash: &r.next_member_set_hash,
+        authority_version: r.authority_version,
     }
 }
 

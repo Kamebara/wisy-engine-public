@@ -214,6 +214,7 @@ pub(super) fn reseal(mut bundle: EngineBundle) -> EngineBundle {
         device_wraps_digest: &bundle.device_wraps_digest,
         device_claims_digest: &bundle.device_claims_digest,
         admissions_digest: &bundle.admissions_digest,
+        authority_version: bundle.authority_version,
     };
     let signature = wire::sign_device_bundle(&signer, &header).to_vec();
     EngineBundle {

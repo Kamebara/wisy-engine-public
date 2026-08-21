@@ -15,6 +15,18 @@ pub enum EngineError {
     Crypto(&'static str),
     /// The protocol version of an input is not supported by this build.
     UnsupportedVersion(u16),
+    /// The **signing-authority rule** an input declares is not one this build implements.
+    ///
+    /// ⚡⚡ **Its own variant, and not a shade of [`EngineError::Crypto`], because the honest answer
+    /// is about this reader rather than about the document.** A record declaring a rule written after
+    /// this build would otherwise fail its signature — the transcript is longer than the one this
+    /// build reconstructs — and be reported to a person as a **forgery**. It is not one: it is a
+    /// perfectly good record written under a rule this build has never been told. ⓘ Read before any
+    /// signature is checked, so the two can never be confused.
+    ///
+    /// ⚠ Fail-closed: nothing about the input is accepted, adopted or held. See
+    /// [`wisy_protocol::delegation::rule_for`].
+    UnsupportedAuthority(u16),
     /// This engine will not allocate what the operation needs, so it did nothing.
     ///
     /// ⚡⚡ **Its own variant, because `Invalid` is a verdict on the input and this is not one.** Every
@@ -104,6 +116,11 @@ impl core::fmt::Display for EngineError {
             EngineError::MissingDependency(m) => write!(f, "not established yet: {m}"),
             EngineError::EncryptedHistory(m) => write!(f, "encrypted history: {m}"),
             EngineError::UnsupportedVersion(v) => write!(f, "unsupported protocol version: {v}"),
+            EngineError::UnsupportedAuthority(v) => write!(
+                f,
+                "this record is to be judged under signing-authority rule {v}, which this build does \
+                 not implement"
+            ),
             EngineError::RandomnessUnavailable => {
                 write!(f, "operating-system randomness is unavailable")
             }

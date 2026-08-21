@@ -316,6 +316,10 @@ impl Engine {
             identity_seq: devices.identity_seq,
             device_keys: &listed,
             key_version: devices.key_version,
+            // ⚡ Declared exactly when there is something to declare. An account with no keyring
+            // signs the transcript it has always signed, so publishing this build changes nothing a
+            // deployed reader has to be upgraded for.
+            authority_version: devices.key_version.map(|_| delegation::AUTHORITY_VERSION),
         };
         let signature = wire::sign_identity(identity.signing(), &header).to_vec();
         drop(listed);
@@ -334,6 +338,7 @@ impl Engine {
             identity_seq: devices.identity_seq,
             device_keys: devices.keys,
             key_version: devices.key_version,
+            authority_version: devices.key_version.map(|_| delegation::AUTHORITY_VERSION),
             signature,
         })
     }
@@ -428,7 +433,28 @@ fn verified(record: &EngineIdentityRecord) -> Result<(EngineFingerprints, String
         identity_seq: record.identity_seq,
         device_keys: &listed,
         key_version: record.key_version,
+        authority_version: record.authority_version,
     };
+    // ⛔⛔ **Read before the signature, and this is the whole point of the field.** A record written
+    // under a rule this build does not implement produces a transcript this build cannot rebuild —
+    // so verifying first would report an honest record as a forged one, which is the sentence a
+    // person would then be shown. Refusing on the declared number says the true thing instead.
+    if let Err(refusal) = delegation::rule_for(record.authority_version) {
+        return Err(match refusal {
+            delegation::AuthorityRefusal::Unsupported(v) => EngineError::UnsupportedAuthority(v),
+            delegation::AuthorityRefusal::Redundant => EngineError::Invalid(
+                "this record declares authority version 0, which is the rule absence already spells",
+            ),
+        });
+    }
+    // ⚠ And the other direction: contents that need a rule, without the rule being declared. Such a
+    // record fails its signature on every reader old enough not to know the field, which would be
+    // reported as a forgery — so its own author is refused here rather than a stranger later.
+    if !wire::identity_record_declares_its_contents(&header) {
+        return Err(EngineError::Invalid(
+            "this record carries an account key version without declaring the rule that introduced it",
+        ));
+    }
     wire::verify_identity(&signing, &header, &signature)?;
     let record_id = wire::identity_record_id(&header);
 

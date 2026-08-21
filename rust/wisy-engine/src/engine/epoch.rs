@@ -158,6 +158,7 @@ impl Engine {
             device_wraps_digest: &device_wraps_digest,
             device_claims_digest: &device_claims_digest,
             admissions_digest: &admissions_digest,
+            authority_version: self.declared_authority(),
         };
         let signature = self
             .acting()
@@ -197,6 +198,7 @@ impl Engine {
             // borrowed and nothing is copied.
             signing_public_key: self.acting_public().to_vec(),
             protocol_version: PROTOCOL_VERSION,
+            authority_version: self.declared_authority(),
         })
     }
 
@@ -388,7 +390,11 @@ impl Engine {
                 "bundle signing public must be 32 bytes",
             )?,
             &minter.did,
-            &minter.acting,
+            // ⛔⛔ **Narrowed by what this bundle declares about itself.** A bundle that declares no
+            // rule is judged by the set every reader since the first release has used — one key —
+            // so an old client and this one return the same verdict about the same bytes, which is
+            // the property the number exists to buy.
+            &minter.keys_under(bundle.authority_version)?,
         )
         .map_err(coverage_refused)?;
 
@@ -462,9 +468,9 @@ impl Engine {
         // against are the ones the rule established are the right ones to check against, and checking
         // a signature before knowing whose it should be is checking that a forger can sign.
         if let Some(previous) = &parent {
-            let keys: BTreeMap<&str, &[[u8; 32]]> = signing_keys
+            let keys: BTreeMap<&str, &ConfirmedKeys> = signing_keys
                 .iter()
-                .map(|(did, k)| (did.as_str(), k.as_slice()))
+                .map(|(did, k)| (did.as_str(), k))
                 .collect();
             verify_admission_signatures(
                 &to_admissions(&bundle.admissions)?,

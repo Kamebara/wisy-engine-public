@@ -1172,6 +1172,22 @@ pub fn conformance_catalog() -> Result<JsValue, JsError> {
     to_js(&engine::conformance_catalog())
 }
 
+/// The signing-authority rule this build stamps on what a device signs.
+///
+/// ⓘ For **reporting** which rule a record was written under. Nothing takes it as an argument: the
+/// declaration follows from which kind of session signed, and never from a caller's choice.
+#[wasm_bindgen(js_name = authorityVersion)]
+pub fn authority_version() -> u16 {
+    engine::AUTHORITY_VERSION
+}
+
+/// The whole signing-authority compatibility statement, as
+/// `{ declared?, signers, olderReader, thisReader }[]`.
+#[wasm_bindgen(js_name = authorityCompatibility)]
+pub fn authority_compatibility() -> Result<JsValue, JsError> {
+    to_js(&engine::authority_compatibility())
+}
+
 /// Draw a fresh account under `did`: `{ did, identitySeed, vaultSeed }`.
 ///
 /// ⚠⚠ Both seeds are secrets. `identitySeed` goes to `fromIdentitySeed` and is what this device keeps;

@@ -68,6 +68,21 @@ impl Writer {
             None => self.flag(false),
         }
     }
+    /// Append a declared signing-authority version, and **nothing at all** when there is none.
+    ///
+    /// ⚡ One method for every surface that carries the field, so *when it costs a byte* is a
+    /// property of the protocol rather than of whichever transcript happened to be written last.
+    ///
+    /// ⚠⚠ The absent case writes no flag either, unlike [`Self::opt_u64`] beside it. That is what
+    /// makes an artefact from before the field existed sign byte-for-byte what it always signed —
+    /// and it is safe here for one stated reason: this is always the **last** thing in a transcript,
+    /// so a shorter form can never be read as a prefix of a longer one that continues differently.
+    pub(crate) fn declared_authority(self, declared: Option<u16>) -> Self {
+        match declared {
+            Some(v) => self.flag(true).u64(v as u64),
+            None => self,
+        }
+    }
     pub(crate) fn into_bytes(self) -> Vec<u8> {
         self.buf
     }

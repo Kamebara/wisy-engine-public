@@ -739,6 +739,7 @@ fn a_statement_by_somebody_the_slot_never_authorised_is_refused_rather_than_kept
         signing_public_key: carol.signing_public().to_vec(),
         signature: wisy_protocol::wire::sign_withdrawal(carol.identity_signing_key(), &slot)
             .to_vec(),
+        authority_version: None,
     };
     assert_eq!(
         alice.accept_withdrawal(&forged).err(),

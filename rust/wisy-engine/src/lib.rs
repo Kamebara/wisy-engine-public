@@ -53,3 +53,44 @@ pub use wisy_protocol::instant::MAX_INSTANT;
 /// ⚡⚡ **The surface a fifth implementation is held to.** Takes nothing, cannot fail, and answers one
 /// line per registry row rather than per operation — see [`wisy_protocol::conformance`].
 pub use wisy_protocol::conformance::{catalog as conformance_catalog, CatalogEntry};
+
+/// The signing-authority rule this build stamps on what a **device** signs.
+///
+/// ⚡ A host needs it in order to *report* which rule a record it is looking at was written under —
+/// never in order to choose one. Nothing on this boundary takes it as an argument: the declaration
+/// is a consequence of which kind of session signed, and a stamp a caller could pick would be a
+/// claim about the rule rather than a fact about it.
+pub use wisy_protocol::delegation::AUTHORITY_VERSION;
+
+/// The whole compatibility statement: which declarations exist, who may have signed each, and what
+/// an older reader does with it.
+///
+/// ⚡⚡ **Published as data so four clients cannot each paraphrase it differently.** Same argument as
+/// [`conformance_catalog`] one layer up: a claim about interoperability that lives only in prose is
+/// a claim nothing can be held to.
+pub fn authority_compatibility() -> Vec<AuthorityCompatibilityRow> {
+    wisy_protocol::delegation::AUTHORITY_COMPATIBILITY
+        .iter()
+        .map(|row| AuthorityCompatibilityRow {
+            declared: row.declared,
+            signers: row.signers.to_string(),
+            older_reader: row.older_reader.to_string(),
+            this_reader: row.this_reader.to_string(),
+        })
+        .collect()
+}
+
+/// One row of [`authority_compatibility`], in the shape a binding hands a host.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthorityCompatibilityRow {
+    /// What the artefact declares — absent when it declares nothing at all.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub declared: Option<u16>,
+    /// Which keys may have signed it.
+    pub signers: String,
+    /// What a reader that predates the rule does with it.
+    pub older_reader: String,
+    /// What a reader implementing this build does with it.
+    pub this_reader: String,
+}

@@ -469,7 +469,7 @@ const vectors = JSON.parse(readFileSync(join(here, 'protocol5.json'), 'utf8')) a
   }[];
   forkEvidence: {
     foundedBy: string; channelId: string; height: number; parent: string | null;
-    target: string; withdrawalHex: string; voteHex: string;
+    target: string; authorityVersion?: number; withdrawalHex: string; voteHex: string;
   }[];
   derivedIds: {
     note: string; kind: 'branch' | 'identityRecord'; transcriptHex: string; id: string;
@@ -750,12 +750,21 @@ for (const [name, parts] of Object.entries(ACCOUNT_LABELS)) {
 // ⚡⚡ Since D63 a withdrawal is **targetless** — it renounces a slot and names nothing — so only the
 // vote carries the record. The separation still rests on the head and not on the length: a shape is a
 // fact about today's fields, and a head is a statement about meaning.
+//
+// ⚡⚡ **And the declared signing-authority rule, which costs nothing when there is none.** An
+// artefact that declares nothing writes no flag and no number — not a `false` tag — so every vector
+// written before the field existed reproduces byte for byte, and that reproduction is the whole
+// compatibility claim. A declared rule appends one present-flag and the version as a u64.
+const declaredAuthority = (v: number | null | undefined): Uint8Array[] =>
+  v === null || v === undefined ? [] : [new Uint8Array([1]), u64(v)];
+
 for (const c of vectors.forkEvidence) {
   const slot = [text(c.foundedBy), text(c.channelId), u64(c.height), optText(c.parent)];
+  const rule = declaredAuthority(c.authorityVersion);
   expect(`fork withdrawal at ${c.height}/${c.parent}`,
-    toHex(concat(text('wisy|v5|fork-withdrawal'), ...slot)), c.withdrawalHex);
+    toHex(concat(text('wisy|v5|fork-withdrawal'), ...slot, ...rule)), c.withdrawalHex);
   expect(`fork vote at ${c.height}/${c.parent}`,
-    toHex(concat(text('wisy|v5|fork-vote'), ...slot, text(c.target))), c.voteHex);
+    toHex(concat(text('wisy|v5|fork-vote'), ...slot, text(c.target), ...rule)), c.voteHex);
 }
 
 // --- a record's own name, derived from what its author signed --------------------------------------

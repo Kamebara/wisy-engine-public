@@ -336,6 +336,10 @@ pub struct EngineAdmitCapability {
     pub not_before: u64,
     /// The end of its window.
     pub not_after: u64,
+    /// Which signing-authority rule the issuer's signature is judged under, or absent for
+    /// identity-only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authority_version: Option<u16>,
 }
 
 /// One capability spent at exactly one transition.
@@ -358,6 +362,10 @@ pub struct EngineRedemption {
     pub epoch_number: u64,
     /// The exact membership the transition results in.
     pub next_member_set_hash: String,
+    /// Which signing-authority rule the joiner's signature is judged under, or absent for
+    /// identity-only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authority_version: Option<u16>,
 }
 
 /// One entry of the deterministic member-set snapshot.
@@ -641,6 +649,14 @@ pub struct EngineForkStatement {
     pub signing_public_key: Vec<u8>,
     /// The signature over the statement's transcript, 64 bytes.
     pub signature: Vec<u8>,
+    /// Which signing-authority rule this statement is to be judged under, or absent for
+    /// identity-only.
+    ///
+    /// ⚠⚠ **A fork statement names no instant of its own**, unlike an epoch bundle — so the device
+    /// liveness behind a delegated signature here is judged at the instant the **slot's parent
+    /// epoch** was signed, which is the one moment every reader of this argument already agrees on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authority_version: Option<u16>,
 }
 
 /// Where one channel's accepted chain currently ends, as this engine holds it.
@@ -853,6 +869,13 @@ pub struct EngineBundle {
     pub signing_public_key: Vec<u8>,
     /// Protocol version.
     pub protocol_version: u16,
+    /// Which signing-authority rule this bundle is to be judged under, or absent for identity-only.
+    ///
+    /// ⚡ Set by a device session and by nothing else, so a single-key account keeps publishing
+    /// exactly the record it published before — see
+    /// [`wisy_protocol::wire::DeviceBundleHeader::authority_version`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authority_version: Option<u16>,
 }
 
 /// A sealed message: the ciphertext plus the coordinates needed to open it.
@@ -1006,6 +1029,15 @@ pub struct EngineIdentityRecord {
     /// and a host serving one is a host trying to undo a revoke.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_version: Option<u32>,
+    /// Which signing-authority rule this record is written under, or absent for identity-only.
+    ///
+    /// ⛔ Present exactly when [`Self::key_version`] is, and a record carrying one without the other
+    /// is refused rather than read past — see
+    /// [`wisy_protocol::wire::identity_record_declares_its_contents`]. An identity record is never
+    /// device-signed, so this says nothing about who signed it; it says which rule a reader needs in
+    /// order to reconstruct the bytes that were signed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authority_version: Option<u16>,
     /// Ed25519 signature over the record header (64 bytes).
     #[serde(with = "serde_bytes")]
     pub signature: Vec<u8>,

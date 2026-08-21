@@ -1207,6 +1207,21 @@ pub fn conformance_catalog() -> Result<String, WisyError> {
     dump(&engine::conformance_catalog())
 }
 
+/// The signing-authority rule this build stamps on what a device signs.
+///
+/// ⓘ For **reporting** which rule a record was written under, never for choosing one.
+#[uniffi::export]
+pub fn authority_version() -> u16 {
+    engine::AUTHORITY_VERSION
+}
+
+/// The whole signing-authority compatibility statement, as a JSON array of
+/// `{ declared?, signers, olderReader, thisReader }`.
+#[uniffi::export]
+pub fn authority_compatibility() -> Result<String, WisyError> {
+    dump(&engine::authority_compatibility())
+}
+
 /// Draw a fresh account under `did`, as JSON: `{ did, identitySeed, vaultSeed }`.
 ///
 /// ⚠⚠ Both seeds are secrets. `identitySeed` goes to `fromIdentitySeed` and is what this device keeps

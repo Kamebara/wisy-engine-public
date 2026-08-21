@@ -1226,6 +1226,21 @@ pub fn conformance_catalog(env: Env) -> Result<JsUnknown> {
     env.to_js_value(&engine::conformance_catalog())
 }
 
+/// The signing-authority rule this build stamps on what a device signs.
+///
+/// ⓘ For **reporting** which rule a record was written under, never for choosing one.
+#[napi(js_name = "authorityVersion")]
+pub fn authority_version() -> u32 {
+    engine::AUTHORITY_VERSION as u32
+}
+
+/// The whole signing-authority compatibility statement, as
+/// `{ declared?, signers, olderReader, thisReader }[]`.
+#[napi(js_name = "authorityCompatibility")]
+pub fn authority_compatibility(env: Env) -> Result<JsUnknown> {
+    env.to_js_value(&engine::authority_compatibility())
+}
+
 /// Draw a fresh account under `did`: `{ did, identitySeed, vaultSeed }`.
 ///
 /// ⚠⚠ Both seeds are secrets. `identitySeed` goes to `fromIdentitySeed` and is what this device keeps;

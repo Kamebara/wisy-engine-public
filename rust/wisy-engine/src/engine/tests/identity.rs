@@ -194,6 +194,7 @@ fn resign(e: &Engine, record: &mut EngineIdentityRecord) {
         identity_seq: record.identity_seq,
         device_keys: &listed,
         key_version: record.key_version,
+        authority_version: record.authority_version,
     };
     record.signature = wire::sign_identity(e.identity_signing_key(), &header).to_vec();
 }

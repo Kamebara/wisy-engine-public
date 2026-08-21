@@ -70,6 +70,7 @@ fn invite(
         rules_version: wisy_protocol::policy::RULES_VERSION_CEILING,
         not_before: 0,
         not_after: FAR_FUTURE,
+        authority_version: None,
     };
     let redemption = EngineRedemption {
         v: 1,
@@ -80,6 +81,7 @@ fn invite(
         previous_branch_id: bid(previous),
         epoch_number: number,
         next_member_set_hash: next_member_set_hash.to_string(),
+        authority_version: None,
     };
     signed(issuer, joiner, capability, redemption)
 }
@@ -109,6 +111,7 @@ fn gate_admission(
         rules_version: wisy_protocol::policy::RULES_VERSION_CEILING,
         not_before: 0,
         not_after: FAR_FUTURE,
+        authority_version: None,
     };
     let redemption = EngineRedemption {
         v: 1,
@@ -119,6 +122,7 @@ fn gate_admission(
         previous_branch_id: bid(previous),
         epoch_number: number,
         next_member_set_hash: next_member_set_hash.to_string(),
+        authority_version: None,
     };
     signed_by(gate, joiner.identity_signing_key(), capability, redemption)
 }
@@ -459,6 +463,7 @@ fn a_founding_record_may_not_carry_a_proof_of_admission() {
             rules_version: wisy_protocol::policy::RULES_VERSION_CEILING,
             not_before: 0,
             not_after: FAR_FUTURE,
+            authority_version: None,
         },
         EngineRedemption {
             v: 1,
@@ -469,6 +474,7 @@ fn a_founding_record_may_not_carry_a_proof_of_admission() {
             previous_branch_id: String::new(),
             epoch_number: 1,
             next_member_set_hash: String::new(),
+            authority_version: None,
         },
     );
 

@@ -2223,6 +2223,7 @@ mod tests {
             rules_version: RULES_VERSION_FLOOR,
             not_before: 0,
             not_after: FAR_FUTURE,
+            authority_version: None,
         }
     }
 
@@ -2245,6 +2246,7 @@ mod tests {
             previous_branch_id: PARENT,
             epoch_number: 2,
             next_member_set_hash: "hash-of-2",
+            authority_version: None,
         }
     }
 
@@ -2977,6 +2979,7 @@ mod tests {
             // channel's, so a capability claiming more than the door publishes is refused for
             // outliving it — asserted in `a_code_gates_window_is_the_channels_and_not_the_holders`.
             not_after: EPOCH_1_AT + GATE_WINDOW_MS,
+            authority_version: None,
         }
     }
 

@@ -104,7 +104,11 @@ pub fn verify_epoch_bundle(bundle: &EngineBundle) -> Result<()> {
         device_wraps_digest: &bundle.device_wraps_digest,
         device_claims_digest: &bundle.device_claims_digest,
         admissions_digest: &bundle.admissions_digest,
+        authority_version: bundle.authority_version,
     };
+    // ⛔⛔ Before the signature, so a rule this build has never been told is reported as that and not
+    // as a forgery. See [`EngineError::UnsupportedAuthority`].
+    delegation::rule_for(bundle.authority_version).map_err(authority_refused)?;
     wire::verify_device_bundle(&signing, &header, &signature)?;
 
     check_coverage(bundle, &entries, &Default::default(), &Default::default())?;
@@ -211,18 +215,71 @@ pub(super) fn seq_floor(map: &BTreeMap<String, u64>) -> Vec<EngineSeqFloor> {
 pub(super) fn confirmed_signing_keys(
     readings: &BTreeMap<String, Reading>,
     verified: &VerifiedCoverage,
-) -> Vec<(String, Vec<[u8; 32]>)> {
+) -> Vec<(String, ConfirmedKeys)> {
     readings
         .values()
         .filter(|r| verified.confirmed().contains_key(r.did.as_str()))
-        .map(|r| (r.did.clone(), r.acting.clone()))
+        .map(|r| {
+            (
+                r.did.clone(),
+                ConfirmedKeys {
+                    identity: r.signing,
+                    delegated: r.acting.clone(),
+                },
+            )
+        })
         .collect()
 }
 
+/// One member's acceptable signing keys, **split by the rule that admits them**.
+///
+/// ⚡⚡ **Two sets rather than one, because which set applies is a property of the document.** An
+/// artefact declaring nothing is judged under the identity-only rule and a device signature on it is
+/// inadmissible; one declaring [`delegation::AUTHORITY_VERSION`] admits the live delegates as well.
+/// Handing a verifier a single flattened list would decide that question on the artefact's behalf,
+/// which is exactly the drift this field exists to end.
+pub(super) struct ConfirmedKeys {
+    /// The account's own identity signing key — acceptable under every rule there is.
+    pub(super) identity: [u8; 32],
+    /// The identity key and each device key live at the epoch's instant.
+    pub(super) delegated: Vec<[u8; 32]>,
+}
+
+impl ConfirmedKeys {
+    /// The keys admissible for an artefact declaring `declared`.
+    pub(super) fn under(&self, declared: Option<u16>) -> Result<Vec<[u8; 32]>> {
+        match delegation::rule_for(declared).map_err(authority_refused)? {
+            delegation::AuthorityRule::IdentityOnly => Ok(vec![self.identity]),
+            delegation::AuthorityRule::Delegated => Ok(self.delegated.clone()),
+        }
+    }
+}
+
+/// A declared rule this build cannot judge, as the refusal a person is shown.
+pub(super) fn authority_refused(refusal: delegation::AuthorityRefusal) -> EngineError {
+    match refusal {
+        delegation::AuthorityRefusal::Unsupported(v) => EngineError::UnsupportedAuthority(v),
+        delegation::AuthorityRefusal::Redundant => EngineError::Invalid(
+            "this record declares authority version 0, which is the rule absence already spells",
+        ),
+    }
+}
+
 /// The same finding as fingerprints, which is the form the acceptance rule compares against.
-pub(super) fn issuer_signing_fps(keys: &[(String, Vec<[u8; 32]>)]) -> Vec<(String, Vec<String>)> {
+///
+/// ⓘ Over the **delegated** set, deliberately: `issuerSigningFp` says *which authority*, and the
+/// binding question — whether that key was admissible under the rule the document declares — is
+/// settled where the signature is actually checked, in [`verify_admission_signatures`]. A capability
+/// that names a device key while declaring no rule therefore passes this comparison and fails that
+/// one, so the verdict is the same refusal either way and neither reader has to guess.
+pub(super) fn issuer_signing_fps(keys: &[(String, ConfirmedKeys)]) -> Vec<(String, Vec<String>)> {
     keys.iter()
-        .map(|(did, ks)| (did.clone(), ks.iter().map(signing_fingerprint).collect()))
+        .map(|(did, ks)| {
+            (
+                did.clone(),
+                ks.delegated.iter().map(signing_fingerprint).collect(),
+            )
+        })
         .collect()
 }
 
@@ -245,7 +302,7 @@ pub(super) fn issuer_signing_fps(keys: &[(String, Vec<[u8; 32]>)]) -> Vec<(Strin
 pub(super) fn verify_admission_signatures(
     admissions: &[Admission],
     previous_policy: &Policy,
-    signing_keys: &BTreeMap<&str, &[[u8; 32]]>,
+    signing_keys: &BTreeMap<&str, &ConfirmedKeys>,
 ) -> Result<()> {
     for a in admissions {
         // ⚡⚡ **A set, and the try-each is not a weakening.** Every key in it is one the member's own
@@ -262,14 +319,20 @@ pub(super) fn verify_admission_signatures(
                     "a gate verify key is 32 bytes",
                 )?]
             }
-            // ⓘ Absent rather than wrong when the issuer is unresolved — but the chain rule has already
-            // refused that case by name, so reaching it here would mean the two ran out of order.
+            // ⓘ Absent rather than wrong when the issuer is unresolved — but the chain rule has
+            // already refused that case by name, so reaching it here would mean the two ran out of
+            // order.
+            //
+            // ⛔⛔ **Narrowed by what the capability itself declares.** An invitation that says
+            // nothing is judged the way every invitation was before delegation existed, so an old
+            // reader and this one give the same verdict about the same bytes — which is the one
+            // property a version number is for.
             AdmitMode::Invite => signing_keys
                 .get(a.capability.issuer)
                 .ok_or(EngineError::Invalid(
                     "no established key for the issuer of an admission proof",
                 ))?
-                .to_vec(),
+                .under(a.capability.authority_version)?,
         };
         if !issuer_keys
             .iter()
@@ -284,7 +347,8 @@ pub(super) fn verify_admission_signatures(
             .get(a.redemption.joiner_did)
             .ok_or(EngineError::Invalid(
                 "no established key for the joiner of an admission proof",
-            ))?;
+            ))?
+            .under(a.redemption.authority_version)?;
         // ⚡ The joiner's set too, and this is the half that makes a second browser able to **enter** a
         // channel rather than only to invite somebody into one.
         if !joiner_keys
@@ -328,6 +392,16 @@ pub(super) struct Reading {
     /// DID is now* from *one it replaced* is a comparison against this value — and re-deriving it
     /// where the question is asked would be a second answer to what the verifier already computed.
     pub(super) identity_fp: String,
+}
+
+impl Reading {
+    /// The keys admissible for an artefact of this member's that declares `declared`.
+    pub(super) fn keys_under(&self, declared: Option<u16>) -> Result<Vec<[u8; 32]>> {
+        match delegation::rule_for(declared).map_err(authority_refused)? {
+            delegation::AuthorityRule::IdentityOnly => Ok(vec![self.signing]),
+            delegation::AuthorityRule::Delegated => Ok(self.acting.clone()),
+        }
+    }
 }
 
 /// What one DID's records would establish — pending the coverage verdict that decides whether this

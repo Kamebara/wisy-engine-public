@@ -212,6 +212,17 @@ pub struct DeviceBundleHeader<'a> {
     /// digests the **empty list** — *absent* and *none* must be different bytes, or stripping the field
     /// reads as an honest rotation.
     pub admissions_digest: &'a str,
+    /// Which signing-authority rule this bundle is to be judged under
+    /// ([`crate::delegation::rule_for`]), or `None` for the identity-only rule.
+    ///
+    /// ⚡⚡ **A device sets it and an account does not**, which is what makes the widening cost
+    /// nothing to anybody who has not enrolled a second machine: a single-key session keeps emitting
+    /// exactly the bytes it emitted before, and every reader already deployed keeps reading them.
+    ///
+    /// ⚠⚠ **Appended to the transcript only when present**, for the same reason as
+    /// [`IdentityHeader::key_version`] — so the two forms are two lengths and never two readings of
+    /// one length.
+    pub authority_version: Option<u16>,
 }
 
 /// The canonical bytes a protocol-5 epoch-bundle signature covers.
@@ -232,11 +243,11 @@ pub fn device_bundle_signing_transcript(h: &DeviceBundleHeader) -> Vec<u8> {
         .opt_text(h.previous_member_set_hash)
         .opt_text(h.previous_branch_id)
         .text(h.epoch_key_commitment);
-    policy_transcript(w, h.policy)
+    let w = policy_transcript(w, h.policy)
         .text(h.device_wraps_digest)
         .text(h.device_claims_digest)
-        .text(h.admissions_digest)
-        .into_bytes()
+        .text(h.admissions_digest);
+    w.declared_authority(h.authority_version).into_bytes()
 }
 
 /// The policy's fields, in the order D42 lists them.
@@ -388,13 +399,20 @@ fn slot_transcript(head: &str, slot: &ForkSlot) -> Writer {
 /// be taken back is a rule a reader must ask *when* about — and *when* is exactly what no reader
 /// agrees on. ⓘ It disowns the slot rather than a named record of the signer's, so a minter who
 /// published two rivals cannot withdraw one and keep the other.
-pub fn withdrawal_transcript(slot: &ForkSlot) -> Vec<u8> {
-    slot_transcript(fork_withdrawal_domain(), slot).into_bytes()
+///
+/// ⚠⚠ **The declared authority rides beside the slot rather than inside it**, and that is not a
+/// style choice. A slot is a *position* two different members sign statements about, and it is
+/// compared field for field; a version folded into it would make one signer's slot differ from
+/// another's and turn a rule declaration into a disagreement about which argument they are in.
+pub fn withdrawal_transcript(slot: &ForkSlot, authority_version: Option<u16>) -> Vec<u8> {
+    slot_transcript(fork_withdrawal_domain(), slot)
+        .declared_authority(authority_version)
+        .into_bytes()
 }
 
 /// Sign a withdrawal with the withdrawing member's identity key.
 pub fn sign_withdrawal(signing: &Ed25519KeyPair, slot: &ForkSlot) -> [u8; 64] {
-    signing.sign(&withdrawal_transcript(slot))
+    signing.sign(&withdrawal_transcript(slot, None))
 }
 
 /// Verify a withdrawal against the signing key of the member it names.
@@ -405,24 +423,34 @@ pub fn sign_withdrawal(signing: &Ed25519KeyPair, slot: &ForkSlot) -> [u8; 64] {
 pub fn verify_withdrawal(
     signing_public: &[u8; 32],
     slot: &ForkSlot,
+    authority_version: Option<u16>,
     signature: &[u8; 64],
 ) -> Result<()> {
-    verify(signing_public, &withdrawal_transcript(slot), signature)
+    verify(
+        signing_public,
+        &withdrawal_transcript(slot, authority_version),
+        signature,
+    )
 }
 
 /// The bytes an authorised member signs to carry one rival at a contested height.
 ///
 /// ⓘ Still targetful, and that is not an inconsistency with the withdrawal above: *which one to carry*
 /// is the entire content of a vote, where *whom I prefer* was never the content of a renunciation.
-pub fn fork_vote_transcript(slot: &ForkSlot, branch_id: &str) -> Vec<u8> {
+pub fn fork_vote_transcript(
+    slot: &ForkSlot,
+    branch_id: &str,
+    authority_version: Option<u16>,
+) -> Vec<u8> {
     slot_transcript(fork_vote_domain(), slot)
         .text(branch_id)
+        .declared_authority(authority_version)
         .into_bytes()
 }
 
 /// Sign a vote with the voting member's identity key.
 pub fn sign_fork_vote(signing: &Ed25519KeyPair, slot: &ForkSlot, branch_id: &str) -> [u8; 64] {
-    signing.sign(&fork_vote_transcript(slot, branch_id))
+    signing.sign(&fork_vote_transcript(slot, branch_id, None))
 }
 
 /// Verify a vote against the signing key of the member it names.
@@ -430,11 +458,12 @@ pub fn verify_fork_vote(
     signing_public: &[u8; 32],
     slot: &ForkSlot,
     branch_id: &str,
+    authority_version: Option<u16>,
     signature: &[u8; 64],
 ) -> Result<()> {
     verify(
         signing_public,
-        &fork_vote_transcript(slot, branch_id),
+        &fork_vote_transcript(slot, branch_id, authority_version),
         signature,
     )
 }
@@ -504,6 +533,31 @@ pub struct IdentityHeader<'a> {
     /// them, so a header with the field is strictly longer than the same header without it and never
     /// equal to a header with a different device list.
     pub key_version: Option<u32>,
+    /// Which signing-authority rule this record is to be judged under, or `None` for the
+    /// identity-only rule.
+    ///
+    /// ⛔⛔ **An identity record is never device-signed**, so this is not about *who signed it* — it
+    /// is about whether the reader implements the rest of the rule the record is written under.
+    /// [`Self::key_version`] is the concrete case: a reader that has never heard of an account key
+    /// version would otherwise meet a longer transcript, fail the signature and report a **forgery**
+    /// about an honest record. ⇒ carrying the number turns that into *I do not implement this*, which
+    /// is true, and which a person can be told.
+    ///
+    /// ⚠ Required present whenever `key_version` is — see [`verify_identity_record_shape`].
+    pub authority_version: Option<u16>,
+}
+
+/// Whether an identity record declares the rule that its own contents were written under.
+///
+/// ⚡ A predicate beside [`crate::delegation::may_act`], and the sentence a person is shown belongs
+/// to the caller — this crate has no error type that carries one, and inventing a second place to
+/// phrase a refusal is how two clients end up telling somebody two different things.
+///
+/// ⛔ Today there is exactly one such content: [`IdentityHeader::key_version`]. A record carrying it
+/// without declaring the rule is a record that will fail its signature on every reader old enough
+/// not to know the field, and be reported as a **forgery** rather than as an unimplemented rule.
+pub fn identity_record_declares_its_contents(h: &IdentityHeader) -> bool {
+    h.key_version.is_none() || h.authority_version.is_some()
 }
 
 /// One line of an identity record's device list.
@@ -557,7 +611,7 @@ pub fn identity_signing_transcript(h: &IdentityHeader) -> Vec<u8> {
     if let Some(version) = h.key_version {
         w = w.flag(true).u64(version as u64);
     }
-    w.into_bytes()
+    w.declared_authority(h.authority_version).into_bytes()
 }
 
 /// The record id of an identity record: a domain-separated hash of its own signed transcript.
@@ -1017,6 +1071,7 @@ mod tests {
             identity_seq: 1,
             device_keys: &[],
             key_version: None,
+            authority_version: None,
         }
     }
 
@@ -1196,6 +1251,7 @@ mod tests {
             device_wraps_digest: "wrap-digest",
             device_claims_digest: "claim-digest",
             admissions_digest: "admissions-digest",
+            authority_version: None,
         }
     }
 
@@ -1272,6 +1328,7 @@ mod tests {
                 rules_version: 1,
                 not_before: 0,
                 not_after: u64::MAX,
+                authority_version: None,
             },
             capability_signature,
             redemption: Redemption {
@@ -1283,6 +1340,7 @@ mod tests {
                 previous_branch_id: "branch-of-the-predecessor",
                 epoch_number: 2,
                 next_member_set_hash: "hash-of-2",
+                authority_version: None,
             },
             redemption_signature,
         }

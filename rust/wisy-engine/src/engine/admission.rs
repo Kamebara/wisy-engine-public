@@ -148,6 +148,9 @@ pub fn issue_gate_capability(
         rules_version: previous.policy.rules_version,
         not_before,
         not_after,
+        // ⓘ Never declared, whatever kind of session opened the gate: the signer here is the gate's
+        // own key, which belongs to no identity record and delegates from nothing.
+        authority_version: None,
     };
     sign_with(Signer::Identity(&pair), capability)
 }
@@ -317,6 +320,7 @@ impl Engine {
             rules_version: previous.policy.rules_version,
             not_before,
             not_after,
+            authority_version: self.declared_authority(),
         };
         sign_with(self.acting(), capability)
     }
@@ -363,6 +367,7 @@ impl Engine {
             previous_branch_id: branch_id(previous)?,
             epoch_number: previous.epoch_number + 1,
             next_member_set_hash,
+            authority_version: self.declared_authority(),
         };
         let signature = self
             .acting()

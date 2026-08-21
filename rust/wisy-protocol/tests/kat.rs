@@ -312,6 +312,8 @@ struct ForkEvidenceVec {
     height: u64,
     parent: Option<String>,
     target: String,
+    #[serde(rename = "authorityVersion", default)]
+    authority_version: Option<u16>,
     #[serde(rename = "withdrawalHex")]
     withdrawal_hex: String,
     #[serde(rename = "voteHex")]
@@ -527,6 +529,11 @@ struct CapabilityFieldsVec {
     not_before: u64,
     #[serde(rename = "notAfter")]
     not_after: u64,
+    /// ⓘ Absent in every vector written before the field existed, and absent is a **rule** rather
+    /// than a placeholder — see [`wisy_protocol::delegation::rule_for`]. That is what makes the old
+    /// vectors' pinned hex the compatibility proof: they still reproduce byte for byte.
+    #[serde(rename = "authorityVersion", default)]
+    authority_version: Option<u16>,
 }
 
 #[derive(Deserialize)]
@@ -561,6 +568,8 @@ struct RedemptionFieldsVec {
     epoch_number: u64,
     #[serde(rename = "nextMemberSetHash")]
     next_member_set_hash: String,
+    #[serde(rename = "authorityVersion", default)]
+    authority_version: Option<u16>,
 }
 
 #[derive(Deserialize)]
@@ -636,6 +645,8 @@ struct BundleHeaderVec {
     device_claims_digest: String,
     #[serde(rename = "admissionsDigest")]
     admissions_digest: String,
+    #[serde(rename = "authorityVersion", default)]
+    authority_version: Option<u16>,
 }
 
 #[derive(Deserialize)]
@@ -1031,13 +1042,13 @@ fn fork_evidence_transcripts_are_pinned_and_are_two_transcripts() {
             parent: c.parent.as_deref(),
         };
         assert_eq!(
-            withdrawal_transcript(&slot).as_slice(),
+            withdrawal_transcript(&slot, c.authority_version).as_slice(),
             from_hex(&c.withdrawal_hex).as_slice(),
             "withdrawal transcript at height {}",
             c.height
         );
         assert_eq!(
-            fork_vote_transcript(&slot, &c.target).as_slice(),
+            fork_vote_transcript(&slot, &c.target, c.authority_version).as_slice(),
             from_hex(&c.vote_hex).as_slice(),
             "vote transcript at height {}",
             c.height
@@ -1397,6 +1408,7 @@ fn cap_of(c: &CapabilityFieldsVec) -> AdmitCapability<'_> {
         rules_version: c.rules_version,
         not_before: c.not_before,
         not_after: c.not_after,
+        authority_version: c.authority_version,
     }
 }
 
@@ -1410,6 +1422,7 @@ fn redeem_of(r: &RedemptionFieldsVec) -> Redemption<'_> {
         previous_branch_id: &r.previous_branch_id,
         epoch_number: r.epoch_number,
         next_member_set_hash: &r.next_member_set_hash,
+        authority_version: r.authority_version,
     }
 }
 
@@ -1606,6 +1619,7 @@ fn an_epoch_bundle_transcript_is_pinned_with_its_admissions() {
             device_wraps_digest: &b.header.device_wraps_digest,
             device_claims_digest: &b.header.device_claims_digest,
             admissions_digest: &b.header.admissions_digest,
+            authority_version: b.header.authority_version,
         };
         assert_eq!(
             device_bundle_signing_transcript(&header).as_slice(),

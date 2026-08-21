@@ -159,6 +159,17 @@ pub struct AdmitCapability<'a> {
     /// whether a code has been redeemed before needs agreement about the set of redemptions, which is
     /// the consensus this protocol refuses to build.
     pub not_after: u64,
+    /// Which signing-authority rule the **issuer's** signature is judged under
+    /// ([`crate::delegation::rule_for`]), or `None` for the identity-only rule.
+    ///
+    /// ⚡ Not the same number as [`Self::v`] beside it, and deliberately a second field. `v` is the
+    /// capability's *shape*; this is *who may have signed this shape*. Folding them would mean every
+    /// later change to either one moved the other, and a reader could no longer say which of the two
+    /// it does not implement.
+    ///
+    /// ⓘ Under [`AdmitMode::Gate`] the signer is the gate's own key rather than an account, so this
+    /// is always `None` there: there is no identity record to delegate from.
+    pub authority_version: Option<u16>,
 }
 
 /// The bytes a capability's signature covers.
@@ -176,6 +187,7 @@ pub fn capability_signing_transcript(c: &AdmitCapability) -> Vec<u8> {
         .u64(c.rules_version as u64)
         .u64(c.not_before)
         .u64(c.not_after)
+        .declared_authority(c.authority_version)
         .into_bytes()
 }
 
@@ -240,6 +252,14 @@ pub struct Redemption<'a> {
     // *the joiner chooses* proves no new fact — it is a value a reader eventually mistakes for a
     // checked one, which is the same fault `EngineLocatedBundle` was deleted for (D64.1). ⇒ removed
     // rather than enforced, because there is nothing to enforce it against.
+    /// Which signing-authority rule the **joiner's** signature is judged under, or `None` for the
+    /// identity-only rule.
+    ///
+    /// ⚡ Carried separately from the capability's, because they are two parties. An invitation
+    /// issued by somebody's laptop can be redeemed by a joiner who has only ever had one key, and a
+    /// single field would force the two halves of an admission to agree about a rule neither is
+    /// stating on the other's behalf.
+    pub authority_version: Option<u16>,
 }
 
 /// The bytes a redemption's signature covers.
@@ -253,6 +273,7 @@ pub fn redemption_signing_transcript(r: &Redemption) -> Vec<u8> {
         .text(r.previous_branch_id)
         .u64(r.epoch_number)
         .text(r.next_member_set_hash)
+        .declared_authority(r.authority_version)
         .into_bytes()
 }
 
@@ -297,6 +318,7 @@ mod tests {
             rules_version: 1,
             not_before: 1_000,
             not_after: 2_000,
+            authority_version: None,
         }
     }
 
@@ -383,6 +405,7 @@ mod tests {
                 identity_seq: seq,
                 device_keys: devices,
                 key_version: None,
+                authority_version: None,
             })
         };
         let device = |key_id| DeviceListEntry {
@@ -436,6 +459,7 @@ mod tests {
             previous_branch_id: "branch-1",
             epoch_number: 2,
             next_member_set_hash: "set-2",
+            authority_version: None,
         };
         let sig = sign_redemption(&joiner, &base);
         verify_redemption(&joiner.public_bytes(), &base, &sig).unwrap();
@@ -482,6 +506,7 @@ mod tests {
             previous_branch_id: "branch-1",
             epoch_number: 2,
             next_member_set_hash: "set-2",
+            authority_version: None,
         };
         assert_ne!(
             capability_signing_transcript(&c),
