@@ -564,6 +564,25 @@ impl WasmEngine {
         to_js(&self.inner.open_space_authority(&field)?)
     }
 
+    /// Take up a floor the **previous** identity proved, on the handover that proves it was this one's.
+    ///
+    /// ⛔⛔ The one moment a floor is not re-derived, so what carries it is the identity pair the
+    /// transfer itself stands on. A blob handed over by a host is a host raising a floor, and a raised
+    /// floor admits revisions a retired key signed — so `previous`/`next` must prove the succession
+    /// **and** name this engine as the successor.
+    #[wasm_bindgen(js_name = adoptSpaceAuthority)]
+    pub fn adopt_space_authority(
+        &self,
+        floor: JsValue,
+        previous: JsValue,
+        next: JsValue,
+    ) -> Result<JsValue, JsError> {
+        let floor: EngineSpaceAuthorityFloor = from_js(floor)?;
+        let previous: EngineIdentityRecord = from_js(previous)?;
+        let next: EngineIdentityRecord = from_js(next)?;
+        to_js(&self.inner.adopt_space_authority(&floor, &previous, &next)?)
+    }
+
     /// Every branch of this channel the engine can read, as `{ branchId, epochId, epochNumber,
     /// channelTag, branchTag }` — what to ask an index for, and what its answers will be filed under.
     ///
@@ -1146,6 +1165,38 @@ pub fn space_founder_chain(
         &held,
         &identity,
         floor.as_ref(),
+    )?)
+}
+
+/// Fold every floor held for one Space — the device's own and the durable one in the repository —
+/// into the one in force.
+///
+/// ⛔⛔ **Forwards only.** The copies go out of step whenever a device was offline for a transition,
+/// and the *older* one is the one an attacker would rather the reader used, so there is no
+/// newest-wins here and no timestamp to lie about: each floor is placed on the founder line the held
+/// records derive, and the furthest along decides.
+///
+/// ⛔ A floor whose key is on no version of that line throws rather than being dropped — the caller
+/// shows the Space as `unavailable` and keeps both copies. Returns `null` when nothing was handed in.
+#[wasm_bindgen(js_name = mergeSpaceAuthorityFloors)]
+pub fn merge_space_authority_floors(
+    genesis: JsValue,
+    policies: JsValue,
+    succession: JsValue,
+    identity: JsValue,
+    floors: JsValue,
+) -> Result<JsValue, JsError> {
+    let genesis: EngineSpaceGenesis = from_js(genesis)?;
+    let policies: Vec<EngineSpacePolicy> = from_js(policies)?;
+    let succession: Vec<EngineSpaceFounderTransition> = from_js(succession)?;
+    let identity: Vec<EngineIdentityRecord> = from_js(identity)?;
+    let floors: Vec<EngineSpaceAuthorityFloor> = from_js(floors)?;
+    to_js(&engine::merge_space_authority_floors(
+        &genesis,
+        &policies,
+        &succession,
+        &identity,
+        &floors,
     )?)
 }
 

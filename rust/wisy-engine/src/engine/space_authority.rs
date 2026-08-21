@@ -36,10 +36,12 @@
 //! sealed to itself, honoured monotonically. It never grants anything (see its type doc); it raises
 //! what can be dated and refuses a chain that has gone backwards.
 
-use super::space_records::{space_refused, to_transition};
+use super::space_records::{space_refused, to_genesis, to_policy, to_transition};
 use super::*;
 
-use crate::types::{EngineSpaceAuthorityFloor, EngineSpaceFounderTransition};
+use crate::types::{
+    EngineSpaceAuthorityFloor, EngineSpaceFounderTransition, EngineSpaceGenesis, EngineSpacePolicy,
+};
 use wisy_protocol::founding::{self, SpaceFounderStanding, SpaceFounderTransition};
 use wisy_protocol::space::{self, SpaceGenesis, SpacePolicy};
 
@@ -299,6 +301,117 @@ impl Authority {
             ),
         }
     }
+}
+
+impl Engine {
+    /// Seal a floor that reached this identity through a **proved** handover from the previous one.
+    ///
+    /// ⚡⚡ **This is the only way a floor crosses between identities, and it is not a copy.** A floor
+    /// is sealed for authorship rather than secrecy, so what matters is not that the bytes travelled
+    /// safely but that the engine taking them up can say *whose* they were. A blob handed over by a
+    /// host is a host raising a floor, and a raised floor admits revisions a retired key signed
+    /// ([`Authority::profile_below`]) — so it is exactly as dangerous as it sounds and is refused here.
+    ///
+    /// ⇒ what is accepted is the predecessor's floor together with the two identity records that
+    /// prove the predecessor handed this identity its succession — the same bond the transfer ceremony
+    /// itself stands on ([`identity_bond`]). ⓘ Which makes trusting it trusting *this account's own
+    /// earlier self*, which is what a floor always was.
+    ///
+    /// ⚠ It re-seals what it is given and proves nothing about the Space. The floor stays a floor:
+    /// [`merge_space_authority_floors`] is where it meets what the records say, and a floor with no
+    /// key on the line is refused there rather than here.
+    pub fn adopt_space_authority(
+        &self,
+        floor: &EngineSpaceAuthorityFloor,
+        previous: &EngineIdentityRecord,
+        next: &EngineIdentityRecord,
+    ) -> Result<EngineSealedField> {
+        let bond = identity_bond(previous, next)?;
+        // ⛔ The successor has to be *this* engine. Otherwise this is a signing oracle: hand it any
+        // two linked records and it seals a floor for an identity that never proved a thing.
+        if bond.did != self.did || bond.next.as_slice() != self.identity.signing_public().as_slice()
+        {
+            return Err(EngineError::Invalid(
+                "an authority floor is only adopted onto the identity the handover names, and these \
+                 records name another",
+            ));
+        }
+        self.seal_authority_floor(floor)
+    }
+}
+
+/// Fold every floor this reader holds for one Space into the one in force.
+///
+/// ⚡⚡ **Monotonic, and the only direction is forward.** The two copies — the device's own and the
+/// durable one in the account's repository — go out of step whenever a device was offline for a
+/// transition, and *whichever is older* is the one an attacker would rather the reader used. So there
+/// is no newest-wins here and no timestamp to lie about: each floor is placed on the founder line the
+/// held records derive, and the one furthest along it decides the key.
+///
+/// ⛔ **A floor whose key is on no version of the line is refused, not dropped.** It is either a floor
+/// about a Space this reader cannot currently derive the line of, or a floor somebody made up, and
+/// there is no reading of it that is safe to ignore — a caller shows the Space as `unavailable` and
+/// keeps both copies rather than silently continuing on the weaker one.
+///
+/// ⓘ The revision ceiling and the policy link take the *deepest* of what any floor proved, because
+/// each was proved: a later key holding the Space does not un-prove that an earlier one held it up to
+/// some revision, and dropping that would make an ordinary rotation forget a Space's history.
+pub fn merge_space_authority_floors(
+    genesis: &EngineSpaceGenesis,
+    policies: &[EngineSpacePolicy],
+    succession: &[EngineSpaceFounderTransition],
+    identity: &[EngineIdentityRecord],
+    floors: &[EngineSpaceAuthorityFloor],
+) -> Result<Option<EngineSpaceAuthorityFloor>> {
+    if floors.is_empty() {
+        return Ok(None);
+    }
+    let g = to_genesis(genesis)?;
+    let space_id = space::verify_space_genesis(&g).map_err(space_refused)?;
+    let authority = Authority::read(&space_id, &g, succession, identity, None)?;
+    let line = founding::space_founder_line(
+        &g.founder_signing_public,
+        &authority.chain().into_iter().collect::<Vec<_>>(),
+    );
+
+    let mut at = 0usize;
+    let mut key = g.founder_signing_public;
+    for floor in floors {
+        if floor.space_id != space_id {
+            return Err(EngineError::Invalid(
+                "this authority floor was proved about a different space",
+            ));
+        }
+        let position = line
+            .iter()
+            .position(|k| k.as_slice() == floor.founder_signing_public.as_slice())
+            .ok_or(EngineError::Invalid(
+                "an authority floor names a founding key this space's records do not reach, so the \
+                 two cannot be reconciled and neither may be discarded",
+            ))?;
+        if position >= at {
+            at = position;
+            key = line[position];
+        }
+    }
+
+    let held: Vec<SpacePolicy> = policies.iter().map(to_policy).collect::<Result<_>>()?;
+    let policy_id = floors
+        .iter()
+        .filter_map(|f| f.policy_id.as_deref())
+        .filter_map(|id| space::space_policy_prefix(&held, id).map(|prefix| (prefix.len(), id)))
+        .max_by_key(|(depth, _)| *depth)
+        .map(|(_, id)| id.to_string())
+        // ⓘ Nothing held resolves either link — which is an outage, not a retraction, so the claim
+        // is carried unchanged rather than dropped for want of the records that would place it.
+        .or_else(|| floors.iter().find_map(|f| f.policy_id.clone()));
+
+    Ok(Some(EngineSpaceAuthorityFloor {
+        space_id,
+        founder_signing_public: key.to_vec(),
+        profile_seq: floors.iter().map(|f| f.profile_seq).max().unwrap_or(0),
+        policy_id,
+    }))
 }
 
 /// Whether the settled chain has reached the founder key this reader had already proved.

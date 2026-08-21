@@ -551,6 +551,7 @@ pub use convert::{branch_id, default_policy};
 pub use dna_code::{create_dna, decode_dna, encode_dna};
 pub use identity::{verify_identity_record, verify_identity_successor};
 pub use naming::{derive_channel_ref, derive_invitee_ref, open_channel_field, seal_channel_field};
+pub use space_authority::merge_space_authority_floors;
 pub use spaces::{
     space_founder_chain, space_founder_key, space_founder_transition_id, space_policy_head,
     space_policy_id, space_profile_current, space_profile_ref, verify_space_founder_transition,

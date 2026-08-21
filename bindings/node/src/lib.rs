@@ -605,6 +605,31 @@ impl NodeEngine {
         env.to_js_value(&self.inner.open_space_authority(&field).map_err(to_napi)?)
     }
 
+    /// Take up a floor the **previous** identity proved, on the handover that proves it was this
+    /// one's.
+    ///
+    /// ⛔⛔ The one moment a floor is not re-derived, so what carries it is the identity pair the
+    /// transfer itself stands on. `previous`/`next` must prove the succession **and** name this
+    /// engine as the successor, or this refuses — otherwise it is a signing oracle for floors.
+    #[napi(js_name = "adoptSpaceAuthority")]
+    pub fn adopt_space_authority(
+        &self,
+        env: Env,
+        floor: JsUnknown,
+        previous: JsUnknown,
+        next: JsUnknown,
+    ) -> Result<JsUnknown> {
+        let floor: engine::EngineSpaceAuthorityFloor = env.from_js_value(floor)?;
+        let previous: engine::EngineIdentityRecord = env.from_js_value(previous)?;
+        let next: engine::EngineIdentityRecord = env.from_js_value(next)?;
+        env.to_js_value(
+            &self
+                .inner
+                .adopt_space_authority(&floor, &previous, &next)
+                .map_err(to_napi)?,
+        )
+    }
+
     /// Every branch of this channel the engine can read, as `{ branchId, epochId, epochNumber,
     /// channelTag, branchTag }` — what to ask an index for, and what its answers will be filed under.
     ///
@@ -1207,6 +1232,35 @@ pub fn space_founder_chain(
     let floor: Option<engine::EngineSpaceAuthorityFloor> = env.from_js_value(floor)?;
     env.to_js_value(
         &engine::space_founder_chain(&genesis, &held, &identity, floor.as_ref())
+            .map_err(to_napi)?,
+    )
+}
+
+/// Fold every floor held for one Space — the device's own and the durable one in the repository —
+/// into the one in force.
+///
+/// ⛔⛔ **Forwards only.** The copies go out of step whenever a device was offline for a transition,
+/// and the *older* one is the one an attacker would rather the reader used. Each floor is placed on
+/// the founder line the held records derive, and the furthest along decides.
+///
+/// ⛔ A floor whose key is on no version of that line throws rather than being dropped. Returns
+/// `null` when nothing was handed in.
+#[napi(js_name = "mergeSpaceAuthorityFloors")]
+pub fn merge_space_authority_floors(
+    env: Env,
+    genesis: JsUnknown,
+    policies: JsUnknown,
+    succession: JsUnknown,
+    identity: JsUnknown,
+    floors: JsUnknown,
+) -> Result<JsUnknown> {
+    let genesis: engine::EngineSpaceGenesis = env.from_js_value(genesis)?;
+    let policies: Vec<engine::EngineSpacePolicy> = env.from_js_value(policies)?;
+    let succession: Vec<engine::EngineSpaceFounderTransition> = env.from_js_value(succession)?;
+    let identity: Vec<engine::EngineIdentityRecord> = env.from_js_value(identity)?;
+    let floors: Vec<engine::EngineSpaceAuthorityFloor> = env.from_js_value(floors)?;
+    env.to_js_value(
+        &engine::merge_space_authority_floors(&genesis, &policies, &succession, &identity, &floors)
             .map_err(to_napi)?,
     )
 }

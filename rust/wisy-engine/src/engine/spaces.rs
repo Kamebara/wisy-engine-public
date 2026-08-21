@@ -251,8 +251,19 @@ impl Engine {
             policy_id: head.map(space::space_policy_id),
         };
 
+        self.seal_authority_floor(&floor)
+    }
+
+    /// Write a floor out under this identity.
+    ///
+    /// ⓘ Shared with [`Engine::adopt_space_authority`] so the durable copy, the device's own copy and
+    /// the one carried across a transfer are one artefact rather than three shapes that drift.
+    pub(super) fn seal_authority_floor(
+        &self,
+        floor: &EngineSpaceAuthorityFloor,
+    ) -> Result<EngineSealedField> {
         let mut bytes = AUTHORITY_FLOOR_FORMAT.to_le_bytes().to_vec();
-        serde_json::to_writer(&mut bytes, &floor)
+        serde_json::to_writer(&mut bytes, floor)
             .map_err(|_| EngineError::Invalid("an authority floor does not serialize"))?;
         let scalar = self.identity.ecdh().scalar_bytes();
         let sealed = checkpoint::seal_space_authority(&scalar, &bytes)?;

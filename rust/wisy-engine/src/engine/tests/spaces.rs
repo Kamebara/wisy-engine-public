@@ -847,3 +847,131 @@ fn a_floor_is_only_ever_written_from_a_reading_that_stands_current() {
          host choosing which revisions a retired key gets to have signed",
     );
 }
+
+/// ⛔⛔ Two copies of a floor go out of step the moment a device is offline for a transition, and the
+/// **older** one is the one an attacker would rather the reader used. So the fold has one direction.
+#[test]
+fn two_copies_of_a_floor_fold_forwards_and_never_back() {
+    let h = handover();
+    let root = h.policy(&h.old, None, &h.old);
+    let early = h.profile(&h.old, 2, "Sound Garden");
+    let later = h.profile(&h.new, 9, "Sound Garden");
+    let moved = h.transition(Some(space_policy_id(&root).unwrap()), None, 5);
+
+    // What the device wrote before the account moved, and what the account's repository carries after.
+    let behind = h.floor(
+        &h.old,
+        &[early],
+        std::slice::from_ref(&root),
+        &[],
+        &h.line_before(),
+    );
+    let ahead = h.floor(
+        &h.new,
+        &[later],
+        std::slice::from_ref(&root),
+        std::slice::from_ref(&moved),
+        &h.line(),
+    );
+
+    let policies = [root];
+    let succession = [moved.clone()];
+    for pair in [
+        [behind.clone(), ahead.clone()],
+        [ahead.clone(), behind.clone()],
+    ] {
+        let merged =
+            merge_space_authority_floors(&h.genesis, &policies, &succession, &h.line(), &pair)
+                .unwrap()
+                .expect("two floors fold to one");
+        assert_eq!(
+            merged.founder_signing_public,
+            h.new.signing_public(),
+            "the key furthest along the line decides, whichever order the copies arrived in",
+        );
+        assert_eq!(
+            merged.profile_seq, 9,
+            "and a later key holding the space does not un-prove what an earlier one held",
+        );
+    }
+
+    // ⛔ A floor about a key on no version of this line is a reconciliation the reader cannot make.
+    // Refused, so the caller shows the Space unavailable and keeps both copies — never quietly
+    // continued on the weaker one.
+    let stranger = EngineSpaceAuthorityFloor {
+        space_id: h.space_id.clone(),
+        founder_signing_public: engine("did:plc:mallory", 9).signing_public(),
+        profile_seq: 400,
+        policy_id: None,
+    };
+    let refused = merge_space_authority_floors(
+        &h.genesis,
+        &policies,
+        &succession,
+        &h.line(),
+        &[ahead, stranger],
+    )
+    .unwrap_err();
+    assert!(
+        format!("{refused}").contains("cannot be reconciled"),
+        "unexpected refusal: {refused}",
+    );
+}
+
+/// ⛔⛔ A floor crossing between identities is the one moment it is not re-derived, so what carries it
+/// is the same bond the transfer itself stands on — and nothing else does.
+#[test]
+fn a_floor_crosses_to_a_successor_only_on_the_handover_that_proves_it() {
+    let h = handover();
+    let named = h.profile(&h.old, 4, "Sound Garden");
+    let sealed = h
+        .old
+        .seal_space_authority(
+            &h.genesis,
+            std::slice::from_ref(&named),
+            &[],
+            &[],
+            &h.line_before(),
+        )
+        .unwrap();
+    let floor = h.old.open_space_authority(&sealed).unwrap();
+
+    let carried = h
+        .new
+        .adopt_space_authority(&floor, &h.previous, &h.next)
+        .unwrap();
+    assert_eq!(
+        h.new.open_space_authority(&carried).unwrap(),
+        floor,
+        "the successor holds what its predecessor proved, unchanged",
+    );
+
+    // ⛔ And it is not a signing oracle: two linked records that name somebody else do not get this
+    // engine to seal a floor for them.
+    let bob_before = engine("did:plc:bob", 2);
+    let bob_after = engine("did:plc:bob", 7);
+    let rotated_at = "2026-08-21T02:00:00.000Z";
+    let bob_previous =
+        bob_before.sign_identity_record("2026-08-20T00:00:00.000Z", None, devices(1, vec![]));
+    let bob_next = bob_after.sign_rotated_identity_record(
+        rotated_at,
+        None,
+        rotated_at,
+        bob_before.attest_successor(&bob_after.fingerprints().identity, rotated_at),
+        devices(2, vec![]),
+    );
+    let refused = h
+        .new
+        .adopt_space_authority(&floor, &bob_previous, &bob_next)
+        .unwrap_err();
+    assert!(
+        format!("{refused}").contains("name another"),
+        "unexpected refusal: {refused}",
+    );
+    assert!(
+        h.old
+            .adopt_space_authority(&floor, &h.previous, &h.next)
+            .is_err(),
+        "and the retiring identity is not the one the handover hands to",
+    );
+}

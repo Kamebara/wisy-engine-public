@@ -626,6 +626,29 @@ impl Engine {
         dump(&self.inner.lock().open_space_authority(&field)?)
     }
 
+    /// Take up a floor the **previous** identity proved, on the handover that proves it was this
+    /// one's.
+    ///
+    /// ⛔⛔ The one moment a floor is not re-derived, so what carries it is the identity pair the
+    /// transfer itself stands on. The two records must prove the succession **and** name this engine
+    /// as the successor, or this refuses — otherwise it is a signing oracle for floors.
+    pub fn adopt_space_authority(
+        &self,
+        floor_json: String,
+        previous_json: String,
+        next_json: String,
+    ) -> Result<String, WisyError> {
+        let floor: engine::EngineSpaceAuthorityFloor = parse(&floor_json)?;
+        let previous: engine::EngineIdentityRecord = parse(&previous_json)?;
+        let next: engine::EngineIdentityRecord = parse(&next_json)?;
+        dump(
+            &self
+                .inner
+                .lock()
+                .adopt_space_authority(&floor, &previous, &next)?,
+        )
+    }
+
     /// Every branch of this channel the engine can read, as a JSON array of `{ branchId, epochId,
     /// epochNumber, channelTag, branchTag }` — what to ask an index for, and what its answers will
     /// be filed under.
@@ -1229,6 +1252,36 @@ pub fn space_founder_chain(
         &held,
         &identity,
         floor.as_ref(),
+    )?)
+}
+
+/// Fold every floor held for one Space — the device's own and the durable one in the repository —
+/// into the one in force, as JSON or `null`.
+///
+/// ⛔⛔ **Forwards only.** The copies go out of step whenever a device was offline for a transition,
+/// and the *older* one is the one an attacker would rather the reader used. Each floor is placed on
+/// the founder line the held records derive, and the furthest along decides.
+///
+/// ⛔ A floor whose key is on no version of that line is refused rather than dropped.
+#[uniffi::export]
+pub fn merge_space_authority_floors(
+    genesis_json: String,
+    policies_json: String,
+    succession_json: String,
+    identity_json: String,
+    floors_json: String,
+) -> Result<String, WisyError> {
+    let genesis: engine::EngineSpaceGenesis = parse(&genesis_json)?;
+    let policies: Vec<engine::EngineSpacePolicy> = parse(&policies_json)?;
+    let succession: Vec<engine::EngineSpaceFounderTransition> = parse(&succession_json)?;
+    let identity: Vec<engine::EngineIdentityRecord> = parse(&identity_json)?;
+    let floors: Vec<engine::EngineSpaceAuthorityFloor> = parse(&floors_json)?;
+    dump(&engine::merge_space_authority_floors(
+        &genesis,
+        &policies,
+        &succession,
+        &identity,
+        &floors,
     )?)
 }
 
