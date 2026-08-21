@@ -180,11 +180,9 @@ fn a_space_is_founded_and_replicated_across_the_bridge() {
     // ⓘ No founder transition has been signed for this Space, so every call below hands in an empty
     // succession — which is the ordinary case and says *the genesis key still holds it*.
     let unmoved = "[]".to_string();
-    // ⛔⛔ The founder's identity line, which every current-authority read now needs — one record here,
-    // because this account has never rotated. Without it the answer is *unknown*, and an unknown
-    // standing is unavailability rather than a quieter yes: a Space holding no transition under an
-    // account that has moved on is exactly a genesis key the identity has retired, and nothing but
-    // the line tells the two apart.
+    // ⛔⛔ The founder's identity line — one record here, because this account has never rotated. It is
+    // what a read comes back `current` under. Without it the answer is `unknown`: the record still
+    // stands on its own signature, and what is missing is any claim about the account.
     let line = format!(
         "[{}]",
         founder
@@ -198,24 +196,32 @@ fn a_space_is_founded_and_replicated_across_the_bridge() {
     let unread = "[]".to_string();
 
     let mine = founder.sign_space_profile(draft(1)).unwrap();
-    verify_space_profile(
-        mine.clone(),
-        genesis_json.clone(),
-        None,
-        unmoved.clone(),
-        line.clone(),
-    )
-    .unwrap();
-    assert!(
+    assert_eq!(
         verify_space_profile(
             mine.clone(),
             genesis_json.clone(),
             None,
             unmoved.clone(),
-            unread.clone()
+            line.clone(),
+            None,
         )
-        .is_err(),
-        "a caller that has not read the founder's identity has not read the Space",
+        .unwrap(),
+        "current",
+    );
+    // ⛔⛔ A caller that has not read the founder's identity has not read the Space — and *not reading*
+    // is not the same as *being told no*. A Space outlives its founder, so an identity server that is
+    // simply down must not take it off the screen; what is withheld is the word, not the record.
+    assert_eq!(
+        verify_space_profile(
+            mine.clone(),
+            genesis_json.clone(),
+            None,
+            unmoved.clone(),
+            unread.clone(),
+            None,
+        )
+        .unwrap(),
+        "unknown",
     );
 
     // A stranger cannot speak for the Space until the founder's policy names their key.
@@ -225,7 +231,8 @@ fn a_space_is_founded_and_replicated_across_the_bridge() {
         genesis_json.clone(),
         None,
         unmoved.clone(),
-        line.clone()
+        line.clone(),
+        None,
     )
     .is_err());
 
@@ -249,6 +256,7 @@ fn a_space_is_founded_and_replicated_across_the_bridge() {
         format!("[{policy}]"),
         unmoved.clone(),
         line.clone(),
+        None,
     )
     .unwrap();
     verify_space_profile(
@@ -257,6 +265,7 @@ fn a_space_is_founded_and_replicated_across_the_bridge() {
         Some(policy.clone()),
         unmoved.clone(),
         line.clone(),
+        None,
     )
     .unwrap();
 
@@ -284,14 +293,16 @@ fn a_space_is_founded_and_replicated_across_the_bridge() {
             genesis_json.clone(),
             held(&policy, &mine_next, &theirs_next),
             unmoved.clone(),
-            line.clone()
+            line.clone(),
+            None,
         )
         .unwrap(),
         space_policy_head(
             genesis_json.clone(),
             held(&theirs_next, &mine_next, &policy),
             unmoved.clone(),
-            line.clone()
+            line.clone(),
+            None,
         )
         .unwrap(),
         "a fork must not be settled by which copy was read first"

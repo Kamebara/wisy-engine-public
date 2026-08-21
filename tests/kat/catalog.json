@@ -139,6 +139,12 @@
     "bytesHex": "776973797c76357c616363657074616e63652d636865636b706f696e74"
   },
   {
+    "name": "space-authority-checkpoint",
+    "feeds": "hkdf",
+    "introducedIn": 5,
+    "bytesHex": "776973797c76357c73706163652d617574686f726974792d636865636b706f696e74"
+  },
+  {
     "name": "msg-chain",
     "feeds": "hkdf",
     "introducedIn": 5,

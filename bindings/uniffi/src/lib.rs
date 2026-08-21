@@ -589,6 +589,43 @@ impl Engine {
         )
     }
 
+    /// Seal what this reader has **proved** about a Space's founding authority.
+    ///
+    /// ⛔⛔ **Only ever written from a reading that stands `current`** — a floor written under a lag
+    /// would pin a key the account had already retired, by the reader's own hand.
+    ///
+    /// ⚡ A shortcut, never an authority: the signed history stays the fallback, and this only stops
+    /// the fallback being a *downgrade* when a repository withholds a transition it once served.
+    pub fn seal_space_authority(
+        &self,
+        genesis_json: String,
+        profiles_json: String,
+        policies_json: String,
+        succession_json: String,
+        identity_json: String,
+    ) -> Result<String, WisyError> {
+        let genesis: engine::EngineSpaceGenesis = parse(&genesis_json)?;
+        let profiles: Vec<engine::EngineSpaceProfile> = parse(&profiles_json)?;
+        let policies: Vec<engine::EngineSpacePolicy> = parse(&policies_json)?;
+        let succession: Vec<engine::EngineSpaceFounderTransition> = parse(&succession_json)?;
+        let identity: Vec<engine::EngineIdentityRecord> = parse(&identity_json)?;
+        dump(&self.inner.lock().seal_space_authority(
+            &genesis,
+            &profiles,
+            &policies,
+            &succession,
+            &identity,
+        )?)
+    }
+
+    /// Open a floor this identity sealed earlier. ⚠ Fails closed on another identity's and on any
+    /// altered byte — a floor a host could write would be a host choosing which revisions a retired
+    /// key gets to have signed.
+    pub fn open_space_authority(&self, field_json: String) -> Result<String, WisyError> {
+        let field: engine::EngineSealedField = parse(&field_json)?;
+        dump(&self.inner.lock().open_space_authority(&field)?)
+    }
+
     /// Every branch of this channel the engine can read, as a JSON array of `{ branchId, epochId,
     /// epochNumber, channelTag, branchTag }` — what to ask an index for, and what its answers will
     /// be filed under.
@@ -990,9 +1027,16 @@ pub fn verify_space_genesis(genesis_json: String) -> Result<String, WisyError> {
 /// transition's pin is measured against the key that held the Space when it was written; one at or
 /// above it needs the successor. ⚠ An empty list where transitions exist authorises a retired key.
 ///
-/// ⛔⛔ **A decision about the Space as it stands, so the succession must have caught up with the
-/// account.** A founder whose identity moved and whose Space has not followed holds a key the account
-/// retired: this refuses, and the history is read through [`verify_space_profile_historical`].
+/// ⛔⛔ **What comes back is the standing, and it is the answer rather than a note beside one.**
+/// `"current"` — the key that signed this is one the account stands behind today. `"incomplete"` — the
+/// Space lags its founder's identity and this revision is one the lag still dates; anything above it is
+/// refused, because a key the account has retired writes exactly that. `"unknown"` — no identity line
+/// was proved, so the record stands on its own signature and this says nothing about the account.
+///
+/// ⚡⚡ **A Space outlives its founder, so a dark identity server does not take it off the screen.** An
+/// unreadable line costs the right to write, not the right to be read — see [`space_founder_key`].
+///
+/// ⓘ `floor_json` is what this reader has already proved (`seal_space_authority`), or absent.
 #[uniffi::export]
 pub fn verify_space_profile(
     profile_json: String,
@@ -1000,49 +1044,23 @@ pub fn verify_space_profile(
     policy_json: Option<String>,
     succession_json: String,
     identity_json: String,
-) -> Result<(), WisyError> {
+    floor_json: Option<String>,
+) -> Result<String, WisyError> {
     let profile: engine::EngineSpaceProfile = parse(&profile_json)?;
     let genesis: engine::EngineSpaceGenesis = parse(&genesis_json)?;
     let policy: Option<engine::EngineSpacePolicy> =
         policy_json.as_deref().map(parse).transpose()?;
     let succession: Vec<engine::EngineSpaceFounderTransition> = parse(&succession_json)?;
     let identity: Vec<engine::EngineIdentityRecord> = parse(&identity_json)?;
+    let floor: Option<engine::EngineSpaceAuthorityFloor> =
+        floor_json.as_deref().map(parse).transpose()?;
     Ok(engine::verify_space_profile(
         &profile,
         &genesis,
         policy.as_ref(),
         &succession,
         &identity,
-    )?)
-}
-
-/// Whether a display revision is admissible as **history** — one the settled succession dates to
-/// before a pin, and which therefore stands whatever the founder's identity has done since.
-///
-/// ⚡⚡ **A separate call because it answers a separate question.** *What is this Space called now*
-/// needs the key in force to be the account's; *what did its founder write while they held it* does
-/// not. ⛔ A revision at or above the last pin, and every revision of a Space holding no transition,
-/// is one nothing can place on either side of the handover — refused here too.
-#[uniffi::export]
-pub fn verify_space_profile_historical(
-    profile_json: String,
-    genesis_json: String,
-    policy_json: Option<String>,
-    succession_json: String,
-    identity_json: String,
-) -> Result<(), WisyError> {
-    let profile: engine::EngineSpaceProfile = parse(&profile_json)?;
-    let genesis: engine::EngineSpaceGenesis = parse(&genesis_json)?;
-    let policy: Option<engine::EngineSpacePolicy> =
-        policy_json.as_deref().map(parse).transpose()?;
-    let succession: Vec<engine::EngineSpaceFounderTransition> = parse(&succession_json)?;
-    let identity: Vec<engine::EngineIdentityRecord> = parse(&identity_json)?;
-    Ok(engine::verify_space_profile_historical(
-        &profile,
-        &genesis,
-        policy.as_ref(),
-        &succession,
-        &identity,
+        floor.as_ref(),
     )?)
 }
 
@@ -1077,6 +1095,8 @@ pub fn space_profile_current(held_json: String) -> Result<String, WisyError> {
 /// the one that held the Space *where that link sits*, so passing the parent alone forced the caller
 /// to guess — and guessing the key in force today refuses a Space's whole history the moment its
 /// founder hands it on.
+///
+/// ⓘ Answers the standing, exactly as [`verify_space_profile`] does and for the same reason.
 #[uniffi::export]
 pub fn verify_space_policy(
     policy_json: String,
@@ -1084,18 +1104,22 @@ pub fn verify_space_policy(
     held_json: String,
     succession_json: String,
     identity_json: String,
-) -> Result<(), WisyError> {
+    floor_json: Option<String>,
+) -> Result<String, WisyError> {
     let policy: engine::EngineSpacePolicy = parse(&policy_json)?;
     let genesis: engine::EngineSpaceGenesis = parse(&genesis_json)?;
     let held: Vec<engine::EngineSpacePolicy> = parse(&held_json)?;
     let succession: Vec<engine::EngineSpaceFounderTransition> = parse(&succession_json)?;
     let identity: Vec<engine::EngineIdentityRecord> = parse(&identity_json)?;
+    let floor: Option<engine::EngineSpaceAuthorityFloor> =
+        floor_json.as_deref().map(parse).transpose()?;
     Ok(engine::verify_space_policy(
         &policy,
         &genesis,
         &held,
         &succession,
         &identity,
+        floor.as_ref(),
     )?)
 }
 
@@ -1157,18 +1181,30 @@ pub fn space_founder_transition_id(transition_json: String) -> Result<String, Wi
 ///
 /// ⛔⛔ **`identity_json` is the founder DID's own identity records, the one continuing nothing
 /// first.** It settles a Space somebody has published a rival transition to; a bare fingerprint from
-/// the caller would be a value an attacker could supply just as easily. Where it cannot be proved and
-/// a transition asks to move the authority, this refuses rather than answering with the retired key.
+/// the caller would be a value an attacker could supply just as easily.
+///
+/// ⛔⛔ **The *write* half of the split, so it refuses under anything but `current`.** Naming a key here
+/// is naming who may sign next, and there is no honest version of that without the account's own proved
+/// line. ⓘ Reading a Space does not come through here — [`verify_space_profile`] answers with its
+/// standing and keeps answering when this cannot.
 #[uniffi::export]
 pub fn space_founder_key(
     genesis_json: String,
     held_json: String,
     identity_json: String,
+    floor_json: Option<String>,
 ) -> Result<Vec<u8>, WisyError> {
     let genesis: engine::EngineSpaceGenesis = parse(&genesis_json)?;
     let held: Vec<engine::EngineSpaceFounderTransition> = parse(&held_json)?;
     let identity: Vec<engine::EngineIdentityRecord> = parse(&identity_json)?;
-    Ok(engine::space_founder_key(&genesis, &held, &identity)?)
+    let floor: Option<engine::EngineSpaceAuthorityFloor> =
+        floor_json.as_deref().map(parse).transpose()?;
+    Ok(engine::space_founder_key(
+        &genesis,
+        &held,
+        &identity,
+        floor.as_ref(),
+    )?)
 }
 
 /// The succession in force, oldest first, with the standing that says whether it is finished.
@@ -1181,11 +1217,19 @@ pub fn space_founder_chain(
     genesis_json: String,
     held_json: String,
     identity_json: String,
+    floor_json: Option<String>,
 ) -> Result<String, WisyError> {
     let genesis: engine::EngineSpaceGenesis = parse(&genesis_json)?;
     let held: Vec<engine::EngineSpaceFounderTransition> = parse(&held_json)?;
     let identity: Vec<engine::EngineIdentityRecord> = parse(&identity_json)?;
-    dump(&engine::space_founder_chain(&genesis, &held, &identity)?)
+    let floor: Option<engine::EngineSpaceAuthorityFloor> =
+        floor_json.as_deref().map(parse).transpose()?;
+    dump(&engine::space_founder_chain(
+        &genesis,
+        &held,
+        &identity,
+        floor.as_ref(),
+    )?)
 }
 
 /// Whether an authority record is a well-formed policy signed by the key it carries, and which Space
@@ -1218,21 +1262,29 @@ pub fn space_policy_id(policy_json: String) -> Result<String, WisyError> {
 /// that link becomes a waypoint the walk must pass through — otherwise a retired founding key could
 /// fork the chain at a node where it genuinely was authority. ⚠ A waypoint that is not held answers
 /// `null`, because a shorter chain is exactly what the pin refuses.
+///
+/// ⚠ **Under a lag the walk is bounded rather than refused.** The head a lagging Space had when it was
+/// last placeable is one somebody signed while they held the Space; answering nothing there would take
+/// a Space's managers away because its founder changed a key somewhere else.
 #[uniffi::export]
 pub fn space_policy_head(
     genesis_json: String,
     held_json: String,
     succession_json: String,
     identity_json: String,
+    floor_json: Option<String>,
 ) -> Result<String, WisyError> {
     let genesis: engine::EngineSpaceGenesis = parse(&genesis_json)?;
     let held: Vec<engine::EngineSpacePolicy> = parse(&held_json)?;
     let succession: Vec<engine::EngineSpaceFounderTransition> = parse(&succession_json)?;
     let identity: Vec<engine::EngineIdentityRecord> = parse(&identity_json)?;
+    let floor: Option<engine::EngineSpaceAuthorityFloor> =
+        floor_json.as_deref().map(parse).transpose()?;
     dump(&engine::space_policy_head(
         &genesis,
         &held,
         &succession,
         &identity,
+        floor.as_ref(),
     )?)
 }

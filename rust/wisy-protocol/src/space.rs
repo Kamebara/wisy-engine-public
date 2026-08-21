@@ -1021,8 +1021,18 @@ pub fn space_profile_admissible(
 
 /// The links from the root down to `id`, root first, or `None` if one of them is not held.
 ///
+/// ⚡⚡ **What a reader that cannot place the head still knows.** A Space whose founding authority has
+/// moved past what its records carry has an authority chain that continues *somewhere* — but every
+/// link below a point the reader can place was written while the key that signed it genuinely held the
+/// Space, and stays a link. ⇒ this is how [`space_policy_head`] is bounded to what a reader has proved
+/// instead of being refused entire.
+///
 /// ⓘ Walked backwards, because that is the direction the records point: each names its parent, and a
 /// child is found by search while a parent is found by name.
+pub fn space_policy_prefix<'a>(held: &'a [SpacePolicy], id: &str) -> Option<Vec<&'a SpacePolicy>> {
+    pinned_prefix(held, id)
+}
+
 fn pinned_prefix<'a>(held: &'a [SpacePolicy], id: &str) -> Option<Vec<&'a SpacePolicy>> {
     let mut back: Vec<&'a SpacePolicy> = Vec::new();
     let mut want = Some(id.to_string());

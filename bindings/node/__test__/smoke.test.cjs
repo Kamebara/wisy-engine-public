@@ -34,7 +34,6 @@ const {
   spacePolicyHead,
   verifySpaceFounderTransition,
   verifySpaceFounderTransitionRecord,
-  verifySpaceProfileHistorical,
   spaceFounderKey,
   spaceFounderChain,
 } = require('../index.js');
@@ -86,16 +85,16 @@ test('a Space is founded, replicated and spoken for through the binding', () => 
     spaceId, seq: 1, updatedAt: '2026-08-13T00:00:01.000Z',
     name: 'Kamebara', description: null, logo: null,
   });
-  // ⛔⛔ The founder's identity line, which every current-authority read needs — one record here,
-  // because this account has never rotated. A Space holding no transition under an account that
-  // *has* moved on is exactly a genesis key the identity retired, and nothing but the line tells
-  // the two apart ⇒ no line is *unknown*, and unknown is unavailability, not a quieter yes.
+  // ⛔⛔ The founder's identity line — one record here, because this account has never rotated. It is
+  // what a read comes back `current` under.
   const founderLine = [
     founder.signIdentityRecord('2026-08-13T00:00:00.000Z', null, { identitySeq: 1, keys: [] }),
   ];
-  verifySpaceProfile(profile, genesis, null, unmoved, founderLine);
-  assert.throws(
-    () => verifySpaceProfile(profile, genesis, null, unmoved, unread), /was not read/);
+  assert.equal(verifySpaceProfile(profile, genesis, null, unmoved, founderLine, null), 'current');
+  // ⛔⛔ **A Space outlives its founder, so a dark identity server must not take it off the screen.**
+  // Not reading the line is not the same as being told no: the record still stands on its own
+  // signature, and what is withheld is the word rather than the Space.
+  assert.equal(verifySpaceProfile(profile, genesis, null, unmoved, unread, null), 'unknown');
 
   // A stranger's profile is refused until the founder's policy names their key.
   const outsider = manager.signSpaceProfile({
@@ -103,14 +102,15 @@ test('a Space is founded, replicated and spoken for through the binding', () => 
     name: 'Taken', description: null, logo: null,
   });
   assert.throws(
-    () => verifySpaceProfile(outsider, genesis, null, unmoved, founderLine), /does not authorise/);
+    () => verifySpaceProfile(outsider, genesis, null, unmoved, founderLine, null),
+    /does not authorise/);
 
   const policy = founder.signSpacePolicy({
     spaceId, prev: null, updatedAt: '2026-08-13T00:00:03.000Z',
     managers: [{ did: 'did:plc:manager', signingPublic: manager.signingPublic() }],
   });
-  verifySpacePolicy(policy, genesis, [policy], unmoved, founderLine);
-  verifySpaceProfile(outsider, genesis, policy, unmoved, founderLine);
+  verifySpacePolicy(policy, genesis, [policy], unmoved, founderLine, null);
+  verifySpaceProfile(outsider, genesis, policy, unmoved, founderLine, null);
 
   // ⚡⚡ **The fault this replaced.** Two managers both answering one parent is a fork, and both of
   // them were entitled to write it — so what must never decide is which copy a reader saw first.
@@ -121,14 +121,14 @@ test('a Space is founded, replicated and spoken for through the binding', () => 
   const mine = child(founder, '2026-08-13T01:00:00.000Z');
   const theirs = child(manager, '2026-08-13T01:00:01.000Z');
   assert.deepEqual(
-    spacePolicyHead(genesis, [policy, mine, theirs], unmoved, founderLine),
-    spacePolicyHead(genesis, [theirs, mine, policy], unmoved, founderLine),
+    spacePolicyHead(genesis, [policy, mine, theirs], unmoved, founderLine, null),
+    spacePolicyHead(genesis, [theirs, mine, policy], unmoved, founderLine, null),
   );
 
   // ⚠ A policy whose parent is not held cannot be placed at all — which is unavailability, and has
   // to read as unavailability rather than as *this Space has no policy*.
   assert.throws(
-    () => verifySpacePolicy(mine, genesis, [], unmoved, founderLine), /cannot be read/);
+    () => verifySpacePolicy(mine, genesis, [], unmoved, founderLine, null), /cannot be read/);
 
   // ⛔⛔ The founder moves the Space onto a successor key. The retired key is authority no longer:
   // a revision below the pin still stands, one at it needs the successor, and a manager cannot sign
@@ -165,41 +165,64 @@ test('a Space is founded, replicated and spoken for through the binding', () => 
   const line = [previousIdentity, nextIdentity];
   verifySpaceFounderTransition(moved, genesis, null, unmoved, line);
   assert.deepEqual(
-    Buffer.from(spaceFounderKey(genesis, [moved], line)),
+    Buffer.from(spaceFounderKey(genesis, [moved], line, null)),
     Buffer.from(successor.signingPublic()),
   );
-  // ⛔ With no line there is no answer — never a quiet fall back to the key being retired.
+  // ⛔ With no line there is no answer — never a quiet fall back to the key being retired. ⓘ This is
+  // the *write* half of the split: naming a key here is naming who may sign next, which is a claim
+  // about the account. Reading the Space goes on working, and that is the whole point.
   assert.throws(
-    () => spaceFounderKey(genesis, [moved], unread), /identity line cannot be read/);
+    () => spaceFounderKey(genesis, [moved], unread, null), /identity line cannot be read/);
   // ⚡ And the standing says whether the Space has caught up with the account, which the chain alone
   // cannot: an empty succession under a line that has moved is *behind*, not *held by its founder*.
-  assert.equal(spaceFounderChain(genesis, [moved], line).standing, 'current');
-  assert.equal(spaceFounderChain(genesis, [], line).standing, 'incomplete');
-  verifySpaceProfile(profile, genesis, policy, [moved], line);
+  assert.equal(spaceFounderChain(genesis, [moved], line, null).standing, 'current');
+  assert.equal(spaceFounderChain(genesis, [], line, null).standing, 'incomplete');
+  verifySpaceProfile(profile, genesis, policy, [moved], line, null);
 
   const stale = founder.signSpaceProfile({
     spaceId, seq: 3, updatedAt: '2026-08-21T00:01:00.000Z',
     name: 'Still mine', description: null, logo: null,
   });
   assert.throws(
-    () => verifySpaceProfile(stale, genesis, policy, [moved], line), /does not authorise/);
+    () => verifySpaceProfile(stale, genesis, policy, [moved], line, null), /does not authorise/);
   const fresh = successor.signSpaceProfile({
     spaceId, seq: 3, updatedAt: '2026-08-21T00:02:00.000Z',
     name: 'Carried over', description: null, logo: null,
   });
-  verifySpaceProfile(fresh, genesis, policy, [moved], line);
+  verifySpaceProfile(fresh, genesis, policy, [moved], line, null);
 
-  // ⛔⛔ And the standing is enforced rather than reported: with the line but not the transition, the
-  // Space's current state is unavailable, and the key in force is one the account has retired.
+  // ⛔⛔ And where the lag is *known*, it is enforced: with the line but not the transition, a
+  // revision nothing dates is refused rather than admitted under a key the account has retired…
+  const seized = founder.signSpaceProfile({
+    spaceId, seq: 9, updatedAt: '2026-08-21T00:04:00.000Z',
+    name: 'Seized', description: null, logo: null,
+  });
   assert.throws(
-    () => verifySpaceProfile(profile, genesis, policy, unmoved, line),
+    () => verifySpaceProfile(seized, genesis, policy, unmoved, line, null),
+    /nothing here dates this revision/);
+  // …while the revision the succession dates to before its pin is readable all the same, under a
+  // word that says which of the two answers it is.
+  assert.equal(verifySpaceProfile(profile, genesis, policy, [moved], line, null), 'current');
+
+  // ⛔⛔ A repository that stops serving a transition it once served has un-settled a succession, and
+  // the reader drops back onto the key that transition retired — with every signature still
+  // verifying, and no forgery anywhere. ⇒ what this reader proved is sealed to it and honoured
+  // monotonically. It grants nothing; it refuses to go backwards.
+  const floor = successor.openSpaceAuthority(
+    successor.sealSpaceAuthority(genesis, [], [], [moved], line));
+  assert.deepEqual(Buffer.from(floor.founderSigningPublic),
+    Buffer.from(successor.signingPublic()));
+  const staleLine = [previousIdentity];
+  assert.equal(verifySpaceProfile(seized, genesis, policy, unmoved, staleLine, null), 'current');
+  assert.throws(
+    () => verifySpaceProfile(seized, genesis, policy, unmoved, staleLine, floor),
+    /has not followed the account|nothing here dates/);
+  // ⓘ …and it is a floor and not a verdict: serve the transition again and the Space is current.
+  assert.equal(spaceFounderChain(genesis, [moved], line, floor).standing, 'current');
+  // ⛔ A floor is only ever written from a reading that stands current.
+  assert.throws(
+    () => successor.sealSpaceAuthority(genesis, [], [], unmoved, line),
     /has not followed the account/);
-  // …while the revision the succession dates to before its pin is still readable as history.
-  verifySpaceProfileHistorical(profile, genesis, policy, [moved], line);
-  assert.throws(
-    () => verifySpaceProfileHistorical(profile, genesis, policy, unmoved, line), /not history/);
-  assert.throws(
-    () => verifySpaceProfileHistorical(fresh, genesis, policy, [moved], line), /not history/);
 
   // ⛔ A manager cannot even sign one: the key this handover retires is not theirs.
   assert.throws(

@@ -18,9 +18,10 @@ use wisy_engine::{
     self as engine, EngineAcceptParams, EngineBundle, EngineChannelIdentity, EngineDeviceList,
     EngineEncryptedRef, EngineEpochRef, EngineForkStatement, EngineIdentityRecord, EngineMember,
     EngineProvisionParams, EngineRotationProof, EngineSealedField, EngineSealedGateSeed,
-    EngineSealedMessage, EngineSignedCapability, EngineSpaceFounderTransition,
-    EngineSpaceFounderTransitionDraft, EngineSpaceGenesis, EngineSpacePolicy,
-    EngineSpacePolicyDraft, EngineSpaceProfile, EngineSpaceProfileDraft, MAX_INSTANT,
+    EngineSealedMessage, EngineSignedCapability, EngineSpaceAuthorityFloor,
+    EngineSpaceFounderTransition, EngineSpaceFounderTransitionDraft, EngineSpaceGenesis,
+    EngineSpacePolicy, EngineSpacePolicyDraft, EngineSpaceProfile, EngineSpaceProfileDraft,
+    MAX_INSTANT,
 };
 
 fn to_js<T: serde::Serialize>(value: &T) -> Result<JsValue, JsError> {
@@ -522,6 +523,47 @@ impl WasmEngine {
         to_js(&self.inner.accept_space_founder_transition(&transition)?)
     }
 
+    /// Seal what this reader has **proved** about a Space's founding authority.
+    ///
+    /// ⛔⛔ **Only ever written from a reading that stands `current`** — a floor written under a lag
+    /// would pin a key the account had already retired, by the reader's own hand.
+    ///
+    /// ⚡ A shortcut, never an authority: the signed history stays the fallback, and what this buys is
+    /// that the fallback cannot be a *downgrade*. A repository that stops serving a transition it once
+    /// served has un-settled a succession, and without this the reader drops straight back onto the key
+    /// that transition retired.
+    #[wasm_bindgen(js_name = sealSpaceAuthority)]
+    pub fn seal_space_authority(
+        &self,
+        genesis: JsValue,
+        profiles: JsValue,
+        policies: JsValue,
+        succession: JsValue,
+        identity: JsValue,
+    ) -> Result<JsValue, JsError> {
+        let genesis: EngineSpaceGenesis = from_js(genesis)?;
+        let profiles: Vec<EngineSpaceProfile> = from_js(profiles)?;
+        let policies: Vec<EngineSpacePolicy> = from_js(policies)?;
+        let succession: Vec<EngineSpaceFounderTransition> = from_js(succession)?;
+        let identity: Vec<EngineIdentityRecord> = from_js(identity)?;
+        to_js(&self.inner.seal_space_authority(
+            &genesis,
+            &profiles,
+            &policies,
+            &succession,
+            &identity,
+        )?)
+    }
+
+    /// Open a floor this identity sealed earlier. ⚠ Fails closed on another identity's and on any
+    /// altered byte — a floor a host could write would be a host choosing which revisions a retired
+    /// key gets to have signed.
+    #[wasm_bindgen(js_name = openSpaceAuthority)]
+    pub fn open_space_authority(&self, field: JsValue) -> Result<JsValue, JsError> {
+        let field: EngineSealedField = from_js(field)?;
+        to_js(&self.inner.open_space_authority(&field)?)
+    }
+
     /// Every branch of this channel the engine can read, as `{ branchId, epochId, epochNumber,
     /// channelTag, branchTag }` — what to ask an index for, and what its answers will be filed under.
     ///
@@ -908,10 +950,20 @@ pub fn verify_space_genesis(genesis: JsValue) -> Result<String, JsError> {
 /// above it needs the successor. ⚠ Passing an empty list where transitions exist authorises a retired
 /// key — it is a fact about the set, and a caller that has not read them has not read the Space.
 ///
-/// ⛔⛔ **A decision about the Space as it stands, so the succession must have caught up with the
-/// account.** A founder whose identity has moved and whose Space has not followed holds a key the
-/// account retired: what it wrote already stands, and it may write nothing new. ⇒ this refuses, and
-/// the history is read through `verifySpaceProfileHistorical`.
+/// ⛔⛔ **What comes back is the standing, and it is the answer rather than a note beside one.**
+/// `"current"` — the key that signed this is one the account stands behind today. `"incomplete"` — the
+/// Space lags its founder's identity, and this revision is one the lag still dates; anything above it
+/// is refused here, because a key the account has retired writes exactly that. `"unknown"` — no
+/// identity line was proved, so the record stands on its own signature and this says nothing about the
+/// account. ⚠ Rendering `unknown` as settled is a claim the engine did not make.
+///
+/// ⚡⚡ **A Space outlives its founder, so a dark identity server does not take it off the screen.**
+/// What an unreadable line costs is the right to write, not the right to be read — see
+/// `spaceFounderKey`.
+///
+/// ⓘ `floor` is what this reader has already proved (`sealSpaceAuthority`), or `null`. It grants
+/// nothing; it stops a repository that withholds a transition walking this reader back onto the key
+/// that transition retired.
 #[wasm_bindgen(js_name = verifySpaceProfile)]
 pub fn verify_space_profile(
     profile: JsValue,
@@ -919,49 +971,21 @@ pub fn verify_space_profile(
     policy: JsValue,
     succession: JsValue,
     identity: JsValue,
-) -> Result<(), JsError> {
+    floor: JsValue,
+) -> Result<String, JsError> {
     let profile: EngineSpaceProfile = from_js(profile)?;
     let genesis: EngineSpaceGenesis = from_js(genesis)?;
     let policy: Option<EngineSpacePolicy> = from_js(policy)?;
     let succession: Vec<EngineSpaceFounderTransition> = from_js(succession)?;
     let identity: Vec<EngineIdentityRecord> = from_js(identity)?;
+    let floor: Option<EngineSpaceAuthorityFloor> = from_js(floor)?;
     Ok(engine::verify_space_profile(
         &profile,
         &genesis,
         policy.as_ref(),
         &succession,
         &identity,
-    )?)
-}
-
-/// Whether a display revision is admissible as **history** — one the settled succession dates to
-/// before a pin, and which therefore stands whatever the founder's identity has done since.
-///
-/// ⚡⚡ **A separate call because it answers a separate question.** *What is this Space called now*
-/// needs the key in force to be the account's; *what did its founder write while they held it* does
-/// not, and a Space whose account has moved on must not lose its history to a rule about its future.
-///
-/// ⛔ A revision at or above the last pin — and every revision of a Space holding no transition at
-/// all — is one nothing can place on either side of the handover, so it is refused here too.
-#[wasm_bindgen(js_name = verifySpaceProfileHistorical)]
-pub fn verify_space_profile_historical(
-    profile: JsValue,
-    genesis: JsValue,
-    policy: JsValue,
-    succession: JsValue,
-    identity: JsValue,
-) -> Result<(), JsError> {
-    let profile: EngineSpaceProfile = from_js(profile)?;
-    let genesis: EngineSpaceGenesis = from_js(genesis)?;
-    let policy: Option<EngineSpacePolicy> = from_js(policy)?;
-    let succession: Vec<EngineSpaceFounderTransition> = from_js(succession)?;
-    let identity: Vec<EngineIdentityRecord> = from_js(identity)?;
-    Ok(engine::verify_space_profile_historical(
-        &profile,
-        &genesis,
-        policy.as_ref(),
-        &succession,
-        &identity,
+        floor.as_ref(),
     )?)
 }
 
@@ -994,6 +1018,8 @@ pub fn space_profile_current(held: JsValue) -> Result<JsValue, JsError> {
 /// the one that held the Space *where that link sits* — so passing the parent alone forced the caller
 /// to guess, and guessing the key in force today refuses a Space's entire history the moment its
 /// founder hands it on.
+///
+/// ⓘ Answers the standing, exactly as `verifySpaceProfile` does and for the same reason.
 #[wasm_bindgen(js_name = verifySpacePolicy)]
 pub fn verify_space_policy(
     policy: JsValue,
@@ -1001,18 +1027,21 @@ pub fn verify_space_policy(
     held: JsValue,
     succession: JsValue,
     identity: JsValue,
-) -> Result<(), JsError> {
+    floor: JsValue,
+) -> Result<String, JsError> {
     let policy: EngineSpacePolicy = from_js(policy)?;
     let genesis: EngineSpaceGenesis = from_js(genesis)?;
     let held: Vec<EngineSpacePolicy> = from_js(held)?;
     let succession: Vec<EngineSpaceFounderTransition> = from_js(succession)?;
     let identity: Vec<EngineIdentityRecord> = from_js(identity)?;
+    let floor: Option<EngineSpaceAuthorityFloor> = from_js(floor)?;
     Ok(engine::verify_space_policy(
         &policy,
         &genesis,
         &held,
         &succession,
         &identity,
+        floor.as_ref(),
     )?)
 }
 
@@ -1071,18 +1100,29 @@ pub fn space_founder_transition_id(transition: JsValue) -> Result<String, JsErro
 ///
 /// ⛔⛔ **`identity` is the founder DID's own identity records, the one that continues nothing first.**
 /// It is what settles a Space somebody has published a rival transition to — a fingerprint the caller
-/// supplies would be a value an attacker could supply just as easily. Where it cannot be proved and
-/// there is a transition to weigh, this refuses rather than answering with the retired key.
+/// supplies would be a value an attacker could supply just as easily.
+///
+/// ⛔⛔ **This is the *write* half of the split, so it refuses under anything but `current`.** Naming a
+/// key here is naming who may sign the Space's next record, and there is no honest version of that
+/// sentence without the account's own proved line. ⓘ Reading a Space does not come through here —
+/// `verifySpaceProfile` answers with its standing and keeps answering when this cannot.
 #[wasm_bindgen(js_name = spaceFounderKey)]
 pub fn space_founder_key(
     genesis: JsValue,
     held: JsValue,
     identity: JsValue,
+    floor: JsValue,
 ) -> Result<Vec<u8>, JsError> {
     let genesis: EngineSpaceGenesis = from_js(genesis)?;
     let held: Vec<EngineSpaceFounderTransition> = from_js(held)?;
     let identity: Vec<EngineIdentityRecord> = from_js(identity)?;
-    Ok(engine::space_founder_key(&genesis, &held, &identity)?)
+    let floor: Option<EngineSpaceAuthorityFloor> = from_js(floor)?;
+    Ok(engine::space_founder_key(
+        &genesis,
+        &held,
+        &identity,
+        floor.as_ref(),
+    )?)
 }
 
 /// The succession in force, oldest first, with the standing that says whether it is finished.
@@ -1095,11 +1135,18 @@ pub fn space_founder_chain(
     genesis: JsValue,
     held: JsValue,
     identity: JsValue,
+    floor: JsValue,
 ) -> Result<JsValue, JsError> {
     let genesis: EngineSpaceGenesis = from_js(genesis)?;
     let held: Vec<EngineSpaceFounderTransition> = from_js(held)?;
     let identity: Vec<EngineIdentityRecord> = from_js(identity)?;
-    to_js(&engine::space_founder_chain(&genesis, &held, &identity)?)
+    let floor: Option<EngineSpaceAuthorityFloor> = from_js(floor)?;
+    to_js(&engine::space_founder_chain(
+        &genesis,
+        &held,
+        &identity,
+        floor.as_ref(),
+    )?)
 }
 
 /// Whether an authority record is a well-formed policy signed by the key it carries, and which Space
@@ -1133,22 +1180,29 @@ pub fn space_policy_id(policy: JsValue) -> Result<String, JsError> {
 /// real authority at every node below it, could fork the chain there and name itself a manager on the
 /// branch. ⚠ A waypoint that is not held answers `null`, because a shorter chain is exactly what the
 /// pin refuses.
+///
+/// ⚠ **Under a lag the walk is bounded rather than refused.** The head a lagging Space had when it was
+/// last placeable is a head somebody signed while they held the Space; answering nothing there would
+/// take a Space's managers away because its founder changed a key somewhere else.
 #[wasm_bindgen(js_name = spacePolicyHead)]
 pub fn space_policy_head(
     genesis: JsValue,
     held: JsValue,
     succession: JsValue,
     identity: JsValue,
+    floor: JsValue,
 ) -> Result<JsValue, JsError> {
     let genesis: EngineSpaceGenesis = from_js(genesis)?;
     let held: Vec<EngineSpacePolicy> = from_js(held)?;
     let succession: Vec<EngineSpaceFounderTransition> = from_js(succession)?;
     let identity: Vec<EngineIdentityRecord> = from_js(identity)?;
+    let floor: Option<EngineSpaceAuthorityFloor> = from_js(floor)?;
     to_js(&engine::space_policy_head(
         &genesis,
         &held,
         &succession,
         &identity,
+        floor.as_ref(),
     )?)
 }
 
@@ -1303,24 +1357,33 @@ mod tests {
         let mine = founder
             .sign_space_profile(to_js(&draft(&space_id, 1)).unwrap())
             .unwrap();
-        verify_space_profile(
-            mine.clone(),
-            genesis.clone(),
-            JsValue::NULL,
-            unmoved(),
-            founder_line(),
-        )
-        .unwrap();
-        assert!(
+        assert_eq!(
             verify_space_profile(
                 mine.clone(),
                 genesis.clone(),
                 JsValue::NULL,
                 unmoved(),
-                unread()
+                founder_line(),
+                JsValue::NULL,
             )
-            .is_err(),
-            "a caller that has not read the founder's identity has not read the Space",
+            .unwrap(),
+            "current",
+        );
+        // ⛔⛔ A caller that has not read the founder's identity has not read the Space — but *not
+        // reading* is not the same as *being told no*. The record stands on its own signature and the
+        // word says the account was never asked, which is what keeps a Space alive through an
+        // identity server that is simply down.
+        assert_eq!(
+            verify_space_profile(
+                mine.clone(),
+                genesis.clone(),
+                JsValue::NULL,
+                unmoved(),
+                unread(),
+                JsValue::NULL,
+            )
+            .unwrap(),
+            "unknown",
         );
 
         let theirs = manager
@@ -1331,7 +1394,8 @@ mod tests {
             genesis.clone(),
             JsValue::NULL,
             unmoved(),
-            founder_line()
+            founder_line(),
+            JsValue::NULL,
         )
         .is_err());
 
@@ -1360,6 +1424,7 @@ mod tests {
             only(&policy),
             unmoved(),
             founder_line(),
+            JsValue::NULL,
         )
         .unwrap();
         verify_space_profile(
@@ -1368,6 +1433,7 @@ mod tests {
             policy.clone(),
             unmoved(),
             founder_line(),
+            JsValue::NULL,
         )
         .unwrap();
 
@@ -1402,6 +1468,7 @@ mod tests {
                 held(&policy, &a, &b),
                 unmoved(),
                 founder_line(),
+                JsValue::NULL,
             )
             .unwrap(),
         )
@@ -1412,6 +1479,7 @@ mod tests {
                 held(&b, &a, &policy),
                 unmoved(),
                 founder_line(),
+                JsValue::NULL,
             )
             .unwrap(),
         )
@@ -1505,11 +1573,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            space_founder_key(genesis.clone(), succession(), line()).unwrap(),
+            space_founder_key(genesis.clone(), succession(), line(), JsValue::NULL).unwrap(),
             successor.signing_public(),
         );
-        // ⛔ And without the line there is no answer at all — never the retired key, quietly.
-        assert!(space_founder_key(genesis.clone(), succession(), unread()).is_err());
+        // ⛔ And without the line there is no answer at all — never the retired key, quietly. ⓘ This
+        // is the *write* half: naming a key here is naming who may sign next, and that is a claim
+        // about the account. Reading the Space keeps working, which is the whole of the split.
+        assert!(space_founder_key(genesis.clone(), succession(), unread(), JsValue::NULL).is_err());
         // Below the pin the old revision still stands…
         verify_space_profile(
             mine.clone(),
@@ -1517,53 +1587,125 @@ mod tests {
             policy.clone(),
             succession(),
             line(),
+            JsValue::NULL,
         )
         .unwrap();
         // …and at it, the retired key writes nothing while the successor does.
         let stale = founder
             .sign_space_profile(to_js(&draft(&space_id, 3)).unwrap())
             .unwrap();
-        assert!(
-            verify_space_profile(stale, genesis.clone(), policy.clone(), succession(), line())
-                .is_err()
-        );
-        let fresh = successor
-            .sign_space_profile(to_js(&draft(&space_id, 3)).unwrap())
-            .unwrap();
-        verify_space_profile(fresh, genesis.clone(), policy.clone(), succession(), line()).unwrap();
-
-        // ⛔⛔ And the standing is enforced, not merely reported: hand in the line without the
-        // transition and the Space's current state is unavailable rather than the retired key's.
-        assert!(
-            verify_space_profile(
-                mine.clone(),
-                genesis.clone(),
-                policy.clone(),
-                unmoved(),
-                line()
-            )
-            .is_err(),
-            "the account moved and this Space did not follow, so nothing here is current",
-        );
-        // …while the revision the succession dates to before the pin is still readable as history.
-        verify_space_profile_historical(
-            mine.clone(),
+        assert!(verify_space_profile(
+            stale,
             genesis.clone(),
             policy.clone(),
             succession(),
             line(),
+            JsValue::NULL,
+        )
+        .is_err());
+        let fresh = successor
+            .sign_space_profile(to_js(&draft(&space_id, 3)).unwrap())
+            .unwrap();
+        verify_space_profile(
+            fresh,
+            genesis.clone(),
+            policy.clone(),
+            succession(),
+            line(),
+            JsValue::NULL,
         )
         .unwrap();
+
+        // ⛔⛔ And the standing is enforced where it is *known*: hand in the line without the
+        // transition and a revision nothing dates is refused rather than admitted under the key the
+        // account has retired.
+        let seized = founder
+            .sign_space_profile(to_js(&draft(&space_id, 9)).unwrap())
+            .unwrap();
         assert!(
-            verify_space_profile_historical(
-                mine.clone(),
+            verify_space_profile(
+                seized,
                 genesis.clone(),
                 policy.clone(),
                 unmoved(),
-                line()
+                line(),
+                JsValue::NULL,
             )
             .is_err(),
-            "with no transition held, nothing dates a revision to before the handover",
+            "the account moved and this Space did not follow, so a new revision is nobody's",
+        );
+        // …while the revision the succession dates to before the pin is readable all the same, under
+        // a word that says which of the two answers it is.
+        assert_eq!(
+            verify_space_profile(
+                mine.clone(),
+                genesis.clone(),
+                policy.clone(),
+                succession(),
+                line(),
+                JsValue::NULL,
+            )
+            .unwrap(),
+            "current",
+        );
+
+        // ⛔⛔ A repository that stops serving a transition it once served has un-settled a succession,
+        // and the reader drops back onto the key that transition retired — with every signature still
+        // verifying. ⇒ what this reader proved is sealed to it and honoured monotonically.
+        let floor = successor
+            .seal_space_authority(
+                genesis.clone(),
+                JsValue::from(js_sys::Array::new()),
+                JsValue::from(js_sys::Array::new()),
+                succession(),
+                line(),
+            )
+            .unwrap();
+        let floor = || successor.open_space_authority(floor.clone()).unwrap();
+        let stale_line = || {
+            let out = js_sys::Array::new();
+            out.push(&previous);
+            JsValue::from(out)
+        };
+        let regained = founder
+            .sign_space_profile(to_js(&draft(&space_id, 9)).unwrap())
+            .unwrap();
+        assert_eq!(
+            verify_space_profile(
+                regained.clone(),
+                genesis.clone(),
+                policy.clone(),
+                unmoved(),
+                stale_line(),
+                JsValue::NULL,
+            )
+            .unwrap(),
+            "current",
+            "withholding both the transition and half the line puts the retired key back in force",
+        );
+        assert!(
+            verify_space_profile(
+                regained,
+                genesis.clone(),
+                policy.clone(),
+                unmoved(),
+                stale_line(),
+                floor(),
+            )
+            .is_err(),
+            "…and the floor is what refuses to go back",
+        );
+        assert!(
+            successor
+                .seal_space_authority(
+                    genesis.clone(),
+                    JsValue::from(js_sys::Array::new()),
+                    JsValue::from(js_sys::Array::new()),
+                    unmoved(),
+                    line(),
+                )
+                .is_err(),
+            "a floor is only ever written from a reading that stands current",
         );
 
         // The same for two rival display revisions.

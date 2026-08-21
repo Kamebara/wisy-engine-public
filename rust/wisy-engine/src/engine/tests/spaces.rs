@@ -6,8 +6,8 @@
 
 use super::*;
 use crate::types::{
-    EngineSpaceFounderTransitionDraft, EngineSpaceManager, EngineSpacePolicy,
-    EngineSpacePolicyDraft, EngineSpaceProfileDraft,
+    EngineSpaceAuthorityFloor, EngineSpaceFounderTransitionDraft, EngineSpaceManager,
+    EngineSpacePolicy, EngineSpacePolicyDraft, EngineSpaceProfileDraft,
 };
 
 /// Alice, her Space, and the successor she is going to hand it to.
@@ -88,6 +88,11 @@ impl Handover {
         [self.previous.clone(), self.next.clone()]
     }
 
+    /// The line as it stood **before** the account moved — what a reader that had looked once holds.
+    fn line_before(&self) -> [EngineIdentityRecord; 1] {
+        [self.previous.clone()]
+    }
+
     fn policy(&self, by: &Engine, prev: Option<String>, manager: &Engine) -> EngineSpacePolicy {
         by.sign_space_policy(&EngineSpacePolicyDraft {
             space_id: self.space_id.clone(),
@@ -118,6 +123,21 @@ impl Handover {
             filing: None,
         })
     }
+
+    /// What this reader had established while the Space still stood `current`.
+    fn floor(
+        &self,
+        by: &Engine,
+        profiles: &[crate::types::EngineSpaceProfile],
+        policies: &[EngineSpacePolicy],
+        succession: &[crate::types::EngineSpaceFounderTransition],
+        identity: &[EngineIdentityRecord],
+    ) -> EngineSpaceAuthorityFloor {
+        let sealed = by
+            .seal_space_authority(&self.genesis, profiles, policies, succession, identity)
+            .expect("a floor is only ever written from a reading that stands current");
+        by.open_space_authority(&sealed).unwrap()
+    }
 }
 
 #[test]
@@ -133,14 +153,18 @@ fn a_policy_written_before_the_transfer_is_still_a_link_after_it() {
     let t = h.transition(Some(space_policy_id(&root).unwrap()), None, 1);
     let held = [root.clone()];
 
-    verify_space_policy(
-        &root,
-        &h.genesis,
-        &held,
-        std::slice::from_ref(&t),
-        &h.line(),
-    )
-    .expect("the founder held the Space when they wrote it, and still wrote it");
+    assert_eq!(
+        verify_space_policy(
+            &root,
+            &h.genesis,
+            &held,
+            std::slice::from_ref(&t),
+            &h.line(),
+            None,
+        )
+        .expect("the founder held the Space when they wrote it, and still wrote it"),
+        "current",
+    );
 
     // And the other half: past the pin, only the successor may write.
     let after_by_old = h.policy(&h.old, Some(space_policy_id(&root).unwrap()), &helper);
@@ -150,13 +174,14 @@ fn a_policy_written_before_the_transfer_is_still_a_link_after_it() {
             &h.genesis,
             &held,
             std::slice::from_ref(&t),
-            &h.line()
+            &h.line(),
+            None,
         )
         .is_err(),
         "the retired key may not write the next link",
     );
     let after_by_new = h.policy(&h.new, Some(space_policy_id(&root).unwrap()), &helper);
-    verify_space_policy(&after_by_new, &h.genesis, &held, &[t], &h.line())
+    verify_space_policy(&after_by_new, &h.genesis, &held, &[t], &h.line(), None)
         .expect("the successor may");
 }
 
@@ -232,7 +257,7 @@ fn a_space_with_no_policy_at_all_still_moves() {
     let first = h.policy(&h.new, None, &helper);
     let held = [first.clone()];
     assert_eq!(
-        space_policy_head(&h.genesis, &held, &[t], &h.line()).unwrap(),
+        space_policy_head(&h.genesis, &held, &[t], &h.line(), None).unwrap(),
         Some(first),
     );
 }
@@ -277,7 +302,7 @@ fn the_line_that_settles_a_rival_is_records_this_engine_proved_and_not_a_caller_
     let claim = rogue.accept_space_founder_transition(&claim).unwrap();
 
     for held in [[real.clone(), claim.clone()], [claim.clone(), real.clone()]] {
-        let settled = space_founder_chain(&h.genesis, &held, &h.line()).unwrap();
+        let settled = space_founder_chain(&h.genesis, &held, &h.line(), None).unwrap();
         assert_eq!(settled.chain.len(), 1, "read in either order");
         assert_eq!(
             settled.founder_signing_public,
@@ -290,7 +315,7 @@ fn the_line_that_settles_a_rival_is_records_this_engine_proved_and_not_a_caller_
     // ⛔ And with no line to judge against, the answer is not the key in force before the transition
     // — which is the retired one — but that this cannot be read at all.
     assert_eq!(
-        space_founder_chain(&h.genesis, std::slice::from_ref(&real), &[]).err(),
+        space_founder_chain(&h.genesis, std::slice::from_ref(&real), &[], None).err(),
         Some(EngineError::Invalid(
             "this space's founding identity line cannot be read from the records held"
         )),
@@ -302,20 +327,23 @@ fn the_line_that_settles_a_rival_is_records_this_engine_proved_and_not_a_caller_
         h.previous.clone(),
         rogue.sign_identity_record(stolen_at, None, devices(2, vec![])),
     ];
-    assert!(space_founder_chain(&h.genesis, std::slice::from_ref(&real), &unverified).is_err());
+    assert!(
+        space_founder_chain(&h.genesis, std::slice::from_ref(&real), &unverified, None).is_err()
+    );
 
     // ⓘ …and a line that does not start at the identity continuing nothing is a *partial* line, which
     // cannot tell "off this account's line" from "further back than I hold".
     assert!(space_founder_chain(
         &h.genesis,
         std::slice::from_ref(&real),
-        std::slice::from_ref(&h.next)
+        std::slice::from_ref(&h.next),
+        None,
     )
     .is_err());
 
     // ⓘ The positive control for all three: an ordinary Space nobody has moved needs no line, so an
     // unreadable identity does not take every Space down with it.
-    let quiet = space_founder_chain(&h.genesis, &[], &[]).unwrap();
+    let quiet = space_founder_chain(&h.genesis, &[], &[], None).unwrap();
     assert!(quiet.chain.is_empty());
     assert_eq!(quiet.standing, "unknown");
     assert_eq!(quiet.founder_signing_public, h.old.signing_public());
@@ -327,7 +355,7 @@ fn a_space_that_has_not_followed_the_account_says_so() {
     // stopped halfway is exactly this. The key in force is still the old one, and a host that read
     // the chain alone would see a perfectly ordinary Space held by a key the account has retired.
     let h = handover();
-    let succession = space_founder_chain(&h.genesis, &[], &h.line()).unwrap();
+    let succession = space_founder_chain(&h.genesis, &[], &h.line(), None).unwrap();
     assert!(succession.chain.is_empty());
     assert_eq!(
         succession.standing, "incomplete",
@@ -336,7 +364,7 @@ fn a_space_that_has_not_followed_the_account_says_so() {
     assert_eq!(succession.founder_signing_public, h.old.signing_public());
 
     let carried = h.transition(None, None, 1);
-    let done = space_founder_chain(&h.genesis, &[carried], &h.line()).unwrap();
+    let done = space_founder_chain(&h.genesis, &[carried], &h.line(), None).unwrap();
     assert_eq!(done.standing, "current");
     assert_eq!(done.founder_signing_public, h.new.signing_public());
 }
@@ -368,7 +396,7 @@ fn one_identity_pair_is_not_one_intention_so_both_keys_sign_the_position() {
     // ⛔ And it is not on the chain either — held, like any record a reader cannot honour, and never
     // weighed against the one both keys signed.
     for held in [[real.clone(), rival.clone()], [rival.clone(), real.clone()]] {
-        let settled = space_founder_chain(&h.genesis, &held, &h.line()).unwrap();
+        let settled = space_founder_chain(&h.genesis, &held, &h.line(), None).unwrap();
         assert_eq!(settled.chain.len(), 1, "read in either order");
         assert_eq!(settled.chain[0].from_profile_seq, 5);
         assert_eq!(settled.standing, "current");
@@ -398,16 +426,15 @@ fn a_key_the_account_has_retired_cannot_write_a_space_a_new_revision() {
     let h = handover();
     let seized = h.profile(&h.old, 9, "Seized");
 
-    let refused = verify_space_profile(&seized, &h.genesis, None, &[], &h.line())
+    let refused = verify_space_profile(&seized, &h.genesis, None, &[], &h.line(), None)
         .expect_err("the account has moved past the key that signed this");
     assert!(
-        format!("{refused}").contains("has not followed the account"),
-        "unavailable because the succession is incomplete, and it has to say which: {refused}",
+        format!("{refused}").contains("nothing here dates this revision"),
+        "refused because nothing places it before the move, and it has to say so: {refused}",
     );
 
-    // The same sentence wherever a current-authority decision is taken.
-    assert!(space_founder_key(&h.genesis, &[], &h.line()).is_err());
-    assert!(space_policy_head(&h.genesis, &[], &[], &h.line()).is_err());
+    // ⛔ And the same for the authority chain: under a lag, a link nothing places is a link the
+    // retired founding key could be writing today.
     let helper = engine("did:plc:helper", 7);
     let grab = h.policy(&h.old, None, &helper);
     assert!(verify_space_policy(
@@ -415,23 +442,44 @@ fn a_key_the_account_has_retired_cannot_write_a_space_a_new_revision() {
         &h.genesis,
         std::slice::from_ref(&grab),
         &[],
-        &h.line()
+        &h.line(),
+        None,
     )
     .is_err());
+    assert_eq!(
+        space_policy_head(
+            &h.genesis,
+            std::slice::from_ref(&grab),
+            &[],
+            &h.line(),
+            None
+        )
+        .unwrap(),
+        None,
+        "and it is not the head either",
+    );
+
+    // ⛔ Naming the key entitled to write next is refused outright — that is a claim about the
+    // account, and the account has moved.
+    assert!(space_founder_key(&h.genesis, &[], &h.line(), None).is_err());
 
     // ⓘ The positive control, twice over: carry the Space across and the very same calls answer.
     let t = h.transition(None, None, 1);
     let after = h.profile(&h.new, 9, "Sound Garden");
-    verify_space_profile(
-        &after,
-        &h.genesis,
-        None,
-        std::slice::from_ref(&t),
-        &h.line(),
-    )
-    .expect("the successor holds the Space");
     assert_eq!(
-        space_founder_key(&h.genesis, std::slice::from_ref(&t), &h.line()).unwrap(),
+        verify_space_profile(
+            &after,
+            &h.genesis,
+            None,
+            std::slice::from_ref(&t),
+            &h.line(),
+            None,
+        )
+        .expect("the successor holds the Space"),
+        "current",
+    );
+    assert_eq!(
+        space_founder_key(&h.genesis, std::slice::from_ref(&t), &h.line(), None).unwrap(),
         h.new.signing_public(),
     );
 }
@@ -484,7 +532,8 @@ fn a_space_that_has_followed_only_the_first_of_two_handovers_is_not_current_eith
         .unwrap();
     let line = [a.clone(), b.clone(), c.clone()];
 
-    let lagging = space_founder_chain(&genesis, std::slice::from_ref(&step_one), &line).unwrap();
+    let lagging =
+        space_founder_chain(&genesis, std::slice::from_ref(&step_one), &line, None).unwrap();
     assert_eq!(lagging.standing, "incomplete");
     assert_eq!(lagging.founder_signing_public, second.signing_public());
 
@@ -510,7 +559,8 @@ fn a_space_that_has_followed_only_the_first_of_two_handovers_is_not_current_eith
         &genesis,
         None,
         std::slice::from_ref(&step_one),
-        &line
+        &line,
+        None,
     )
     .is_err());
 
@@ -524,7 +574,7 @@ fn a_space_that_has_followed_only_the_first_of_two_handovers_is_not_current_eith
         )
         .unwrap();
     let carried = [step_one, step_two];
-    let caught_up = space_founder_chain(&genesis, &carried, &line).unwrap();
+    let caught_up = space_founder_chain(&genesis, &carried, &line, None).unwrap();
     assert_eq!(caught_up.standing, "current");
     assert_eq!(caught_up.founder_signing_public, third.signing_public());
 }
@@ -535,15 +585,14 @@ fn a_revision_the_succession_dates_is_still_readable_after_the_account_moves_on(
     // moment its founder changed keys. A revision *below* a transition's pin was written by the key
     // that held the Space then, and it stands however far the account has travelled since.
     //
-    // ⛔ It is a separate call because it is a separate question. *What is this Space called now*
-    // needs the key in force to be the account's; *what did its founder write while they held it*
-    // does not, and one call answering both would be the second answer wearing the first's authority.
+    // ⛔ It is the same call, because a reader asking *what is this Space* should not have to know in
+    // advance which of two calls its answer is going to come from. The standing is what differs, and
+    // the standing comes back with the answer.
     let h = handover();
     let named = h.profile(&h.old, 4, "Sound Garden");
     let t = h.transition(None, Some(space_profile_ref(&named).unwrap()), 5);
 
-    // The account has moved twice and the Space holds one step: incomplete, so the current read is
-    // unavailable…
+    // The account has moved twice and the Space holds one step: incomplete…
     let third = engine("did:plc:alice", 6);
     let two_at = "2026-08-22T01:00:00.000Z";
     let onwards = third.sign_rotated_identity_record(
@@ -555,27 +604,33 @@ fn a_revision_the_succession_dates_is_still_readable_after_the_account_moves_on(
         devices(3, vec![]),
     );
     let line = [h.previous.clone(), h.next.clone(), onwards];
-    assert!(
-        verify_space_profile(&named, &h.genesis, None, std::slice::from_ref(&t), &line).is_err()
+
+    // …and the revision the succession dates is readable all the same, under a word that says so.
+    assert_eq!(
+        verify_space_profile(
+            &named,
+            &h.genesis,
+            None,
+            std::slice::from_ref(&t),
+            &line,
+            None,
+        )
+        .expect("this revision is below the pin, so the key that signed it held the Space then"),
+        "incomplete",
     );
 
-    // …and the history is readable all the same.
-    verify_space_profile_historical(&named, &h.genesis, None, std::slice::from_ref(&t), &line)
-        .expect("this revision is below the pin, so the key that signed it held the Space then");
-
-    // ⛔ What the historical path is not: a way in for anything the succession does not date. A
-    // revision at or above the pin is one nothing here can place on either side of the handover.
+    // ⛔ What that is not: a way in for anything the succession does not date. A revision at or above
+    // the pin is one nothing here can place on either side of the handover.
     let after = h.profile(&h.old, 5, "Seized");
-    assert!(verify_space_profile_historical(
+    assert!(verify_space_profile(
         &after,
         &h.genesis,
         None,
         std::slice::from_ref(&t),
-        &line
+        &line,
+        None,
     )
     .is_err());
-    // ⓘ Nor a way to read a Space that holds no transition at all — there, nothing is dated.
-    assert!(verify_space_profile_historical(&named, &h.genesis, None, &[], &line).is_err());
 }
 
 #[test]
@@ -605,10 +660,190 @@ fn the_name_a_space_had_at_the_transfer_is_the_name_it_keeps() {
         filing: None,
     });
 
-    verify_space_profile(&real, &h.genesis, None, std::slice::from_ref(&t), &h.line())
-        .expect("the pinned revision is the one the retired key really wrote");
+    verify_space_profile(
+        &real,
+        &h.genesis,
+        None,
+        std::slice::from_ref(&t),
+        &h.line(),
+        None,
+    )
+    .expect("the pinned revision is the one the retired key really wrote");
     assert!(
-        verify_space_profile(&rival, &h.genesis, None, &[t], &h.line()).is_err(),
+        verify_space_profile(&rival, &h.genesis, None, &[t], &h.line(), None).is_err(),
         "a second revision at the pinned seq is the retired key still writing",
+    );
+}
+
+#[test]
+fn a_space_does_not_go_dark_because_its_founder_s_server_did() {
+    // ⛔⛔ **The rule above, taken one step too far, deleted the product.** Requiring a proved identity
+    // line before a Space could be *read* meant an identity server that timed out took every Space
+    // that account had ever founded off every screen — including ordinary Spaces nobody had moved,
+    // whose records were sitting right there, signed and verifiable.
+    //
+    // ⇒ two questions, and only the second one needs the account: *what was already established* and
+    // *who may write now*. A Space outlives its founder, so the first must survive the second going
+    // unanswerable.
+    let h = handover();
+    let helper = engine("did:plc:helper", 7);
+    let named = h.profile(&h.old, 4, "Sound Garden");
+    let root = h.policy(&h.old, None, &helper);
+
+    // A reader that looked once, while the account's line still read clean.
+    let floor = h.floor(
+        &h.old,
+        std::slice::from_ref(&named),
+        std::slice::from_ref(&root),
+        &[],
+        &h.line_before(),
+    );
+    assert_eq!(floor.profile_seq, 4);
+    assert_eq!(floor.policy_id, Some(space_policy_id(&root).unwrap()));
+    assert_eq!(floor.founder_signing_public, h.old.signing_public());
+
+    // Now the founder's server is dark. The genesis never needed it…
+    assert_eq!(verify_space_genesis(&h.genesis).unwrap(), h.space_id);
+    // …and neither the revision nor the policy is taken away, with or without what was proved before.
+    for held in [None, Some(&floor)] {
+        assert_eq!(
+            verify_space_profile(&named, &h.genesis, None, &[], &[], held)
+                .expect("a Space is not erased by an identity server it never asked about"),
+            "unknown",
+        );
+        assert_eq!(
+            verify_space_policy(
+                &root,
+                &h.genesis,
+                std::slice::from_ref(&root),
+                &[],
+                &[],
+                held
+            )
+            .unwrap(),
+            "unknown",
+        );
+        assert_eq!(
+            space_policy_head(&h.genesis, std::slice::from_ref(&root), &[], &[], held).unwrap(),
+            Some(root.clone()),
+        );
+        // ⛔ And the other half of the split, which is the half that makes it safe: nothing here is
+        // entitled to name a key as the one that may write next.
+        let refused = space_founder_key(&h.genesis, &[], &[], held)
+            .expect_err("no line, no claim about the account");
+        assert!(
+            format!("{refused}").contains("identity line was not read"),
+            "and it says which of the two it is: {refused}",
+        );
+    }
+}
+
+#[test]
+fn a_transition_this_reader_proved_is_not_taken_back_by_withholding_it() {
+    // ⛔⛔ **A settled succession is derived from records somebody serves, so withholding one un-settles
+    // it.** The reader then falls straight back to the key that transition retired — and the attack
+    // needs no forgery, no grinding and no second successor. It is a repository declining to answer.
+    //
+    // ⇒ what this reader proved is sealed to it and honoured monotonically. It grants nothing: the
+    // signed history stays the fallback, and this only stops the fallback being a *downgrade*.
+    let h = handover();
+    let carried = h.transition(None, None, 1);
+    let floor = h.floor(&h.new, &[], &[], std::slice::from_ref(&carried), &h.line());
+    assert_eq!(floor.founder_signing_public, h.new.signing_public());
+
+    // The withholding, in full: the transition is gone, and so is the half of the identity line that
+    // would have shown the account moving. What is left reads as a perfectly ordinary current Space.
+    let without = space_founder_chain(&h.genesis, &[], &h.line_before(), None).unwrap();
+    assert_eq!(without.standing, "current");
+    assert_eq!(
+        without.founder_signing_public,
+        h.old.signing_public(),
+        "the retired key, back in force, with every signature verifying",
+    );
+    let seized = h.profile(&h.old, 9, "Seized");
+    assert_eq!(
+        verify_space_profile(&seized, &h.genesis, None, &[], &h.line_before(), None).unwrap(),
+        "current",
+    );
+
+    // ⇒ with the floor, the same records are an incomplete chain rather than a shorter one.
+    let with = space_founder_chain(&h.genesis, &[], &h.line_before(), Some(&floor)).unwrap();
+    assert_eq!(with.standing, "incomplete");
+    assert!(space_founder_key(&h.genesis, &[], &h.line_before(), Some(&floor)).is_err());
+    assert!(verify_space_profile(
+        &seized,
+        &h.genesis,
+        None,
+        &[],
+        &h.line_before(),
+        Some(&floor)
+    )
+    .is_err());
+
+    // ⓘ …and it is still a floor and not a verdict: serve the transition again and the Space is
+    // current, under the key it was actually handed to.
+    let restored = space_founder_chain(
+        &h.genesis,
+        std::slice::from_ref(&carried),
+        &h.line(),
+        Some(&floor),
+    )
+    .unwrap();
+    assert_eq!(restored.standing, "current");
+    assert_eq!(restored.founder_signing_public, h.new.signing_public());
+
+    // ⚠ A floor proved about another Space bounds nothing here — it is refused rather than ignored.
+    let elsewhere = h.old.found_space("2026-08-20T00:00:05.000Z").unwrap();
+    assert_eq!(
+        space_founder_chain(&elsewhere, &[], &h.line_before(), Some(&floor)).err(),
+        Some(EngineError::Invalid(
+            "this authority floor was proved about a different space"
+        )),
+    );
+}
+
+#[test]
+fn a_floor_is_only_ever_written_from_a_reading_that_stands_current() {
+    // ⚡⚡ The floor's whole safety is that it is a photograph of a fully proved state. Written under a
+    // lag it would pin a key the account had already retired — permanently, and by the reader's own
+    // hand — which is the exact opposite of what it is for.
+    let h = handover();
+    let named = h.profile(&h.old, 4, "Sound Garden");
+
+    assert!(
+        h.old
+            .seal_space_authority(
+                &h.genesis,
+                std::slice::from_ref(&named),
+                &[],
+                &[],
+                &h.line()
+            )
+            .is_err(),
+        "the account has moved and this Space has not: nothing here is proved",
+    );
+    assert!(
+        h.old
+            .seal_space_authority(&h.genesis, std::slice::from_ref(&named), &[], &[], &[])
+            .is_err(),
+        "and an unread line is not a quieter yes",
+    );
+
+    // ⓘ The positive control, and the two negatives that make the seal worth having.
+    let sealed = h
+        .old
+        .seal_space_authority(
+            &h.genesis,
+            std::slice::from_ref(&named),
+            &[],
+            &[],
+            &h.line_before(),
+        )
+        .unwrap();
+    assert_eq!(h.old.open_space_authority(&sealed).unwrap().profile_seq, 4);
+    assert!(
+        h.new.open_space_authority(&sealed).is_err(),
+        "another identity cannot load what this one proved — a floor a host could write would be a \
+         host choosing which revisions a retired key gets to have signed",
     );
 }

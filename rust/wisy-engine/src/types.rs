@@ -1378,6 +1378,30 @@ pub struct EngineSpaceSuccession {
     pub founder_signing_public: Vec<u8>,
 }
 
+/// What a reader has **proved** about a Space's founding authority and will not un-prove.
+///
+/// ⚡⚡ **A floor, never a grant.** Every value in here is re-derivable from signed records; none of it
+/// authorises anything on its own. What it buys is monotonicity: a repository that simply stops
+/// serving a transition it once served cannot walk a reader backwards onto the key that transition
+/// retired. ⇒ `cache` is the wrong word for it — the signed history stays the fallback and stays
+/// correct, and this is the shortcut that keeps the fallback from being a *downgrade*.
+///
+/// ⛔ Sealed to the identity (`sealSpaceAuthority`), because a floor a host could **write** would be a
+/// host choosing which revisions a retired key gets to have signed. ⓘ Nothing in it is secret.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineSpaceAuthorityFloor {
+    /// Which Space this was proved about. ⚠ A floor offered for another Space is refused, not ignored.
+    pub space_id: String,
+    /// The founder key that held the Space when this was proved.
+    #[serde(with = "serde_bytes")]
+    pub founder_signing_public: Vec<u8>,
+    /// The highest display revision that was admissible then.
+    pub profile_seq: u64,
+    /// The policy head that was in force then, if the Space had one.
+    pub policy_id: Option<String>,
+}
+
 /// What a host supplies to sign a founder transition.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

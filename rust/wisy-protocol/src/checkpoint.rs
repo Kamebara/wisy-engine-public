@@ -20,7 +20,7 @@
 //! come back with them. The label is its own ([`acceptance_checkpoint_info`]), so a sealed checkpoint
 //! and a sealed self-index field can never open as each other.
 
-use crate::info::acceptance_checkpoint_info;
+use crate::info::{acceptance_checkpoint_info, space_authority_checkpoint_info};
 use crate::sealing::SealedField;
 use wisy_crypto::aead::{self, KEY_LEN, NONCE_LEN};
 use wisy_crypto::error::Result;
@@ -122,11 +122,15 @@ impl std::io::Write for SecretBuffer {
 }
 
 /// AES-256-GCM key for a channel checkpoint, derived from the ECDH private scalar alone.
-fn checkpoint_key(scalar: &[u8; 32]) -> Zeroizing<[u8; KEY_LEN]> {
-    let derived = hkdf_sha256(scalar, &[], &acceptance_checkpoint_info(), KEY_LEN);
+fn key_for(scalar: &[u8; 32], info: &[u8]) -> Zeroizing<[u8; KEY_LEN]> {
+    let derived = hkdf_sha256(scalar, &[], info, KEY_LEN);
     let mut key = Zeroizing::new([0u8; KEY_LEN]);
     key.copy_from_slice(derived.as_slice());
     key
+}
+
+fn checkpoint_key(scalar: &[u8; 32]) -> Zeroizing<[u8; KEY_LEN]> {
+    key_for(scalar, &acceptance_checkpoint_info())
 }
 
 /// Seal a serialized acceptance state so that only this identity can load it back.
@@ -154,6 +158,32 @@ pub fn open_checkpoint(scalar: &[u8; 32], field: &SealedField) -> Result<Zeroizi
         &field.ciphertext,
         &[],
     )?))
+}
+
+/// Seal what a reader has **proved** about a Space's founding authority, so a later read cannot
+/// un-prove it.
+///
+/// ⚡⚡ **A floor, and never a grant.** What goes in here is which key held the Space, up to which
+/// display revision and at which policy link — all of it re-derivable from signed records, none of it
+/// authority in its own right. ⇒ a reader that discards this is a fresh reader, which is always in its
+/// power and costs it only the monotonicity; a reader that keeps it cannot be walked backwards onto a
+/// key the account has retired by a repository that simply stops serving the transition.
+///
+/// ⚠ Sealed for the same reason [`seal_checkpoint`] is, and it matters more here: a floor a host could
+/// **write** would be a host choosing which revisions a retired key gets to have signed. Nothing in it
+/// is secret; the seal is about authorship, not confidentiality.
+pub fn seal_space_authority(scalar: &[u8; 32], payload: &[u8]) -> Result<SealedField> {
+    let key = key_for(scalar, &space_authority_checkpoint_info());
+    let mut iv = [0u8; NONCE_LEN];
+    random::fill(&mut iv)?;
+    let ciphertext = aead::seal(&key, &iv, payload, &[]);
+    Ok(SealedField { iv, ciphertext })
+}
+
+/// Recover a sealed Space authority floor. Fails closed on another identity's and on any altered byte.
+pub fn open_space_authority(scalar: &[u8; 32], field: &SealedField) -> Result<Vec<u8>> {
+    let key = key_for(scalar, &space_authority_checkpoint_info());
+    aead::open(&key, &field.iv, &field.ciphertext, &[])
 }
 
 #[cfg(test)]
@@ -202,6 +232,32 @@ mod tests {
         // Same scalar, same construction — the label is the only thing keeping these two keys two.
         let sealed = seal_checkpoint(&scalar(1), b"state").unwrap();
         assert!(crate::self_index::open_self_index(&scalar(1), &sealed).is_err());
+    }
+
+    #[test]
+    fn an_authority_floor_and_an_acceptance_state_never_open_as_each_other() {
+        // ⛔⛔ Two states of one identity, sealed under one scalar, and only the label keeps them
+        // apart. A channel's acceptance state read as an authority floor would raise a floor nobody
+        // established — which is the one thing this artefact must never be able to do.
+        let floor = seal_space_authority(&scalar(1), b"floor").unwrap();
+        assert_eq!(
+            open_checkpoint(&scalar(1), &floor).err(),
+            Some(CryptoError::Decryption)
+        );
+        let state = seal_checkpoint(&scalar(1), b"state").unwrap();
+        assert_eq!(
+            open_space_authority(&scalar(1), &state).err(),
+            Some(CryptoError::Decryption)
+        );
+
+        assert_eq!(
+            open_space_authority(&scalar(1), &floor).unwrap().as_slice(),
+            b"floor"
+        );
+        assert_eq!(
+            open_space_authority(&scalar(2), &floor).err(),
+            Some(CryptoError::Decryption)
+        );
     }
 
     #[test]

@@ -437,6 +437,16 @@ pub const LABELS: &[Label] = &[
         retired_in: None,
     },
     Label {
+        name: "space-authority-checkpoint",
+        head: "wisy|v5|space-authority-checkpoint",
+        feeds: Feeds::Hkdf,
+        purpose: "identity-derived key that seals what a reader has proved about a space's founding \
+                  authority, so a later read cannot un-prove it (crate::space)",
+        inputs: &[],
+        introduced_in: 5,
+        retired_in: None,
+    },
+    Label {
         name: "msg-chain",
         head: "wisy|v5|msg-chain",
         feeds: Feeds::Hkdf,
@@ -1003,6 +1013,17 @@ pub fn acceptance_checkpoint_info() -> Vec<u8> {
     label("acceptance-checkpoint").render(&[])
 }
 
+/// Identity-derived key that seals what a reader has proved about a Space's founding authority.
+///
+/// ⚡⚡ **A different question from [`acceptance_checkpoint_info`], so a different label.** That one
+/// seals a chain this identity *walked*; this one seals a floor this identity *proved* — which key
+/// held a Space, up to which display revision, at which policy link. The two must never open as each
+/// other, because a channel's acceptance state read as an authority floor would raise a floor nobody
+/// established.
+pub fn space_authority_checkpoint_info() -> Vec<u8> {
+    label("space-authority-checkpoint").render(&[])
+}
+
 /// Epoch-key-derived subkey that encrypts the channel reference on a public epoch record.
 ///
 /// ⚠⚠ `-key`, because the transcript it seals is `epoch-ref-body`. Until protocol 5 both were called
@@ -1404,6 +1425,10 @@ mod tests {
         assert_eq!(
             acceptance_checkpoint_info(),
             b"wisy|v5|acceptance-checkpoint"
+        );
+        assert_eq!(
+            space_authority_checkpoint_info(),
+            b"wisy|v5|space-authority-checkpoint"
         );
         assert_eq!(epoch_ref_key_info(), b"wisy|v5|epoch-ref-key");
         assert_eq!(
