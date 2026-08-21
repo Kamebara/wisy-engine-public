@@ -349,6 +349,12 @@
     "bytesHex": "15000000776973797c76357c73706163652d666f756e646572"
   },
   {
+    "name": "space-founder-accept",
+    "feeds": "transcript",
+    "introducedIn": 5,
+    "bytesHex": "1c000000776973797c76357c73706163652d666f756e6465722d616363657074"
+  },
+  {
     "name": "space-founder-id",
     "feeds": "transcript",
     "introducedIn": 5,

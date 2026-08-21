@@ -29,7 +29,7 @@ pub use engine::{
     verify_epoch_genesis, verify_identity_record, verify_identity_successor,
     verify_space_founder_transition, verify_space_founder_transition_record, verify_space_genesis,
     verify_space_policy, verify_space_policy_record, verify_space_profile,
-    verify_space_profile_record, Engine,
+    verify_space_profile_historical, verify_space_profile_record, Engine,
 };
 pub use error::{EngineError, Result};
 pub use types::*;

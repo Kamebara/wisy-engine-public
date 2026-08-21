@@ -562,9 +562,31 @@ impl Engine {
     /// ⛔⛔ **A move, not an addition.** Once the result is published, the key that signed it is
     /// retired and only the successor may sign what comes next — including the next transition. There
     /// is no undo, and a surface offering this owes somebody that sentence before the press.
+    ///
+    /// ⚠ **What comes back is half a record.** `nextSignature` is zero-filled until the receiving
+    /// device has run [`Self::accept_space_founder_transition`] over these exact fields.
     pub fn sign_space_founder_transition(&self, draft_json: String) -> Result<String, WisyError> {
         let draft: engine::EngineSpaceFounderTransitionDraft = parse(&draft_json)?;
         dump(&self.inner.lock().sign_space_founder_transition(&draft)?)
+    }
+
+    /// Accept a founder transition under the key it hands the Space's authority to.
+    ///
+    /// ⛔⛔ **The half that makes it a decision rather than a proposal.** The retiring key signs a
+    /// *position* — the pinned policy link, the pinned revision, the seq floor — and a key the
+    /// account has retired can sign any number of positions and grind their ids. This says *this
+    /// exact one*, over the whole of what the predecessor signed.
+    pub fn accept_space_founder_transition(
+        &self,
+        transition_json: String,
+    ) -> Result<String, WisyError> {
+        let transition: engine::EngineSpaceFounderTransition = parse(&transition_json)?;
+        dump(
+            &self
+                .inner
+                .lock()
+                .accept_space_founder_transition(&transition)?,
+        )
     }
 
     /// Every branch of this channel the engine can read, as a JSON array of `{ branchId, epochId,
@@ -967,6 +989,10 @@ pub fn verify_space_genesis(genesis_json: String) -> Result<String, WisyError> {
 /// ⚡⚡ **`succession_json` is what keeps a name on a Space whose founder moved.** A revision below a
 /// transition's pin is measured against the key that held the Space when it was written; one at or
 /// above it needs the successor. ⚠ An empty list where transitions exist authorises a retired key.
+///
+/// ⛔⛔ **A decision about the Space as it stands, so the succession must have caught up with the
+/// account.** A founder whose identity moved and whose Space has not followed holds a key the account
+/// retired: this refuses, and the history is read through [`verify_space_profile_historical`].
 #[uniffi::export]
 pub fn verify_space_profile(
     profile_json: String,
@@ -982,6 +1008,36 @@ pub fn verify_space_profile(
     let succession: Vec<engine::EngineSpaceFounderTransition> = parse(&succession_json)?;
     let identity: Vec<engine::EngineIdentityRecord> = parse(&identity_json)?;
     Ok(engine::verify_space_profile(
+        &profile,
+        &genesis,
+        policy.as_ref(),
+        &succession,
+        &identity,
+    )?)
+}
+
+/// Whether a display revision is admissible as **history** — one the settled succession dates to
+/// before a pin, and which therefore stands whatever the founder's identity has done since.
+///
+/// ⚡⚡ **A separate call because it answers a separate question.** *What is this Space called now*
+/// needs the key in force to be the account's; *what did its founder write while they held it* does
+/// not. ⛔ A revision at or above the last pin, and every revision of a Space holding no transition,
+/// is one nothing can place on either side of the handover — refused here too.
+#[uniffi::export]
+pub fn verify_space_profile_historical(
+    profile_json: String,
+    genesis_json: String,
+    policy_json: Option<String>,
+    succession_json: String,
+    identity_json: String,
+) -> Result<(), WisyError> {
+    let profile: engine::EngineSpaceProfile = parse(&profile_json)?;
+    let genesis: engine::EngineSpaceGenesis = parse(&genesis_json)?;
+    let policy: Option<engine::EngineSpacePolicy> =
+        policy_json.as_deref().map(parse).transpose()?;
+    let succession: Vec<engine::EngineSpaceFounderTransition> = parse(&succession_json)?;
+    let identity: Vec<engine::EngineIdentityRecord> = parse(&identity_json)?;
+    Ok(engine::verify_space_profile_historical(
         &profile,
         &genesis,
         policy.as_ref(),

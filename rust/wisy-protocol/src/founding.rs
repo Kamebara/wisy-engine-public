@@ -56,6 +56,33 @@
 //! shorter chain, because a shorter chain is exactly the forgery the pin exists to refuse — and
 //! *unavailable* has to stay a different sentence from *there is no policy*.
 //!
+//! ## ⛔⛔ Both keys sign, because *which successor* was never the whole of the question
+//!
+//! A transition carries an **effect** as well as a name: [`SpaceFounderTransition::at_policy`],
+//! [`SpaceFounderTransition::at_profile`] and [`SpaceFounderTransition::from_profile_seq`] decide
+//! which policy chain the walk must pass through and which display revision the retired key may still
+//! have written. ⇒ two records naming the *same* handover, `K0 → K1`, can pin **different positions**
+//! — and the retired key can mint those by the thousand, grinding the stamp until an id lands below
+//! the real one. Agreeing on the successor is not agreeing on anything that matters.
+//!
+//! ⇒ the effect-bearing transcript is signed **by both keys**: the predecessor
+//! ([`SpaceFounderTransition::signature`], *I hand this on*) and the verified successor
+//! ([`SpaceFounderTransition::next_signature`], *I accept exactly this*), each over the whole of
+//! [`space_founder_transcript`] rather than over a summary of it. A position the successor never
+//! accepted is not a transition, so a rival the retired key made alone is an off-line claim like any
+//! other: it moves nothing and freezes nothing.
+//!
+//! ⓘ Ed25519 signing is deterministic, so two records with the same effect are the same **bytes** and
+//! therefore one [`space_founder_transition_id`] — the dedupe is arithmetic and needs no rule. ⚠ Two
+//! records with *different* effects that both carry the successor's acceptance are something else
+//! entirely: an account that decided twice, with two live keys, which is not this attack and is not
+//! settled by pretending it is. Lowest id settles it deterministically and every reader agrees; if it
+//! ever needs a different answer, that is its own decision and not a patch to this one.
+//!
+//! ⛔ Neither signature may be a manager's. The predecessor is compared against the founder key alone
+//! ([`verify_space_founder_transition`]), and the successor against the key on the identity record the
+//! handover names — read off the record, never off a field.
+//!
 //! ## ⛔⛔ Two successors are settled by the identity, and by nothing this crate can compute
 //!
 //! A fork here is not the fork the policy chain has. There, two *different* keys the parent
@@ -73,7 +100,7 @@
 //! [`SpaceFounderTransition::next_identity_fp`] — is an **adjacent pair on that line**.
 //!
 //! - A rival naming a key the identity never handed over to is an off-line claim. It moves the
-//!   founder authority and it freezes nothing — it is simply not a step this account took.
+//!   founder authority nowhere and it freezes nothing — it is simply not a step this account took.
 //! - Two rivals naming the same step are one intention on two machines, and lowest id settles them,
 //!   as everywhere else.
 //! - A line that cannot be read or cannot be proved is [`SpaceRefusal::SuccessionUnresolved`], never
@@ -89,7 +116,7 @@
 //! wrote.
 
 use crate::framing::transcript;
-use crate::info::{space_founder_domain, space_founder_id_domain};
+use crate::info::{space_founder_accept_domain, space_founder_domain, space_founder_id_domain};
 use crate::space::{Result, SpaceRefusal};
 use wisy_crypto::encoding::base32_crockford;
 use wisy_crypto::hash::sha256;
@@ -159,6 +186,13 @@ pub struct SpaceFounderTransition {
     pub signer_signing_public: [u8; 32],
     /// The signature over [`space_founder_transcript`].
     pub signature: [u8; 64],
+    /// The successor's signature over [`space_founder_accept_transcript`] — the same effect, accepted
+    /// by the key it is handed to.
+    ///
+    /// ⛔⛔ **Not a countersignature of the successor's name, but of the whole position.** Everything
+    /// the retired key could vary and grind — the pinned policy link, the pinned revision, the seq
+    /// floor, the stamp — is inside the transcript this covers. See the module note.
+    pub next_signature: [u8; 64],
 }
 
 /// The canonical bytes a founder transition's signature covers.
@@ -179,8 +213,25 @@ pub fn space_founder_transcript(t: &SpaceFounderTransition) -> Vec<u8> {
         .into_bytes()
 }
 
+/// The canonical bytes the **successor's** acceptance covers — the predecessor's whole transcript,
+/// under a head of its own.
+///
+/// ⛔⛔ **The whole transcript, not a digest of the interesting fields.** A summary is a list somebody
+/// has to keep in step with the record, and the day a field is added and not listed the successor is
+/// accepting something narrower than what was signed. ⓘ A separate head keeps the two signatures from
+/// being interchangeable: identical bytes signed in two roles is one signature replayable as either.
+pub fn space_founder_accept_transcript(t: &SpaceFounderTransition) -> Vec<u8> {
+    transcript(space_founder_accept_domain())
+        .field(&space_founder_transcript(t))
+        .into_bytes()
+}
+
 /// Sign a founder transition. The signer's own key goes into the transcript, so the record cannot be
 /// re-attributed by editing the field beside the signature.
+///
+/// ⚠ **Not a complete record on its own.** Until the successor has run
+/// [`accept_space_founder_transition`] over the same fields, this is a position one key proposed, and
+/// [`verify_space_founder_transition_record`] refuses it.
 pub fn sign_space_founder_transition(
     signing: &Ed25519KeyPair,
     t: &SpaceFounderTransition,
@@ -190,16 +241,33 @@ pub fn sign_space_founder_transition(
     signing.sign(&space_founder_transcript(&with_key))
 }
 
+/// Accept a founder transition under the key it hands authority to.
+///
+/// ⛔ The key is not taken on trust: what [`verify_space_founder_transition_record`] checks is that
+/// this signature verifies under [`SpaceFounderTransition::next_signing_public`], which the engine in
+/// turn reads off the successor's own identity record.
+pub fn accept_space_founder_transition(
+    next_signing: &Ed25519KeyPair,
+    t: &SpaceFounderTransition,
+) -> [u8; 64] {
+    next_signing.sign(&space_founder_accept_transcript(t))
+}
+
 /// A transition's own name — what its successor names as [`SpaceFounderTransition::prev`], and the
 /// rkey it is published at.
 ///
 /// ⓘ Crockford Base32, like [`crate::space::space_id`] and [`crate::space::space_policy_id`]: it is an
 /// address as well as a value, and one value gets one encoding.
+///
+/// ⓘ **Both signatures are inside it**, so the id names the whole record. Ed25519 is deterministic,
+/// so two devices producing the same effect produce the same bytes and therefore one id — which is
+/// why agreeing records need no dedupe rule beyond the arithmetic that is already here.
 pub fn space_founder_transition_id(t: &SpaceFounderTransition) -> String {
     base32_crockford(&sha256(
         &transcript(space_founder_id_domain())
             .field(&space_founder_transcript(t))
             .field(&t.signature)
+            .field(&t.next_signature)
             .into_bytes(),
     ))
 }
@@ -227,6 +295,15 @@ pub fn verify_space_founder_transition_record(t: &SpaceFounderTransition) -> Res
         &t.signature,
     )
     .map_err(|_| SpaceRefusal::NotSignedByItsOwnKey)?;
+    // ⛔⛔ The half that makes a position a decision rather than a proposal. Without it a retired key
+    // mints as many `K0 → K1` records as it likes, each pinning a different policy link and revision,
+    // and grinds the stamp until one of them wins whatever tiebreak the walk applies.
+    verify(
+        &t.next_signing_public,
+        &space_founder_accept_transcript(t),
+        &t.next_signature,
+    )
+    .map_err(|_| SpaceRefusal::NotAcceptedBySuccessor)?;
     Ok(t.space_id.clone())
 }
 
@@ -568,8 +645,33 @@ mod tests {
             next_signing_public: next.public_bytes(),
             signer_signing_public: signer.public_bytes(),
             signature: [0u8; 64],
+            next_signature: [0u8; 64],
         };
         t.signature = sign_space_founder_transition(signer, &t);
+        t.next_signature = accept_space_founder_transition(next, &t);
+        t
+    }
+
+    /// What the retired key can make **alone**: everything but the successor's acceptance.
+    fn unaccepted(
+        signer: &Ed25519KeyPair,
+        next: &Ed25519KeyPair,
+        space_id: &str,
+        parent: Option<&SpaceFounderTransition>,
+        from_profile_seq: u64,
+        at_profile: Option<String>,
+        rotated_at: &str,
+    ) -> SpaceFounderTransition {
+        let mut t = transition_at(
+            signer,
+            next,
+            space_id,
+            parent,
+            from_profile_seq,
+            at_profile,
+            rotated_at,
+        );
+        t.next_signature = [0u8; 64];
         t
     }
 
@@ -1144,6 +1246,105 @@ mod tests {
                 successor.public_bytes()
             );
         }
+    }
+
+    #[test]
+    fn a_rival_the_successor_never_accepted_is_not_a_second_intention() {
+        // ⛔⛔ **One identity pair is not one intention.** Both records name `K0 → K1`, so the account's
+        // line settles nothing between them — what differs is the **effect**: the revision the
+        // transition pins, which decides what the Space is called for ever. The retired key can mint
+        // those by the thousand and grind the stamp until an id lands below the real one, and every
+        // rule but this one is satisfied. ⇒ what separates them is that the successor signed one.
+        let founder = key(1);
+        let successor = key(2);
+        let g = genesis_by(&founder);
+        let id = verify_space_genesis(&g).unwrap();
+
+        let real = transition_at(
+            &founder,
+            &successor,
+            &id,
+            None,
+            5,
+            Some("PINNED-BY-BOTH".to_string()),
+            "2026-08-21T00:00:00.000Z",
+        );
+        let target = space_founder_transition_id(&real);
+
+        let mut ground = None;
+        for n in 0..4096u32 {
+            let stamp = format!("2026-08-21T00:00:00.{n:03}Z");
+            let rival = unaccepted(
+                &founder,
+                &successor,
+                &id,
+                None,
+                5,
+                Some("PINNED-BY-THE-RETIRED-KEY".to_string()),
+                &stamp,
+            );
+            if space_founder_transition_id(&rival) < target {
+                ground = Some(rival);
+                break;
+            }
+        }
+        let rival = ground.expect("a lower id is a few hundred tries away, which is the point");
+        assert_eq!(
+            verify_space_founder_transition_record(&rival),
+            Err(SpaceRefusal::NotAcceptedBySuccessor),
+            "the successor is named and has accepted nothing",
+        );
+
+        let walked = line(&[&founder, &successor]);
+        for held in [[real.clone(), rival.clone()], [rival.clone(), real.clone()]] {
+            let chain = settle(&id, &g.founder_signing_public, &held, &walked);
+            assert_eq!(chain, vec![&real], "read in either order");
+            assert_eq!(
+                chain[0].at_profile.as_deref(),
+                Some("PINNED-BY-BOTH"),
+                "the position that stands is the one both keys signed",
+            );
+            assert_eq!(
+                space_founder_key(&g.founder_signing_public, &chain),
+                successor.public_bytes(),
+            );
+        }
+    }
+
+    #[test]
+    fn an_acceptance_of_one_position_does_not_carry_to_another() {
+        // ⚠ The obvious cheap version of the rule would have the successor sign its own name, or a
+        // digest of the fields somebody remembered to list. Then one acceptance covers every position
+        // the retired key cares to pin, and the rule buys nothing. The acceptance is over the whole
+        // transcript, so lifting it onto a neighbouring record fails.
+        let founder = key(1);
+        let successor = key(2);
+        let g = genesis_by(&founder);
+        let id = verify_space_genesis(&g).unwrap();
+
+        let accepted = transition_at(
+            &founder,
+            &successor,
+            &id,
+            None,
+            5,
+            Some("ACCEPTED".to_string()),
+            "2026-08-21T00:00:00.000Z",
+        );
+        let mut lifted = transition_at(
+            &founder,
+            &successor,
+            &id,
+            None,
+            9,
+            Some("NEVER-SEEN".to_string()),
+            "2026-08-21T00:00:00.000Z",
+        );
+        lifted.next_signature = accepted.next_signature;
+        assert_eq!(
+            verify_space_founder_transition_record(&lifted),
+            Err(SpaceRefusal::NotAcceptedBySuccessor),
+        );
     }
 
     #[test]

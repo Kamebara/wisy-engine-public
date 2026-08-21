@@ -328,6 +328,14 @@ pub enum SpaceRefusal {
     },
     /// A founder transition hands authority to the key that signed it, which settles nothing.
     SucceedsItself,
+    /// A founder transition carries no valid acceptance by the key it hands authority to.
+    ///
+    /// ⛔⛔ **Not a formality, and not the same objection as an unknown successor.** The predecessor's
+    /// signature names a *position* as well as a successor — a pinned policy link, a pinned revision,
+    /// a seq floor — and a key that has been retired can sign any number of positions and grind their
+    /// ids. What the successor's signature says is *this exact one*, so a position nobody accepted is
+    /// not a transition at all.
+    NotAcceptedBySuccessor,
     /// A transition asks to move this Space's founding authority, and the founder DID's own identity
     /// line — the authority that decides which of two signed statements the account meant — could not
     /// be read or could not be proved.
@@ -391,6 +399,9 @@ impl SpaceRefusal {
             SpaceRefusal::SucceedsItself => {
                 "a space founder transition hands authority to the key that signed it"
             }
+            SpaceRefusal::NotAcceptedBySuccessor => {
+                "a space founder transition is not accepted by the key it hands authority to"
+            }
             SpaceRefusal::SuccessionUnresolved => {
                 "this space's founding identity line cannot be read from the records held"
             }
@@ -435,6 +446,7 @@ impl core::fmt::Display for SpaceRefusal {
             }
             SpaceRefusal::NotTheFounder
             | SpaceRefusal::SucceedsItself
+            | SpaceRefusal::NotAcceptedBySuccessor
             | SpaceRefusal::SuccessionUnresolved
             | SpaceRefusal::NotThePinnedRevision
             | SpaceRefusal::ForkedBelowThePin
@@ -1140,8 +1152,10 @@ mod tests {
             next_signing_public: next.public_bytes(),
             signer_signing_public: signer.public_bytes(),
             signature: [0u8; 64],
+            next_signature: [0u8; 64],
         };
         t.signature = crate::founding::sign_space_founder_transition(signer, &t);
+        t.next_signature = crate::founding::accept_space_founder_transition(next, &t);
         t
     }
 

@@ -180,8 +180,21 @@ fn a_space_is_founded_and_replicated_across_the_bridge() {
     // ⓘ No founder transition has been signed for this Space, so every call below hands in an empty
     // succession — which is the ordinary case and says *the genesis key still holds it*.
     let unmoved = "[]".to_string();
-    // ⓘ And with nothing to weigh, no identity line is needed: an account whose Space has never moved
-    // is not made unreadable by a DID nobody could resolve today.
+    // ⛔⛔ The founder's identity line, which every current-authority read now needs — one record here,
+    // because this account has never rotated. Without it the answer is *unknown*, and an unknown
+    // standing is unavailability rather than a quieter yes: a Space holding no transition under an
+    // account that has moved on is exactly a genesis key the identity has retired, and nothing but
+    // the line tells the two apart.
+    let line = format!(
+        "[{}]",
+        founder
+            .sign_identity_record(
+                "2026-08-13T00:00:00.000Z".to_string(),
+                None,
+                serde_json::json!({ "identitySeq": 1, "keys": [] }).to_string(),
+            )
+            .unwrap()
+    );
     let unread = "[]".to_string();
 
     let mine = founder.sign_space_profile(draft(1)).unwrap();
@@ -190,9 +203,20 @@ fn a_space_is_founded_and_replicated_across_the_bridge() {
         genesis_json.clone(),
         None,
         unmoved.clone(),
-        unread.clone(),
+        line.clone(),
     )
     .unwrap();
+    assert!(
+        verify_space_profile(
+            mine.clone(),
+            genesis_json.clone(),
+            None,
+            unmoved.clone(),
+            unread.clone()
+        )
+        .is_err(),
+        "a caller that has not read the founder's identity has not read the Space",
+    );
 
     // A stranger cannot speak for the Space until the founder's policy names their key.
     let theirs = manager.sign_space_profile(draft(2)).unwrap();
@@ -201,7 +225,7 @@ fn a_space_is_founded_and_replicated_across_the_bridge() {
         genesis_json.clone(),
         None,
         unmoved.clone(),
-        unread.clone()
+        line.clone()
     )
     .is_err());
 
@@ -224,7 +248,7 @@ fn a_space_is_founded_and_replicated_across_the_bridge() {
         genesis_json.clone(),
         format!("[{policy}]"),
         unmoved.clone(),
-        unread.clone(),
+        line.clone(),
     )
     .unwrap();
     verify_space_profile(
@@ -232,7 +256,7 @@ fn a_space_is_founded_and_replicated_across_the_bridge() {
         genesis_json.clone(),
         Some(policy.clone()),
         unmoved.clone(),
-        unread.clone(),
+        line.clone(),
     )
     .unwrap();
 
@@ -260,14 +284,14 @@ fn a_space_is_founded_and_replicated_across_the_bridge() {
             genesis_json.clone(),
             held(&policy, &mine_next, &theirs_next),
             unmoved.clone(),
-            unread.clone()
+            line.clone()
         )
         .unwrap(),
         space_policy_head(
             genesis_json.clone(),
             held(&theirs_next, &mine_next, &policy),
             unmoved.clone(),
-            unread.clone()
+            line.clone()
         )
         .unwrap(),
         "a fork must not be settled by which copy was read first"

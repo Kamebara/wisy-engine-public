@@ -782,6 +782,23 @@ pub const LABELS: &[Label] = &[
         introduced_in: 5,
         retired_in: None,
     },
+    // ⛔⛔ **The successor's own head, and the reason a transition needs two signatures at all.** The
+    // predecessor's signature says *I hand this on*; a rival differing only in `atProfile`, `atPolicy`
+    // or `rotatedAt` says the same thing about a different position, and the retired key can mint
+    // those all day. This head is signed by the key being handed **to**, over the whole of what the
+    // predecessor signed — so a position nobody accepted is not a transition. ⚠ A separate head rather
+    // than the same one: two roles signing identical bytes is a signature that can be replayed into
+    // the other role.
+    Label {
+        name: "space-founder-accept",
+        head: "wisy|v5|space-founder-accept",
+        feeds: Feeds::Transcript,
+        purpose: "the successor key's acceptance of the exact transition its predecessor signed — the \
+                  effect, not merely the successor (crate::founding)",
+        inputs: &[],
+        introduced_in: 5,
+        retired_in: None,
+    },
     Label {
         name: "space-founder-id",
         head: "wisy|v5|space-founder-id",
@@ -1342,6 +1359,16 @@ pub fn space_policy_id_domain() -> &'static str {
 /// retires the founder. Sharing a domain would let bytes signed as one be read as the other.
 pub fn space_founder_domain() -> &'static str {
     domain("space-founder")
+}
+
+/// Head of the successor key's acceptance of a founder transition.
+///
+/// ⛔⛔ **What makes a transition a decision by the account rather than by one of its keys.** The
+/// predecessor's signature names a position — a pinned policy link, a pinned revision, a stamp — and a
+/// key that has been retired can sign as many positions as it likes. The successor signs the whole of
+/// that transcript, so a position it never accepted is not a transition at all.
+pub fn space_founder_accept_domain() -> &'static str {
+    domain("space-founder-accept")
 }
 
 /// Head of the derivation of a founder transition's own name.

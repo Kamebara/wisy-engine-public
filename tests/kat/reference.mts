@@ -674,6 +674,7 @@ const TRANSCRIPT_HEADS: Record<string, string> = {
   'space-policy': 'wisy|v5|space-policy',
   'space-policy-id': 'wisy|v5|space-policy-id',
   'space-founder': 'wisy|v5|space-founder',
+  'space-founder-accept': 'wisy|v5|space-founder-accept',
   'space-founder-id': 'wisy|v5|space-founder-id',
 };
 

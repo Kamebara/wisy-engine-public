@@ -1338,6 +1338,17 @@ pub struct EngineSpaceFounderTransition {
     /// Ed25519 signature over the transition transcript (64 bytes).
     #[serde(with = "serde_bytes")]
     pub signature: Vec<u8>,
+    /// The successor's Ed25519 signature over the same transcript, under its own head (64 bytes).
+    ///
+    /// ⛔⛔ **Both keys sign, because *which successor* was never the whole of the question.** The
+    /// predecessor's signature names a position as well as a person — the pinned policy link, the
+    /// pinned revision, the seq floor — and a key that has been retired can sign any number of
+    /// positions and grind their ids until one wins a tiebreak. This says *this exact one*, so a
+    /// position the successor never accepted is not a transition. ⓘ Zero-filled by
+    /// `signSpaceFounderTransition` and filled in by `acceptSpaceFounderTransition` on the receiving
+    /// device; a record still carrying zeroes is refused.
+    #[serde(with = "serde_bytes")]
+    pub next_signature: Vec<u8>,
     /// The identity record being retired, carried with the transition.
     ///
     /// ⛔⛔ **Evidence, not a claim.** The signature above covers the two fingerprints and the two

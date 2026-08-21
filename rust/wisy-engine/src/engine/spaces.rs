@@ -109,6 +109,11 @@ impl Engine {
     /// two identity records and this refuses to sign until [`verify_identity_successor`] holds over
     /// the pair — which is what keeps this the Space half of an identity handover instead of a
     /// generic transfer of ownership to whatever key was typed in.
+    ///
+    /// ⚠ **What comes back is half a record.** `nextSignature` is zero-filled, and every reader
+    /// refuses it until the successor has run [`Engine::accept_space_founder_transition`] over these
+    /// exact fields. That is not ceremony: what this device signs is a *position*, and a retired key
+    /// can sign as many positions as it likes.
     pub fn sign_space_founder_transition(
         &self,
         draft: &EngineSpaceFounderTransitionDraft,
@@ -136,10 +141,45 @@ impl Engine {
             next_signing_public: bond.next,
             signer_signing_public: self.identity.signing_public(),
             signature: [0u8; 64],
+            next_signature: [0u8; 64],
         };
         transition.signature =
             founding::sign_space_founder_transition(self.identity.signing(), &transition);
         Ok(from_transition(&transition, &draft.previous, &draft.next))
+    }
+
+    /// Accept a founder transition under the key it hands this Space's authority to.
+    ///
+    /// ⛔⛔ **The second half of the record, and the half that makes it a decision.** The predecessor's
+    /// signature names a position — a pinned policy link, a pinned display revision, a seq floor —
+    /// and a key the account has retired can sign a thousand of them and grind their ids. This says
+    /// *this exact position*, over the whole of what the predecessor signed, so a rival that reached
+    /// no further than the retired key is an off-line claim like any other.
+    ///
+    /// ⚠ **It is not a rubber stamp of a name.** A caller offering this to somebody owes them the
+    /// fields: which revision it pins, which policy link it pins, and from which revision the old key
+    /// stops being able to sign.
+    pub fn accept_space_founder_transition(
+        &self,
+        transition: &EngineSpaceFounderTransition,
+    ) -> Result<EngineSpaceFounderTransition> {
+        let bond = identity_bond(&transition.previous, &transition.next)?;
+        if bond.next != self.identity.signing_public() {
+            return Err(EngineError::Invalid(
+                "this device's key is not the one this handover hands authority to",
+            ));
+        }
+        // ⚠ Checked before signing rather than after: accepting a record whose carried evidence does
+        // not prove the handover it names would be signing somebody else's sentence.
+        bond_holds(transition)?;
+        let mut accepted = to_transition(transition)?;
+        accepted.next_signature =
+            founding::accept_space_founder_transition(self.identity.signing(), &accepted);
+        Ok(from_transition(
+            &accepted,
+            &transition.previous,
+            &transition.next,
+        ))
     }
 }
 
@@ -224,6 +264,12 @@ pub fn verify_space_genesis(genesis: &EngineSpaceGenesis) -> Result<String> {
 /// ⛔ `identity` is the founder DID's own record chain, genesis first — see [`founder_line`]. It is
 /// what settles a succession somebody has published a rival to, and without it such a Space reads as
 /// unavailable rather than as its old key's.
+///
+/// ⛔⛔ **This is a decision about the Space as it stands now, so it requires the succession to have
+/// caught up** ([`settled_current`]). A founder whose identity has moved and whose Space has not
+/// followed holds a key the account retired: what it wrote already stands, and it may write nothing
+/// new. ⇒ its old revisions are read through [`verify_space_profile_historical`], and a new one at a
+/// higher `seq` is refused rather than quietly admitted.
 pub fn verify_space_profile(
     profile: &EngineSpaceProfile,
     genesis: &EngineSpaceGenesis,
@@ -235,7 +281,48 @@ pub fn verify_space_profile(
     let space_id = space::verify_space_genesis(&genesis).map_err(space_refused)?;
     let policy = policy.map(to_policy).transpose()?;
     let profile = to_profile(profile)?;
+    let chain = settled_current(&space_id, &genesis, succession, identity)?;
+    space::space_profile_admissible(
+        &profile,
+        &space_id,
+        &genesis.founder_signing_public,
+        &chain.iter().collect::<Vec<_>>(),
+        policy.as_ref(),
+    )
+    .map_err(space_refused)
+}
+
+/// Whether a display revision is admissible as **history** — a revision the settled succession dates
+/// to before a pin, and which therefore stands whatever the founder's identity has done since.
+///
+/// ⚡⚡ **A separate call because it answers a separate question**, and the separation is the whole of
+/// what keeps [`verify_space_profile`] honest. *What is this Space called now* needs the key in force
+/// to be the account's; *what did this Space's founder write while they held it* does not, and a
+/// Space whose account has moved on must not lose its history to a rule about its future.
+///
+/// ⛔ **A revision the succession does not date is not history.** Below the last settled transition's
+/// pin, the key that signed is the key that held the Space then and the record stands. At or above it
+/// — and that includes every revision of a Space holding no transition at all — nothing here can say
+/// whether it was written before or after the account moved, and guessing would admit exactly the
+/// record a retired key writes today.
+pub fn verify_space_profile_historical(
+    profile: &EngineSpaceProfile,
+    genesis: &EngineSpaceGenesis,
+    policy: Option<&EngineSpacePolicy>,
+    succession: &[EngineSpaceFounderTransition],
+    identity: &[EngineIdentityRecord],
+) -> Result<()> {
+    let genesis = to_genesis(genesis)?;
+    let space_id = space::verify_space_genesis(&genesis).map_err(space_refused)?;
+    let policy = policy.map(to_policy).transpose()?;
+    let profile = to_profile(profile)?;
     let chain = settled_chain(&space_id, &genesis, succession, identity)?;
+    if profile.seq >= historical_below(&chain) {
+        return Err(EngineError::Invalid(
+            "this space revision is not one its founder succession dates to before a transition, so \
+             it is not history and cannot be read as history",
+        ));
+    }
     space::space_profile_admissible(
         &profile,
         &space_id,
@@ -294,7 +381,7 @@ pub fn verify_space_policy(
     let genesis = to_genesis(genesis)?;
     let space_id = space::verify_space_genesis(&genesis).map_err(space_refused)?;
     let policies: Vec<SpacePolicy> = held.iter().map(to_policy).collect::<Result<_>>()?;
-    let chain = settled_chain(&space_id, &genesis, succession, identity)?;
+    let chain = settled_current(&space_id, &genesis, succession, identity)?;
     space::space_policy_admissible(
         &to_policy(policy)?,
         &space_id,
@@ -368,7 +455,7 @@ pub fn space_founder_key(
 ) -> Result<Vec<u8>> {
     let g = to_genesis(genesis)?;
     let space_id = space::verify_space_genesis(&g).map_err(space_refused)?;
-    let chain = settled_chain(&space_id, &g, held, identity)?;
+    let chain = settled_current(&space_id, &g, held, identity)?;
     Ok(
         founding::space_founder_key(&g.founder_signing_public, &chain.iter().collect::<Vec<_>>())
             .to_vec(),
@@ -458,7 +545,10 @@ pub fn space_policy_head(
     let genesis = to_genesis(genesis)?;
     let space_id = space::verify_space_genesis(&genesis).map_err(space_refused)?;
     let policies: Vec<SpacePolicy> = held.iter().map(to_policy).collect::<Result<_>>()?;
-    let chain = settled_chain(&space_id, &genesis, succession, identity)?;
+    // ⛔ Under an incomplete standing this refuses rather than answering `None`: `None` is *this Space
+    // has no policy*, and a Space whose founder has moved on has an authority chain that cannot be
+    // placed, which is a different sentence and has to read as one.
+    let chain = settled_current(&space_id, &genesis, succession, identity)?;
     Ok(space::space_policy_head(
         &space_id,
         &genesis.founder_signing_public,
@@ -543,6 +633,11 @@ fn settled(
 }
 
 /// The settled chain alone, for the calls that only need to measure a record against it.
+///
+/// ⚠ **Says nothing about whether the chain has caught up.** Only
+/// [`Engine::sign_space_founder_transition`]'s reader — the call that verifies the *next* transition —
+/// may use this, and for the reason that makes it safe: the missing step is exactly what that call
+/// exists to publish, so refusing it under an incomplete standing would lock the catch-up out.
 fn settled_chain(
     space_id: &str,
     genesis: &SpaceGenesis,
@@ -550,6 +645,43 @@ fn settled_chain(
     identity: &[EngineIdentityRecord],
 ) -> Result<Vec<SpaceFounderTransition>> {
     Ok(settled(space_id, genesis, succession, identity)?.0)
+}
+
+/// The settled chain, **only where the account's own line stands behind the key it ends on**.
+///
+/// ⛔⛔ **The standing is not a field to report beside an answer — it decides whether there is one.**
+/// A chain whose last step the identity has moved past ends on a key the account has **retired**, and
+/// every signature under it still verifies, so a caller handed the chain alone authorises a retired
+/// key and hears nothing. ⇒ every current-authority decision comes through here, and an incomplete or
+/// unproved standing is unavailability rather than a quieter yes.
+///
+/// ⚠ `unknown` refuses for the same reason `incomplete` does, not a weaker one: it means no line was
+/// proved, so *the key in force is the account's* is a claim nothing here can back. ⓘ A reader that
+/// wants the Space's history under a retired key asks [`verify_space_profile_historical`], which
+/// answers a different question and says so.
+fn settled_current(
+    space_id: &str,
+    genesis: &SpaceGenesis,
+    succession: &[EngineSpaceFounderTransition],
+    identity: &[EngineIdentityRecord],
+) -> Result<Vec<SpaceFounderTransition>> {
+    let (chain, standing) = settled(space_id, genesis, succession, identity)?;
+    match standing {
+        founding::SpaceFounderStanding::Current => Ok(chain),
+        founding::SpaceFounderStanding::Incomplete => Err(EngineError::Invalid(
+            "this space has not followed the account that founded it, so its current state is \
+             unavailable until the missing founder transition is published",
+        )),
+        founding::SpaceFounderStanding::Unknown => Err(EngineError::Invalid(
+            "this space's founder identity line was not read, so nothing here can be taken as current",
+        )),
+    }
+}
+
+/// The revision below which a display record is **history** — the boundary the settled succession
+/// dates, and `0` where it dates nothing.
+fn historical_below(chain: &[SpaceFounderTransition]) -> u64 {
+    chain.last().map(|t| t.from_profile_seq).unwrap_or(0)
 }
 
 fn standing_word(standing: founding::SpaceFounderStanding) -> &'static str {
@@ -684,6 +816,10 @@ fn to_transition(t: &EngineSpaceFounderTransition) -> Result<SpaceFounderTransit
             "a space signer key must be 32 bytes",
         )?,
         signature: to_array::<64>(&t.signature, "a space signature must be 64 bytes")?,
+        next_signature: to_array::<64>(
+            &t.next_signature,
+            "a space successor's acceptance must be 64 bytes",
+        )?,
     })
 }
 
@@ -706,6 +842,7 @@ fn from_transition(
         next_signing_public: t.next_signing_public.to_vec(),
         signer_signing_public: t.signer_signing_public.to_vec(),
         signature: t.signature.to_vec(),
+        next_signature: t.next_signature.to_vec(),
         previous: previous.clone(),
         next: next.clone(),
     }

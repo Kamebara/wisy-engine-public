@@ -530,6 +530,9 @@ impl NodeEngine {
     /// ⛔⛔ **A move, not an addition.** Once the result is published, the key that signed it is
     /// retired and only the successor may sign what comes next — including the next transition. There
     /// is no undo, and a surface offering this owes somebody that sentence before the press.
+    ///
+    /// ⚠ **What comes back is half a record.** `nextSignature` is zero-filled until the receiving
+    /// device has run `acceptSpaceFounderTransition` over these exact fields.
     #[napi(js_name = "signSpaceFounderTransition")]
     pub fn sign_space_founder_transition(&self, env: Env, draft: JsUnknown) -> Result<JsUnknown> {
         let draft: engine::EngineSpaceFounderTransitionDraft = env.from_js_value(draft)?;
@@ -537,6 +540,27 @@ impl NodeEngine {
             &self
                 .inner
                 .sign_space_founder_transition(&draft)
+                .map_err(to_napi)?,
+        )
+    }
+
+    /// Accept a founder transition under the key it hands the Space's authority to.
+    ///
+    /// ⛔⛔ **The half that makes it a decision rather than a proposal.** The retiring key signs a
+    /// *position* — the pinned policy link, the pinned revision, the seq floor — and a key the
+    /// account has retired can sign any number of positions and grind their ids. This says *this
+    /// exact one*, over the whole of what the predecessor signed.
+    #[napi(js_name = "acceptSpaceFounderTransition")]
+    pub fn accept_space_founder_transition(
+        &self,
+        env: Env,
+        transition: JsUnknown,
+    ) -> Result<JsUnknown> {
+        let transition: engine::EngineSpaceFounderTransition = env.from_js_value(transition)?;
+        env.to_js_value(
+            &self
+                .inner
+                .accept_space_founder_transition(&transition)
                 .map_err(to_napi)?,
         )
     }
@@ -948,6 +972,10 @@ pub fn verify_space_genesis(env: Env, genesis: JsUnknown) -> Result<String> {
 /// ⚡⚡ **`succession` is what keeps a name on a Space whose founder moved.** A revision below a
 /// transition's pin is measured against the key that held the Space when it was written; one at or
 /// above it needs the successor. ⚠ An empty list where transitions exist authorises a retired key.
+///
+/// ⛔⛔ **A decision about the Space as it stands, so the succession must have caught up with the
+/// account.** A founder whose identity moved and whose Space has not followed holds a key the account
+/// retired: this refuses, and the history is read through `verifySpaceProfileHistorical`.
 #[napi(js_name = "verifySpaceProfile")]
 pub fn verify_space_profile(
     env: Env,
@@ -964,6 +992,37 @@ pub fn verify_space_profile(
     let identity: Vec<engine::EngineIdentityRecord> = env.from_js_value(identity)?;
     engine::verify_space_profile(&profile, &genesis, policy.as_ref(), &succession, &identity)
         .map_err(to_napi)
+}
+
+/// Whether a display revision is admissible as **history** — one the settled succession dates to
+/// before a pin, and which therefore stands whatever the founder's identity has done since.
+///
+/// ⚡⚡ **A separate call because it answers a separate question.** *What is this Space called now*
+/// needs the key in force to be the account's; *what did its founder write while they held it* does
+/// not. ⛔ A revision at or above the last pin, and every revision of a Space holding no transition,
+/// is one nothing can place on either side of the handover — refused here too.
+#[napi(js_name = "verifySpaceProfileHistorical")]
+pub fn verify_space_profile_historical(
+    env: Env,
+    profile: JsUnknown,
+    genesis: JsUnknown,
+    policy: JsUnknown,
+    succession: JsUnknown,
+    identity: JsUnknown,
+) -> Result<()> {
+    let profile: engine::EngineSpaceProfile = env.from_js_value(profile)?;
+    let genesis: engine::EngineSpaceGenesis = env.from_js_value(genesis)?;
+    let policy: Option<engine::EngineSpacePolicy> = env.from_js_value(policy)?;
+    let succession: Vec<engine::EngineSpaceFounderTransition> = env.from_js_value(succession)?;
+    let identity: Vec<engine::EngineIdentityRecord> = env.from_js_value(identity)?;
+    engine::verify_space_profile_historical(
+        &profile,
+        &genesis,
+        policy.as_ref(),
+        &succession,
+        &identity,
+    )
+    .map_err(to_napi)
 }
 
 /// Whether a display record is a well-formed profile signed by the key it carries, and which Space it
