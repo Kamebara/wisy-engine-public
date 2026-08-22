@@ -12,7 +12,7 @@ const AT: &str = "2026-08-21T00:00:00.000Z";
 /// derives, and hands on one wrap of a scoped key.
 fn alice() -> (Account, EngineKeyring) {
     let engine = engine(ALICE, 1);
-    let keyring = engine.address_account_key(None, &[]).unwrap();
+    let keyring = engine.address_account_key(None, &[], &[], NOW).unwrap();
     (engine, keyring)
 }
 
@@ -88,7 +88,12 @@ fn a_second_device_is_taken_in_and_receives_the_identity() {
     // ⚡ And from here on the phone is an ordinary addressee: the laptop re-publishes the keyring with
     // the new package in it, and the device seed that never left the phone opens the account key.
     let addressed = laptop
-        .address_account_key(Some(&keyring), std::slice::from_ref(&enrollment.key))
+        .address_account_key(
+            Some(&keyring),
+            std::slice::from_ref(&enrollment.key),
+            &[],
+            NOW,
+        )
         .unwrap();
     // ⓘ The version did not move — nobody was dropped, so nobody has anything to un-learn.
     assert_eq!(addressed.version, keyring.version);
@@ -268,7 +273,9 @@ fn a_keyring_that_is_not_this_accounts_seals_nothing() {
     let (laptop, keyring) = alice();
     let record = published(&laptop, vec![], &keyring);
     let proposal = begin_device_enrollment(ALICE, "phone", NOW).unwrap();
-    let stranger = engine(ALICE, 2).address_account_key(None, &[]).unwrap();
+    let stranger = engine(ALICE, 2)
+        .address_account_key(None, &[], &[], NOW)
+        .unwrap();
 
     assert_eq!(
         laptop
@@ -308,11 +315,13 @@ fn a_withdrawn_device_stops_reaching_the_account_key() {
     let phone = enrollment.key.clone();
 
     let both = laptop
-        .address_account_key(Some(&first), std::slice::from_ref(&phone))
+        .address_account_key(Some(&first), std::slice::from_ref(&phone), &[], NOW)
         .unwrap();
     assert_eq!(both.version, first.version);
 
-    let without = laptop.address_account_key(Some(&both), &[]).unwrap();
+    let without = laptop
+        .address_account_key(Some(&both), &[], &[], NOW)
+        .unwrap();
     assert_eq!(without.version, both.version + 1);
     assert!(without.devices.is_empty());
 

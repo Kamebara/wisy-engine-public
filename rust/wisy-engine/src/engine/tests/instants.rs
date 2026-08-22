@@ -32,6 +32,7 @@ fn minting(
         policy: open_policy(),
         members,
         admissions: vec![],
+        renewals: vec![],
     })
 }
 

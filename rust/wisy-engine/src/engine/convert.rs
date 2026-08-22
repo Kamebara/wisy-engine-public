@@ -47,10 +47,93 @@ pub(super) fn to_device_packages(keys: &[EngineDeviceKey]) -> Result<Vec<DeviceK
                 not_after: d.not_after,
                 created_at: d.created_at,
                 revoked_at: d.revoked_at,
-                signature: to_array::<64>(&d.signature, "device signature must be 64 bytes")?,
+                attested_by: Attestation::Identity(to_array::<64>(
+                    &d.signature,
+                    "device signature must be 64 bytes",
+                )?),
             })
         })
         .collect()
+}
+
+/// The successions an account publishes, read into the protocol's own type.
+///
+/// ⓘ Nothing is verified here — [`wisy_protocol::renewal::resolve`] is the one place that judges a
+/// succession, and a converter that also checked would be a second answer to the same question.
+pub(super) fn to_renewals(links: &[EngineDeviceRenewal]) -> Result<Vec<DeviceRenewal>> {
+    links
+        .iter()
+        .map(|r| {
+            Ok(DeviceRenewal {
+                did: r.did.clone(),
+                device_id: r.device_id.clone(),
+                predecessor_key_id: r.predecessor_key_id.clone(),
+                ecdh_public: to_array::<65>(
+                    &r.ecdh_public,
+                    "a successor's ecdh public must be 65 bytes",
+                )?,
+                mlkem_public: r.mlkem_public.clone(),
+                signing_public: to_array::<32>(
+                    &r.signing_public,
+                    "a successor's signing public must be 32 bytes",
+                )?,
+                created_at: r.created_at,
+                by_predecessor: to_array::<64>(
+                    &r.by_predecessor,
+                    "a predecessor's endorsement must be 64 bytes",
+                )?,
+                by_successor: to_array::<64>(
+                    &r.by_successor,
+                    "a successor's countersignature must be 64 bytes",
+                )?,
+            })
+        })
+        .collect()
+}
+
+pub(super) fn to_engine_renewal(link: &DeviceRenewal) -> EngineDeviceRenewal {
+    EngineDeviceRenewal {
+        did: link.did.clone(),
+        device_id: link.device_id.clone(),
+        predecessor_key_id: link.predecessor_key_id.clone(),
+        ecdh_public: link.ecdh_public.to_vec(),
+        mlkem_public: link.mlkem_public.clone(),
+        signing_public: link.signing_public.to_vec(),
+        created_at: link.created_at,
+        by_predecessor: link.by_predecessor.to_vec(),
+        by_successor: link.by_successor.to_vec(),
+    }
+}
+
+/// A refusal from [`wisy_protocol::renewal`], as the sentence a person is shown.
+pub(super) fn renewal_refused(refusal: RenewalRefusal) -> EngineError {
+    EngineError::Invalid(match refusal {
+        RenewalRefusal::UnknownPredecessor(_) => {
+            "this renewal succeeds a key this account does not publish"
+        }
+        RenewalRefusal::WrongDevice(_) => {
+            "this renewal carries a different device forward from the key it names"
+        }
+        RenewalRefusal::PredecessorNotLive(_) => {
+            "the key that signed this renewal was not live when it signed it"
+        }
+        RenewalRefusal::TooEarly { .. } => {
+            "this renewal was made before its predecessor was due to be succeeded"
+        }
+        RenewalRefusal::InstantUnrepresentable(_) => {
+            "this renewal names an instant this protocol cannot carry"
+        }
+        RenewalRefusal::NotSignedByThePredecessor(_) => {
+            "this renewal is not signed by the key it says it succeeds"
+        }
+        RenewalRefusal::NotSignedByTheSuccessor(_) => {
+            "nobody proved they hold the key this renewal authorises"
+        }
+        RenewalRefusal::ChainTooLong(_) => {
+            "this device's succession is longer than a reader will walk"
+        }
+        RenewalRefusal::TooManyKeys(_) => "this account publishes more keys than a reader holds",
+    })
 }
 
 pub(super) fn to_engine_device_key(pkg: &DeviceKeyPackage) -> EngineDeviceKey {
@@ -65,7 +148,13 @@ pub(super) fn to_engine_device_key(pkg: &DeviceKeyPackage) -> EngineDeviceKey {
         not_after: pkg.not_after,
         created_at: pkg.created_at,
         revoked_at: pkg.revoked_at,
-        signature: pkg.signature.to_vec(),
+        // ⓘ Only an identity-attested package is ever published in a record, so this converter is
+        // only ever handed one. A renewed key crosses as its own `EngineDeviceRenewal`.
+        signature: pkg
+            .attested_by
+            .identity_signature()
+            .map(|s| s.to_vec())
+            .unwrap_or_default(),
     }
 }
 

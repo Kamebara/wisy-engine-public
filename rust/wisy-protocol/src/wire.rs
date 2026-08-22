@@ -32,10 +32,10 @@ use crate::framing::{transcript, Reader, Writer};
 use crate::identity::Fingerprints;
 use crate::info::{
     admissions_domain, archive_body_domain, archive_entry_domain, branch_id_domain,
-    device_claims_domain, device_key_domain, device_key_id_domain, device_wraps_domain,
-    enrollment_claim_domain, epoch_bundle_domain, epoch_ref_body_domain, epoch_ref_key_info,
-    fork_vote_domain, fork_withdrawal_domain, identity_domain, identity_record_id_domain,
-    identity_rotation_domain,
+    device_claims_domain, device_key_domain, device_key_id_domain, device_renewal_domain,
+    device_wraps_domain, enrollment_claim_domain, epoch_bundle_domain, epoch_ref_body_domain,
+    epoch_ref_key_info, fork_vote_domain, fork_withdrawal_domain, identity_domain,
+    identity_record_id_domain, identity_rotation_domain,
 };
 use crate::policy::{Policy, RULES_VERSION_ROTATING_GATE};
 use crate::transition::Admission;
@@ -711,6 +711,31 @@ pub fn device_key_signing_transcript(h: &DeviceKeyHeader) -> Vec<u8> {
     transcript(device_key_domain())
         .text(h.did)
         .text(h.device_id)
+        .field(h.ecdh_public)
+        .field(h.mlkem_public)
+        .field(h.signing_public)
+        .u64(h.not_before)
+        .u64(h.not_after)
+        .u64(h.created_at)
+        .into_bytes()
+}
+
+/// The canonical bytes a device-key **renewal** is signed over, by both keys.
+///
+/// ⚡⚡ **The package's own transcript plus the predecessor it succeeds, under a different head.** The
+/// same fields, so a renewed key's id is derived exactly as every other key id is and every path
+/// downstream stays one path; the extra field, so a signature made about one succession can never be
+/// replayed as a signature about another; the different head, so a renewal can never be presented as
+/// a package and vice versa even where the two happened to share every field.
+///
+/// ⛔ `predecessor_key_id` is a key id and therefore a hash of the predecessor's whole signed
+/// contents — naming it binds the body, so a renewal cannot be re-pointed at a different key that
+/// merely calls itself the same thing.
+pub fn device_renewal_transcript(h: &DeviceKeyHeader, predecessor_key_id: &str) -> Vec<u8> {
+    transcript(device_renewal_domain())
+        .text(h.did)
+        .text(h.device_id)
+        .text(predecessor_key_id)
         .field(h.ecdh_public)
         .field(h.mlkem_public)
         .field(h.signing_public)

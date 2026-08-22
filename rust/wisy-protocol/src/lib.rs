@@ -36,6 +36,7 @@ pub mod passphrase;
 pub mod policy;
 pub mod quote;
 pub mod refs;
+pub mod renewal;
 pub mod sealing;
 pub mod self_index;
 pub mod space;

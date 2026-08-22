@@ -34,7 +34,7 @@ use wisy_protocol::coverage::{
     ResolvedIdentity, VerifiedCoverage,
 };
 use wisy_protocol::delegation;
-use wisy_protocol::device::{self, DeviceKeyPackage, DeviceKeyPair};
+use wisy_protocol::device::{self, Attestation, DeviceKeyPackage, DeviceKeyPair};
 use wisy_protocol::dna;
 use wisy_protocol::epoch::{
     epoch_key_commitment, generate_epoch_key, unwrap_epoch_key_for_device,
@@ -59,6 +59,7 @@ use wisy_protocol::policy::{
     RULES_VERSION_ROTATING_GATE,
 };
 use wisy_protocol::refs::{self, derive_branch_tag, derive_channel_tag};
+use wisy_protocol::renewal::{self, DeviceRenewal, RenewalRefusal};
 use wisy_protocol::sealing;
 use wisy_protocol::self_index;
 use wisy_protocol::transition::{self, Admission, EpochView, Refusal, TransitionDelta};
@@ -73,14 +74,14 @@ use crate::types::{
     EngineAcceptParams, EngineAcceptedEpoch, EngineAccountKeyWrap, EngineAdmission,
     EngineAdmitCapability, EngineBranchRoute, EngineBundle, EngineChannelHead,
     EngineChannelIdentity, EngineDeviceKey, EngineDeviceKeyMint, EngineDeviceList,
-    EngineDeviceSnapshot, EngineDna, EngineEncryptedRef, EngineEnrolled, EngineEnrollment,
-    EngineEnrollmentClaim, EngineEnrollmentGrant, EngineEnrollmentProposal, EngineEpochRef,
-    EngineFingerprints, EngineForkStatement, EngineGate, EngineGateSecrets, EngineIdentityRecord,
-    EngineKeyring, EngineMember, EngineMemberSetEntry, EngineNotWrapped, EnginePolicy,
-    EngineProvisionParams, EngineRebase, EngineRecoveryFault, EngineRedemption,
-    EngineResolvedIdentity, EngineRevocation, EngineRotationProof, EngineSealedCode,
-    EngineSealedField, EngineSealedMessage, EngineSealedQuote, EngineSeqFloor, EngineShadowSeal,
-    EngineTransitionDelta, EngineWrappedKey,
+    EngineDeviceRenewal, EngineDeviceRenewalMint, EngineDeviceSnapshot, EngineDna,
+    EngineEncryptedRef, EngineEnrolled, EngineEnrollment, EngineEnrollmentClaim,
+    EngineEnrollmentGrant, EngineEnrollmentProposal, EngineEpochRef, EngineFingerprints,
+    EngineForkStatement, EngineGate, EngineGateSecrets, EngineIdentityRecord, EngineKeyring,
+    EngineMember, EngineMemberSetEntry, EngineNotWrapped, EnginePolicy, EngineProvisionParams,
+    EngineRebase, EngineRecoveryFault, EngineRedemption, EngineResolvedIdentity, EngineRevocation,
+    EngineRotationProof, EngineSealedCode, EngineSealedField, EngineSealedMessage,
+    EngineSealedQuote, EngineSeqFloor, EngineShadowSeal, EngineTransitionDelta, EngineWrappedKey,
 };
 
 /// A session authority, the device keys it can open wraps with, and the epoch keys it holds.
@@ -437,6 +438,7 @@ impl Engine {
     /// fetches the other two. Nothing about the session is durable state a host could tamper with.
     pub fn from_device_key(
         published: &EngineIdentityRecord,
+        renewals: &[EngineDeviceRenewal],
         key_id: &str,
         device_seed: &[u8],
         published_keyring: &EngineKeyring,
@@ -445,7 +447,7 @@ impl Engine {
         let ring = to_keyring(published_keyring)?;
         keyring::check_currentness(&ring, keyring::stated_version(published.key_version))
             .map_err(|r| EngineError::Invalid(r.reason()))?;
-        Self::on_device(published, key_id, device_seed, now_ms, |pair| {
+        Self::on_device(published, renewals, key_id, device_seed, now_ms, |pair| {
             keyring::open_for_device(pair, &published.did, key_id, &ring)
                 .map_err(|r| EngineError::Invalid(r.reason()))
         })
@@ -470,15 +472,23 @@ impl Engine {
         now_ms: u64,
     ) -> Result<Self> {
         let enrolled = complete_device_enrollment(staged_seed, claim, grant, published, now_ms)?;
-        Self::on_device(published, &enrolled.key_id, staged_seed, now_ms, |pair| {
-            open_enrollment_key(pair, claim, grant)
-        })
+        // ⓘ No successions: an arriving device's key was minted by the account seconds ago, so there
+        // is nothing for it to have carried forward from.
+        Self::on_device(
+            published,
+            &[],
+            &enrolled.key_id,
+            staged_seed,
+            now_ms,
+            |pair| open_enrollment_key(pair, claim, grant),
+        )
     }
 
     /// The checks and the construction both device constructors share; `key` is where the account key
     /// comes from, which is the only thing that differs between them.
     fn on_device(
         published: &EngineIdentityRecord,
+        renewals: &[EngineDeviceRenewal],
         key_id: &str,
         device_seed: &[u8],
         now_ms: u64,
@@ -494,16 +504,20 @@ impl Engine {
             "identity signing public must be 32 bytes",
         )?;
 
-        let listed = published
-            .device_keys
-            .iter()
-            .find(|d| d.key_id == key_id)
+        // ⚡⚡ **The record's own keys, plus the ones they carried themselves forward to.** A device
+        // that has renewed is not in the identity record under its current key and never will be —
+        // that is what a succession is — so a session that looked only at the record would refuse to
+        // reload the very device the renewal was for.
+        let mut published_keys = to_device_packages(&published.device_keys)?;
+        published_keys.extend(
+            renewal::resolve(&published_keys, &to_renewals(renewals)?).map_err(renewal_refused)?,
+        );
+        let package = published_keys
+            .into_iter()
+            .find(|p| p.key_id == key_id)
             .ok_or(EngineError::Invalid(
                 "this account's identity record does not list this device key",
             ))?;
-        let package = to_device_packages(std::slice::from_ref(listed))?
-            .pop()
-            .expect("one package in, one package out");
         if !package.is_live_at(now_ms) {
             return Err(EngineError::Invalid(
                 "this device's endorsement has been revoked or has expired, so it cannot act for \

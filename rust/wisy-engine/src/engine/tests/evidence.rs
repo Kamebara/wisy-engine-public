@@ -153,6 +153,7 @@ pub(super) fn rotate(
         EngineResolvedIdentity {
             record,
             chain: Vec::new(),
+            renewals: Vec::new(),
         },
     )
 }
@@ -508,6 +509,7 @@ fn an_identity_this_engine_anchored_holds_in_every_channel() {
             policy: default_policy(),
             members: vec![mm.clone(), forged, bm],
             admissions: vec![],
+            renewals: vec![],
         })
         .unwrap();
     assert_eq!(

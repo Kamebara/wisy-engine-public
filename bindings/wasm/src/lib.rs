@@ -16,13 +16,13 @@ use wasm_bindgen::prelude::*;
 
 use wisy_engine::{
     self as engine, EngineAcceptParams, EngineBundle, EngineChannelIdentity, EngineDeviceKey,
-    EngineDeviceList, EngineEncryptedRef, EngineEnrollmentClaim, EngineEnrollmentGrant,
-    EngineEpochRef, EngineForkStatement, EngineIdentityRecord, EngineKeyring, EngineMember,
-    EngineProvisionParams, EngineRotationProof, EngineSealedField, EngineSealedGateSeed,
-    EngineSealedMessage, EngineSharedEpoch, EngineSignedCapability, EngineSpaceAuthorityFloor,
-    EngineSpaceFounderTransition, EngineSpaceFounderTransitionDraft, EngineSpaceGenesis,
-    EngineSpacePolicy, EngineSpacePolicyDraft, EngineSpaceProfile, EngineSpaceProfileDraft,
-    MAX_INSTANT,
+    EngineDeviceList, EngineDeviceRenewal, EngineEncryptedRef, EngineEnrollmentClaim,
+    EngineEnrollmentGrant, EngineEpochRef, EngineForkStatement, EngineIdentityRecord,
+    EngineKeyring, EngineMember, EngineProvisionParams, EngineRotationProof, EngineSealedField,
+    EngineSealedGateSeed, EngineSealedMessage, EngineSharedEpoch, EngineSignedCapability,
+    EngineSpaceAuthorityFloor, EngineSpaceFounderTransition, EngineSpaceFounderTransitionDraft,
+    EngineSpaceGenesis, EngineSpacePolicy, EngineSpacePolicyDraft, EngineSpaceProfile,
+    EngineSpaceProfileDraft, MAX_INSTANT,
 };
 
 fn to_js<T: serde::Serialize>(value: &T) -> Result<JsValue, JsError> {
@@ -85,25 +85,59 @@ impl WasmEngine {
     ///
     /// ⓘ Everything it needs is re-fetchable, so a reload is this call again: keep the device seed and
     /// its key id, fetch the record and the keyring, and the session comes back.
+    ///
+    /// ⚡ `renewals` is the successions this account publishes beside its record. A device that has
+    /// carried itself forward is **not** in the record under its current key — that is what a
+    /// succession is — so a reload that left this out would refuse the very device the renewal was
+    /// for. Pass `[]` on an account that has never renewed anything.
     #[wasm_bindgen(js_name = fromDeviceKey)]
     pub fn from_device_key(
         published: JsValue,
+        renewals: JsValue,
         key_id: String,
         device_seed: &[u8],
         keyring: JsValue,
         now_ms: f64,
     ) -> Result<WasmEngine, JsError> {
         let published: EngineIdentityRecord = from_js(published)?;
+        let renewals: Vec<EngineDeviceRenewal> = from_js(renewals)?;
         let keyring: EngineKeyring = from_js(keyring)?;
         Ok(WasmEngine {
             inner: engine::Engine::from_device_key(
                 &published,
+                &renewals,
                 &key_id,
                 device_seed,
                 &keyring,
                 now_ms as u64,
             )?,
         })
+    }
+
+    /// Carry **this** device's key forward, without asking the account for anything.
+    ///
+    /// ⚡⚡ **A device may succeed itself and may not introduce anybody**, and the difference is
+    /// structural: one succession, of the key this session already holds, under the same stable
+    /// device id, signed by both halves. ⛔ Revoking the identity-signed key it descends from still
+    /// kills every successor it ever signed.
+    ///
+    /// ⚠⚠ **Store `seed` under `keyId` before publishing `renewal`.** A published succession whose
+    /// seed was lost is a key every peer starts wrapping to and nobody can open, which reads from the
+    /// inside exactly like the conversation going quiet.
+    #[wasm_bindgen(js_name = renewDeviceKey)]
+    pub fn renew_device_key(
+        &mut self,
+        published: JsValue,
+        renewals: JsValue,
+        created_at: f64,
+    ) -> Result<JsValue, JsError> {
+        let published: EngineIdentityRecord = from_js(published)?;
+        let renewals: Vec<EngineDeviceRenewal> = from_js(renewals)?;
+        to_js(
+            &self
+                .inner
+                .renew_device_key(&published, &renewals, instant(created_at)?)?,
+        )
     }
 
     /// Finish the enrollment ceremony **and open the session it produced**, in one call.
@@ -230,19 +264,27 @@ impl WasmEngine {
     ///
     /// ⚠⚠ A new version does not reach back: what a withdrawn device already opened stays open, and
     /// epoch keys already delivered to it are rotated per channel, separately and visibly.
+    ///
+    /// ⚡ `renewals` keeps a device that succeeded itself addressed: its renewed key is not in the
+    /// record, so a keyring built from the record alone would rotate the account key away from a
+    /// browser doing exactly what it was designed to do.
     #[wasm_bindgen(js_name = addressAccountKey)]
     pub fn address_account_key(
         &self,
         current: JsValue,
         recipients: JsValue,
+        renewals: JsValue,
+        now_ms: f64,
     ) -> Result<JsValue, JsError> {
         let current: Option<EngineKeyring> = from_js(current)?;
         let recipients: Vec<EngineDeviceKey> = from_js(recipients)?;
-        to_js(
-            &self
-                .inner
-                .address_account_key(current.as_ref(), &recipients)?,
-        )
+        let renewals: Vec<EngineDeviceRenewal> = from_js(renewals)?;
+        to_js(&self.inner.address_account_key(
+            current.as_ref(),
+            &recipients,
+            &renewals,
+            instant(now_ms)?,
+        )?)
     }
 
     /// Every branch of one channel whose root this session holds — what a history transfer is chosen
@@ -305,15 +347,18 @@ impl WasmEngine {
         &self,
         current: JsValue,
         keyring: JsValue,
+        renewals: JsValue,
         key_id: &str,
         revoked_at: f64,
         created_at: &str,
     ) -> Result<JsValue, JsError> {
         let current: EngineIdentityRecord = from_js(current)?;
         let keyring: EngineKeyring = from_js(keyring)?;
+        let renewals: Vec<EngineDeviceRenewal> = from_js(renewals)?;
         to_js(&self.inner.revoke_device(
             &current,
             &keyring,
+            &renewals,
             key_id,
             revoked_at as u64,
             created_at,
@@ -1650,6 +1695,7 @@ mod tests {
             },
             members,
             admissions: vec![],
+            renewals: vec![],
         }
     }
 
@@ -2132,6 +2178,7 @@ mod tests {
         EngineResolvedIdentity {
             record: serde_wasm_bindgen::from_value(record).unwrap(),
             chain: Vec::new(),
+            renewals: Vec::new(),
         }
     }
 
@@ -2162,6 +2209,8 @@ mod tests {
                 .address_account_key(
                     JsValue::UNDEFINED,
                     to_js(&Vec::<EngineDeviceKey>::new()).unwrap(),
+                    to_js(&Vec::<EngineDeviceRenewal>::new()).unwrap(),
+                    NOW,
                 )
                 .unwrap(),
         )
@@ -2205,6 +2254,8 @@ mod tests {
                 .address_account_key(
                     to_js(&first_ring).unwrap(),
                     to_js(&vec![enrollment.key.clone()]).unwrap(),
+                    to_js(&Vec::<EngineDeviceRenewal>::new()).unwrap(),
+                    NOW,
                 )
                 .unwrap(),
         )
@@ -2246,6 +2297,7 @@ mod tests {
         // ⚡ A reload is the same two stored values plus the two published documents.
         let again = WasmEngine::from_device_key(
             after,
+            to_js(&Vec::<EngineDeviceRenewal>::new()).unwrap(),
             enrollment.key.key_id.clone(),
             &proposal.seed,
             to_js(&keyring).unwrap(),

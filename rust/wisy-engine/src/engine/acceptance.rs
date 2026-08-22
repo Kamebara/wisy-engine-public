@@ -506,7 +506,17 @@ pub(super) fn verify_readings(
             },
         );
 
-        let packages = to_device_packages(&exhibit.record.device_keys)?;
+        let mut packages = to_device_packages(&exhibit.record.device_keys)?;
+        // ⚡⚡ **The successions folded in beside the record, and judged at the epoch's own instant.**
+        // A device that carried itself forward is still one of this account's devices — the whole
+        // point is that it does not have to ask — so its renewed key belongs in exactly the two sets
+        // below, wrapped for like every other live key and admitted to sign like every other one.
+        // ⛔ And revoking the identity-signed root the succession descends from removes all of them
+        // at once, which is why this cannot be a separate list some later rule has to remember.
+        packages.extend(
+            renewal::resolve(&packages, &to_renewals(&exhibit.renewals)?)
+                .map_err(renewal_refused)?,
+        );
         let live = packages
             .iter()
             .filter(|p| p.is_live_at(created_at))

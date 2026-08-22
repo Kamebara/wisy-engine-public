@@ -643,6 +643,19 @@ pub const LABELS: &[Label] = &[
         introduced_in: 5,
         retired_in: None,
     },
+    // ⚡⚡ The same fields as `device-key` under a second head, and the head is the whole separation:
+    // a renewal names a predecessor and is signed by two device keys, where a package names nobody
+    // and is signed by the identity. Two documents that can share every field must never share a
+    // head, or one signature serves as the other. See [`crate::renewal`].
+    Label {
+        name: "device-renewal",
+        head: "wisy|v5|device-renewal",
+        feeds: Feeds::Transcript,
+        purpose: "the bytes a device key's succession is signed over, by both keys (crate::wire)",
+        inputs: &[],
+        introduced_in: 5,
+        retired_in: None,
+    },
     Label {
         name: "device-key-id",
         head: "wisy|v5|device-key-id",
@@ -1342,6 +1355,11 @@ pub fn identity_fingerprint_domain() -> &'static str {
 /// Head of the transcript a device key package's own signature covers.
 pub fn device_key_domain() -> &'static str {
     domain("device-key")
+}
+
+/// Head of the transcript a device key's succession is signed over, by both keys.
+pub fn device_renewal_domain() -> &'static str {
+    domain("device-renewal")
 }
 
 /// Head of the transcript an enrollment claim's signature covers.

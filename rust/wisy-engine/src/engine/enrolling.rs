@@ -156,12 +156,29 @@ impl Engine {
     /// ⛔ Identity-only, and structurally so: every version has to be sealed to the account's own
     /// scalar as well as to the devices, or a DNA restore would find an index it cannot open. A device
     /// has no scalar, so it cannot produce a keyring even if it wanted to.
+    /// ⚡⚡ **`renewals` is why a device that succeeded itself does not silently lose its reach.** A
+    /// renewed key is not in the identity record and never will be, so a keyring addressed only from
+    /// the record would stop addressing the very device the succession was for — the account key
+    /// would rotate away underneath a browser that is doing exactly what it was designed to do. ⓘ
+    /// Resolved here at `now_ms` by the same rule every reader uses.
     pub fn address_account_key(
         &self,
         current: Option<&EngineKeyring>,
         recipients: &[EngineDeviceKey],
+        renewals: &[EngineDeviceRenewal],
+        now_ms: u64,
     ) -> Result<EngineKeyring> {
-        let packages = to_device_packages(recipients)?;
+        let roots = to_device_packages(recipients)?;
+        // ⚡⚡ **Resolved against every key the record names, then filtered to the live ones — in that
+        // order.** A withdrawn key is exactly the predecessor a succession names, so resolving
+        // against an already-filtered list refuses the whole call with *this renewal succeeds a key
+        // this account does not publish*, which is a true sentence about the wrong subject: nothing
+        // is wrong with the renewal, its parent has simply been withdrawn. ⇒ the succession resolves
+        // and is then dropped by the same liveness rule everything else here is dropped by.
+        let mut packages = roots.clone();
+        packages
+            .extend(renewal::resolve(&roots, &to_renewals(renewals)?).map_err(renewal_refused)?);
+        packages.retain(|p| p.is_live_at(now_ms));
         let scalar = self.as_account()?.ecdh().scalar_bytes();
         let ring = match current {
             None => keyring::rotate(&self.did, &scalar, keyring::LEGACY_VERSION, &packages)?.1,
@@ -180,6 +197,91 @@ impl Engine {
             }
         };
         Ok(to_engine_keyring(&ring))
+    }
+
+    /// Carry **this** device's key forward, without asking the account for anything.
+    ///
+    /// ⚡⚡ **The one thing a device may do that touches which keys exist, and it is not an
+    /// exception to [`wisy_protocol::delegation`]'s refusal.** That refusal is about signing device
+    /// key *packages* — the power to authorise **any** device, which would make a compromise
+    /// permanent. This signs one succession of the key it already holds, under the same stable
+    /// device id, and introduces nobody. See [`wisy_protocol::renewal`] for the seven rules that make
+    /// the difference structural rather than a matter of intent.
+    ///
+    /// ⛔⛔ **Revocation still stands above it.** Withdrawing the identity-signed key this session
+    /// descends from kills every successor it ever signed, at the same instant, however long the
+    /// succession had grown.
+    ///
+    /// ⚠⚠ **The seed comes back and the host must store it before publishing the succession.** A
+    /// published renewal whose seed was lost is a key every peer will start wrapping to and nobody
+    /// can open — which reads, from the inside, exactly like the channel going quiet.
+    ///
+    /// ⓘ The successor is **installed** here as well as returned, so the wraps addressed to it open
+    /// from the moment it is published. What the session goes on *acting* under is still the key it
+    /// opened with, until it is reloaded under the new id — the two are the same device and both are
+    /// live, so nothing is owed in between.
+    pub fn renew_device_key(
+        &mut self,
+        published: &EngineIdentityRecord,
+        renewals: &[EngineDeviceRenewal],
+        created_at: u64,
+    ) -> Result<EngineDeviceRenewalMint> {
+        let key_id = self.acting_key_id().ok_or(EngineError::Invalid(
+            "this session is the account itself, which has no device key to carry forward — mint a \
+             device key instead",
+        ))?;
+        writes_a_readable_instant(
+            created_at.saturating_add(device::DEVICE_KEY_LIFETIME_MS),
+            "a device key is renewed at an instant this protocol can carry",
+        )?;
+        if published.did != self.did {
+            return Err(EngineError::Invalid(
+                "that identity record belongs to a different account",
+            ));
+        }
+        verify_identity_record(published)?;
+
+        // ⚡ The predecessor is looked up in the resolved set rather than the record, so the second
+        // renewal of a device works exactly as the first one did.
+        let mut packages = to_device_packages(&published.device_keys)?;
+        packages
+            .extend(renewal::resolve(&packages, &to_renewals(renewals)?).map_err(renewal_refused)?);
+        let predecessor =
+            packages
+                .into_iter()
+                .find(|p| p.key_id == key_id)
+                .ok_or(EngineError::Invalid(
+                    "this account does not publish the key this session is acting under",
+                ))?;
+
+        let (successor, seed) = DeviceKeyPair::generate()?;
+        // ⓘ The predecessor pair is this engine's own — the one it opened with — so the endorsement
+        // is made by a key that never leaves and the private half of neither side travels.
+        let signing = self.device_keys.get(&key_id).ok_or(EngineError::Invalid(
+            "this session does not hold the private half of the key it acts under",
+        ))?;
+        let link = renewal::renew(&predecessor, signing, &successor, created_at);
+
+        // ⛔ Verified before it is installed or returned, by the same function every peer will run.
+        // A succession this engine would have to be talked into believing is one no reader will.
+        let resolved = renewal::resolve(
+            std::slice::from_ref(&predecessor),
+            std::slice::from_ref(&link),
+        )
+        .map_err(renewal_refused)?
+        .pop()
+        .ok_or(EngineError::Invalid(
+            "this renewal resolves to no key, so it would authorise nothing",
+        ))?;
+
+        self.load_device_key(&resolved.key_id, seed.as_slice())?;
+        Ok(EngineDeviceRenewalMint {
+            seed: seed.as_slice().to_vec(),
+            renewal: to_engine_renewal(&link),
+            key_id: resolved.key_id,
+            not_before: resolved.not_before,
+            not_after: resolved.not_after,
+        })
     }
 
     /// Withdraw one device: the record that says so and the keyring that stops addressing it, built
@@ -208,6 +310,7 @@ impl Engine {
         &self,
         current: &EngineIdentityRecord,
         keyring: &EngineKeyring,
+        renewals: &[EngineDeviceRenewal],
         key_id: &str,
         revoked_at: u64,
         created_at: &str,
@@ -240,16 +343,11 @@ impl Engine {
             })
             .collect();
 
-        // ⚡ The recipients are derived from the same list, at the same instant, by the same rule the
-        // epoch minter is held to — so a device cannot be current for traffic and stale for its own
-        // index.
-        let live: Vec<EngineDeviceKey> = to_device_packages(&keys)?
-            .iter()
-            .zip(keys.iter())
-            .filter(|(package, _)| package.is_live_at(revoked_at))
-            .map(|(_, key)| key.clone())
-            .collect();
-        let next = self.address_account_key(Some(keyring), &live)?;
+        // ⚡ The whole list, at the withdrawal's own instant: `address_account_key` resolves the
+        // successions against it and then drops whatever is not live, which is one liveness rule
+        // rather than two that can disagree. ⛔ Filtering here first would hide the withdrawn key
+        // from the succession that names it, and the call would refuse instead of withdrawing.
+        let next = self.address_account_key(Some(keyring), &keys, renewals, revoked_at)?;
         if next.version == keyring.version {
             return Err(EngineError::Invalid(
                 "that device is already withdrawn, so nothing here would change",

@@ -653,6 +653,7 @@ const TRANSCRIPT_HEADS: Record<string, string> = {
   'identity-rotation': 'wisy|v5|identity-rotation',
   'identity-fingerprint': 'wisy|v5|identity-fingerprint',
   'device-key': 'wisy|v5|device-key',
+  'device-renewal': 'wisy|v5|device-renewal',
   'device-key-id': 'wisy|v5|device-key-id',
   'enrollment-claim': 'wisy|v5|enrollment-claim',
   'branch-id': 'wisy|v5|branch-id',

@@ -40,7 +40,7 @@ fn two_devices() -> TwoDevices {
     // ⓘ The account has to have a keyring before it can take anybody in: version 0 is the identity
     // scalar, and there is no such thing as addressing that to a device.
     let first = laptop
-        .address_account_key(None, std::slice::from_ref(&own))
+        .address_account_key(None, std::slice::from_ref(&own), &[], NOW)
         .unwrap();
     let before = publish(&laptop, vec![own.clone()], &first);
 
@@ -52,7 +52,12 @@ fn two_devices() -> TwoDevices {
     // ⚡ The publish order the ceremony forces: the package must be in the record before a wrap can be
     // addressed to it, so the record moves first and the keyring follows.
     let keyring = laptop
-        .address_account_key(Some(&first), &[own.clone(), enrollment.key.clone()])
+        .address_account_key(
+            Some(&first),
+            &[own.clone(), enrollment.key.clone()],
+            &[],
+            NOW,
+        )
         .unwrap();
     let record = publish(&laptop, vec![own.clone(), enrollment.key.clone()], &keyring);
 
@@ -192,7 +197,12 @@ fn a_device_may_not_change_what_the_account_is() {
     );
 
     // And publishing the account key, which needs the owner seal only the scalar can make.
-    assert_eq!(d.phone.address_account_key(None, &[]).unwrap_err(), refused);
+    assert_eq!(
+        d.phone
+            .address_account_key(None, &[], &[], NOW)
+            .unwrap_err(),
+        refused
+    );
 }
 
 #[test]
@@ -203,7 +213,8 @@ fn a_reload_is_the_same_two_stored_values_and_the_published_documents() {
     let d = two_devices();
     let sealed = d.phone.seal_self_index("at://alice/chan").unwrap();
 
-    let reloaded = Engine::from_device_key(&d.record, &d.key_id, &d.seed, &d.keyring, NOW).unwrap();
+    let reloaded =
+        Engine::from_device_key(&d.record, &[], &d.key_id, &d.seed, &d.keyring, NOW).unwrap();
     assert_eq!(reloaded.account_key_version(), d.keyring.version);
     assert_eq!(reloaded.acting_key_id().as_deref(), Some(d.key_id.as_str()));
     assert_eq!(
@@ -246,6 +257,7 @@ fn a_device_mints_an_epoch_and_a_stranger_accepts_it() {
         EngineResolvedIdentity {
             record: reading_of(&d.laptop, &am).record,
             chain: Vec::new(),
+            renewals: Vec::new(),
         },
         reading_of(&bob, &bm),
     ];
@@ -322,6 +334,7 @@ fn an_undeclared_bundle_is_refused_however_correctly_the_device_signed_it() {
         EngineResolvedIdentity {
             record: reading_of(&d.laptop, &am).record,
             chain: Vec::new(),
+            renewals: Vec::new(),
         },
         reading_of(&bob, &bm),
     ];
@@ -416,6 +429,31 @@ fn an_identity_record_that_carries_a_key_version_declares_the_rule_that_introduc
     verify_identity_record(&plain).unwrap();
 }
 
+/// A genesis mint at a stated instant, which is what a test about *outliving a window* needs — the
+/// shared helper fixes `createdAt` at `NOW`, and every liveness verdict is relative to it.
+fn provision_when(
+    minter: &mut Engine,
+    members: Vec<EngineMember>,
+    renewals: Vec<EngineDeviceRenewal>,
+    at: u64,
+) -> EngineBundle {
+    minter
+        .provision_epoch(EngineProvisionParams {
+            channel: chan(),
+            epoch_id: "chan_epoch_1".into(),
+            epoch_number: 1,
+            previous_epoch_id: None,
+            previous_member_set_hash: None,
+            previous_branch_id: None,
+            created_at: at,
+            policy: open_policy(),
+            members,
+            admissions: vec![],
+            renewals,
+        })
+        .unwrap()
+}
+
 /// Re-sign a bundle with the device key of `on`, so a test can change a signed field and still hand
 /// the verifier a document that is internally consistent.
 ///
@@ -453,6 +491,181 @@ fn resigned_by_device(bundle: EngineBundle, on: &Engine) -> EngineBundle {
 }
 
 #[test]
+fn a_device_carries_itself_past_its_own_expiry_and_the_session_reloads_under_the_new_key() {
+    // ⚡⚡ **The gap this closes.** Before it, an endorsed browser's authority simply ended on day 30
+    // and the way back was the whole two-screen ceremony again. Here the phone succeeds itself, the
+    // account is not asked for anything, and the session comes back under the new key at an instant
+    // the old one is already dead at.
+    let mut d = two_devices();
+    let due = NOW + wisy_protocol::device::DEVICE_KEY_ROTATE_AFTER_MS;
+    let mint = d.phone.renew_device_key(&d.record, &[], due).unwrap();
+
+    assert_ne!(mint.key_id, d.key_id);
+    assert_eq!(mint.not_before, due);
+    let past = d.key.not_after + 1;
+    assert!(mint.not_after > past, "the successor outlives its parent");
+
+    // ⚡ The keyring has to keep addressing it, or the account key rotates away underneath a browser
+    // doing exactly what it was designed to do.
+    let addressed = d
+        .laptop
+        .address_account_key(
+            Some(&d.keyring),
+            &[d.own.clone(), d.key.clone()],
+            std::slice::from_ref(&mint.renewal),
+            due,
+        )
+        .unwrap();
+
+    // ⇒ And the reload: the record is unchanged — a succession is not in it and never will be —
+    // so the renewal is what makes this key resolvable at all.
+    let back = Engine::from_device_key(
+        &d.record,
+        std::slice::from_ref(&mint.renewal),
+        &mint.key_id,
+        &mint.seed,
+        &addressed,
+        past,
+    )
+    .unwrap();
+    assert_eq!(back.did(), ALICE);
+    assert_eq!(back.acting_key_id().as_deref(), Some(mint.key_id.as_str()));
+    assert!(!back.is_account());
+
+    // ⛔ And without the succession the same reload finds nothing, which is the safe direction: a
+    // renewal that did not arrive reads as expired rather than as live.
+    assert!(
+        Engine::from_device_key(&d.record, &[], &mint.key_id, &mint.seed, &addressed, past)
+            .is_err()
+    );
+}
+
+#[test]
+fn a_renewed_device_keeps_minting_and_a_stranger_still_accepts_it() {
+    // ⚡⚡ The succession is worth nothing if the rest of the network does not resolve it. Bob has
+    // never heard of either key; what he is given is Alice's record and the succession beside it.
+    let mut d = two_devices();
+    let due = NOW + wisy_protocol::device::DEVICE_KEY_ROTATE_AFTER_MS;
+    let mint = d.phone.renew_device_key(&d.record, &[], due).unwrap();
+    let addressed = d
+        .laptop
+        .address_account_key(
+            Some(&d.keyring),
+            &[d.own.clone(), d.key.clone()],
+            std::slice::from_ref(&mint.renewal),
+            due,
+        )
+        .unwrap();
+    let past = d.key.not_after + 1;
+    let mut renewed = Engine::from_device_key(
+        &d.record,
+        std::slice::from_ref(&mint.renewal),
+        &mint.key_id,
+        &mint.seed,
+        &addressed,
+        past,
+    )
+    .unwrap();
+
+    let mut bob = engine("did:plc:bob", 2);
+    let bm = member_of(&mut bob, false);
+    let am = cited(
+        &d.laptop,
+        EngineMember {
+            did: ALICE.to_string(),
+            is_operator: true,
+            identity_record_id: String::new(),
+            identity_seq: 1,
+            device_keys: vec![d.own.clone(), d.key.clone()],
+        },
+    );
+    let resolved = vec![
+        EngineResolvedIdentity {
+            record: reading_of(&d.laptop, &am).record,
+            chain: Vec::new(),
+            renewals: vec![mint.renewal.clone()],
+        },
+        reading_of(&bob, &bm),
+    ];
+
+    let bundle = provision_when(
+        &mut renewed,
+        vec![am.clone(), bm.clone()],
+        vec![mint.renewal.clone()],
+        past,
+    );
+    assert_eq!(bundle.signing_public_key, mint.renewal.signing_public);
+    // ⓘ Bob holds no root here and that is honest rather than a failure: this instant is past the
+    // expiry of *every* key minted at `NOW`, Bob's own included, so the only live recipient in the
+    // world is the one that carried itself forward. What is asserted is the verdict — a stranger
+    // accepts an epoch signed by a key the account's record does not name, because the succession
+    // beside it says whose key that is.
+    accept(&mut bob, &bundle, resolved).unwrap();
+    assert!(bundle.device_wraps.iter().any(|w| w.key_id == mint.key_id));
+
+    // ⛔⛔ And with the succession withheld, the identical bundle is refused — the minter's key is one
+    // the account's record does not name, and a reader that took it on the bundle's own word would be
+    // taking the forger's word too.
+    let mut carol = engine("did:plc:carol", 3);
+    let without = vec![
+        EngineResolvedIdentity {
+            record: reading_of(&d.laptop, &am).record,
+            chain: Vec::new(),
+            renewals: Vec::new(),
+        },
+        reading_of(&bob, &bm),
+    ];
+    assert!(accept(&mut carol, &bundle, without).is_err());
+}
+
+#[test]
+fn revoking_the_root_stops_the_succession_it_signed() {
+    // ⛔⛔⛔ **Revocation above rotation, end to end.** The phone has carried itself forward honestly;
+    // the account withdraws the key the whole chain descends from, and the renewed key dies with it.
+    // Without this, a renewal would be a way to outlive the withdrawal that revoked you.
+    let mut d = two_devices();
+    let due = NOW + wisy_protocol::device::DEVICE_KEY_ROTATE_AFTER_MS;
+    let mint = d.phone.renew_device_key(&d.record, &[], due).unwrap();
+
+    let out = d
+        .laptop
+        .revoke_device(
+            &d.record,
+            &d.keyring,
+            std::slice::from_ref(&mint.renewal),
+            &d.key_id,
+            due + 1,
+            "2026-09-12T00:00:00.000Z",
+        )
+        .unwrap();
+
+    assert!(
+        Engine::from_device_key(
+            &out.record,
+            std::slice::from_ref(&mint.renewal),
+            &mint.key_id,
+            &mint.seed,
+            &out.keyring,
+            due + 1,
+        )
+        .is_err(),
+        "the successor of a withdrawn key opens nothing"
+    );
+}
+
+#[test]
+fn the_account_itself_has_no_device_key_to_carry_forward() {
+    // ⓘ The refusal that keeps the two acts apart: an account mints device keys, a device succeeds
+    // its own. Folding them would give the account a second, subtly different way to add a device.
+    let mut d = two_devices();
+    let due = NOW + wisy_protocol::device::DEVICE_KEY_ROTATE_AFTER_MS;
+    assert!(matches!(
+        d.laptop.renew_device_key(&d.record, &[], due),
+        Err(EngineError::Invalid(_))
+    ));
+}
+
+#[test]
 fn revoking_the_package_stops_the_session_from_opening_at_all() {
     // ⛔⛔ **The first of a revoke's three effects, and the one that reaches *authority*.** The
     // device's keys are untouched and perfectly valid; what changed is that the account stopped
@@ -463,7 +676,7 @@ fn revoking_the_package_stops_the_session_from_opening_at_all() {
     let after = publish(&d.laptop, vec![d.own.clone(), withdrawn], &d.keyring);
 
     assert_eq!(
-        Engine::from_device_key(&after, &d.key_id, &d.seed, &d.keyring, NOW).err(),
+        Engine::from_device_key(&after, &[], &d.key_id, &d.seed, &d.keyring, NOW).err(),
         Some(EngineError::Invalid(
             "this device's endorsement has been revoked or has expired, so it cannot act for this \
              account"
@@ -479,13 +692,13 @@ fn rotating_the_keyring_without_it_stops_it_reaching_the_account_key() {
     let d = two_devices();
     let next = d
         .laptop
-        .address_account_key(Some(&d.keyring), std::slice::from_ref(&d.own))
+        .address_account_key(Some(&d.keyring), std::slice::from_ref(&d.own), &[], NOW)
         .unwrap();
     assert_eq!(next.version, d.keyring.version + 1);
     let after = publish(&d.laptop, vec![d.own.clone(), d.key.clone()], &next);
 
     assert_eq!(
-        Engine::from_device_key(&after, &d.key_id, &d.seed, &next, NOW).err(),
+        Engine::from_device_key(&after, &[], &d.key_id, &d.seed, &next, NOW).err(),
         Some(EngineError::Invalid(
             "this account no longer addresses this device"
         ))
@@ -501,12 +714,12 @@ fn an_older_keyring_cannot_re_admit_a_withdrawn_device() {
     let d = two_devices();
     let next = d
         .laptop
-        .address_account_key(Some(&d.keyring), std::slice::from_ref(&d.own))
+        .address_account_key(Some(&d.keyring), std::slice::from_ref(&d.own), &[], NOW)
         .unwrap();
     let after = publish(&d.laptop, vec![d.own.clone(), d.key.clone()], &next);
 
     assert_eq!(
-        Engine::from_device_key(&after, &d.key_id, &d.seed, &d.keyring, NOW).err(),
+        Engine::from_device_key(&after, &[], &d.key_id, &d.seed, &d.keyring, NOW).err(),
         Some(EngineError::Invalid(
             "this account has published a newer key than the one being offered, so the offered one \
              is out of date"
@@ -515,7 +728,7 @@ fn an_older_keyring_cannot_re_admit_a_withdrawn_device() {
 
     // ⚠ And a live session cannot be walked backwards either: what it has taken up is its own floor.
     let mut phone =
-        Engine::from_device_key(&d.record, &d.key_id, &d.seed, &d.keyring, NOW).unwrap();
+        Engine::from_device_key(&d.record, &[], &d.key_id, &d.seed, &d.keyring, NOW).unwrap();
     assert_eq!(
         phone
             .adopt_account_key(&d.keyring, Some(next.version))
@@ -549,6 +762,7 @@ fn a_new_device_gets_the_past_only_when_a_sibling_shares_it() {
         EngineResolvedIdentity {
             record: reading_of(&d.laptop, &am).record,
             chain: Vec::new(),
+            renewals: Vec::new(),
         },
         reading_of(&bob, &bm),
     ];
@@ -626,6 +840,7 @@ fn history_is_shared_only_with_a_device_this_account_currently_publishes() {
         EngineResolvedIdentity {
             record: reading_of(&d.laptop, &am).record,
             chain: Vec::new(),
+            renewals: Vec::new(),
         },
         reading_of(&bob, &bm),
     ];
@@ -670,6 +885,7 @@ fn a_revoke_is_one_call_producing_both_halves_of_the_statement() {
         .revoke_device(
             &d.record,
             &d.keyring,
+            &[],
             &d.key_id,
             NOW + 1,
             "2026-08-22T00:00:00.000Z",
@@ -701,7 +917,8 @@ fn a_revoke_is_one_call_producing_both_halves_of_the_statement() {
 
     // ⇒ And the withdrawn device can neither open a session nor reach the key.
     assert!(
-        Engine::from_device_key(&out.record, &d.key_id, &d.seed, &out.keyring, NOW + 1).is_err()
+        Engine::from_device_key(&out.record, &[], &d.key_id, &d.seed, &out.keyring, NOW + 1)
+            .is_err()
     );
 
     // ⚠ Asking twice is refused rather than quietly drawing a third version and moving the instant
@@ -711,6 +928,7 @@ fn a_revoke_is_one_call_producing_both_halves_of_the_statement() {
             .revoke_device(
                 &out.record,
                 &out.keyring,
+                &[],
                 &d.key_id,
                 NOW + 2,
                 "2026-08-22T00:00:01.000Z"
@@ -725,7 +943,7 @@ fn a_revoke_names_a_key_this_account_actually_lists() {
     let d = two_devices();
     assert_eq!(
         d.laptop
-            .revoke_device(&d.record, &d.keyring, "not-a-key", NOW, AT)
+            .revoke_device(&d.record, &d.keyring, &[], "not-a-key", NOW, AT)
             .unwrap_err(),
         EngineError::Invalid("this account's identity record does not list that device key")
     );
@@ -739,7 +957,7 @@ fn a_seed_that_is_not_the_published_keys_installs_nothing() {
     let elsewhere = begin_device_enrollment(ALICE, "phone", NOW).unwrap();
 
     assert_eq!(
-        Engine::from_device_key(&d.record, &d.key_id, &elsewhere.seed, &d.keyring, NOW).err(),
+        Engine::from_device_key(&d.record, &[], &d.key_id, &elsewhere.seed, &d.keyring, NOW).err(),
         Some(EngineError::Invalid(
             "this device seed does not reproduce the key the account published under that id"
         ))
@@ -754,6 +972,10 @@ fn an_expired_package_stops_a_session_although_the_key_can_still_receive() {
     let d = two_devices();
     let expiry = NOW + wisy_protocol::device::DEVICE_KEY_LIFETIME_MS;
 
-    assert!(Engine::from_device_key(&d.record, &d.key_id, &d.seed, &d.keyring, expiry - 1).is_ok());
-    assert!(Engine::from_device_key(&d.record, &d.key_id, &d.seed, &d.keyring, expiry).is_err());
+    assert!(
+        Engine::from_device_key(&d.record, &[], &d.key_id, &d.seed, &d.keyring, expiry - 1).is_ok()
+    );
+    assert!(
+        Engine::from_device_key(&d.record, &[], &d.key_id, &d.seed, &d.keyring, expiry).is_err()
+    );
 }

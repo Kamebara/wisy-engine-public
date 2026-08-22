@@ -100,6 +100,7 @@ fn a_stranger_cannot_take_the_slot_of_an_epoch_in_somebody_elses_channel() {
             policy: default_policy(),
             members: vec![mm.clone(), bm.clone()],
             admissions: vec![],
+            renewals: vec![],
         })
         .unwrap();
     let her_readings = vec![reading_of(&mallory, &mm), reading_of(&bob, &bm)];
@@ -157,6 +158,7 @@ fn minting_a_second_channel_is_not_blocked_by_an_epoch_id_already_in_use() {
             policy: default_policy(),
             members: vec![am, bm],
             admissions: vec![],
+            renewals: vec![],
         })
         .unwrap();
     assert_eq!(elsewhere.channel_id, "other");
@@ -219,6 +221,7 @@ fn an_epoch_its_minter_is_not_a_member_of_is_refused() {
                 policy: default_policy(),
                 members,
                 admissions: vec![],
+                renewals: vec![],
             })
             .err(),
         Some(EngineError::Invalid(

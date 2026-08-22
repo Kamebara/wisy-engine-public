@@ -72,16 +72,19 @@ impl NodeEngine {
     pub fn from_device_key(
         env: Env,
         published: JsUnknown,
+        renewals: JsUnknown,
         key_id: String,
         device_seed: Buffer,
         keyring: JsUnknown,
         now_ms: f64,
     ) -> Result<NodeEngine> {
         let published: engine::EngineIdentityRecord = env.from_js_value(published)?;
+        let renewals: Vec<engine::EngineDeviceRenewal> = env.from_js_value(renewals)?;
         let keyring: engine::EngineKeyring = env.from_js_value(keyring)?;
         Ok(NodeEngine {
             inner: engine::Engine::from_device_key(
                 &published,
+                &renewals,
                 &key_id,
                 &device_seed,
                 &keyring,
@@ -89,6 +92,27 @@ impl NodeEngine {
             )
             .map_err(to_napi)?,
         })
+    }
+
+    /// Carry **this** device's key forward, without asking the account for anything.
+    ///
+    /// ⚠⚠ Store `seed` under `keyId` before publishing `renewal`.
+    #[napi(js_name = "renewDeviceKey")]
+    pub fn renew_device_key(
+        &mut self,
+        env: Env,
+        published: JsUnknown,
+        renewals: JsUnknown,
+        created_at: f64,
+    ) -> Result<JsUnknown> {
+        let published: engine::EngineIdentityRecord = env.from_js_value(published)?;
+        let renewals: Vec<engine::EngineDeviceRenewal> = env.from_js_value(renewals)?;
+        env.to_js_value(
+            &self
+                .inner
+                .renew_device_key(&published, &renewals, created_at as u64)
+                .map_err(to_napi)?,
+        )
     }
 
     /// Finish the enrollment ceremony **and open the session it produced**, in one call.
@@ -212,13 +236,16 @@ impl NodeEngine {
         env: Env,
         current: JsUnknown,
         recipients: JsUnknown,
+        renewals: JsUnknown,
+        now_ms: f64,
     ) -> Result<JsUnknown> {
         let current: Option<engine::EngineKeyring> = env.from_js_value(current)?;
         let recipients: Vec<engine::EngineDeviceKey> = env.from_js_value(recipients)?;
+        let renewals: Vec<engine::EngineDeviceRenewal> = env.from_js_value(renewals)?;
         env.to_js_value(
             &self
                 .inner
-                .address_account_key(current.as_ref(), &recipients)
+                .address_account_key(current.as_ref(), &recipients, &renewals, now_ms as u64)
                 .map_err(to_napi)?,
         )
     }
@@ -280,21 +307,31 @@ impl NodeEngine {
     ///
     /// ⛔ Two of three — a successor epoch is still owed in every channel the account is in.
     #[napi(js_name = "revokeDevice")]
+    #[allow(clippy::too_many_arguments)]
     pub fn revoke_device(
         &self,
         env: Env,
         current: JsUnknown,
         keyring: JsUnknown,
+        renewals: JsUnknown,
         key_id: String,
         revoked_at: f64,
         created_at: String,
     ) -> Result<JsUnknown> {
         let current: engine::EngineIdentityRecord = env.from_js_value(current)?;
         let keyring: engine::EngineKeyring = env.from_js_value(keyring)?;
+        let renewals: Vec<engine::EngineDeviceRenewal> = env.from_js_value(renewals)?;
         env.to_js_value(
             &self
                 .inner
-                .revoke_device(&current, &keyring, &key_id, revoked_at as u64, &created_at)
+                .revoke_device(
+                    &current,
+                    &keyring,
+                    &renewals,
+                    &key_id,
+                    revoked_at as u64,
+                    &created_at,
+                )
                 .map_err(to_napi)?,
         )
     }

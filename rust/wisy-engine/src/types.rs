@@ -443,6 +443,77 @@ pub struct EngineResolvedIdentity {
     /// on it rather than checking it — see [`EngineAcceptedEpoch::first_contact`].
     #[serde(default)]
     pub chain: Vec<EngineIdentityRecord>,
+    /// The device-key successions this account publishes beside its record
+    /// ([`wisy_protocol::renewal`]), in whatever order they were listed.
+    ///
+    /// ⚡⚡ **Beside the record rather than in it, because a renewal is not identity-signed** — that
+    /// is the whole of what makes it a renewal and not a device being introduced. The record still
+    /// names every key the account authorised directly; these say which of them carried themselves
+    /// forward, and each is signed by the two device keys the succession is between.
+    ///
+    /// ⚠ Empty is not *no successions exist*, it is *this reader was not given any* — and the two
+    /// have the same effect, which is the safe direction: a key whose renewal did not arrive reads
+    /// as expired rather than as live.
+    #[serde(default)]
+    pub renewals: Vec<EngineDeviceRenewal>,
+}
+
+/// One step of a device's own succession, as it is published and read.
+///
+/// ⚡ Its own record shape rather than a second kind of `EngineDeviceKey`, because the two are signed
+/// by different parties over different heads. See [`wisy_protocol::renewal::DeviceRenewal`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineDeviceRenewal {
+    /// The account this device belongs to.
+    pub did: String,
+    /// The stable per-device identifier, unchanged across the whole succession.
+    pub device_id: String,
+    /// The key id of the predecessor being succeeded.
+    pub predecessor_key_id: String,
+    /// The successor's raw uncompressed SEC1 ECDH public point (65 bytes).
+    #[serde(with = "serde_bytes")]
+    pub ecdh_public: Vec<u8>,
+    /// The successor's raw ML-KEM-768 public key bytes.
+    #[serde(with = "serde_bytes")]
+    pub mlkem_public: Vec<u8>,
+    /// The successor's raw Ed25519 verifying key (32 bytes).
+    #[serde(with = "serde_bytes")]
+    pub signing_public: Vec<u8>,
+    /// When the succession was made (milliseconds since the Unix epoch).
+    ///
+    /// ⓘ The window is derived from this and is deliberately not a field — a window a publisher
+    /// writes is a dial.
+    pub created_at: u64,
+    /// The predecessor's signature over the succession's transcript (64 bytes).
+    #[serde(with = "serde_bytes")]
+    pub by_predecessor: Vec<u8>,
+    /// The successor's own signature over the same bytes (64 bytes).
+    #[serde(with = "serde_bytes")]
+    pub by_successor: Vec<u8>,
+}
+
+/// A device key this device has just renewed: the seed to store, the succession to publish, and the
+/// key it resolves to.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineDeviceRenewalMint {
+    /// The successor's seed. ⚠⚠ A secret, and the one value the host must store for the reload.
+    #[serde(with = "serde_bytes")]
+    pub seed: Vec<u8>,
+    /// The succession to publish, so every peer can resolve the new key.
+    pub renewal: EngineDeviceRenewal,
+    /// The id the succession resolves to — what this session acts under, and the name the host
+    /// stores the seed against.
+    ///
+    /// ⓘ Derived here rather than left to the host: a key id is a hash of the key's own contents,
+    /// and a second party computing it is a second implementation of the one value every wrap's
+    /// context is bound to.
+    pub key_id: String,
+    /// Start of the successor's window (milliseconds since the Unix epoch).
+    pub not_before: u64,
+    /// End of it — one device-key lifetime later, derived and never stated.
+    pub not_after: u64,
 }
 
 /// Which channel, in the only form that identifies one (D10).
@@ -812,6 +883,17 @@ pub struct EngineProvisionParams {
     /// the door checking a document it wrote, which is the bypass this phase exists to close.
     #[serde(default)]
     pub admissions: Vec<EngineAdmission>,
+    /// Every device-key succession the minter read for the members above
+    /// ([`wisy_protocol::renewal`]), in one list.
+    ///
+    /// ⚡⚡ **A minter that could not see these would call a member unaddressable while every reader
+    /// can see a live key of theirs** — which is the exact shape coverage refuses, so the epoch
+    /// would be signed, published and rejected by everybody.
+    ///
+    /// ⓘ Flat rather than per member because each succession names its own DID, and a second place
+    /// to say whose it is is a second place for the two to disagree. ⚠ Empty is the ordinary case.
+    #[serde(default)]
+    pub renewals: Vec<EngineDeviceRenewal>,
 }
 
 /// A fully provisioned, signed epoch bundle ready to upload. The raw epoch key is NOT here — it is held

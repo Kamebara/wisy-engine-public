@@ -312,7 +312,7 @@ pub fn package_over(
         not_after,
         created_at,
         revoked_at: None,
-        signature,
+        attested_by: Attestation::Identity(signature),
     }
 }
 
@@ -340,8 +340,46 @@ pub struct DeviceKeyPackage {
     /// When the owner revoked it, if they did. ⚠ Outside the signed transcript by design: revoking is
     /// a later act by the same identity, and the record it lives in is signed as a whole.
     pub revoked_at: Option<u64>,
-    /// Identity Ed25519 signature over the package's signed fields.
-    pub signature: [u8; 64],
+    /// What makes this package acceptable.
+    pub attested_by: Attestation,
+}
+
+/// Why a device key package is one of this account's.
+///
+/// ⚡⚡ **Two, and there will not be a third.** Everything downstream of a package — the wrap it
+/// receives, the coverage obligation it creates, the signature it may make under
+/// [`crate::delegation`] — is identical either way, so a renewed key is *the same type* and differs
+/// only in who vouched. Modelling it as a second type would have made every one of those paths
+/// choose, and a path that chooses is a path where one of the two is eventually forgotten.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Attestation {
+    /// The account's identity key signed this package's own transcript.
+    Identity([u8; 64]),
+    /// A still-live key of the **same device** endorsed it, and the successor countersigned.
+    ///
+    /// ⛔⛔ **This is not the identity delegating the power to authorise devices.** A renewal names
+    /// one predecessor and carries one stable `device_id` forward; it cannot introduce a device, and
+    /// the whole chain dies the moment the identity-signed key it descends from is revoked. See
+    /// [`crate::renewal`].
+    Renewal {
+        /// The key id of the predecessor that endorsed this one.
+        predecessor_key_id: String,
+        /// The predecessor's signature over [`crate::wire::device_renewal_transcript`].
+        by_predecessor: [u8; 64],
+        /// The successor's own signature over the same bytes — possession, proved by the party being
+        /// given the authority rather than asserted by the party giving it.
+        by_successor: [u8; 64],
+    },
+}
+
+impl Attestation {
+    /// The identity signature, if the identity is what attested this package.
+    pub fn identity_signature(&self) -> Option<&[u8; 64]> {
+        match self {
+            Attestation::Identity(sig) => Some(sig),
+            Attestation::Renewal { .. } => None,
+        }
+    }
 }
 
 impl DeviceKeyPackage {
@@ -623,7 +661,13 @@ pub fn verify_device_set(
                 derived,
             });
         }
-        if verify_device_key(identity_signing_public, &header, &pkg.signature).is_err() {
+        // ⛔ This function is about the set the **identity record** publishes, and every member of
+        // that set is identity-signed. A renewed key never appears here: it is not in the record, it
+        // is resolved beside it — see [`crate::renewal::resolve`].
+        let Some(signature) = pkg.attested_by.identity_signature() else {
+            return Err(DeviceRefusal::NotSignedByTheIdentity(id));
+        };
+        if verify_device_key(identity_signing_public, &header, signature).is_err() {
             return Err(DeviceRefusal::NotSignedByTheIdentity(id));
         }
         if !seen.insert(pkg.key_id.as_str()) {

@@ -58,6 +58,7 @@ fn provision_json(engine: &Engine) -> String {
             device_keys: vec![mint.key.clone()],
         }],
         admissions: vec![],
+        renewals: vec![],
     };
     serde_json::to_string(&params).unwrap()
 }
@@ -479,6 +480,7 @@ fn reading(engine: &Engine, keys: &[EngineDeviceKey]) -> EngineResolvedIdentity 
     EngineResolvedIdentity {
         record: serde_json::from_str(&record_json).unwrap(),
         chain: Vec::new(),
+        renewals: Vec::new(),
     }
 }
 

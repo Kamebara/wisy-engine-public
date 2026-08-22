@@ -32,6 +32,7 @@ fn rival(
             policy,
             members,
             admissions: vec![],
+            renewals: vec![],
         })
         .unwrap()
 }
@@ -289,6 +290,7 @@ fn a_newcomers_record_off_the_canonical_chain_is_advised_where_to_be_minted_agai
             policy: open.clone(),
             members: vec![am.clone(), bm.clone()],
             admissions: vec![],
+            renewals: vec![],
         })
         .unwrap();
     for e in [&mut alice, &mut bob] {

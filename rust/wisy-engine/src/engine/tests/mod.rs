@@ -235,6 +235,7 @@ fn provision_naming(
             policy: open_policy(),
             members,
             admissions: vec![],
+            renewals: vec![],
         })
         .unwrap()
 }
@@ -262,6 +263,7 @@ fn provision_admitting(
         policy,
         members,
         admissions,
+        renewals: vec![],
     })
 }
 
@@ -329,6 +331,7 @@ fn reading_of(e: &Account, m: &EngineMember) -> EngineResolvedIdentity {
             devices(m.identity_seq, m.device_keys.clone()),
         ),
         chain: Vec::new(),
+        renewals: Vec::new(),
     }
 }
 

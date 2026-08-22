@@ -127,16 +127,19 @@ impl Engine {
     #[uniffi::constructor]
     pub fn from_device_key(
         published_json: String,
+        renewals_json: String,
         key_id: String,
         device_seed: Vec<u8>,
         keyring_json: String,
         now_ms: u64,
     ) -> Result<Arc<Self>, WisyError> {
         let published: engine::EngineIdentityRecord = parse(&published_json)?;
+        let renewals: Vec<engine::EngineDeviceRenewal> = parse(&renewals_json)?;
         let keyring: engine::EngineKeyring = parse(&keyring_json)?;
         Ok(Arc::new(Self {
             inner: Mutex::new(engine::Engine::from_device_key(
                 &published,
+                &renewals,
                 &key_id,
                 &device_seed,
                 &keyring,
@@ -244,14 +247,37 @@ impl Engine {
         &self,
         current_json: String,
         recipients_json: String,
+        renewals_json: String,
+        now_ms: u64,
     ) -> Result<String, WisyError> {
         let current: Option<engine::EngineKeyring> = parse(&current_json)?;
         let recipients: Vec<engine::EngineDeviceKey> = parse(&recipients_json)?;
+        let renewals: Vec<engine::EngineDeviceRenewal> = parse(&renewals_json)?;
+        dump(&self.inner.lock().address_account_key(
+            current.as_ref(),
+            &recipients,
+            &renewals,
+            now_ms,
+        )?)
+    }
+
+    /// Carry **this** device's key forward, without asking the account for anything (JSON in, JSON
+    /// out).
+    ///
+    /// ⚠⚠ Store `seed` under `keyId` before publishing `renewal`.
+    pub fn renew_device_key(
+        &self,
+        published_json: String,
+        renewals_json: String,
+        created_at: u64,
+    ) -> Result<String, WisyError> {
+        let published: engine::EngineIdentityRecord = parse(&published_json)?;
+        let renewals: Vec<engine::EngineDeviceRenewal> = parse(&renewals_json)?;
         dump(
             &self
                 .inner
                 .lock()
-                .address_account_key(current.as_ref(), &recipients)?,
+                .renew_device_key(&published, &renewals, created_at)?,
         )
     }
 
@@ -306,15 +332,18 @@ impl Engine {
         &self,
         current_json: String,
         keyring_json: String,
+        renewals_json: String,
         key_id: String,
         revoked_at: u64,
         created_at: String,
     ) -> Result<String, WisyError> {
         let current: engine::EngineIdentityRecord = parse(&current_json)?;
         let keyring: engine::EngineKeyring = parse(&keyring_json)?;
+        let renewals: Vec<engine::EngineDeviceRenewal> = parse(&renewals_json)?;
         dump(&self.inner.lock().revoke_device(
             &current,
             &keyring,
+            &renewals,
             &key_id,
             revoked_at,
             &created_at,

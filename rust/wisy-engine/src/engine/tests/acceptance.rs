@@ -366,6 +366,7 @@ fn provision_rival(
             policy: open_policy(),
             members,
             admissions: vec![],
+            renewals: vec![],
         })
         .unwrap()
 }

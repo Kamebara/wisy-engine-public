@@ -259,6 +259,12 @@
     "bytesHex": "12000000776973797c76357c6465766963652d6b6579"
   },
   {
+    "name": "device-renewal",
+    "feeds": "transcript",
+    "introducedIn": 5,
+    "bytesHex": "16000000776973797c76357c6465766963652d72656e6577616c"
+  },
+  {
     "name": "device-key-id",
     "feeds": "transcript",
     "introducedIn": 5,

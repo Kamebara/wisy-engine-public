@@ -101,7 +101,21 @@ impl Engine {
         let mut not_wrapped: Vec<EngineNotWrapped> = Vec::new();
 
         for m in &params.members {
-            let packages = to_device_packages(&m.device_keys)?;
+            let mut packages = to_device_packages(&m.device_keys)?;
+            // ⚡⚡ **The successions this member published, folded in at this epoch's own instant.** A
+            // renewed key is one of theirs and is not in their record; a minter that could not see it
+            // would report the member unaddressable while every reader can see a live key of
+            // theirs — which is the exact shape coverage refuses, so the epoch would be signed and
+            // then rejected by everybody.
+            let theirs: Vec<EngineDeviceRenewal> = params
+                .renewals
+                .iter()
+                .filter(|r| r.did == m.did)
+                .cloned()
+                .collect();
+            packages.extend(
+                renewal::resolve(&packages, &to_renewals(&theirs)?).map_err(renewal_refused)?,
+            );
             let live: Vec<&DeviceKeyPackage> = packages
                 .iter()
                 .filter(|p| p.is_live_at(params.created_at))
