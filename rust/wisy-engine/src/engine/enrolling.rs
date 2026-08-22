@@ -176,8 +176,10 @@ impl Engine {
         // is wrong with the renewal, its parent has simply been withdrawn. ⇒ the succession resolves
         // and is then dropped by the same liveness rule everything else here is dropped by.
         let mut packages = roots.clone();
-        packages
-            .extend(renewal::resolve(&roots, &to_renewals(renewals)?).map_err(renewal_refused)?);
+        // ⓘ A contested device gets no wrap, and the rotation still happens. Refusing the whole call
+        // would mean a device that has just produced two successors can stop the account rotating
+        // away from it — which is precisely backwards.
+        packages.extend(renewed_keys(&roots, renewals)?);
         packages.retain(|p| p.is_live_at(now_ms));
         let scalar = self.as_account()?.ecdh().scalar_bytes();
         let ring = match current {
@@ -244,8 +246,14 @@ impl Engine {
         // ⚡ The predecessor is looked up in the resolved set rather than the record, so the second
         // renewal of a device works exactly as the first one did.
         let mut packages = to_device_packages(&published.device_keys)?;
-        packages
-            .extend(renewal::resolve(&packages, &to_renewals(renewals)?).map_err(renewal_refused)?);
+        let resolution =
+            renewal::resolve(&packages, &to_renewals(renewals)?).map_err(renewal_refused)?;
+        // ⛔⛔ **Here the contest is raised rather than contained, because the operation *is* about
+        // this device.** Somewhere else an unresolved device simply contributes no key and the rest
+        // of the account carries on; a session asking to succeed a key whose succession is already
+        // disputed would be adding a third future to two. ⇒ say the true sentence and stop.
+        contest_over(&resolution.contested, &key_id)?;
+        packages.extend(resolution.keys);
         let predecessor =
             packages
                 .into_iter()
@@ -269,6 +277,7 @@ impl Engine {
             std::slice::from_ref(&link),
         )
         .map_err(renewal_refused)?
+        .keys
         .pop()
         .ok_or(EngineError::Invalid(
             "this renewal resolves to no key, so it would authorise nothing",

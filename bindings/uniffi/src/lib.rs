@@ -1099,6 +1099,23 @@ pub fn verify_identity_record(record_json: String) -> Result<String, WisyError> 
     dump(&fingerprints)
 }
 
+/// Every device key a verified identity record and its published successions resolve to — plus, in
+/// their own fields, the devices whose succession is **unresolved** and the ones that were refused.
+///
+/// ⚡⚡ **What a device list must be built from, and the reason is that `keys` alone cannot say
+/// *contested*.** A device with two genuine successors carries no key at all, so a list built from
+/// keys shows it as absent — which reads as expired or offline, invites the one useless response,
+/// and names the wrong party. ⇒ `contested` is a field, and the row it produces is its own state.
+#[uniffi::export]
+pub fn resolve_device_keys(
+    record_json: String,
+    renewals_json: String,
+) -> Result<String, WisyError> {
+    let record: engine::EngineIdentityRecord = parse(&record_json)?;
+    let renewals: Vec<engine::EngineDeviceRenewal> = parse(&renewals_json)?;
+    dump(&engine::resolve_device_keys(&record, &renewals)?)
+}
+
 /// The record id of a verified identity record — what a minter cites about a member, and what every
 /// reader derives for itself when it checks that citation (D64).
 ///

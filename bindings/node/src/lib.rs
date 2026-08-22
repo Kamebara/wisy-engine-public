@@ -1129,6 +1129,21 @@ pub fn verify_identity_record(env: Env, record: JsUnknown) -> Result<JsUnknown> 
     env.to_js_value(&fingerprints)
 }
 
+/// Every device key a verified identity record and its published successions resolve to — plus, in
+/// their own fields, the devices whose succession is **unresolved** and the ones that were refused.
+///
+/// ⚡⚡ **What a device list must be built from, and the reason is that `keys` alone cannot say
+/// *contested*.** A device with two genuine successors carries no key at all, so a list built from
+/// keys shows it as absent — which reads as expired or offline, invites the one useless response,
+/// and names the wrong party. ⇒ `contested` is a field, and the row it produces is its own state.
+#[napi(js_name = "resolveDeviceKeys")]
+pub fn resolve_device_keys(env: Env, record: JsUnknown, renewals: JsUnknown) -> Result<JsUnknown> {
+    let record: engine::EngineIdentityRecord = env.from_js_value(record)?;
+    let renewals: Vec<engine::EngineDeviceRenewal> = env.from_js_value(renewals)?;
+    let resolved = engine::resolve_device_keys(&record, &renewals).map_err(to_napi)?;
+    env.to_js_value(&resolved)
+}
+
 /// The record id of a verified identity record — what a minter cites about a member, and what every
 /// reader derives for itself when it checks that citation (D64).
 ///

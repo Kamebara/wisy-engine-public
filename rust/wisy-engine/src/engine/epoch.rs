@@ -113,9 +113,7 @@ impl Engine {
                 .filter(|r| r.did == m.did)
                 .cloned()
                 .collect();
-            packages.extend(
-                renewal::resolve(&packages, &to_renewals(&theirs)?).map_err(renewal_refused)?,
-            );
+            packages.extend(renewed_keys(&packages, &theirs)?);
             let live: Vec<&DeviceKeyPackage> = packages
                 .iter()
                 .filter(|p| p.is_live_at(params.created_at))

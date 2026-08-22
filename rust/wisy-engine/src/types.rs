@@ -458,6 +458,55 @@ pub struct EngineResolvedIdentity {
     pub renewals: Vec<EngineDeviceRenewal>,
 }
 
+/// One device this account published **two different futures for**, both of them genuine.
+///
+/// ⛔⛔ **A state, not a failure, and a surface that renders it as either of the two nearby failures
+/// names the wrong party.** Every rival here passed every check, so it is not a bad signature; the
+/// device is not offline or missing, so it is not *unavailable* — and *unavailable* invites the one
+/// useless response, which is to wait. What is true is that the succession is **unresolved**, and
+/// only the account's own identity key can resolve it.
+///
+/// ⚡ The resolution uses nothing new: withdraw the identity-signed root and every rival dies with it
+/// (they inherit its `revokedAt`), then enrol the device again. ⚠ Nothing in the engine picks a
+/// winner, and nothing ever will — every local rule for picking one is a rule the party who produced
+/// the contest gets to play, because they choose the bytes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineDeviceContest {
+    /// The key id every rival claims to succeed.
+    pub predecessor_key_id: String,
+    /// The stable device the contest is about — what a person is shown.
+    pub device_id: String,
+    /// The rival successors' key ids, ascending, always at least two.
+    ///
+    /// ⓘ Ordered so two readers' reports can be compared, and for no other reason. Nothing picks
+    /// from this list, and a surface that offers the first of them as *the* successor is wrong.
+    pub successor_key_ids: Vec<String>,
+}
+
+/// Every device key an account's record and successions resolve to, and what did not resolve.
+///
+/// ⚡⚡ **Three answers rather than one list, because *absent* was carrying four meanings.** A device
+/// missing from `keys` might have expired, might have been withdrawn, might be unresolved, or might
+/// have arrived as a record this reader could not accept — and a device list that shows all four as
+/// a blank row tells a person nothing they can act on. ⇒ each gets its own field, and the surface
+/// owes each its own sentence.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineResolvedDevices {
+    /// The identity-signed keys plus every key they carried themselves forward to, live or not.
+    pub keys: Vec<EngineDeviceKey>,
+    /// Devices with two or more genuine successors. These carry **no** key here, by construction.
+    #[serde(default)]
+    pub contested: Vec<EngineDeviceContest>,
+    /// Why a succession did not hold, as fixed secret-free sentences.
+    ///
+    /// ⓘ Only ever populated when **no** candidate at that predecessor held. A junk record beside an
+    /// honest succession is not a refusal — it loses on its own merits and is not mentioned.
+    #[serde(default)]
+    pub refused: Vec<String>,
+}
+
 /// One step of a device's own succession, as it is published and read.
 ///
 /// ⚡ Its own record shape rather than a second kind of `EngineDeviceKey`, because the two are signed

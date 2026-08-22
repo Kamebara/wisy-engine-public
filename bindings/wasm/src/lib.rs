@@ -1080,6 +1080,23 @@ pub fn verify_identity_record(record: JsValue) -> Result<JsValue, JsError> {
     to_js(&engine::verify_identity_record(&record)?)
 }
 
+/// Every device key a verified identity record and its published successions resolve to — plus, in
+/// their own fields, the devices whose succession is **unresolved** and the ones that were refused.
+///
+/// ⚡⚡ **What a device list must be built from, and the reason is that `keys` alone cannot say
+/// *contested*.** A device with two genuine successors carries no key at all, so a list built from
+/// keys shows it as absent — which reads as expired or offline, invites the one useless response,
+/// and names the wrong party. ⇒ `contested` is a field, and the row it produces is its own state.
+///
+/// ⓘ Also the honest way to read a refused session: when opening under a device key fails, ask this
+/// what the account actually published rather than matching on an error string.
+#[wasm_bindgen(js_name = resolveDeviceKeys)]
+pub fn resolve_device_keys(record: JsValue, renewals: JsValue) -> Result<JsValue, JsError> {
+    let record: EngineIdentityRecord = from_js(record)?;
+    let renewals: Vec<EngineDeviceRenewal> = from_js(renewals)?;
+    to_js(&engine::resolve_device_keys(&record, &renewals)?)
+}
+
 /// The record id of a verified identity record — what a minter cites about a member, and what every
 /// reader derives for itself when it checks that citation (D64).
 ///
@@ -2271,7 +2288,7 @@ mod tests {
         // ⛔⛔ **What crossed is one wrap of a scoped key, and nothing else.** No identity seed, no
         // identity scalar, no vault seed — so this session is a device of the account rather than a
         // second copy of it, and a revoke takes it back.
-        let phone = WasmEngine::from_device_enrollment(
+        let mut phone = WasmEngine::from_device_enrollment(
             &proposal.seed,
             to_js(&proposal.claim).unwrap(),
             to_js(&enrollment.grant).unwrap(),
@@ -2296,7 +2313,7 @@ mod tests {
 
         // ⚡ A reload is the same two stored values plus the two published documents.
         let again = WasmEngine::from_device_key(
-            after,
+            after.clone(),
             to_js(&Vec::<EngineDeviceRenewal>::new()).unwrap(),
             enrollment.key.key_id.clone(),
             &proposal.seed,
@@ -2314,6 +2331,48 @@ mod tests {
             to_js(&enrollment.grant).unwrap(),
             record,
             NOW,
+        )
+        .is_err());
+
+        // ⛔⛔ **And an unresolved device crosses as a *field*, not as a thrown string.** Two genuine
+        // successions of one key leave that device with no resolved key at all, so a list built from
+        // `keys` alone would show a blank row — indistinguishable from expired, withdrawn or offline,
+        // and the only one of the four a person cannot act on without being told what it is. ⇒ the
+        // host reads `contested`, and never has to match on an error message to draw the row.
+        let due = NOW + 21.0 * 24.0 * 60.0 * 60.0 * 1000.0;
+        let renew = |on: &mut WasmEngine, at: f64| -> wisy_engine::EngineDeviceRenewalMint {
+            serde_wasm_bindgen::from_value(
+                on.renew_device_key(
+                    after.clone(),
+                    to_js(&Vec::<EngineDeviceRenewal>::new()).unwrap(),
+                    at,
+                )
+                .unwrap(),
+            )
+            .unwrap()
+        };
+        let one = renew(&mut phone, due);
+        let two = renew(&mut phone, due + 1.0);
+        let rivals = vec![one.renewal.clone(), two.renewal.clone()];
+
+        let seen: wisy_engine::EngineResolvedDevices = serde_wasm_bindgen::from_value(
+            resolve_device_keys(after.clone(), to_js(&rivals).unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(seen.contested.len(), 1);
+        assert_eq!(seen.contested[0].predecessor_key_id, enrollment.key.key_id);
+        assert_eq!(seen.contested[0].successor_key_ids.len(), 2);
+        assert!(!seen.keys.iter().any(|k| k.key_id == one.key_id));
+
+        // ⓘ And opening under either rival refuses rather than quietly acting under a key half the
+        // network would resolve differently.
+        assert!(WasmEngine::from_device_key(
+            after,
+            to_js(&rivals).unwrap(),
+            one.key_id.clone(),
+            &one.seed,
+            to_js(&keyring).unwrap(),
+            due + 2.0,
         )
         .is_err());
     }

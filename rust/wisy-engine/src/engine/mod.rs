@@ -59,7 +59,7 @@ use wisy_protocol::policy::{
     RULES_VERSION_ROTATING_GATE,
 };
 use wisy_protocol::refs::{self, derive_branch_tag, derive_channel_tag};
-use wisy_protocol::renewal::{self, DeviceRenewal, RenewalRefusal};
+use wisy_protocol::renewal::{self, DeviceContest, DeviceRenewal, RenewalRefusal};
 use wisy_protocol::sealing;
 use wisy_protocol::self_index;
 use wisy_protocol::transition::{self, Admission, EpochView, Refusal, TransitionDelta};
@@ -73,15 +73,16 @@ use crate::error::{EngineError, Result};
 use crate::types::{
     EngineAcceptParams, EngineAcceptedEpoch, EngineAccountKeyWrap, EngineAdmission,
     EngineAdmitCapability, EngineBranchRoute, EngineBundle, EngineChannelHead,
-    EngineChannelIdentity, EngineDeviceKey, EngineDeviceKeyMint, EngineDeviceList,
-    EngineDeviceRenewal, EngineDeviceRenewalMint, EngineDeviceSnapshot, EngineDna,
-    EngineEncryptedRef, EngineEnrolled, EngineEnrollment, EngineEnrollmentClaim,
+    EngineChannelIdentity, EngineDeviceContest, EngineDeviceKey, EngineDeviceKeyMint,
+    EngineDeviceList, EngineDeviceRenewal, EngineDeviceRenewalMint, EngineDeviceSnapshot,
+    EngineDna, EngineEncryptedRef, EngineEnrolled, EngineEnrollment, EngineEnrollmentClaim,
     EngineEnrollmentGrant, EngineEnrollmentProposal, EngineEpochRef, EngineFingerprints,
     EngineForkStatement, EngineGate, EngineGateSecrets, EngineIdentityRecord, EngineKeyring,
     EngineMember, EngineMemberSetEntry, EngineNotWrapped, EnginePolicy, EngineProvisionParams,
-    EngineRebase, EngineRecoveryFault, EngineRedemption, EngineResolvedIdentity, EngineRevocation,
-    EngineRotationProof, EngineSealedCode, EngineSealedField, EngineSealedMessage,
-    EngineSealedQuote, EngineSeqFloor, EngineShadowSeal, EngineTransitionDelta, EngineWrappedKey,
+    EngineRebase, EngineRecoveryFault, EngineRedemption, EngineResolvedDevices,
+    EngineResolvedIdentity, EngineRevocation, EngineRotationProof, EngineSealedCode,
+    EngineSealedField, EngineSealedMessage, EngineSealedQuote, EngineSeqFloor, EngineShadowSeal,
+    EngineTransitionDelta, EngineWrappedKey,
 };
 
 /// A session authority, the device keys it can open wraps with, and the epoch keys it holds.
@@ -509,9 +510,14 @@ impl Engine {
         // that is what a succession is — so a session that looked only at the record would refuse to
         // reload the very device the renewal was for.
         let mut published_keys = to_device_packages(&published.device_keys)?;
-        published_keys.extend(
-            renewal::resolve(&published_keys, &to_renewals(renewals)?).map_err(renewal_refused)?,
-        );
+        let resolution =
+            renewal::resolve(&published_keys, &to_renewals(renewals)?).map_err(renewal_refused)?;
+        // ⛔⛔ **Before the lookup, or an unresolved device would come back as a missing one.** The
+        // key is genuinely absent from the resolved set — that is what a contest does — so the
+        // ordinary refusal below is *true and useless*: it sends a person to re-enrol a device that
+        // is working, and says nothing about the two futures their account published.
+        contest_over(&resolution.contested, key_id)?;
+        published_keys.extend(resolution.keys);
         let package = published_keys
             .into_iter()
             .find(|p| p.key_id == key_id)
@@ -783,7 +789,7 @@ pub use convert::{branch_id, default_policy};
 pub use dna_code::{create_dna, decode_dna, encode_dna};
 pub use enrolling::{begin_device_enrollment, complete_device_enrollment};
 use enrolling::{open_enrollment_key, to_keyring};
-pub use identity::{verify_identity_record, verify_identity_successor};
+pub use identity::{resolve_device_keys, verify_identity_record, verify_identity_successor};
 pub use naming::{derive_channel_ref, derive_invitee_ref, open_channel_field, seal_channel_field};
 pub use space_authority::merge_space_authority_floors;
 pub use spaces::{

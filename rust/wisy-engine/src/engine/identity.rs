@@ -352,6 +352,38 @@ pub fn verify_identity_record(record: &EngineIdentityRecord) -> Result<EngineFin
     Ok(verified(record)?.0)
 }
 
+/// Every device key a verified identity record and its published successions resolve to — and, in
+/// their own fields, the ones that did not resolve.
+///
+/// ⚡⚡ **The query a device list is owed, and the reason it exists is that a blank row was answering
+/// four questions.** Building the list from the record alone shows a renewed device under a key it
+/// no longer uses; building it from the record plus the successions still shows an **unresolved**
+/// device as simply absent, which is the one state a person can neither wait out nor re-enrol their
+/// way past without being told what it is. ⇒ three fields, three sentences.
+///
+/// ⛔ Pure and unauthenticated on purpose: it verifies the record and every succession, and holds
+/// nothing. ⓘ Liveness is not applied here — `notBefore`/`notAfter`/`revokedAt` travel on each key,
+/// and the surface asks that question at the instant it is drawing.
+pub fn resolve_device_keys(
+    record: &EngineIdentityRecord,
+    renewals: &[EngineDeviceRenewal],
+) -> Result<EngineResolvedDevices> {
+    verify_identity_record(record)?;
+    let roots = to_device_packages(&record.device_keys)?;
+    let resolution = renewal::resolve(&roots, &to_renewals(renewals)?).map_err(renewal_refused)?;
+    let mut keys: Vec<EngineDeviceKey> = roots.iter().map(to_engine_device_key).collect();
+    keys.extend(resolution.keys.iter().map(to_engine_device_key));
+    Ok(EngineResolvedDevices {
+        keys,
+        contested: resolution.contested.iter().map(to_engine_contest).collect(),
+        refused: resolution
+            .refused
+            .iter()
+            .map(|r| r.reason().to_string())
+            .collect(),
+    })
+}
+
 /// The record id of an identity record: a domain-separated hash of the transcript its author signed.
 ///
 /// ⚡⚡ **There is deliberately no way to compute one without verifying (D64).** An id read off an

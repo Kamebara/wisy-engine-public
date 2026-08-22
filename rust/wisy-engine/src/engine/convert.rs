@@ -105,6 +105,59 @@ pub(super) fn to_engine_renewal(link: &DeviceRenewal) -> EngineDeviceRenewal {
     }
 }
 
+/// The keys a set of successions adds to the ones an identity record already names.
+///
+/// ⚡⚡ **A contested device contributes nothing and stops nothing.** Two genuine successors of one
+/// key is a state only that key's holder can produce, and the account has to settle it with its own
+/// identity key — but until it does, every *other* device of that account keeps working, and so does
+/// every other account in the room. ⇒ contained here rather than raised, because these lists reach a
+/// reader through an index nobody trusts, and *one bad record refuses the whole call* would hand a
+/// relay a way to stop an account minting.
+///
+/// ⓘ Where the operation is **about** the contested device — opening a session under it, succeeding
+/// it again — the caller looks at [`wisy_protocol::renewal::Resolution::contested`] itself and says
+/// so. A device that is unresolved must never be reported as merely absent.
+pub(super) fn renewed_keys(
+    roots: &[DeviceKeyPackage],
+    links: &[EngineDeviceRenewal],
+) -> Result<Vec<DeviceKeyPackage>> {
+    Ok(renewal::resolve(roots, &to_renewals(links)?)
+        .map_err(renewal_refused)?
+        .keys)
+}
+
+/// Refuse when `key_id` is on either side of an unresolved succession.
+///
+/// ⚡⚡ **Called *before* the key is looked up, everywhere the operation is about that key.** A
+/// contested successor is genuinely absent from the resolved set, so the lookup that follows would
+/// refuse with *this account does not publish that key* — a sentence that is true, useless, and
+/// points a person at re-enrolment instead of at the two futures their own account published.
+///
+/// ⓘ Both sides count. Succeeding a key that already has two successors would be adding a third
+/// future to a dispute, and opening a session under a key whose own successor is disputed is the
+/// same device in the same state.
+pub(super) fn contest_over(contested: &[DeviceContest], key_id: &str) -> Result<()> {
+    for contest in contested {
+        if contest.predecessor_key_id == key_id
+            || contest.successor_key_ids.iter().any(|id| id == key_id)
+        {
+            return Err(EngineError::ContestedDeviceRenewal(
+                contest.predecessor_key_id.clone(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// One unresolved device, in the shape a binding hands a host.
+pub(super) fn to_engine_contest(contest: &DeviceContest) -> EngineDeviceContest {
+    EngineDeviceContest {
+        predecessor_key_id: contest.predecessor_key_id.clone(),
+        device_id: contest.device_id.clone(),
+        successor_key_ids: contest.successor_key_ids.clone(),
+    }
+}
+
 /// A refusal from [`wisy_protocol::renewal`], as the sentence a person is shown.
 pub(super) fn renewal_refused(refusal: RenewalRefusal) -> EngineError {
     EngineError::Invalid(match refusal {
@@ -128,6 +181,9 @@ pub(super) fn renewal_refused(refusal: RenewalRefusal) -> EngineError {
         }
         RenewalRefusal::NotSignedByTheSuccessor(_) => {
             "nobody proved they hold the key this renewal authorises"
+        }
+        RenewalRefusal::TooMuchEvidence(_) => {
+            "this account publishes more device successions than a reader will examine"
         }
         RenewalRefusal::ChainTooLong(_) => {
             "this device's succession is longer than a reader will walk"

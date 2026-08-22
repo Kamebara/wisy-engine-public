@@ -27,6 +27,21 @@ pub enum EngineError {
     /// ⚠ Fail-closed: nothing about the input is accepted, adopted or held. See
     /// [`wisy_protocol::delegation::rule_for`].
     UnsupportedAuthority(u16),
+    /// This account published **two different successors of one device key**, both genuine, and
+    /// nothing but the account itself may say which one continues the device.
+    ///
+    /// ⚡⚡ **Its own variant, and it is neither of the two things a caller would otherwise reach
+    /// for.** It is not [`EngineError::Crypto`] — every rival verified, and telling a person their
+    /// own device signed something invalid would name the wrong party. It is not *unavailable* — the
+    /// device is not offline, missing or expired, and a surface that says so invites the one useless
+    /// response, which is to wait. ⓘ The honest sentence is that the succession is **unresolved**.
+    ///
+    /// ⚠⚠ **Deliberately unresolvable here.** Every local rule for picking a winner — lowest key,
+    /// earliest instant, first seen, shortest content address — is one the party who produced the
+    /// contest gets to play, because they choose the bytes. ⇒ the answer is the authority that made
+    /// the device a device: withdraw the identity-signed root, which kills every rival at once, and
+    /// enrol the device again. See [`wisy_protocol::renewal::DeviceContest`].
+    ContestedDeviceRenewal(String),
     /// This engine will not allocate what the operation needs, so it did nothing.
     ///
     /// ⚡⚡ **Its own variant, because `Invalid` is a verdict on the input and this is not one.** Every
@@ -120,6 +135,11 @@ impl core::fmt::Display for EngineError {
                 f,
                 "this record is to be judged under signing-authority rule {v}, which this build does \
                  not implement"
+            ),
+            EngineError::ContestedDeviceRenewal(id) => write!(
+                f,
+                "this account published two different successors of device key {id}, and only the \
+                 account's identity key can say which one continues the device"
             ),
             EngineError::RandomnessUnavailable => {
                 write!(f, "operating-system randomness is unavailable")

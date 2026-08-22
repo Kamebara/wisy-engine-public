@@ -654,6 +654,82 @@ fn revoking_the_root_stops_the_succession_it_signed() {
 }
 
 #[test]
+fn two_successors_of_one_device_key_are_an_unresolved_device_and_not_a_missing_one() {
+    // ⛔⛔ **The sentence this test exists for is the one a person is shown.** Two genuine
+    // successions of one key — a restored profile, a copied store, a thief racing the owner — leave
+    // that device with *no* resolved key, so every lookup here would otherwise refuse with *this
+    // account does not publish that key*: true, useless, and pointing at re-enrolment instead of at
+    // the two futures the account published. ⓘ Nothing picks between them, and nothing ever will:
+    // the party who produced the contest is the party who chooses the bytes.
+    let mut d = two_devices();
+    let due = NOW + wisy_protocol::device::DEVICE_KEY_ROTATE_AFTER_MS;
+    let one = d.phone.renew_device_key(&d.record, &[], due).unwrap();
+    let two = d.phone.renew_device_key(&d.record, &[], due + 1).unwrap();
+    assert_ne!(one.key_id, two.key_id, "two different successors");
+    let both = [one.renewal.clone(), two.renewal.clone()];
+
+    // ⛔ Opening under either of them says which device is unresolved, by name.
+    assert_eq!(
+        Engine::from_device_key(
+            &d.record,
+            &both,
+            &one.key_id,
+            &one.seed,
+            &d.keyring,
+            due + 2
+        )
+        .err(),
+        Some(EngineError::ContestedDeviceRenewal(d.key_id.clone()))
+    );
+
+    // ⛔ And a third succession is not a way out of it — it would be a third future.
+    assert_eq!(
+        d.phone.renew_device_key(&d.record, &both, due + 2).err(),
+        Some(EngineError::ContestedDeviceRenewal(d.key_id.clone()))
+    );
+
+    // ⚡⚡ **The device list is told, in its own field.** This is why the query exists: built from
+    // keys alone the row would simply be blank, which is the one state a person can neither wait out
+    // nor act on without being told what it is.
+    let seen = resolve_device_keys(&d.record, &both).unwrap();
+    assert_eq!(seen.contested.len(), 1);
+    assert_eq!(seen.contested[0].predecessor_key_id, d.key_id);
+    assert_eq!(seen.contested[0].successor_key_ids.len(), 2);
+    assert!(!seen.keys.iter().any(|k| k.key_id == one.key_id));
+
+    // ⚡ And the rest of the account is untouched: the laptop still rotates the account key, so a
+    // device that has just produced two successors cannot stop the account rotating away from it.
+    assert!(d
+        .laptop
+        .address_account_key(
+            Some(&d.keyring),
+            &[d.own.clone(), d.key.clone()],
+            &both,
+            due + 2,
+        )
+        .is_ok());
+
+    // ✅ The close: the identity key withdraws the root, and both rivals go with it.
+    let out = d
+        .laptop
+        .revoke_device(
+            &d.record,
+            &d.keyring,
+            &[],
+            &d.key_id,
+            due - 1,
+            "2026-09-12T00:00:00.000Z",
+        )
+        .unwrap();
+    let settled = resolve_device_keys(&out.record, &both).unwrap();
+    assert!(
+        settled.contested.is_empty(),
+        "a withdrawn root has no dispute"
+    );
+    assert_eq!(settled.refused.len(), 2);
+}
+
+#[test]
 fn the_account_itself_has_no_device_key_to_carry_forward() {
     // ⓘ The refusal that keeps the two acts apart: an account mints device keys, a device succeeds
     // its own. Folding them would give the account a second, subtly different way to add a device.

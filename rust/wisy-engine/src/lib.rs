@@ -24,12 +24,13 @@ pub use engine::{
     begin_device_enrollment, branch_id, capability_refusal, complete_device_enrollment, create_dna,
     create_gate, decode_dna, default_policy, derive_channel_ref, derive_invitee_ref, encode_dna,
     inspect_epoch_transition, issue_gate_capability, merge_space_authority_floors,
-    open_channel_field, seal_channel_field, space_founder_chain, space_founder_key,
-    space_founder_transition_id, space_policy_head, space_policy_id, space_profile_current,
-    space_profile_ref, verified_record_id, verify_epoch_bundle, verify_epoch_genesis,
-    verify_identity_record, verify_identity_successor, verify_space_founder_transition,
-    verify_space_founder_transition_record, verify_space_genesis, verify_space_policy,
-    verify_space_policy_record, verify_space_profile, verify_space_profile_record, Engine,
+    open_channel_field, resolve_device_keys, seal_channel_field, space_founder_chain,
+    space_founder_key, space_founder_transition_id, space_policy_head, space_policy_id,
+    space_profile_current, space_profile_ref, verified_record_id, verify_epoch_bundle,
+    verify_epoch_genesis, verify_identity_record, verify_identity_successor,
+    verify_space_founder_transition, verify_space_founder_transition_record, verify_space_genesis,
+    verify_space_policy, verify_space_policy_record, verify_space_profile,
+    verify_space_profile_record, Engine,
 };
 pub use error::{EngineError, Result};
 pub use types::*;

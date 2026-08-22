@@ -513,10 +513,9 @@ pub(super) fn verify_readings(
         // below, wrapped for like every other live key and admitted to sign like every other one.
         // ⛔ And revoking the identity-signed root the succession descends from removes all of them
         // at once, which is why this cannot be a separate list some later rule has to remember.
-        packages.extend(
-            renewal::resolve(&packages, &to_renewals(&exhibit.renewals)?)
-                .map_err(renewal_refused)?,
-        );
+        // ⓘ A contested device of *theirs* adds no key and stops nothing here: if it leaves them with
+        // no live key, coverage says they are unaddressable, in the words it already has.
+        packages.extend(renewed_keys(&packages, &exhibit.renewals)?);
         let live = packages
             .iter()
             .filter(|p| p.is_live_at(created_at))
