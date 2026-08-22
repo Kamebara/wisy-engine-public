@@ -366,9 +366,23 @@ impl Engine {
             .adopt_account_key(&keyring, record_key_version)?)
     }
 
+    /// Take up a **past** version of the account key, so state sealed before a rotation opens again.
+    ///
+    /// ⛔ It admits a key and moves nothing: a keyring at or above the current version is refused, so
+    /// this can never walk a live session backwards.
+    pub fn adopt_past_account_key(&self, keyring_json: String) -> Result<u32, WisyError> {
+        let keyring: engine::EngineKeyring = parse(&keyring_json)?;
+        Ok(self.inner.lock().adopt_past_account_key(&keyring)?)
+    }
+
     /// Which version of the account key this session seals and opens under.
     pub fn account_key_version(&self) -> u32 {
         self.inner.lock().account_key_version()
+    }
+
+    /// Every account key version this session holds, lowest first.
+    pub fn account_key_versions(&self) -> Vec<u32> {
+        self.inner.lock().account_key_versions()
     }
 
     /// Whether this session holds the account's identity key rather than one device's.
@@ -582,6 +596,16 @@ impl Engine {
     /// Load a channel's acceptance state this identity sealed earlier; returns the resumed
     /// `EngineChannelHead` (JSON). Fails if the engine already holds state for the channel — an
     /// import never rolls a live chain back.
+    /// Move a checkpoint sealed under an older account key version onto the current one. Returns an
+    /// `EngineSealedField` (JSON).
+    ///
+    /// ⚡ Does not touch the session, so it is safe to run over a whole store: a stored position is
+    /// re-sealed as bytes rather than imported, and a live chain is never rolled back to it.
+    pub fn reseal_channel_checkpoint(&self, sealed_json: String) -> Result<String, WisyError> {
+        let sealed: engine::EngineSealedField = parse(&sealed_json)?;
+        dump(&self.inner.lock().reseal_channel_checkpoint(&sealed)?)
+    }
+
     pub fn import_channel_checkpoint(&self, sealed_json: String) -> Result<String, WisyError> {
         let sealed: engine::EngineSealedField = parse(&sealed_json)?;
         let head = self.inner.lock().import_channel_checkpoint(&sealed)?;
@@ -845,6 +869,15 @@ impl Engine {
             &succession,
             &identity,
         )?)
+    }
+
+    /// Move a floor this identity sealed under an older account key version onto the current one.
+    /// Returns an `EngineSealedField` (JSON).
+    ///
+    /// ⛔ It re-seals what it opened, never what it was handed.
+    pub fn reseal_space_authority(&self, field_json: String) -> Result<String, WisyError> {
+        let field: engine::EngineSealedField = parse(&field_json)?;
+        dump(&self.inner.lock().reseal_space_authority(&field)?)
     }
 
     /// Open a floor this identity sealed earlier. ⚠ Fails closed on another identity's and on any

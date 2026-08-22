@@ -73,10 +73,40 @@ impl Engine {
         serde_json::to_writer(&mut bytes, &payload)
             .map_err(|_| EngineError::Invalid("checkpoint does not serialize"))?;
         let sealed =
-            checkpoint::seal_checkpoint(&self.account_key.checkpoint_key(), bytes.as_slice())?;
+            checkpoint::seal_checkpoint(&self.account_key().checkpoint_key(), bytes.as_slice())?;
         Ok(EngineSealedField {
             iv: b64(&sealed.iv),
             ciphertext: b64(&sealed.ciphertext),
+            key_version: Some(self.account_key_version()),
+        })
+    }
+
+    /// Move a checkpoint sealed under an older account key version onto the current one.
+    ///
+    /// ⚡⚡ **A rotation's other half, and it does not disturb the session.** Holding the old version
+    /// keeps *this* machine reading its own past; it does nothing for a machine taken in afterwards,
+    /// which was never a recipient of that version. Re-sealing is what makes a stored position reach
+    /// the devices the account currently has — and doing it by opening bytes rather than by importing
+    /// state is what keeps it from rolling a live chain back to a position it has already passed.
+    ///
+    /// ⓘ **Deliberately blind to the payload.** The format number inside is not read, because a
+    /// checkpoint this build cannot *parse* is still one it must not destroy — re-sealing preserves it
+    /// for a build that can. What is checked is what always is: the seal, which is what proves this
+    /// identity wrote these bytes and that nothing has altered them.
+    pub fn reseal_channel_checkpoint(
+        &self,
+        field: &EngineSealedField,
+    ) -> Result<EngineSealedField> {
+        let sealed = to_sealed(field)?;
+        let bytes = checkpoint::open_checkpoint(
+            &self.account_key_at(field.key_version)?.checkpoint_key(),
+            &sealed,
+        )?;
+        let out = checkpoint::seal_checkpoint(&self.account_key().checkpoint_key(), &bytes)?;
+        Ok(EngineSealedField {
+            iv: b64(&out.iv),
+            ciphertext: b64(&out.ciphertext),
+            key_version: Some(self.account_key_version()),
         })
     }
 
@@ -96,7 +126,11 @@ impl Engine {
         field: &EngineSealedField,
     ) -> Result<EngineChannelHead> {
         let sealed = to_sealed(field)?;
-        let bytes = checkpoint::open_checkpoint(&self.account_key.checkpoint_key(), &sealed)?;
+        // ⛔ The version the field names, never the one this session happens to be on. A checkpoint
+        // written before a revoke is sealed under the key the revoke drew away from, and this engine
+        // holds that key precisely so the account can still read its own channels afterwards.
+        let key = self.account_key_at(field.key_version)?.checkpoint_key();
+        let bytes = checkpoint::open_checkpoint(&key, &sealed)?;
         // ⚡⚡ The version is **looked at**, not parsed out of the payload — four leading bytes, before
         // anything decides what shape the rest is. A number a decoder has to succeed at to read is a
         // number that only works when it is not needed.

@@ -124,6 +124,9 @@ pub fn seal_channel_field(channel_id: &str, plaintext: &str) -> Result<EngineSea
     Ok(EngineSealedField {
         iv: b64(&sealed.iv),
         ciphertext: b64(&sealed.ciphertext),
+        // ⓘ Absent, and it is not an omission: this field is keyed on the channel id, so no account
+        // key opens it and there is no version to name. `open_channel_field` never reads the number.
+        key_version: None,
     })
 }
 

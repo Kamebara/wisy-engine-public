@@ -101,7 +101,21 @@ pub struct Engine {
     ///
     /// ⚠ A device-scoped engine can only ever hold a drawn version: the legacy constructor takes the
     /// identity scalar, which is exactly what a device does not have.
-    account_key: keyring::AccountKey,
+    ///
+    /// ⚡⚡ **A history, not a slot, and the reason is the same one the device ring already learned.**
+    /// A rotation does not reach back: everything sealed under version *n* stays sealed under version
+    /// *n* for ever, because nobody goes back to rewrite a seal. So a session that *replaced* its
+    /// account key on a rotation lost its own self-index, its own channel checkpoints and its own
+    /// Space floors in the same instant — silently, because from the inside an unopenable ciphertext
+    /// and a tampered one are the same thing. ⇒ every version this session has legitimately taken up
+    /// is kept, and a read selects the exact one its field names.
+    ///
+    /// ⛔ Keeping a version is not the same as being on it. [`Engine::current_key_version`] is the
+    /// only version anything is *written* under, it moves forward only, and a past version admitted
+    /// here can never move it back — see [`Engine::adopt_past_account_key`].
+    account_keys: BTreeMap<u32, keyring::AccountKey>,
+    /// The version everything is sealed under from now on. Monotonic; never lowered by anything.
+    current_key_version: u32,
     /// This device's key pairs, by key id.
     ///
     /// ⚡⚡ **More than one, and that is the design rather than a convenience.** A rotation does not
@@ -579,10 +593,12 @@ impl Engine {
     }
 
     fn new(did: String, authority: SessionAuthority, account_key: keyring::AccountKey) -> Self {
+        let current_key_version = account_key.version();
         Self {
             authority,
             did,
-            account_key,
+            account_keys: BTreeMap::from([(current_key_version, account_key)]),
+            current_key_version,
             device_keys: HashMap::new(),
             epoch_keys: BTreeMap::new(),
             channels: BTreeMap::new(),
@@ -612,25 +628,93 @@ impl Engine {
         record_key_version: Option<u32>,
     ) -> Result<u32> {
         let ring = to_keyring(published_keyring)?;
-        let floor = keyring::stated_version(record_key_version).max(self.account_key.version());
+        let floor = keyring::stated_version(record_key_version).max(self.current_key_version);
         keyring::check_currentness(&ring, floor).map_err(|r| EngineError::Invalid(r.reason()))?;
-        let key = match &self.authority {
-            SessionAuthority::Account(identity) => {
-                keyring::open_for_owner(&self.did, &identity.ecdh().scalar_bytes(), &ring)
-            }
-            SessionAuthority::Device(device) => {
-                keyring::open_for_device(&device.pair, &self.did, &device.key_id, &ring)
-            }
-        }
-        .map_err(|r| EngineError::Invalid(r.reason()))?;
+        let key = self.open_keyring(&ring)?;
         let version = key.version();
-        self.account_key = key;
+        self.account_keys.insert(version, key);
+        self.current_key_version = version;
         Ok(version)
     }
 
-    /// Which version of the account key this session is sealing and opening under.
+    /// Take up a **past** version of the account key, so state sealed before a rotation opens again.
+    ///
+    /// ⚡⚡ **Why a rotation needs its own predecessor, said plainly.** Withdrawing a device draws a
+    /// new account key; every self-index, checkpoint and Space floor the account already wrote stays
+    /// sealed under the old one. Without this call the session that performed the withdrawal could
+    /// not read its own channels one second later — which is exactly what shipped, and it reported
+    /// itself as `crypto error: decryption failed` on every channel the account had.
+    ///
+    /// ⛔ **It admits a key and moves nothing.** [`Engine::current_key_version`] is untouched, so a
+    /// host serving an old keyring cannot use this to walk a live session backwards — the worst it
+    /// can do is hand back a version this session already holds. A keyring at or above the current
+    /// version is refused here and belongs to [`Engine::adopt_account_key`], which is the one call
+    /// that may move the session forward and the one that checks the signed record before doing it.
+    ///
+    /// ⓘ Refused too if the keyring does not open to this authority: a past version is still the
+    /// account's own key, and one this device was never a recipient of is not this device's to hold.
+    pub fn adopt_past_account_key(&mut self, published_keyring: &EngineKeyring) -> Result<u32> {
+        let ring = to_keyring(published_keyring)?;
+        if ring.version >= self.current_key_version {
+            return Err(EngineError::Invalid(
+                "that keyring is not a past version, so it must be adopted as the current one",
+            ));
+        }
+        let key = self.open_keyring(&ring)?;
+        let version = key.version();
+        self.account_keys.insert(version, key);
+        Ok(version)
+    }
+
+    /// Open a keyring with whatever this session's authority is. ⓘ The only difference between an
+    /// account session and a device one, in this file.
+    fn open_keyring(&self, ring: &keyring::Keyring) -> Result<keyring::AccountKey> {
+        match &self.authority {
+            SessionAuthority::Account(identity) => {
+                keyring::open_for_owner(&self.did, &identity.ecdh().scalar_bytes(), ring)
+            }
+            SessionAuthority::Device(device) => {
+                keyring::open_for_device(&device.pair, &self.did, &device.key_id, ring)
+            }
+        }
+        .map_err(|r| EngineError::Invalid(r.reason()))
+    }
+
+    /// Which version of the account key this session is sealing under, and reading an unversioned
+    /// field under.
     pub fn account_key_version(&self) -> u32 {
-        self.account_key.version()
+        self.current_key_version
+    }
+
+    /// Every account key version this session holds, lowest first. ⓘ What a caller shows when it has
+    /// to say *which* version is missing rather than that one is.
+    pub fn account_key_versions(&self) -> Vec<u32> {
+        self.account_keys.keys().copied().collect()
+    }
+
+    /// The key everything written from here on is sealed under.
+    ///
+    /// ⓘ Infallible: `current_key_version` is only ever set to a version inserted in the same call.
+    pub(super) fn account_key(&self) -> &keyring::AccountKey {
+        self.account_keys
+            .get(&self.current_key_version)
+            .expect("the current account key version is always held")
+    }
+
+    /// The exact key a sealed field names, or an honest refusal saying which version is missing.
+    ///
+    /// ⛔⛔ **No search and no fallback.** `None` is the one compatibility case — a field written
+    /// before versions were marked, or one that is not account-keyed at all — and it resolves to the
+    /// current key, which is a single candidate rather than a choice. A named version that is not
+    /// held is *unavailable*, and saying so is the whole point: a reader that quietly tried its other
+    /// keys would turn a fetch that did not happen into a decryption that failed.
+    pub(super) fn account_key_at(&self, version: Option<u32>) -> Result<&keyring::AccountKey> {
+        let Some(version) = version else {
+            return Ok(self.account_key());
+        };
+        self.account_keys.get(&version).ok_or(EngineError::Invalid(
+            "this was sealed under an account key version this session does not hold",
+        ))
     }
 
     // --- internals ---------------------------------------------------------

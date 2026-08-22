@@ -782,6 +782,94 @@ fn rotating_the_keyring_without_it_stops_it_reaching_the_account_key() {
 }
 
 #[test]
+fn a_rotation_does_not_cost_the_account_the_state_it_sealed_before_it() {
+    // ⛔⛔ **The fault this whole history exists for, as an exhibit.** A withdrawal draws a new
+    // account key. Every self-index, checkpoint and Space floor the account already wrote stays
+    // sealed under the old one — so a session that *replaced* its key could not read its own channels
+    // one second after revoking a device, and reported it as `decryption failed` on every one of
+    // them. The account key is a history now, and a field names the version that opens it.
+    let mut d = two_devices();
+
+    let sealed = d.laptop.seal_self_index("at:*/channel/one").unwrap();
+    let before = d.laptop.account_key_version();
+    assert_eq!(sealed.key_version, Some(before));
+
+    // The withdrawal: version 2, addressed to the laptop alone.
+    let next = d
+        .laptop
+        .address_account_key(Some(&d.keyring), std::slice::from_ref(&d.own), &[], NOW)
+        .unwrap();
+    let after = publish(&d.laptop, vec![d.own.clone()], &next);
+    d.laptop
+        .adopt_account_key(&next, after.key_version)
+        .unwrap();
+    assert!(d.laptop.account_key_version() > before);
+
+    // ⚡ The point: the field written before the rotation still opens, because the version it names is
+    // still held. Nothing searched for it — it was asked for by number.
+    assert_eq!(
+        d.laptop.open_self_index(&sealed).unwrap(),
+        "at:*/channel/one"
+    );
+    assert_eq!(d.laptop.account_key_versions(), vec![before, next.version]);
+
+    // ⓘ And what is written now names the new version, so the two are told apart by the field itself
+    // rather than by when a reader happened to fetch it.
+    assert_eq!(
+        d.laptop.seal_self_index("later").unwrap().key_version,
+        Some(next.version)
+    );
+}
+
+#[test]
+fn a_version_this_session_never_took_up_is_named_rather_than_guessed_at() {
+    // ⛔⛔ **A missing key is not a broken ciphertext, and collapsing the two is how a fetch that did
+    // not happen gets reported as tampering.** The refusal says which kind of thing went wrong; a
+    // reader that quietly tried its other keys could not.
+    let d = two_devices();
+    let mut sealed = d.laptop.seal_self_index("anything").unwrap();
+    sealed.key_version = Some(99);
+
+    assert_eq!(
+        d.laptop.open_self_index(&sealed).unwrap_err(),
+        EngineError::Invalid(
+            "this was sealed under an account key version this session does not hold"
+        )
+    );
+}
+
+#[test]
+fn a_past_key_is_admitted_and_moves_nothing() {
+    // ⛔⛔ **Reading the past must not be a way back into it.** Taking up an old keyring is how a
+    // session opens what it sealed before a rotation; if it also moved the session's own version, a
+    // host that served an old keyring would have undone the revoke by handing back bytes.
+    let mut d = two_devices();
+    let first = d.keyring.clone();
+
+    let next = d
+        .laptop
+        .address_account_key(Some(&d.keyring), std::slice::from_ref(&d.own), &[], NOW)
+        .unwrap();
+    let after = publish(&d.laptop, vec![d.own.clone()], &next);
+    d.laptop
+        .adopt_account_key(&next, after.key_version)
+        .unwrap();
+
+    // A fresh session at version 2 only, then handed its own predecessor.
+    let on_two = d.laptop.account_key_version();
+    assert_eq!(d.laptop.adopt_past_account_key(&first).unwrap(), first.version);
+    assert_eq!(d.laptop.account_key_version(), on_two);
+
+    // ⛔ And the current version is not a *past* one, whatever a caller labels it.
+    assert_eq!(
+        d.laptop.adopt_past_account_key(&next).unwrap_err(),
+        EngineError::Invalid(
+            "that keyring is not a past version, so it must be adopted as the current one"
+        )
+    );
+}
+
+#[test]
 fn an_older_keyring_cannot_re_admit_a_withdrawn_device() {
     // ⛔⛔ **The rollback, and why the version rides on the signed record.** The old keyring is a real
     // document this account really published, and it still addresses the withdrawn device — so

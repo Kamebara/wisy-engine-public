@@ -252,10 +252,11 @@ impl Engine {
     /// ⚠ A fresh nonce per call: the bytes differ every time over identical input, so a caller
     /// deciding whether a record needs rewriting must compare this field's presence, not its value.
     pub fn seal_self_index(&self, plaintext: &str) -> Result<EngineSealedField> {
-        let sealed = self_index::seal_with(&self.account_key.index_key(), plaintext)?;
+        let sealed = self_index::seal_with(&self.account_key().index_key(), plaintext)?;
         Ok(EngineSealedField {
             iv: b64(&sealed.iv),
             ciphertext: b64(&sealed.ciphertext),
+            key_version: Some(self.account_key_version()),
         })
     }
 
@@ -268,7 +269,7 @@ impl Engine {
     /// succeed.
     pub fn open_self_index(&self, field: &EngineSealedField) -> Result<String> {
         Ok(self_index::open_with(
-            &self.account_key.index_key(),
+            &self.account_key_at(field.key_version)?.index_key(),
             &to_sealed(field)?,
         )?)
     }

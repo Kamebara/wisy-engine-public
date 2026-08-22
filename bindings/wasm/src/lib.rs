@@ -385,6 +385,20 @@ impl WasmEngine {
         Ok(self.inner.adopt_account_key(&keyring, record_key_version)?)
     }
 
+    /// Take up a **past** version of the account key, so state sealed before a rotation opens again.
+    ///
+    /// ⚡⚡ A revoke draws a new account key; everything already sealed stays under the old one. Hand
+    /// each earlier keyring in here and this session can read its own history — which is what makes a
+    /// per-channel re-key after a withdrawal possible at all.
+    ///
+    /// ⛔ It admits a key and moves nothing: the current version is untouched, and a keyring at or
+    /// above it is refused so this can never be used to walk a session backwards.
+    #[wasm_bindgen(js_name = adoptPastAccountKey)]
+    pub fn adopt_past_account_key(&mut self, keyring: JsValue) -> Result<u32, JsError> {
+        let keyring: EngineKeyring = from_js(keyring)?;
+        Ok(self.inner.adopt_past_account_key(&keyring)?)
+    }
+
     /// Which version of the account key this session seals and opens under.
     ///
     /// ⚠ The caller records this **outside** every sealed value — a version inside the ciphertext it
@@ -392,6 +406,15 @@ impl WasmEngine {
     #[wasm_bindgen(js_name = accountKeyVersion)]
     pub fn account_key_version(&self) -> u32 {
         self.inner.account_key_version()
+    }
+
+    /// Every account key version this session holds, lowest first.
+    ///
+    /// ⓘ For saying *which* version is missing rather than that one is — a reader that refuses a
+    /// field names a number, and this is what a surface compares it against.
+    #[wasm_bindgen(js_name = accountKeyVersions)]
+    pub fn account_key_versions(&self) -> Vec<u32> {
+        self.inner.account_key_versions()
     }
 
     /// Whether this session holds the account's identity key rather than one device's.
@@ -589,6 +612,16 @@ impl WasmEngine {
     pub fn export_channel_checkpoint(&self, channel: JsValue) -> Result<JsValue, JsError> {
         let channel: EngineChannelIdentity = from_js(channel)?;
         to_js(&self.inner.export_channel_checkpoint(&channel)?)
+    }
+
+    /// Move a checkpoint sealed under an older account key version onto the current one.
+    ///
+    /// ⚡ Does not touch the session, so it is safe to run over a whole store: a stored position is
+    /// re-sealed as bytes rather than imported, and a live chain is never rolled back to it.
+    #[wasm_bindgen(js_name = resealChannelCheckpoint)]
+    pub fn reseal_channel_checkpoint(&self, sealed: JsValue) -> Result<JsValue, JsError> {
+        let sealed: EngineSealedField = from_js(sealed)?;
+        to_js(&self.inner.reseal_channel_checkpoint(&sealed)?)
     }
 
     /// Load a channel's acceptance state this identity sealed earlier; returns the resumed head.
@@ -846,6 +879,16 @@ impl WasmEngine {
             &succession,
             &identity,
         )?)
+    }
+
+    /// Move a floor this identity sealed under an older account key version onto the current one.
+    ///
+    /// ⛔ It re-seals what it opened, never what it was handed, so a substituted floor is a refusal
+    /// rather than a floor of somebody else's choosing.
+    #[wasm_bindgen(js_name = resealSpaceAuthority)]
+    pub fn reseal_space_authority(&self, field: JsValue) -> Result<JsValue, JsError> {
+        let field: EngineSealedField = from_js(field)?;
+        to_js(&self.inner.reseal_space_authority(&field)?)
     }
 
     /// Open a floor this identity sealed earlier. ⚠ Fails closed on another identity's and on any

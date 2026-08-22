@@ -282,11 +282,32 @@ impl Engine {
         let mut bytes = AUTHORITY_FLOOR_FORMAT.to_le_bytes().to_vec();
         serde_json::to_writer(&mut bytes, floor)
             .map_err(|_| EngineError::Invalid("an authority floor does not serialize"))?;
-        let sealed = checkpoint::seal_space_authority(&self.account_key.authority_key(), &bytes)?;
+        let sealed = checkpoint::seal_space_authority(&self.account_key().authority_key(), &bytes)?;
         Ok(EngineSealedField {
             iv: b64(&sealed.iv),
             ciphertext: b64(&sealed.ciphertext),
+            key_version: Some(self.account_key_version()),
         })
+    }
+
+    /// Move a floor this identity sealed under an older account key version onto the current one.
+    ///
+    /// ⚡⚡ **A rotation's other half.** Holding the old version keeps *this* machine reading; it does
+    /// nothing for the machine taken in afterwards, which was never a recipient of that version and
+    /// never will be. Re-sealing is what makes the account's own state reach the devices the account
+    /// currently has.
+    ///
+    /// ⛔ It re-seals what it **opened**, never what it was handed: the floor is verified out of its
+    /// old envelope by the key that version names and written back under the current one, so a host
+    /// that substituted bytes gets a refusal rather than a floor of its choosing.
+    ///
+    /// ⓘ A no-op in effect where the field is already current — the bytes differ (a fresh nonce) and
+    /// the contents do not. Callers skip that case rather than relying on it.
+    pub fn reseal_space_authority(
+        &self,
+        field: &EngineSealedField,
+    ) -> Result<EngineSealedField> {
+        self.seal_authority_floor(&self.open_space_authority(field)?)
     }
 
     /// Open a floor this identity sealed earlier.
@@ -298,7 +319,8 @@ impl Engine {
         field: &EngineSealedField,
     ) -> Result<EngineSpaceAuthorityFloor> {
         let sealed = to_sealed(field)?;
-        let bytes = checkpoint::open_space_authority(&self.account_key.authority_key(), &sealed)?;
+        let key = self.account_key_at(field.key_version)?.authority_key();
+        let bytes = checkpoint::open_space_authority(&key, &sealed)?;
         // ⚡⚡ Looked at, not parsed out of the payload. A number a decoder has to succeed at to read is
         // a number that only works when it is not needed.
         let unknown = || {

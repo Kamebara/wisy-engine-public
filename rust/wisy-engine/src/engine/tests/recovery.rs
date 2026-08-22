@@ -477,6 +477,9 @@ fn a_checkpoint_written_in_a_shape_this_engine_does_not_know_is_refused() {
         EngineSealedField {
             iv: b64(&sealed.iv),
             ciphertext: b64(&sealed.ciphertext),
+            // ⓘ Unversioned on purpose: `checkpoint_key()` is this session's *current* key, which is
+            // exactly what an unnamed version resolves to. The exhibit is about the format number.
+            key_version: None,
         }
     };
     let named = Some(EngineError::Invalid(
@@ -502,6 +505,7 @@ fn a_checkpoint_written_in_a_shape_this_engine_does_not_know_is_refused() {
             .import_channel_checkpoint(&EngineSealedField {
                 iv: b64(&short.iv),
                 ciphertext: b64(&short.ciphertext),
+                key_version: None,
             })
             .err(),
         named

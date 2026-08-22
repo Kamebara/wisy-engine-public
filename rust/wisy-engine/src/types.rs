@@ -1101,6 +1101,25 @@ pub struct EngineSealedField {
     pub iv: String,
     /// Base64 AES-GCM `ciphertext || tag`.
     pub ciphertext: String,
+    /// Which account key version opens this, in the clear, beside the ciphertext it selects.
+    ///
+    /// ⚡⚡ **The field names its own key, because the alternative is a reader guessing.** Every
+    /// account-private seal — a self-index, a channel's acceptance checkpoint, a Space authority
+    /// floor — is written under one version of [`wisy_protocol::keyring::AccountKey`], and a revoke
+    /// draws a new one. Carrying the number here means a reader selects the exact version and either
+    /// opens it or says which version it is missing; carrying it nowhere meant a reader tried the
+    /// key it happened to hold, and *rotated away from* was indistinguishable from *tampered with*.
+    ///
+    /// ⛔ A version inside the seal it selects is a version nobody can read, so this is plaintext and
+    /// unauthenticated. It cannot lie usefully: naming the wrong version produces a key that fails to
+    /// open the ciphertext, which is a refusal, not a forgery.
+    ///
+    /// ⚠ **Absent has two honest meanings and neither is a version.** A channel display field
+    /// ([`crate::engine::naming`]) is keyed on the channel id and has no account key version at all;
+    /// and a field written before this number existed names nothing. Both are read under the
+    /// session's current key — one candidate, tried once, never a search.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_version: Option<u32>,
 }
 
 // ⛔⛔ `EnginePassphraseEnvelope`, `EngineQuestionGate` and `EngineGateEnvelope` stood here — the whole

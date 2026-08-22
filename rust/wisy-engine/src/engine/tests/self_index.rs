@@ -29,6 +29,7 @@ fn a_malformed_self_index_envelope_is_refused_rather_than_panicking() {
     let short = EngineSealedField {
         iv: b64(&[0u8; 8]),
         ciphertext: b64(&[0u8; 32]),
+        key_version: None,
     };
     assert_eq!(
         e.open_self_index(&short).err(),

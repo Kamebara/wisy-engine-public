@@ -353,10 +353,26 @@ impl NodeEngine {
             .map_err(to_napi)
     }
 
+    /// Take up a **past** version of the account key, so state sealed before a rotation opens again.
+    ///
+    /// ⛔ It admits a key and moves nothing: a keyring at or above the current version is refused, so
+    /// this can never walk a live session backwards.
+    #[napi(js_name = "adoptPastAccountKey")]
+    pub fn adopt_past_account_key(&mut self, env: Env, keyring: JsUnknown) -> Result<u32> {
+        let keyring: engine::EngineKeyring = env.from_js_value(keyring)?;
+        self.inner.adopt_past_account_key(&keyring).map_err(to_napi)
+    }
+
     /// Which version of the account key this session seals and opens under.
     #[napi(js_name = "accountKeyVersion")]
     pub fn account_key_version(&self) -> u32 {
         self.inner.account_key_version()
+    }
+
+    /// Every account key version this session holds, lowest first.
+    #[napi(js_name = "accountKeyVersions")]
+    pub fn account_key_versions(&self) -> Vec<u32> {
+        self.inner.account_key_versions()
     }
 
     /// Whether this session holds the account's identity key rather than one device's.
@@ -584,6 +600,16 @@ impl NodeEngine {
             .export_channel_checkpoint(&channel)
             .map_err(to_napi)?;
         env.to_js_value(&sealed)
+    }
+
+    /// Move a checkpoint sealed under an older account key version onto the current one.
+    ///
+    /// ⚡ Does not touch the session, so it is safe to run over a whole store: a stored position is
+    /// re-sealed as bytes rather than imported, and a live chain is never rolled back to it.
+    #[napi(js_name = "resealChannelCheckpoint")]
+    pub fn reseal_channel_checkpoint(&self, env: Env, sealed: JsUnknown) -> Result<JsUnknown> {
+        let sealed: engine::EngineSealedField = env.from_js_value(sealed)?;
+        env.to_js_value(&self.inner.reseal_channel_checkpoint(&sealed).map_err(to_napi)?)
     }
 
     /// Load a channel's acceptance state this identity sealed earlier; returns the resumed head.
@@ -866,6 +892,15 @@ impl NodeEngine {
                 .seal_space_authority(&genesis, &profiles, &policies, &succession, &identity)
                 .map_err(to_napi)?,
         )
+    }
+
+    /// Move a floor this identity sealed under an older account key version onto the current one.
+    ///
+    /// ⛔ It re-seals what it opened, never what it was handed.
+    #[napi(js_name = "resealSpaceAuthority")]
+    pub fn reseal_space_authority(&self, env: Env, field: JsUnknown) -> Result<JsUnknown> {
+        let field: engine::EngineSealedField = env.from_js_value(field)?;
+        env.to_js_value(&self.inner.reseal_space_authority(&field).map_err(to_napi)?)
     }
 
     /// Open a floor this identity sealed earlier. ⚠ Fails closed on another identity's and on any

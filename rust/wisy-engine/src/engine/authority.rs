@@ -214,7 +214,7 @@ impl Engine {
     /// a field the engine promises not to write is genuinely absent.
     #[cfg(test)]
     pub(super) fn checkpoint_key(&self) -> zeroize::Zeroizing<[u8; 32]> {
-        self.account_key.checkpoint_key()
+        self.account_key().checkpoint_key()
     }
 
     /// The account's three fingerprints — a function of its public keys and its DID, so a device
