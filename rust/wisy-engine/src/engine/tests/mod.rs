@@ -13,6 +13,7 @@ mod acceptance;
 mod admission;
 mod attribution;
 mod bundle;
+mod convergence;
 mod device;
 mod dna;
 mod enrollment;

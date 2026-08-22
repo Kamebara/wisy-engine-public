@@ -35,9 +35,26 @@
 //!   the exclusion at, and everything below it is history this reader is replaying rather than
 //!   deciding about. ⚠⚠ Without that bound a device restoring an account would refuse the very epoch
 //!   that admitted the person the creator excluded *later*, break the chain at that height, and lose
-//!   the channel — a rule that destroys the archive to enforce a membership decision. ⓘ It is a
-//!   reader-local bound on purpose: dating the exclusion on the record would let a creator name a
-//!   height in the past and revoke a chain everybody had already accepted.
+//!   the channel — a rule that destroys the archive to enforce a membership decision.
+//!
+//! ## ⛔⛔ The bound is reader-local, and that is falsified — Q32
+//!
+//! `binds_from` was reader-local **on purpose**, on the reasoning that dating the exclusion on the
+//! record would let a creator name a past height and revoke a chain everybody had accepted. That
+//! reasoning still stands against *creator-dated* boundaries. It does not rescue this one.
+//!
+//! ⇒ **A reader-local bound makes arrival order durable state**, and
+//! `wisy_engine::engine::tests::convergence` holds the executable counterexample: two honest readers
+//! of the same honest software, the same signed records and the same final rules evidence, ending on
+//! **different canonical heads** because one refreshed the creator's record a second before the
+//! other. Seven orderings fork — a late refresh, a fresh device replaying, a one-minute outage, a
+//! stale replica, a contested height, and an un-exclusion that heals none of it.
+//!
+//! ⚠ So this module's rule is sound about *what* to refuse and unsettled about *from where*. The
+//! boundary has to become something both readers read off the records; the two shapes for that are
+//! Q32's options in `DESIGN_REVIEW.md`, and choosing between them is the owner's because one extends
+//! a frozen transcript. ⛔ Until then nothing downstream should treat `binds_from` as a settled
+//! protocol input — see `wisy-web`, which deliberately does not pass this constraint yet.
 //!
 //! ## Unreadable is not permissive
 //!
