@@ -55,6 +55,20 @@ pub enum WisyError {
         /// Which ceiling was met. Fixed and secret-free.
         message: String,
     },
+    /// This was sealed under an **account key version** this session does not hold.
+    ///
+    /// ⚡⚡ **Its own case, because it is the one refusal here that is neither a fault nor a wait.**
+    /// An `Engine` error means the input was wrong and a caller drops it; this means the input was
+    /// fine and the *key* is elsewhere — the answer is to adopt the earlier key or restore from the
+    /// DNA code, and no amount of retrying reaches it. ⓘ It carries the version so a screen can name
+    /// it; a key version is a small integer this account published, not a secret.
+    #[error(
+        "this was sealed under account key version {version}, which this session does not hold"
+    )]
+    AccountKeyVersionUnavailable {
+        /// The version the sealed field names.
+        version: u32,
+    },
 }
 
 impl From<engine::EngineError> for WisyError {
@@ -64,6 +78,9 @@ impl From<engine::EngineError> for WisyError {
             engine::EngineError::ResourceLimit(message) => WisyError::ResourceLimit {
                 message: message.to_string(),
             },
+            engine::EngineError::AccountKeyVersionUnavailable(version) => {
+                WisyError::AccountKeyVersionUnavailable { version }
+            }
             other => WisyError::Engine {
                 message: other.to_string(),
             },

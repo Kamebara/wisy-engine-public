@@ -412,6 +412,18 @@ pub enum Refusal {
         /// The version the document claims.
         claimed: u16,
     },
+    /// The epoch adds somebody the channel's own rules exclude (D3).
+    ///
+    /// ⚡⚡ **The one refusal here that is about a set the caller supplied**, and it is judged against
+    /// the delta *this* crate computed rather than one the caller worked out. See
+    /// [`crate::exclusion`], which is where the rule and its bounds live.
+    AdmitsAnExcludedMember(String),
+    /// The epoch adds somebody, and the reader could not establish who the channel excludes.
+    ///
+    /// ⚠⚠ **Fail-closed, and its own variant so a surface can say which of the two happened.** *You
+    /// admitted an excluded member* is somebody misbehaving; this is the reader unable to ask, which
+    /// is answered by fetching the channel record again — a distinction a person acts on.
+    ExclusionRulesUnreadable,
 }
 
 impl Refusal {
@@ -502,6 +514,12 @@ impl Refusal {
             Refusal::DuplicateAdmission(_) => "a newcomer carries more than one proof",
             Refusal::AdmissionVersionUnsupported { .. } => {
                 "an admission proof is written in a format this build does not read"
+            }
+            Refusal::AdmitsAnExcludedMember(_) => {
+                "it admits somebody this channel's own rules exclude"
+            }
+            Refusal::ExclusionRulesUnreadable => {
+                "it admits somebody and this channel's rules could not be read"
             }
             Refusal::AdmissionModeMismatch(_) => {
                 "an admission proof is for a different kind of door"
@@ -716,6 +734,13 @@ impl core::fmt::Display for Refusal {
             Refusal::AdmissionVersionUnsupported { did, claimed } => write!(
                 f,
                 "{did}'s proof is version {claimed}, which this build does not implement"
+            ),
+            Refusal::AdmitsAnExcludedMember(did) => {
+                write!(f, "it admits {did}, whom this channel's rules exclude")
+            }
+            Refusal::ExclusionRulesUnreadable => write!(
+                f,
+                "it admits somebody, and who this channel excludes could not be read"
             ),
         }
     }

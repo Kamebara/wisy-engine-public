@@ -91,6 +91,7 @@ fn two_checkpoints_at_one_rkey_do_not_displace_each_other() {
         next: hers_bundle.clone(),
         founded_by: "did:plc:mallory".into(),
         resolved: her_readings,
+        exclusion: EngineExclusion::nobody(),
     })
     .unwrap();
 

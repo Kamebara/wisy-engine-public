@@ -204,6 +204,7 @@ fn two_channels_at_one_rkey_founded_by_two_people_are_two_channels() {
             next: hers,
             founded_by: "did:plc:mallory".into(),
             resolved,
+            exclusion: EngineExclusion::nobody(),
         })
         .unwrap()
         .held

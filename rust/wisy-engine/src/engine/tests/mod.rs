@@ -18,6 +18,7 @@ mod dna;
 mod enrollment;
 mod epoch_keys;
 mod evidence;
+mod exclusion;
 mod fork;
 mod identity;
 mod instants;
@@ -344,6 +345,7 @@ fn accept(
         next: next.clone(),
         founded_by: "did:plc:alice".into(),
         resolved,
+        exclusion: EngineExclusion::nobody(),
     })
 }
 

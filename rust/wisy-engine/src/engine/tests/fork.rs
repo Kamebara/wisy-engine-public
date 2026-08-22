@@ -339,6 +339,7 @@ fn a_newcomers_record_off_the_canonical_chain_is_advised_where_to_be_minted_agai
             next: joined.clone(),
             founded_by: "did:plc:alice".into(),
             resolved: readings,
+            exclusion: EngineExclusion::nobody(),
         })
         .unwrap();
 

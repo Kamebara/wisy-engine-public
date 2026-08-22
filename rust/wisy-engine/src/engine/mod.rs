@@ -40,6 +40,7 @@ use wisy_protocol::epoch::{
     epoch_key_commitment, generate_epoch_key, unwrap_epoch_key_for_device,
     wrap_epoch_key_for_device, DeviceWrapContext, WrappedEpochKey, EPOCH_KEY_LEN,
 };
+use wisy_protocol::exclusion;
 use wisy_protocol::fork::{MintAuthority, Renunciations, Statements};
 use wisy_protocol::gate;
 use wisy_protocol::identity::{
@@ -76,13 +77,13 @@ use crate::types::{
     EngineChannelIdentity, EngineDeviceContest, EngineDeviceKey, EngineDeviceKeyMint,
     EngineDeviceList, EngineDeviceRenewal, EngineDeviceRenewalMint, EngineDeviceSnapshot,
     EngineDna, EngineEncryptedRef, EngineEnrolled, EngineEnrollment, EngineEnrollmentClaim,
-    EngineEnrollmentGrant, EngineEnrollmentProposal, EngineEpochRef, EngineFingerprints,
-    EngineForkStatement, EngineGate, EngineGateSecrets, EngineIdentityRecord, EngineKeyring,
-    EngineMember, EngineMemberSetEntry, EngineNotWrapped, EnginePolicy, EngineProvisionParams,
-    EngineRebase, EngineRecoveryFault, EngineRedemption, EngineResolvedDevices,
-    EngineResolvedIdentity, EngineRevocation, EngineRotationProof, EngineSealedCode,
-    EngineSealedField, EngineSealedMessage, EngineSealedQuote, EngineSeqFloor, EngineShadowSeal,
-    EngineTransitionDelta, EngineWrappedKey,
+    EngineEnrollmentGrant, EngineEnrollmentProposal, EngineEpochRef, EngineExclusion,
+    EngineFingerprints, EngineForkStatement, EngineGate, EngineGateSecrets, EngineIdentityRecord,
+    EngineKeyring, EngineMember, EngineMemberSetEntry, EngineNotWrapped, EnginePolicy,
+    EngineProvisionParams, EngineRebase, EngineRecoveryFault, EngineRedemption,
+    EngineResolvedDevices, EngineResolvedIdentity, EngineRevocation, EngineRotationProof,
+    EngineSealedCode, EngineSealedField, EngineSealedMessage, EngineSealedQuote, EngineSeqFloor,
+    EngineShadowSeal, EngineTransitionDelta, EngineWrappedKey,
 };
 
 /// A session authority, the device keys it can open wraps with, and the epoch keys it holds.
@@ -712,9 +713,12 @@ impl Engine {
         let Some(version) = version else {
             return Ok(self.account_key());
         };
-        self.account_keys.get(&version).ok_or(EngineError::Invalid(
-            "this was sealed under an account key version this session does not hold",
-        ))
+        // ⚡ Structural, not a sentence. A caller telling *locked away until an earlier key is
+        // adopted* from *malformed input* used to match a substring of the message below; the
+        // variant carries the distinction across every binding instead.
+        self.account_keys
+            .get(&version)
+            .ok_or(EngineError::AccountKeyVersionUnavailable(version))
     }
 
     // --- internals ---------------------------------------------------------

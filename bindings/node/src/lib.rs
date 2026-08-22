@@ -26,6 +26,14 @@ use wisy_engine as engine;
 /// `Status` is a closed enum with no room for a code of our own. ⇒ a caller that wants to tell *the
 /// device has no randomness* from *your input was wrong* matches
 /// `"operating-system randomness is unavailable"`, which is a fixed string this crate's tests pin.
+///
+/// ⛔⛔ **And this binding is the one that still works that way.** The wasm binding names every
+/// refusal in the thrown `Error`'s `name`, and UniFFI gives each its own case — both structural, both
+/// unaffected by a reworded sentence. Here `error.code` is whatever N-API's `Status` says, which is
+/// `GenericFailure` for every engine verdict there is. ⓘ Its consumers are `wisy-core`, which is
+/// key-blind and never opens an account-keyed seal, and the retired `wisy-cli`; closing it needs
+/// either `napi::Error<String>` across every `#[napi]` signature or an `Env`-thrown object, and
+/// neither is a change to make in passing. See [[Q33]].
 fn to_napi(err: impl std::fmt::Display) -> Error {
     Error::from_reason(err.to_string())
 }

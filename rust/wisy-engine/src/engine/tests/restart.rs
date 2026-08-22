@@ -109,6 +109,7 @@ fn a_stranger_cannot_take_the_slot_of_an_epoch_in_somebody_elses_channel() {
             next: hers,
             founded_by: "did:plc:mallory".into(),
             resolved: her_readings,
+            exclusion: EngineExclusion::nobody(),
         })
         .unwrap()
         .held

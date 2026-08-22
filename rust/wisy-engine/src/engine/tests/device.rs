@@ -830,11 +830,13 @@ fn a_version_this_session_never_took_up_is_named_rather_than_guessed_at() {
     let mut sealed = d.laptop.seal_self_index("anything").unwrap();
     sealed.key_version = Some(99);
 
+    // ⚡ And it is a **variant**, not a sentence. It used to be an `Invalid` whose message the web
+    // client matched a substring of — a contract with a string nobody declared one over, which a
+    // release rewording its own error breaks silently and in the worst direction: a recoverable
+    // account read as an empty one.
     assert_eq!(
         d.laptop.open_self_index(&sealed).unwrap_err(),
-        EngineError::Invalid(
-            "this was sealed under an account key version this session does not hold"
-        )
+        EngineError::AccountKeyVersionUnavailable(99)
     );
 }
 

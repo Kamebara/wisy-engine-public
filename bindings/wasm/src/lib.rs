@@ -25,8 +25,72 @@ use wisy_engine::{
     EngineSpaceProfileDraft, MAX_INSTANT,
 };
 
-fn to_js<T: serde::Serialize>(value: &T) -> Result<JsValue, JsError> {
-    serde_wasm_bindgen::to_value(value).map_err(JsError::from)
+/// An engine refusal on its way to JS, carrying a **machine-readable name** beside the sentence.
+///
+/// ⛔⛔ **`JsError` names everything `"Error"`, and that was this boundary's whole discriminator
+/// problem.** A caller has to tell *this account's private index is sealed under a key version this
+/// device does not hold* — answered by adopting the earlier key or restoring from the DNA code —
+/// from *your input was malformed*, answered by discarding it. Both crossed as an `Error` whose only
+/// distinguishing feature was its prose, so the web client matched a substring of the sentence: a
+/// contract with a string nobody declared one over, which a reworded release breaks silently.
+///
+/// ⇒ every refusal now crosses as an `Error` whose **`name`** is a stable identifier. ⚡ `name` and
+/// not a bespoke `code` property, because `name` is what survives `structuredClone` across a worker's
+/// `postMessage` — so a client rebuilding a typed error on the page side needs no new mechanism.
+///
+/// ⚠ The message stays exactly what it was: the engine's fixed, secret-free sentence. It is for a
+/// person, and nothing is asked to parse it.
+pub struct Refusal(JsValue);
+
+impl From<Refusal> for JsValue {
+    fn from(r: Refusal) -> JsValue {
+        r.0
+    }
+}
+
+/// The refusal a JS caller receives: an `Error` with `name` set to `kind` and `message` to `said`.
+fn refuse(kind: &str, said: &str) -> Refusal {
+    let error = js_sys::Error::new(said);
+    error.set_name(kind);
+    Refusal(error.into())
+}
+
+impl From<engine::EngineError> for Refusal {
+    fn from(e: engine::EngineError) -> Self {
+        use engine::EngineError as E;
+        // ⚠ No wildcard on the engine's own variants, so a variant added upstream without a name here
+        // is a compile error in the commit that adds it rather than a refusal a client silently cannot
+        // tell apart. ⓘ `EngineError` is `#[non_exhaustive]`, so one arm is still required — it is the
+        // only place `"EngineError"` is produced, and reaching it means this build is older than the
+        // engine it was compiled against.
+        let kind = match &e {
+            E::Invalid(_) => "EngineInvalidError",
+            E::Crypto(_) => "EngineCryptoError",
+            E::UnsupportedVersion(_) => "UnsupportedVersionError",
+            E::UnsupportedAuthority(_) => "UnsupportedAuthorityError",
+            E::ContestedDeviceRenewal(_) => "ContestedDeviceRenewalError",
+            E::ResourceLimit(_) => "ResourceLimitError",
+            E::ChannelReinitializationRequired(_) => "ChannelReinitializationRequiredError",
+            E::MissingDependency(_) => "MissingDependencyError",
+            E::EncryptedHistory(_) => "EncryptedHistoryError",
+            E::AccountKeyVersionUnavailable(_) => "AccountKeyVersionUnavailableError",
+            E::RandomnessUnavailable => "RandomnessUnavailableError",
+            _ => "EngineError",
+        };
+        refuse(kind, &e.to_string())
+    }
+}
+
+impl From<serde_wasm_bindgen::Error> for Refusal {
+    fn from(e: serde_wasm_bindgen::Error) -> Self {
+        // ⓘ Marshalling, not the engine: a value that would not cross the boundary at all. Named
+        // apart from every engine verdict because the answer is a caller's bug, not a person's.
+        refuse("EngineMarshallingError", &e.to_string())
+    }
+}
+
+fn to_js<T: serde::Serialize>(value: &T) -> Result<JsValue, Refusal> {
+    serde_wasm_bindgen::to_value(value).map_err(Refusal::from)
 }
 
 /// A JavaScript number arriving as an instant, or a refusal.
@@ -39,17 +103,18 @@ fn to_js<T: serde::Serialize>(value: &T) -> Result<JsValue, JsError> {
 ///
 /// ⚡ The bound it is measured against is [`wisy_engine::MAX_INSTANT`], the same one every reading rule
 /// uses — this adds *whole, finite and not negative*, which are questions only an `f64` raises.
-fn instant(ms: f64) -> Result<u64, JsError> {
+fn instant(ms: f64) -> Result<u64, Refusal> {
     if !(0.0..=MAX_INSTANT as f64).contains(&ms) || ms.fract() != 0.0 {
-        return Err(JsError::new(
+        return Err(refuse(
+            "EngineInvalidError",
             "an instant must be a whole number of milliseconds this protocol can carry",
         ));
     }
     Ok(ms as u64)
 }
 
-fn from_js<T: serde::de::DeserializeOwned>(value: JsValue) -> Result<T, JsError> {
-    serde_wasm_bindgen::from_value(value).map_err(JsError::from)
+fn from_js<T: serde::de::DeserializeOwned>(value: JsValue) -> Result<T, Refusal> {
+    serde_wasm_bindgen::from_value(value).map_err(Refusal::from)
 }
 
 /// A session identity plus the epoch keys it currently holds. The private key material lives in wasm
@@ -64,7 +129,7 @@ impl WasmEngine {
     /// Load an identity from the `identitySeed` half of its DNA backup: 32 bytes from which the
     /// Ed25519 signing key and the P-256 self-seal key are both derived. Throws on a wrong length.
     #[wasm_bindgen(js_name = fromIdentitySeed)]
-    pub fn from_identity_seed(did: String, identity_seed: &[u8]) -> Result<WasmEngine, JsError> {
+    pub fn from_identity_seed(did: String, identity_seed: &[u8]) -> Result<WasmEngine, Refusal> {
         Ok(WasmEngine {
             inner: engine::Engine::from_identity_seed(did, identity_seed)?,
         })
@@ -98,7 +163,7 @@ impl WasmEngine {
         device_seed: &[u8],
         keyring: JsValue,
         now_ms: f64,
-    ) -> Result<WasmEngine, JsError> {
+    ) -> Result<WasmEngine, Refusal> {
         let published: EngineIdentityRecord = from_js(published)?;
         let renewals: Vec<EngineDeviceRenewal> = from_js(renewals)?;
         let keyring: EngineKeyring = from_js(keyring)?;
@@ -130,7 +195,7 @@ impl WasmEngine {
         published: JsValue,
         renewals: JsValue,
         created_at: f64,
-    ) -> Result<JsValue, JsError> {
+    ) -> Result<JsValue, Refusal> {
         let published: EngineIdentityRecord = from_js(published)?;
         let renewals: Vec<EngineDeviceRenewal> = from_js(renewals)?;
         to_js(
@@ -153,7 +218,7 @@ impl WasmEngine {
         grant: JsValue,
         published: JsValue,
         now_ms: f64,
-    ) -> Result<WasmEngine, JsError> {
+    ) -> Result<WasmEngine, Refusal> {
         let claim: EngineEnrollmentClaim = from_js(claim)?;
         let grant: EngineEnrollmentGrant = from_js(grant)?;
         let published: EngineIdentityRecord = from_js(published)?;
@@ -190,13 +255,13 @@ impl WasmEngine {
 
     /// The three identity fingerprints.
     #[wasm_bindgen(js_name = fingerprints)]
-    pub fn fingerprints(&self) -> Result<JsValue, JsError> {
+    pub fn fingerprints(&self) -> Result<JsValue, Refusal> {
         to_js(&self.inner.fingerprints())
     }
 
     /// This identity's Shadow Seal (readable code + QR) to compare out of band.
     #[wasm_bindgen(js_name = shadowSeal)]
-    pub fn shadow_seal(&self) -> Result<JsValue, JsError> {
+    pub fn shadow_seal(&self) -> Result<JsValue, Refusal> {
         to_js(&self.inner.shadow_seal())
     }
 
@@ -216,7 +281,7 @@ impl WasmEngine {
         &mut self,
         device_id: String,
         created_at: f64,
-    ) -> Result<JsValue, JsError> {
+    ) -> Result<JsValue, Refusal> {
         to_js(
             &self
                 .inner
@@ -244,7 +309,7 @@ impl WasmEngine {
         claim: JsValue,
         current: JsValue,
         now_ms: f64,
-    ) -> Result<JsValue, JsError> {
+    ) -> Result<JsValue, Refusal> {
         let keyring: EngineKeyring = from_js(keyring)?;
         let claim: EngineEnrollmentClaim = from_js(claim)?;
         let current: EngineIdentityRecord = from_js(current)?;
@@ -275,7 +340,7 @@ impl WasmEngine {
         recipients: JsValue,
         renewals: JsValue,
         now_ms: f64,
-    ) -> Result<JsValue, JsError> {
+    ) -> Result<JsValue, Refusal> {
         let current: Option<EngineKeyring> = from_js(current)?;
         let recipients: Vec<EngineDeviceKey> = from_js(recipients)?;
         let renewals: Vec<EngineDeviceRenewal> = from_js(renewals)?;
@@ -290,7 +355,7 @@ impl WasmEngine {
     /// Every branch of one channel whose root this session holds — what a history transfer is chosen
     /// from.
     #[wasm_bindgen(js_name = shareableHistory)]
-    pub fn shareable_history(&self, channel: JsValue) -> Result<JsValue, JsError> {
+    pub fn shareable_history(&self, channel: JsValue) -> Result<JsValue, Refusal> {
         let channel: EngineChannelIdentity = from_js(channel)?;
         to_js(&self.inner.shareable_history(&channel))
     }
@@ -311,7 +376,7 @@ impl WasmEngine {
         published: JsValue,
         key_id: &str,
         now_ms: f64,
-    ) -> Result<JsValue, JsError> {
+    ) -> Result<JsValue, Refusal> {
         let channel: EngineChannelIdentity = from_js(channel)?;
         let branch_ids: Vec<String> = from_js(branch_ids)?;
         let published: EngineIdentityRecord = from_js(published)?;
@@ -327,7 +392,7 @@ impl WasmEngine {
     /// Take up roots a sibling device shared, each against the record this engine has already
     /// accepted. Answers with the branches whose roots came up.
     #[wasm_bindgen(js_name = takeHistory)]
-    pub fn take_history(&mut self, channel: JsValue, shared: JsValue) -> Result<JsValue, JsError> {
+    pub fn take_history(&mut self, channel: JsValue, shared: JsValue) -> Result<JsValue, Refusal> {
         let channel: EngineChannelIdentity = from_js(channel)?;
         let shared: Vec<EngineSharedEpoch> = from_js(shared)?;
         to_js(&self.inner.take_history(&channel, &shared)?)
@@ -351,7 +416,7 @@ impl WasmEngine {
         key_id: &str,
         revoked_at: f64,
         created_at: &str,
-    ) -> Result<JsValue, JsError> {
+    ) -> Result<JsValue, Refusal> {
         let current: EngineIdentityRecord = from_js(current)?;
         let keyring: EngineKeyring = from_js(keyring)?;
         let renewals: Vec<EngineDeviceRenewal> = from_js(renewals)?;
@@ -380,7 +445,7 @@ impl WasmEngine {
         &mut self,
         keyring: JsValue,
         record_key_version: Option<u32>,
-    ) -> Result<u32, JsError> {
+    ) -> Result<u32, Refusal> {
         let keyring: EngineKeyring = from_js(keyring)?;
         Ok(self.inner.adopt_account_key(&keyring, record_key_version)?)
     }
@@ -394,7 +459,7 @@ impl WasmEngine {
     /// ⛔ It admits a key and moves nothing: the current version is untouched, and a keyring at or
     /// above it is refused so this can never be used to walk a session backwards.
     #[wasm_bindgen(js_name = adoptPastAccountKey)]
-    pub fn adopt_past_account_key(&mut self, keyring: JsValue) -> Result<u32, JsError> {
+    pub fn adopt_past_account_key(&mut self, keyring: JsValue) -> Result<u32, Refusal> {
         let keyring: EngineKeyring = from_js(keyring)?;
         Ok(self.inner.adopt_past_account_key(&keyring)?)
     }
@@ -448,7 +513,7 @@ impl WasmEngine {
     /// minter who wrote this device a ciphertext that decrypts to nothing looks exactly like one who
     /// never addressed it. Each entry is `{ channel, epochId, reason }`; an empty array is ordinary.
     #[wasm_bindgen(js_name = loadDeviceKey)]
-    pub fn load_device_key(&mut self, key_id: String, seed: Vec<u8>) -> Result<JsValue, JsError> {
+    pub fn load_device_key(&mut self, key_id: String, seed: Vec<u8>) -> Result<JsValue, Refusal> {
         to_js(&self.inner.load_device_key(&key_id, &seed)?)
     }
 
@@ -474,7 +539,7 @@ impl WasmEngine {
         created_at: String,
         handle: Option<String>,
         devices: JsValue,
-    ) -> Result<JsValue, JsError> {
+    ) -> Result<JsValue, Refusal> {
         let devices: EngineDeviceList = from_js(devices)?;
         to_js(
             &self
@@ -493,7 +558,7 @@ impl WasmEngine {
         rotated_at: String,
         rotation: JsValue,
         devices: JsValue,
-    ) -> Result<JsValue, JsError> {
+    ) -> Result<JsValue, Refusal> {
         let rotation: EngineRotationProof = from_js(rotation)?;
         let devices: EngineDeviceList = from_js(devices)?;
         to_js(&self.inner.sign_rotated_identity_record(
@@ -511,7 +576,7 @@ impl WasmEngine {
         &self,
         new_identity_fp: String,
         rotated_at: String,
-    ) -> Result<JsValue, JsError> {
+    ) -> Result<JsValue, Refusal> {
         to_js(&self.inner.attest_successor(&new_identity_fp, &rotated_at)?)
     }
 
@@ -520,7 +585,7 @@ impl WasmEngine {
     /// Provision a fresh epoch: wrap the root to every live device key of every member, sign the
     /// bundle, and HOLD the root. Throws if there are no members or the minter is not one of them.
     #[wasm_bindgen(js_name = provisionEpoch)]
-    pub fn provision_epoch(&mut self, params: JsValue) -> Result<JsValue, JsError> {
+    pub fn provision_epoch(&mut self, params: JsValue) -> Result<JsValue, Refusal> {
         let params: EngineProvisionParams = from_js(params)?;
         to_js(&self.inner.provision_epoch(params)?)
     }
@@ -545,7 +610,7 @@ impl WasmEngine {
     /// **locator**, never the authority. ⓘ There is no address field left to hand over here — since
     /// D64 nothing is decided from one — so this oath is the whole of what the host still owes.
     #[wasm_bindgen(js_name = acceptEpoch)]
-    pub fn accept_epoch(&mut self, params: JsValue) -> Result<JsValue, JsError> {
+    pub fn accept_epoch(&mut self, params: JsValue) -> Result<JsValue, Refusal> {
         let params: EngineAcceptParams = from_js(params)?;
         to_js(&self.inner.accept_epoch(params)?)
     }
@@ -553,7 +618,7 @@ impl WasmEngine {
     /// Where one channel's accepted chain currently ends, or `undefined` if this engine accepted none
     /// of it.
     #[wasm_bindgen(js_name = channelHead)]
-    pub fn channel_head(&self, channel: JsValue) -> Result<JsValue, JsError> {
+    pub fn channel_head(&self, channel: JsValue) -> Result<JsValue, Refusal> {
         let channel: EngineChannelIdentity = from_js(channel)?;
         to_js(&self.inner.channel_head(&channel))
     }
@@ -571,7 +636,7 @@ impl WasmEngine {
         channel: JsValue,
         height: u64,
         parent: Option<String>,
-    ) -> Result<JsValue, JsError> {
+    ) -> Result<JsValue, Refusal> {
         let channel: EngineChannelIdentity = from_js(channel)?;
         to_js(
             &self
@@ -582,7 +647,7 @@ impl WasmEngine {
 
     /// Sign a vote carrying one rival at a contested height. `k = ⌊n/2⌋ + 1` of them move the tip.
     #[wasm_bindgen(js_name = voteFor)]
-    pub fn vote_for(&mut self, channel: JsValue, branch_id: &str) -> Result<JsValue, JsError> {
+    pub fn vote_for(&mut self, channel: JsValue, branch_id: &str) -> Result<JsValue, Refusal> {
         let channel: EngineChannelIdentity = from_js(channel)?;
         to_js(&self.inner.vote_for(&channel, branch_id)?)
     }
@@ -593,14 +658,14 @@ impl WasmEngine {
     /// — fetch it and hand the same statement in again. A statement whose slot or signer the records
     /// contradict is invalid and nothing is stored.
     #[wasm_bindgen(js_name = acceptWithdrawal)]
-    pub fn accept_withdrawal(&mut self, statement: JsValue) -> Result<(), JsError> {
+    pub fn accept_withdrawal(&mut self, statement: JsValue) -> Result<(), Refusal> {
         let statement: EngineForkStatement = from_js(statement)?;
         Ok(self.inner.accept_withdrawal(&statement)?)
     }
 
     /// Read somebody's vote into this channel's evidence.
     #[wasm_bindgen(js_name = acceptVote)]
-    pub fn accept_vote(&mut self, statement: JsValue) -> Result<(), JsError> {
+    pub fn accept_vote(&mut self, statement: JsValue) -> Result<(), Refusal> {
         let statement: EngineForkStatement = from_js(statement)?;
         Ok(self.inner.accept_vote(&statement)?)
     }
@@ -609,7 +674,7 @@ impl WasmEngine {
     /// identity can load it back; an altered byte fails closed. ⚠ Authenticated, never fresh — a host
     /// that replays an older checkpoint rewinds only its own view.
     #[wasm_bindgen(js_name = exportChannelCheckpoint)]
-    pub fn export_channel_checkpoint(&self, channel: JsValue) -> Result<JsValue, JsError> {
+    pub fn export_channel_checkpoint(&self, channel: JsValue) -> Result<JsValue, Refusal> {
         let channel: EngineChannelIdentity = from_js(channel)?;
         to_js(&self.inner.export_channel_checkpoint(&channel)?)
     }
@@ -619,7 +684,7 @@ impl WasmEngine {
     /// ⚡ Does not touch the session, so it is safe to run over a whole store: a stored position is
     /// re-sealed as bytes rather than imported, and a live chain is never rolled back to it.
     #[wasm_bindgen(js_name = resealChannelCheckpoint)]
-    pub fn reseal_channel_checkpoint(&self, sealed: JsValue) -> Result<JsValue, JsError> {
+    pub fn reseal_channel_checkpoint(&self, sealed: JsValue) -> Result<JsValue, Refusal> {
         let sealed: EngineSealedField = from_js(sealed)?;
         to_js(&self.inner.reseal_channel_checkpoint(&sealed)?)
     }
@@ -628,7 +693,7 @@ impl WasmEngine {
     /// Throws if the engine already holds state for the channel — an import never rolls a live chain
     /// back.
     #[wasm_bindgen(js_name = importChannelCheckpoint)]
-    pub fn import_channel_checkpoint(&mut self, sealed: JsValue) -> Result<JsValue, JsError> {
+    pub fn import_channel_checkpoint(&mut self, sealed: JsValue) -> Result<JsValue, Refusal> {
         let sealed: EngineSealedField = from_js(sealed)?;
         to_js(&self.inner.import_channel_checkpoint(&sealed)?)
     }
@@ -642,14 +707,14 @@ impl WasmEngine {
     /// rivals at a contested height can share one — and *which of them* is a question this engine
     /// will not answer by guessing. Use `holdsBranch` where the answer must exist.
     #[wasm_bindgen(js_name = holdsEpoch)]
-    pub fn holds_epoch(&self, channel: JsValue, epoch_id: String) -> Result<bool, JsError> {
+    pub fn holds_epoch(&self, channel: JsValue, epoch_id: String) -> Result<bool, Refusal> {
         let channel: EngineChannelIdentity = from_js(channel)?;
         Ok(self.inner.holds_epoch(&channel, &epoch_id)?)
     }
 
     /// Whether the root of one **accepted record** is held, named by its branch id (`branchId`).
     #[wasm_bindgen(js_name = holdsBranch)]
-    pub fn holds_branch(&self, channel: JsValue, branch_id: String) -> Result<bool, JsError> {
+    pub fn holds_branch(&self, channel: JsValue, branch_id: String) -> Result<bool, Refusal> {
         let channel: EngineChannelIdentity = from_js(channel)?;
         Ok(self.inner.holds_branch(&channel, &branch_id))
     }
@@ -666,7 +731,7 @@ impl WasmEngine {
         &self,
         channel: JsValue,
         branch_id: String,
-    ) -> Result<Option<String>, JsError> {
+    ) -> Result<Option<String>, Refusal> {
         let channel: EngineChannelIdentity = from_js(channel)?;
         Ok(self.inner.read_gate_code(&channel, &branch_id)?)
     }
@@ -676,7 +741,7 @@ impl WasmEngine {
     /// ⚠⚠ **Throws rather than doing nothing** where the `epochId` names two records: being told a
     /// key is gone when it is not is the worst answer this call can give.
     #[wasm_bindgen(js_name = forgetEpoch)]
-    pub fn forget_epoch(&mut self, channel: JsValue, epoch_id: String) -> Result<(), JsError> {
+    pub fn forget_epoch(&mut self, channel: JsValue, epoch_id: String) -> Result<(), Refusal> {
         let channel: EngineChannelIdentity = from_js(channel)?;
         self.inner.forget_epoch(&channel, &epoch_id)?;
         Ok(())
@@ -685,7 +750,7 @@ impl WasmEngine {
     /// Drop one **accepted record's** root and its chains, named by branch id, leaving every other
     /// branch of the channel as it was.
     #[wasm_bindgen(js_name = forgetBranch)]
-    pub fn forget_branch(&mut self, channel: JsValue, branch_id: String) -> Result<(), JsError> {
+    pub fn forget_branch(&mut self, channel: JsValue, branch_id: String) -> Result<(), Refusal> {
         let channel: EngineChannelIdentity = from_js(channel)?;
         self.inner.forget_branch(&channel, &branch_id);
         Ok(())
@@ -725,7 +790,7 @@ impl WasmEngine {
         channel: JsValue,
         key_id: String,
         plaintext: &[u8],
-    ) -> Result<JsValue, JsError> {
+    ) -> Result<JsValue, Refusal> {
         let channel: EngineChannelIdentity = from_js(channel)?;
         to_js(&self.inner.seal_message(&channel, &key_id, plaintext)?)
     }
@@ -742,7 +807,7 @@ impl WasmEngine {
     /// ⓘ Authentication comes before anything is remembered: a message that fails to open leaves the
     /// receive chain, its retained keys and every consumed position exactly as they were.
     #[wasm_bindgen(js_name = openMessage)]
-    pub fn open_message(&mut self, channel: JsValue, msg: JsValue) -> Result<Vec<u8>, JsError> {
+    pub fn open_message(&mut self, channel: JsValue, msg: JsValue) -> Result<Vec<u8>, Refusal> {
         let channel: EngineChannelIdentity = from_js(channel)?;
         let msg: EngineSealedMessage = from_js(msg)?;
         Ok(self.inner.open_message(&channel, &msg)?)
@@ -762,7 +827,7 @@ impl WasmEngine {
         key_id: String,
         parent: JsValue,
         fragment: &[u8],
-    ) -> Result<JsValue, JsError> {
+    ) -> Result<JsValue, Refusal> {
         let channel: EngineChannelIdentity = from_js(channel)?;
         let parent: EngineSealedMessage = from_js(parent)?;
         to_js(
@@ -775,7 +840,7 @@ impl WasmEngine {
     /// Open a quoted fragment. Throws `encrypted history: …` when this device holds no key of the
     /// epoch it was written under — which a client renders as a lock rather than as a failure.
     #[wasm_bindgen(js_name = openQuote)]
-    pub fn open_quote(&self, channel: JsValue, quote: JsValue) -> Result<Vec<u8>, JsError> {
+    pub fn open_quote(&self, channel: JsValue, quote: JsValue) -> Result<Vec<u8>, Refusal> {
         let channel: EngineChannelIdentity = from_js(channel)?;
         let quote: wisy_engine::EngineSealedQuote = from_js(quote)?;
         Ok(self.inner.open_quote(&channel, &quote)?)
@@ -785,7 +850,7 @@ impl WasmEngine {
 
     /// The per-epoch members-only channel pseudonym for a held epoch. Throws if the key is not held.
     #[wasm_bindgen(js_name = channelTag)]
-    pub fn channel_tag(&self, channel: JsValue, epoch_id: String) -> Result<String, JsError> {
+    pub fn channel_tag(&self, channel: JsValue, epoch_id: String) -> Result<String, Refusal> {
         let channel: EngineChannelIdentity = from_js(channel)?;
         Ok(self.inner.channel_tag(&channel, &epoch_id)?)
     }
@@ -795,7 +860,7 @@ impl WasmEngine {
     /// ⚡ The nonce is the engine's, not the caller's — it is what separates two Spaces one account
     /// founds in the same second, and a host that could supply it could supply a constant.
     #[wasm_bindgen(js_name = foundSpace)]
-    pub fn found_space(&self, created_at: String) -> Result<JsValue, JsError> {
+    pub fn found_space(&self, created_at: String) -> Result<JsValue, Refusal> {
         to_js(&self.inner.found_space(&created_at)?)
     }
 
@@ -804,14 +869,14 @@ impl WasmEngine {
     /// ⚠ Does not check that this identity is authorised — nothing here can. `verifySpaceProfile` is
     /// what decides, and every reader applies it, including this author's own next session.
     #[wasm_bindgen(js_name = signSpaceProfile)]
-    pub fn sign_space_profile(&self, draft: JsValue) -> Result<JsValue, JsError> {
+    pub fn sign_space_profile(&self, draft: JsValue) -> Result<JsValue, Refusal> {
         let draft: EngineSpaceProfileDraft = from_js(draft)?;
         to_js(&self.inner.sign_space_profile(&draft)?)
     }
 
     /// Sign a Space's authority record — which keys may speak for it — under this identity's key.
     #[wasm_bindgen(js_name = signSpacePolicy)]
-    pub fn sign_space_policy(&self, draft: JsValue) -> Result<JsValue, JsError> {
+    pub fn sign_space_policy(&self, draft: JsValue) -> Result<JsValue, Refusal> {
         let draft: EngineSpacePolicyDraft = from_js(draft)?;
         to_js(&self.inner.sign_space_policy(&draft)?)
     }
@@ -830,7 +895,7 @@ impl WasmEngine {
     /// device has run `acceptSpaceFounderTransition` over these exact fields, and every reader
     /// refuses it until then.
     #[wasm_bindgen(js_name = signSpaceFounderTransition)]
-    pub fn sign_space_founder_transition(&self, draft: JsValue) -> Result<JsValue, JsError> {
+    pub fn sign_space_founder_transition(&self, draft: JsValue) -> Result<JsValue, Refusal> {
         let draft: EngineSpaceFounderTransitionDraft = from_js(draft)?;
         to_js(&self.inner.sign_space_founder_transition(&draft)?)
     }
@@ -844,7 +909,7 @@ impl WasmEngine {
     ///
     /// ⚠ Not a rubber stamp of a name: a surface offering it owes the person the fields.
     #[wasm_bindgen(js_name = acceptSpaceFounderTransition)]
-    pub fn accept_space_founder_transition(&self, transition: JsValue) -> Result<JsValue, JsError> {
+    pub fn accept_space_founder_transition(&self, transition: JsValue) -> Result<JsValue, Refusal> {
         let transition: EngineSpaceFounderTransition = from_js(transition)?;
         to_js(&self.inner.accept_space_founder_transition(&transition)?)
     }
@@ -866,7 +931,7 @@ impl WasmEngine {
         policies: JsValue,
         succession: JsValue,
         identity: JsValue,
-    ) -> Result<JsValue, JsError> {
+    ) -> Result<JsValue, Refusal> {
         let genesis: EngineSpaceGenesis = from_js(genesis)?;
         let profiles: Vec<EngineSpaceProfile> = from_js(profiles)?;
         let policies: Vec<EngineSpacePolicy> = from_js(policies)?;
@@ -886,7 +951,7 @@ impl WasmEngine {
     /// ⛔ It re-seals what it opened, never what it was handed, so a substituted floor is a refusal
     /// rather than a floor of somebody else's choosing.
     #[wasm_bindgen(js_name = resealSpaceAuthority)]
-    pub fn reseal_space_authority(&self, field: JsValue) -> Result<JsValue, JsError> {
+    pub fn reseal_space_authority(&self, field: JsValue) -> Result<JsValue, Refusal> {
         let field: EngineSealedField = from_js(field)?;
         to_js(&self.inner.reseal_space_authority(&field)?)
     }
@@ -895,7 +960,7 @@ impl WasmEngine {
     /// altered byte — a floor a host could write would be a host choosing which revisions a retired
     /// key gets to have signed.
     #[wasm_bindgen(js_name = openSpaceAuthority)]
-    pub fn open_space_authority(&self, field: JsValue) -> Result<JsValue, JsError> {
+    pub fn open_space_authority(&self, field: JsValue) -> Result<JsValue, Refusal> {
         let field: EngineSealedField = from_js(field)?;
         to_js(&self.inner.open_space_authority(&field)?)
     }
@@ -912,7 +977,7 @@ impl WasmEngine {
         floor: JsValue,
         previous: JsValue,
         next: JsValue,
-    ) -> Result<JsValue, JsError> {
+    ) -> Result<JsValue, Refusal> {
         let floor: EngineSpaceAuthorityFloor = from_js(floor)?;
         let previous: EngineIdentityRecord = from_js(previous)?;
         let next: EngineIdentityRecord = from_js(next)?;
@@ -925,7 +990,7 @@ impl WasmEngine {
     /// ⚠ Read-only in both directions: no call takes a tag or a branch id back. Sealing reads the
     /// canonical tip and opening selects by matching, exactly as before.
     #[wasm_bindgen(js_name = readableBranchRoutes)]
-    pub fn readable_branch_routes(&self, channel: JsValue) -> Result<JsValue, JsError> {
+    pub fn readable_branch_routes(&self, channel: JsValue) -> Result<JsValue, Refusal> {
         let channel: EngineChannelIdentity = from_js(channel)?;
         to_js(&self.inner.readable_branch_routes(&channel))
     }
@@ -937,7 +1002,7 @@ impl WasmEngine {
         channel: JsValue,
         epoch_id: String,
         reference: JsValue,
-    ) -> Result<JsValue, JsError> {
+    ) -> Result<JsValue, Refusal> {
         let channel: EngineChannelIdentity = from_js(channel)?;
         let reference: EngineEpochRef = from_js(reference)?;
         to_js(
@@ -954,7 +1019,7 @@ impl WasmEngine {
         channel: JsValue,
         epoch_id: String,
         env: JsValue,
-    ) -> Result<JsValue, JsError> {
+    ) -> Result<JsValue, Refusal> {
         let channel: EngineChannelIdentity = from_js(channel)?;
         let env: EngineEncryptedRef = from_js(env)?;
         to_js(&self.inner.decrypt_epoch_ref(&channel, &epoch_id, &env)?)
@@ -965,14 +1030,14 @@ impl WasmEngine {
     ///
     /// ⚠ Fresh bytes on every call over identical input: compare this field's presence, not its value.
     #[wasm_bindgen(js_name = sealSelfIndex)]
-    pub fn seal_self_index(&self, plaintext: String) -> Result<JsValue, JsError> {
+    pub fn seal_self_index(&self, plaintext: String) -> Result<JsValue, Refusal> {
         to_js(&self.inner.seal_self_index(&plaintext)?)
     }
 
     /// Recover a value sealed to this identity. Throws under another identity's key, which is an
     /// ordinary answer when sweeping a repository — not every record on it was sealed by this scalar.
     #[wasm_bindgen(js_name = openSelfIndex)]
-    pub fn open_self_index(&self, field: JsValue) -> Result<String, JsError> {
+    pub fn open_self_index(&self, field: JsValue) -> Result<String, Refusal> {
         let field: EngineSealedField = from_js(field)?;
         Ok(self.inner.open_self_index(&field)?)
     }
@@ -999,7 +1064,7 @@ impl WasmEngine {
         joiner_did: String,
         not_before: u64,
         not_after: u64,
-    ) -> Result<JsValue, JsError> {
+    ) -> Result<JsValue, Refusal> {
         let channel: EngineChannelIdentity = from_js(channel)?;
         let previous: EngineBundle = from_js(previous)?;
         to_js(&self.inner.issue_invite_capability(
@@ -1022,7 +1087,7 @@ impl WasmEngine {
         capability: JsValue,
         previous: JsValue,
         members: JsValue,
-    ) -> Result<JsValue, JsError> {
+    ) -> Result<JsValue, Refusal> {
         let capability: EngineSignedCapability = from_js(capability)?;
         let previous: EngineBundle = from_js(previous)?;
         let members: Vec<EngineMember> = from_js(members)?;
@@ -1038,7 +1103,7 @@ impl WasmEngine {
 
 /// The rules a new channel is created with — so a caller says what it wants to differ, not all seven.
 #[wasm_bindgen(js_name = defaultPolicy)]
-pub fn default_policy() -> Result<JsValue, JsError> {
+pub fn default_policy() -> Result<JsValue, Refusal> {
     to_js(&engine::default_policy())
 }
 
@@ -1046,7 +1111,7 @@ pub fn default_policy() -> Result<JsValue, JsError> {
 ///
 /// ⛔ The seed signs admissions and opens nothing — no epoch key is reachable from it, ever.
 #[wasm_bindgen(js_name = createGate)]
-pub fn create_gate(kind: String, secret: String) -> Result<JsValue, JsError> {
+pub fn create_gate(kind: String, secret: String) -> Result<JsValue, Refusal> {
     to_js(&engine::create_gate(&kind, &secret)?)
 }
 
@@ -1064,7 +1129,7 @@ pub fn issue_gate_capability(
     joiner_did: String,
     not_before: u64,
     not_after: u64,
-) -> Result<JsValue, JsError> {
+) -> Result<JsValue, Refusal> {
     let channel: EngineChannelIdentity = from_js(channel)?;
     let previous: EngineBundle = from_js(previous)?;
     // ⓘ Optional since D32.1j: a code gate publishes its own envelope on the epoch record, so this
@@ -1101,7 +1166,7 @@ pub fn capability_refusal(
     capability: JsValue,
     issuer: JsValue,
     at: u64,
-) -> Result<JsValue, JsError> {
+) -> Result<JsValue, Refusal> {
     let channel: EngineChannelIdentity = from_js(channel)?;
     let previous: EngineBundle = from_js(previous)?;
     let capability: EngineSignedCapability = from_js(capability)?;
@@ -1118,7 +1183,7 @@ pub fn capability_refusal(
 /// Verify a public crypto-identity record end to end (fingerprint consistency, own signature, and the
 /// rotation proof if present). Returns the verified fingerprints; throws if verification fails.
 #[wasm_bindgen(js_name = verifyIdentityRecord)]
-pub fn verify_identity_record(record: JsValue) -> Result<JsValue, JsError> {
+pub fn verify_identity_record(record: JsValue) -> Result<JsValue, Refusal> {
     let record: EngineIdentityRecord = from_js(record)?;
     to_js(&engine::verify_identity_record(&record)?)
 }
@@ -1134,7 +1199,7 @@ pub fn verify_identity_record(record: JsValue) -> Result<JsValue, JsError> {
 /// ⓘ Also the honest way to read a refused session: when opening under a device key fails, ask this
 /// what the account actually published rather than matching on an error string.
 #[wasm_bindgen(js_name = resolveDeviceKeys)]
-pub fn resolve_device_keys(record: JsValue, renewals: JsValue) -> Result<JsValue, JsError> {
+pub fn resolve_device_keys(record: JsValue, renewals: JsValue) -> Result<JsValue, Refusal> {
     let record: EngineIdentityRecord = from_js(record)?;
     let renewals: Vec<EngineDeviceRenewal> = from_js(renewals)?;
     to_js(&engine::resolve_device_keys(&record, &renewals)?)
@@ -1148,7 +1213,7 @@ pub fn resolve_device_keys(record: JsValue, renewals: JsValue) -> Result<JsValue
 /// same record disagree — and, on the epoch side, made one signed record at two addresses read as two.
 /// ⓘ There is no way to get one without verifying: an id over bytes nobody checked would name nothing.
 #[wasm_bindgen(js_name = identityRecordId)]
-pub fn identity_record_id(record: JsValue) -> Result<String, JsError> {
+pub fn identity_record_id(record: JsValue) -> Result<String, Refusal> {
     let record: EngineIdentityRecord = from_js(record)?;
     Ok(engine::verified_record_id(&record)?)
 }
@@ -1159,7 +1224,7 @@ pub fn identity_record_id(record: JsValue) -> Result<String, JsError> {
 /// ⚡ Computed here from a bundle the caller already holds, so two callers with one signed record get
 /// one answer. ⓘ A chain's *predecessor* needs no call: it is `channelHead().branchId`.
 #[wasm_bindgen(js_name = branchId)]
-pub fn branch_id(bundle: JsValue) -> Result<String, JsError> {
+pub fn branch_id(bundle: JsValue) -> Result<String, Refusal> {
     let bundle: engine::EngineBundle = from_js(bundle)?;
     Ok(engine::branch_id(&bundle)?)
 }
@@ -1172,7 +1237,7 @@ pub fn branch_id(bundle: JsValue) -> Result<String, JsError> {
 /// can sign a valid rotation proof with their own key and write somebody else's fingerprint beside it.
 /// Only the previous record carries the keys that fingerprint is computed from.
 #[wasm_bindgen(js_name = verifyIdentitySuccessor)]
-pub fn verify_identity_successor(previous: JsValue, next: JsValue) -> Result<JsValue, JsError> {
+pub fn verify_identity_successor(previous: JsValue, next: JsValue) -> Result<JsValue, Refusal> {
     let previous: EngineIdentityRecord = from_js(previous)?;
     let next: EngineIdentityRecord = from_js(next)?;
     to_js(&engine::verify_identity_successor(&previous, &next)?)
@@ -1185,7 +1250,7 @@ pub fn verify_identity_successor(previous: JsValue, next: JsValue) -> Result<JsV
 /// `signingPublicKey` produced it. Whether that key belongs to `createdBy`, and whether `createdBy`
 /// was entitled to mint this epoch, is the caller's decision against the previous epoch's member set.
 #[wasm_bindgen(js_name = verifyEpochBundle)]
-pub fn verify_epoch_bundle(bundle: JsValue) -> Result<(), JsError> {
+pub fn verify_epoch_bundle(bundle: JsValue) -> Result<(), Refusal> {
     let bundle: EngineBundle = from_js(bundle)?;
     engine::verify_epoch_bundle(&bundle)?;
     Ok(())
@@ -1216,7 +1281,7 @@ pub fn inspect_epoch_transition(
     previous: JsValue,
     next: JsValue,
     creator_did: String,
-) -> Result<JsValue, JsError> {
+) -> Result<JsValue, Refusal> {
     let previous: EngineBundle = from_js(previous)?;
     let next: EngineBundle = from_js(next)?;
     to_js(&engine::inspect_epoch_transition(
@@ -1229,7 +1294,7 @@ pub fn inspect_epoch_transition(
 /// Whether a channel's first epoch is one a chain may start from: minted by the channel's creator,
 /// and naming them. Throws otherwise.
 #[wasm_bindgen(js_name = verifyEpochGenesis)]
-pub fn verify_epoch_genesis(first: JsValue, creator_did: String) -> Result<(), JsError> {
+pub fn verify_epoch_genesis(first: JsValue, creator_did: String) -> Result<(), Refusal> {
     let first: EngineBundle = from_js(first)?;
     engine::verify_epoch_genesis(&first, &creator_did)?;
     Ok(())
@@ -1240,14 +1305,14 @@ pub fn verify_epoch_genesis(first: JsValue, creator_did: String) -> Result<(), J
 ///
 /// ⚠ Metadata privacy, not message secrecy: anyone holding the record can open it.
 #[wasm_bindgen(js_name = sealChannelField)]
-pub fn seal_channel_field(channel_id: String, plaintext: String) -> Result<JsValue, JsError> {
+pub fn seal_channel_field(channel_id: String, plaintext: String) -> Result<JsValue, Refusal> {
     to_js(&engine::seal_channel_field(&channel_id, &plaintext)?)
 }
 
 /// Recover one sealed display field. Fails on a wrong channelId or tampered bytes — to a caller both
 /// mean "a channel this record cannot name".
 #[wasm_bindgen(js_name = openChannelField)]
-pub fn open_channel_field(channel_id: String, field: JsValue) -> Result<String, JsError> {
+pub fn open_channel_field(channel_id: String, field: JsValue) -> Result<String, Refusal> {
     let field: EngineSealedField = from_js(field)?;
     Ok(engine::open_channel_field(&channel_id, &field)?)
 }
@@ -1255,14 +1320,14 @@ pub fn open_channel_field(channel_id: String, field: JsValue) -> Result<String, 
 /// The per-channel opaque reference (participant-derivable, key-free). Takes the channel's founder as
 /// well as its rkey — an rkey is unique in one repository and this is a global address (D10).
 #[wasm_bindgen(js_name = deriveChannelRef)]
-pub fn derive_channel_ref(channel: JsValue) -> Result<String, JsError> {
+pub fn derive_channel_ref(channel: JsValue) -> Result<String, Refusal> {
     let channel: EngineChannelIdentity = from_js(channel)?;
     Ok(engine::derive_channel_ref(&channel))
 }
 
 /// The opaque per-(channel, invitee) reference (key-free).
 #[wasm_bindgen(js_name = deriveInviteeRef)]
-pub fn derive_invitee_ref(channel: JsValue, invitee_did: String) -> Result<String, JsError> {
+pub fn derive_invitee_ref(channel: JsValue, invitee_did: String) -> Result<String, Refusal> {
     let channel: EngineChannelIdentity = from_js(channel)?;
     Ok(engine::derive_invitee_ref(&channel, &invitee_did))
 }
@@ -1273,7 +1338,7 @@ pub fn derive_invitee_ref(channel: JsValue, invitee_did: String) -> Result<Strin
 /// ⚡ Takes nothing and cannot fail. It is the surface a fifth implementation is held to, and the only
 /// vector here that is per-string rather than per-operation.
 #[wasm_bindgen(js_name = conformanceCatalog)]
-pub fn conformance_catalog() -> Result<JsValue, JsError> {
+pub fn conformance_catalog() -> Result<JsValue, Refusal> {
     to_js(&engine::conformance_catalog())
 }
 
@@ -1289,7 +1354,7 @@ pub fn authority_version() -> u16 {
 /// The whole signing-authority compatibility statement, as
 /// `{ declared?, signers, olderReader, thisReader }[]`.
 #[wasm_bindgen(js_name = authorityCompatibility)]
-pub fn authority_compatibility() -> Result<JsValue, JsError> {
+pub fn authority_compatibility() -> Result<JsValue, Refusal> {
     to_js(&engine::authority_compatibility())
 }
 
@@ -1298,13 +1363,13 @@ pub fn authority_compatibility() -> Result<JsValue, JsError> {
 /// ⚠⚠ Both seeds are secrets. `identitySeed` goes to `fromIdentitySeed` and is what this device keeps;
 /// the whole value goes to `encodeDna` once, for a person to write down.
 #[wasm_bindgen(js_name = createDna)]
-pub fn create_dna(did: String) -> Result<JsValue, JsError> {
+pub fn create_dna(did: String) -> Result<JsValue, Refusal> {
     to_js(&engine::create_dna(&did)?)
 }
 
 /// Write the `WISY-KEY-2.` code a person keeps. ⚠⚠ The returned string is the account.
 #[wasm_bindgen(js_name = encodeDna)]
-pub fn encode_dna(dna: JsValue) -> Result<String, JsError> {
+pub fn encode_dna(dna: JsValue) -> Result<String, Refusal> {
     let dna: engine::EngineDna = from_js(dna)?;
     Ok(engine::encode_dna(&dna)?)
 }
@@ -1312,7 +1377,7 @@ pub fn encode_dna(dna: JsValue) -> Result<String, JsError> {
 /// Read a DNA code back. A `WISY-KEY-1` code throws `unsupported protocol version: 1` — it is a real
 /// backup in the key model protocol 5 replaced, and there is no migration.
 #[wasm_bindgen(js_name = decodeDna)]
-pub fn decode_dna(code: String) -> Result<JsValue, JsError> {
+pub fn decode_dna(code: String) -> Result<JsValue, Refusal> {
     to_js(&engine::decode_dna(&code)?)
 }
 
@@ -1329,7 +1394,7 @@ pub fn begin_device_enrollment(
     did: String,
     device_id: String,
     now_ms: f64,
-) -> Result<JsValue, JsError> {
+) -> Result<JsValue, Refusal> {
     to_js(&engine::begin_device_enrollment(
         &did,
         &device_id,
@@ -1355,7 +1420,7 @@ pub fn complete_device_enrollment(
     grant: JsValue,
     published: JsValue,
     now_ms: f64,
-) -> Result<JsValue, JsError> {
+) -> Result<JsValue, Refusal> {
     let claim: EngineEnrollmentClaim = from_js(claim)?;
     let grant: EngineEnrollmentGrant = from_js(grant)?;
     let published: EngineIdentityRecord = from_js(published)?;
@@ -1374,7 +1439,7 @@ pub fn complete_device_enrollment(
 /// hash of the bytes its founder signed, so a copy found in a stranger's repository derives the same
 /// id as the founder's own — which is what lets a Space outlive the account that made it.
 #[wasm_bindgen(js_name = verifySpaceGenesis)]
-pub fn verify_space_genesis(genesis: JsValue) -> Result<String, JsError> {
+pub fn verify_space_genesis(genesis: JsValue) -> Result<String, Refusal> {
     let genesis: EngineSpaceGenesis = from_js(genesis)?;
     Ok(engine::verify_space_genesis(&genesis)?)
 }
@@ -1412,7 +1477,7 @@ pub fn verify_space_profile(
     succession: JsValue,
     identity: JsValue,
     floor: JsValue,
-) -> Result<String, JsError> {
+) -> Result<String, Refusal> {
     let profile: EngineSpaceProfile = from_js(profile)?;
     let genesis: EngineSpaceGenesis = from_js(genesis)?;
     let policy: Option<EngineSpacePolicy> = from_js(policy)?;
@@ -1437,14 +1502,14 @@ pub fn verify_space_profile(
 /// nothing re-offers a record when the thing that would have placed it turns up. ⇒ keep on this,
 /// decide on `verifySpaceProfile`, every time it is read.
 #[wasm_bindgen(js_name = verifySpaceProfileRecord)]
-pub fn verify_space_profile_record(profile: JsValue) -> Result<String, JsError> {
+pub fn verify_space_profile_record(profile: JsValue) -> Result<String, Refusal> {
     let profile: EngineSpaceProfile = from_js(profile)?;
     Ok(engine::verify_space_profile_record(&profile)?)
 }
 
 /// Which of the display records held is current: the highest `seq`, ties by lowest record id.
 #[wasm_bindgen(js_name = spaceProfileCurrent)]
-pub fn space_profile_current(held: JsValue) -> Result<JsValue, JsError> {
+pub fn space_profile_current(held: JsValue) -> Result<JsValue, Refusal> {
     let held: Vec<EngineSpaceProfile> = from_js(held)?;
     to_js(&engine::space_profile_current(&held)?)
 }
@@ -1468,7 +1533,7 @@ pub fn verify_space_policy(
     succession: JsValue,
     identity: JsValue,
     floor: JsValue,
-) -> Result<String, JsError> {
+) -> Result<String, Refusal> {
     let policy: EngineSpacePolicy = from_js(policy)?;
     let genesis: EngineSpaceGenesis = from_js(genesis)?;
     let held: Vec<EngineSpacePolicy> = from_js(held)?;
@@ -1487,7 +1552,7 @@ pub fn verify_space_policy(
 
 /// A display revision's own name — how a founder transition names the revision it pinned.
 #[wasm_bindgen(js_name = spaceProfileRef)]
-pub fn space_profile_ref(profile: JsValue) -> Result<String, JsError> {
+pub fn space_profile_ref(profile: JsValue) -> Result<String, Refusal> {
     let profile: EngineSpaceProfile = from_js(profile)?;
     Ok(engine::space_profile_ref(&profile)?)
 }
@@ -1503,7 +1568,7 @@ pub fn verify_space_founder_transition(
     parent: JsValue,
     succession: JsValue,
     identity: JsValue,
-) -> Result<(), JsError> {
+) -> Result<(), Refusal> {
     let transition: EngineSpaceFounderTransition = from_js(transition)?;
     let genesis: EngineSpaceGenesis = from_js(genesis)?;
     let parent: Option<EngineSpaceFounderTransition> = from_js(parent)?;
@@ -1521,14 +1586,14 @@ pub fn verify_space_founder_transition(
 /// Whether a record is a well-formed founder transition signed by the key it carries, and which Space
 /// it names — with no genesis and no predecessor consulted.
 #[wasm_bindgen(js_name = verifySpaceFounderTransitionRecord)]
-pub fn verify_space_founder_transition_record(transition: JsValue) -> Result<String, JsError> {
+pub fn verify_space_founder_transition_record(transition: JsValue) -> Result<String, Refusal> {
     let transition: EngineSpaceFounderTransition = from_js(transition)?;
     Ok(engine::verify_space_founder_transition_record(&transition)?)
 }
 
 /// A transition's own id — what the next one names as `prev`, and the rkey it is published at.
 #[wasm_bindgen(js_name = spaceFounderTransitionId)]
-pub fn space_founder_transition_id(transition: JsValue) -> Result<String, JsError> {
+pub fn space_founder_transition_id(transition: JsValue) -> Result<String, Refusal> {
     let transition: EngineSpaceFounderTransition = from_js(transition)?;
     Ok(engine::space_founder_transition_id(&transition)?)
 }
@@ -1552,7 +1617,7 @@ pub fn space_founder_key(
     held: JsValue,
     identity: JsValue,
     floor: JsValue,
-) -> Result<Vec<u8>, JsError> {
+) -> Result<Vec<u8>, Refusal> {
     let genesis: EngineSpaceGenesis = from_js(genesis)?;
     let held: Vec<EngineSpaceFounderTransition> = from_js(held)?;
     let identity: Vec<EngineIdentityRecord> = from_js(identity)?;
@@ -1576,7 +1641,7 @@ pub fn space_founder_chain(
     held: JsValue,
     identity: JsValue,
     floor: JsValue,
-) -> Result<JsValue, JsError> {
+) -> Result<JsValue, Refusal> {
     let genesis: EngineSpaceGenesis = from_js(genesis)?;
     let held: Vec<EngineSpaceFounderTransition> = from_js(held)?;
     let identity: Vec<EngineIdentityRecord> = from_js(identity)?;
@@ -1606,7 +1671,7 @@ pub fn merge_space_authority_floors(
     succession: JsValue,
     identity: JsValue,
     floors: JsValue,
-) -> Result<JsValue, JsError> {
+) -> Result<JsValue, Refusal> {
     let genesis: EngineSpaceGenesis = from_js(genesis)?;
     let policies: Vec<EngineSpacePolicy> = from_js(policies)?;
     let succession: Vec<EngineSpaceFounderTransition> = from_js(succession)?;
@@ -1629,14 +1694,14 @@ pub fn merge_space_authority_floors(
 /// authorises nobody until `spacePolicyHead` walks onto it, and the walk re-derives that from the
 /// whole set rather than remembering a verdict taken when the record was first seen.
 #[wasm_bindgen(js_name = verifySpacePolicyRecord)]
-pub fn verify_space_policy_record(policy: JsValue) -> Result<String, JsError> {
+pub fn verify_space_policy_record(policy: JsValue) -> Result<String, Refusal> {
     let policy: EngineSpacePolicy = from_js(policy)?;
     Ok(engine::verify_space_policy_record(&policy)?)
 }
 
 /// A policy's own id — what its successor names as `prev`.
 #[wasm_bindgen(js_name = spacePolicyId)]
-pub fn space_policy_id(policy: JsValue) -> Result<String, JsError> {
+pub fn space_policy_id(policy: JsValue) -> Result<String, Refusal> {
     let policy: EngineSpacePolicy = from_js(policy)?;
     Ok(engine::space_policy_id(&policy)?)
 }
@@ -1663,7 +1728,7 @@ pub fn space_policy_head(
     succession: JsValue,
     identity: JsValue,
     floor: JsValue,
-) -> Result<JsValue, JsError> {
+) -> Result<JsValue, Refusal> {
     let genesis: EngineSpaceGenesis = from_js(genesis)?;
     let held: Vec<EngineSpacePolicy> = from_js(held)?;
     let succession: Vec<EngineSpaceFounderTransition> = from_js(succession)?;

@@ -92,6 +92,22 @@ pub enum EngineError {
     /// ⚠ It is never returned for a fragment that *failed to authenticate*. Not holding the key and
     /// holding it while the bytes do not verify are opposite facts, and only the first is ordinary.
     EncryptedHistory(&'static str),
+    /// This was sealed under an **account key version** this session does not hold.
+    ///
+    /// ⚡⚡ **Its own variant, because a substring of a sentence was standing in for it.** A client
+    /// has to tell *this account's private index is locked away until an earlier key is adopted* from
+    /// *this input was malformed*: the first is answered by adopting the key or restoring from the DNA
+    /// code, and the second by discarding the input. Both were `Invalid`, distinguished by a
+    /// `message.includes(…)` in the feature layer — a contract with a string nobody declared one over,
+    /// so a release rewording its own error would silently turn a recoverable account into an empty
+    /// one.
+    ///
+    /// ⚠ Nothing was changed by the refusal, and it is not a decryption failure: the bytes were never
+    /// opened, because the key that would open them is not on this device.
+    ///
+    /// ⓘ Carries the version so a surface can name it. A key version is a small integer this account
+    /// published; it is not secret and it is not attacker-chosen data being reflected.
+    AccountKeyVersionUnavailable(u32),
     /// The platform could not supply randomness, so nothing was generated, sealed or minted.
     ///
     /// ⚡⚡ **Its own variant rather than a `Crypto` message, because a caller acts on it differently.**
@@ -140,6 +156,10 @@ impl core::fmt::Display for EngineError {
                 f,
                 "this account published two different successors of device key {id}, and only the \
                  account's identity key can say which one continues the device"
+            ),
+            EngineError::AccountKeyVersionUnavailable(v) => write!(
+                f,
+                "this was sealed under account key version {v}, which this session does not hold"
             ),
             EngineError::RandomnessUnavailable => {
                 write!(f, "operating-system randomness is unavailable")

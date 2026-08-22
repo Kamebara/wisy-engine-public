@@ -22,6 +22,7 @@ pub mod device;
 pub mod dna;
 pub mod enrollment;
 pub mod epoch;
+pub mod exclusion;
 pub mod fork;
 pub mod founding;
 mod framing;

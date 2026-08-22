@@ -7,8 +7,9 @@
 
 use wisy_engine::{
     EngineAcceptParams, EngineAcceptedEpoch, EngineBundle, EngineChannelHead,
-    EngineChannelIdentity, EngineDeviceKey, EngineDeviceKeyMint, EngineFingerprints, EngineMember,
-    EngineProvisionParams, EngineRecoveryFault, EngineResolvedIdentity, EngineSealedQuote,
+    EngineChannelIdentity, EngineDeviceKey, EngineDeviceKeyMint, EngineExclusion,
+    EngineFingerprints, EngineMember, EngineProvisionParams, EngineRecoveryFault,
+    EngineResolvedIdentity, EngineSealedQuote,
 };
 use wisy_engine::{
     EngineSpaceGenesis, EngineSpaceManager, EngineSpacePolicyDraft, EngineSpaceProfileDraft,
@@ -520,6 +521,7 @@ fn an_epoch_is_accepted_through_the_bridge_and_refused_when_the_minter_key_is_no
             next: bundle.clone(),
             founded_by: ALICE.to_string(),
             resolved,
+            exclusion: EngineExclusion::nobody(),
         })
         .unwrap()
     };
@@ -678,6 +680,7 @@ fn an_epoch_is_accepted_through_the_bridge_and_refused_when_the_minter_key_is_no
             forged_reading.clone(),
             reading(&bob, &params.members[1].device_keys),
         ],
+        exclusion: EngineExclusion::nobody(),
     })
     .unwrap();
     assert!(bob.accept_epoch(refused).is_err());
@@ -735,6 +738,7 @@ fn an_epoch_is_accepted_through_the_bridge_and_refused_when_the_minter_key_is_no
             forged_reading,
             reading(&bob, &params.members[1].device_keys),
         ],
+        exclusion: EngineExclusion::nobody(),
     })
     .unwrap();
     assert!(bob.accept_epoch(elsewhere).is_err());
@@ -1033,6 +1037,7 @@ fn a_withdrawal_signed_and_read_through_the_bridge_ends_an_argument() {
             next: bundle.clone(),
             founded_by: ALICE.to_string(),
             resolved: readings.clone(),
+            exclusion: EngineExclusion::nobody(),
         })
         .unwrap()
     };
