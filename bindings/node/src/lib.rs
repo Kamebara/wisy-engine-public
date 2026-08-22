@@ -609,7 +609,12 @@ impl NodeEngine {
     #[napi(js_name = "resealChannelCheckpoint")]
     pub fn reseal_channel_checkpoint(&self, env: Env, sealed: JsUnknown) -> Result<JsUnknown> {
         let sealed: engine::EngineSealedField = env.from_js_value(sealed)?;
-        env.to_js_value(&self.inner.reseal_channel_checkpoint(&sealed).map_err(to_napi)?)
+        env.to_js_value(
+            &self
+                .inner
+                .reseal_channel_checkpoint(&sealed)
+                .map_err(to_napi)?,
+        )
     }
 
     /// Load a channel's acceptance state this identity sealed earlier; returns the resumed head.

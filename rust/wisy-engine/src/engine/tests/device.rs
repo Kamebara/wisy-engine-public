@@ -857,7 +857,10 @@ fn a_past_key_is_admitted_and_moves_nothing() {
 
     // A fresh session at version 2 only, then handed its own predecessor.
     let on_two = d.laptop.account_key_version();
-    assert_eq!(d.laptop.adopt_past_account_key(&first).unwrap(), first.version);
+    assert_eq!(
+        d.laptop.adopt_past_account_key(&first).unwrap(),
+        first.version
+    );
     assert_eq!(d.laptop.account_key_version(), on_two);
 
     // ⛔ And the current version is not a *past* one, whatever a caller labels it.

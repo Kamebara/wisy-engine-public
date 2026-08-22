@@ -303,10 +303,7 @@ impl Engine {
     ///
     /// ⓘ A no-op in effect where the field is already current — the bytes differ (a fresh nonce) and
     /// the contents do not. Callers skip that case rather than relying on it.
-    pub fn reseal_space_authority(
-        &self,
-        field: &EngineSealedField,
-    ) -> Result<EngineSealedField> {
+    pub fn reseal_space_authority(&self, field: &EngineSealedField) -> Result<EngineSealedField> {
         self.seal_authority_floor(&self.open_space_authority(field)?)
     }
 
