@@ -151,14 +151,35 @@ impl VerifiedCoverage {
 ///
 /// ⇒ **nothing became publicly reachable this round, and that is the measurement rather than a
 /// shortfall.**
+///
+/// ## ⛔⛔ Q34.5 — the issuer is **inside** the family, 2026-08-24
+///
+/// It was not, and the missing field was reachable as a lookup collision one layer up: a family was
+/// `(collection, kind, domain)`, so *whose* records these are lived only in the head that happened to
+/// be offered beside it. ⇒ [`crate::audience_snapshot`] could match a family against a policy leaf on
+/// the **claim kind alone**, and two different accounts' `membership` were one key.
+///
+/// ⇒ a family now names its issuer, and every consumer compares it: [`verified_coverage`] against the
+/// head's owner, [`crate::verified_family_head`] against the head's owner *and* against the policy
+/// leaf. ⓘ It costs nothing here — a family was always a statement about **one account's** record
+/// layout, and the field was implied by the collection path rather than absent from the idea.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClaimFamily {
+    issuer: String,
     collection: Vec<String>,
     kind: String,
     domain: CoverageDomain,
 }
 
 impl ClaimFamily {
+    /// Whose records these are — the account whose repository the collection lives in.
+    ///
+    /// ⛔⛔ A leaf of a policy names *whose word counts*, and that issuer is usually **not** the Space's
+    /// founder. Matching a family to a leaf without this is matching on the claim kind, which two
+    /// unrelated accounts share by writing the same word.
+    pub fn issuer(&self) -> &str {
+        &self.issuer
+    }
     /// The collection this family is filed in — compared against the head, never assumed.
     pub fn collection(&self) -> &[String] {
         &self.collection
@@ -180,11 +201,13 @@ impl ClaimFamily {
     /// is scoped to `not(test)` so the day a real family lands the compiler stops carrying it.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn declared(
+        issuer: impl Into<String>,
         collection: Vec<String>,
         kind: impl Into<String>,
         domain: CoverageDomain,
     ) -> Self {
         ClaimFamily {
+            issuer: issuer.into(),
             collection,
             kind: kind.into(),
             domain,
@@ -234,6 +257,13 @@ pub fn verified_coverage(
     // complete survey of whatever the caller says it is.
     if head.collection() != family.collection() {
         return Err(AuthzRefusal::ScopeNotNarrowed);
+    }
+    // ⛔⛔ The family names whose records it describes, and the Engine has proved whose repository this
+    // head is over. A family answering a leaf that reads issuer A, offered beside issuer B's head, is
+    // a survey of the wrong account — and the body loop below would not catch it, because it compares
+    // bodies against the **head's** owner rather than against the family's.
+    if head.owner() != family.issuer() {
+        return Err(AuthzRefusal::WrongIssuer);
     }
     if let CoverageDomain::Within(scope) = family.domain() {
         scope.check()?;

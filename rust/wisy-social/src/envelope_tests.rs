@@ -47,11 +47,14 @@ use wisy_protocol::envelope::{
 use crate::{
     audience_snapshot, content_key_for_device, current_audience_policy, distribution,
     envelope_standing, open_envelope, open_object, published_bytes, recipient_standing,
-    seal_evidence, seal_object, verified_devices, wrap_for_recipient, AdmittedRecipient,
-    AudienceQuestion, AudienceSnapshot, ClaimFamily, Distribution, EffectiveAudience,
-    EnvelopeStanding, Evidence, EvidenceRef, FamilyHead, ObjectRef, Primitive, RecipientRefusal,
-    RecipientStanding, SealedObject, VerifiedAuthority, VerifiedCollectionHead, VerifiedDevices,
+    seal_evidence, seal_object, verified_devices, verified_family_head, wrap_for_recipient,
+    AdmittedRecipient, AudienceQuestion, AudienceSnapshot, ClaimFamily, Distribution,
+    EffectiveAudience, EnvelopeStanding, Evidence, EvidenceRef, ObjectRef, Primitive,
+    RecipientRefusal, RecipientStanding, SealedObject, VerifiedAuthority, VerifiedDevices,
+    VerifiedFamilyHead,
 };
+
+use wisy_engine::EngineCollectionHead;
 
 #[path = "../tests/fixtures.rs"]
 mod fixtures;
@@ -59,6 +62,13 @@ use fixtures::{claim_of, head_of, person, policy_at, Person, FOUNDER, T0};
 
 const BOB: &str = "did:plc:bob";
 const CAROL: &str = "did:plc:carol";
+/// A second, unrelated account whose word one of the audiences below also reads.
+///
+/// ⚡⚡ **The whole of §A in one constant.** A policy leaf names *whose* claims count, and the settled
+/// product reads leaves whose issuer is not the Space's founder at all — a payments account, a
+/// moderation service. Keying a family on its claim kind made this account's `membership` and the
+/// founder's the same lookup.
+const ISSUER: &str = "did:plc:issuer";
 /// The claim kind the stage's audience admits on. ⚡ The membership family's kind must be **this**,
 /// because a generation follows the heads the audience's own policy reads — see
 /// [`crate::audience_snapshot`].
@@ -92,25 +102,50 @@ fn members(space: &[String]) -> Vec<String> {
     under(space, "members")
 }
 
-/// The family that files this audience's membership.
+/// The family that files this audience's membership — **the founder's**.
 ///
 /// ⛔ Crate-internal, because [`ClaimFamily::declared`] is — see [`crate::audience_snapshot`] for
 /// why that is the honest state of [[Q34]] rather than a gap in this fixture.
 fn membership_family(space: &[String], kind: &str) -> ClaimFamily {
-    ClaimFamily::declared(members(space), kind, CoverageDomain::WholeCollection)
+    ClaimFamily::declared(
+        FOUNDER,
+        members(space),
+        kind,
+        CoverageDomain::WholeCollection,
+    )
 }
 
-/// A family filed in a named collection of this Space.
+/// A family of the founder's, filed in a named collection of this Space.
 fn family_in(space: &[String], leaf: &str, kind: &str) -> ClaimFamily {
-    ClaimFamily::declared(under(space, leaf), kind, CoverageDomain::WholeCollection)
+    ClaimFamily::declared(
+        FOUNDER,
+        under(space, leaf),
+        kind,
+        CoverageDomain::WholeCollection,
+    )
 }
 
-/// A leaf naming one claim kind, over the whole Space.
+/// A family of **somebody else's**, filed in a collection of their own repository.
+fn foreign_family(issuer: &str, collection: &[String], kind: &str) -> ClaimFamily {
+    ClaimFamily::declared(
+        issuer,
+        collection.to_vec(),
+        kind,
+        CoverageDomain::WholeCollection,
+    )
+}
+
+/// A leaf naming one claim kind of the founder's, over the whole Space.
 fn leaf_of(space: &[String], kind: &str) -> Predicate {
+    leaf_by(FOUNDER, space, kind)
+}
+
+/// A leaf naming one issuer's claim kind, over an exact scope.
+fn leaf_by(issuer: &str, scope: &[String], kind: &str) -> Predicate {
     Predicate::Claim {
         kind: kind.into(),
-        issuer: FOUNDER.into(),
-        scope: Scope::new(space.to_vec(), Vec::<String>::new()),
+        issuer: issuer.into(),
+        scope: Scope::new(scope.to_vec(), Vec::<String>::new()),
     }
 }
 
@@ -129,46 +164,67 @@ fn audience_at(
     EffectiveAudience::from(&head)
 }
 
-/// A verified head over `collection`, at `revision`.
-fn head_at(
-    founder: &Person,
-    authority: &VerifiedAuthority,
+/// An Engine-proved head of `who`'s over `collection`, at `revision`, committing to `ids`.
+///
+/// ⚡ `ids` is a parameter because two heads at **one** revision committing to different sets are two
+/// different derived names — which is the contest a mark can never separate, and the reason
+/// `head_id` is in the generation at all.
+fn head_of_at(
+    who: &Person,
     collection: &[String],
     revision: u64,
-) -> VerifiedCollectionHead {
+    ids: &[&str],
+) -> EngineCollectionHead {
     // ⓘ A head above the first names its predecessor — that is the rule that makes a gap visible, and
     //   a fixture that skipped it would be testing a shape the verifier refuses.
     let previous = format!("head-{}", revision - 1);
-    let head = head_of(
-        founder,
-        &founder.line,
+    let ids: Vec<String> = ids.iter().map(|s| s.to_string()).collect();
+    head_of(
+        who,
+        &who.line,
         1,
         collection,
         revision,
         Some(&previous),
-        &["member-a".to_string(), "member-b".to_string()],
-    );
-    VerifiedCollectionHead::of(authority, &head).expect("the founder's own collection")
+        &ids,
+    )
+}
+
+/// The founder's own head over `collection`, at `revision`.
+fn head_at(founder: &Person, collection: &[String], revision: u64) -> EngineCollectionHead {
+    head_of_at(founder, collection, revision, &["member-a", "member-b"])
+}
+
+/// Prove one head against **the family's own issuer**, which is the boundary §A added.
+///
+/// ⓘ No rotations in these fixtures, so `carried` is empty — the carriage rule itself is measured
+/// where it belongs, in `tests/heads.rs`.
+fn proved(who: &Person, family: &ClaimFamily, head: &EngineCollectionHead) -> VerifiedFamilyHead {
+    let signers = wisy_engine::verified_signers(&who.line).expect("a published line resolves");
+    verified_family_head(family, &signers, head, &[]).expect("this issuer's own head")
+}
+
+/// The same, returning the refusal instead.
+fn proving(
+    who: &Person,
+    family: &ClaimFamily,
+    head: &EngineCollectionHead,
+) -> Result<VerifiedFamilyHead, AuthzRefusal> {
+    let signers = wisy_engine::verified_signers(&who.line).expect("a published line resolves");
+    verified_family_head(family, &signers, head, &[])
 }
 
 fn generation_at(
     founder: &Person,
-    authority: &VerifiedAuthority,
     space: &[String],
     audience: &EffectiveAudience,
     kind: &str,
     revision: u64,
 ) -> AudienceSnapshot {
-    let bound = head_at(founder, authority, &members(space), revision);
+    let head = head_at(founder, &members(space), revision);
     let family = membership_family(space, kind);
-    audience_snapshot(
-        audience,
-        &[FamilyHead {
-            family: &family,
-            head: &bound,
-        }],
-    )
-    .expect("this audience's own membership head")
+    audience_snapshot(audience, &[proved(founder, &family, &head)])
+        .expect("this audience's own membership head")
 }
 
 fn stage() -> Stage {
@@ -185,7 +241,7 @@ fn stage() -> Stage {
         scope: Scope::new(space.clone(), Vec::<String>::new()),
     };
     let audience = audience_at(&founder, &authority, &space, 1, &predicate);
-    let generation = generation_at(&founder, &authority, &space, &audience, MEMBERSHIP, 5);
+    let generation = generation_at(&founder, &space, &audience, MEMBERSHIP, 5);
 
     let (bob_pairs, bob_packages) = bob.devices(2);
     let bob_devices = verified_devices(&bob.signer(), &bob_packages, &[]).expect("bob's own list");
@@ -415,14 +471,7 @@ fn an_audience_policy_revision_cannot_be_substituted() {
             scope: Scope::new(s.space.clone(), Vec::<String>::new()),
         },
     );
-    let permissive = generation_at(
-        &s.founder,
-        &s.authority,
-        &s.space,
-        &open_to_all,
-        "subscriber",
-        5,
-    );
+    let permissive = generation_at(&s.founder, &s.space, &open_to_all, "subscriber", 5);
     let (as_public, public_key) = seal_object(
         &s.authority,
         &permissive,
@@ -462,14 +511,7 @@ fn an_audience_policy_revision_cannot_be_substituted() {
 fn a_re_keyed_audience_leaves_the_old_key_behind() {
     let s = stage();
     let (before, key) = s.object("article-1", 1, b"body");
-    let regenerated = generation_at(
-        &s.founder,
-        &s.authority,
-        &s.space,
-        &s.audience,
-        MEMBERSHIP,
-        6,
-    );
+    let regenerated = generation_at(&s.founder, &s.space, &s.audience, MEMBERSHIP, 6);
     let (after, after_key) = seal_object(
         &s.authority,
         &regenerated,
@@ -530,59 +572,293 @@ fn a_generation_cannot_be_taken_from_an_unrelated_governed_collection() {
     articles.push("articles".to_string());
 
     // A perfectly genuine head, signed by the founder, over a collection the authority governs.
-    let unrelated = head_at(&s.founder, &s.authority, &articles, 9);
+    let unrelated = head_at(&s.founder, &articles, 9);
     let membership = membership_family(&s.space, MEMBERSHIP);
-    let one = |family: &ClaimFamily, head: &VerifiedCollectionHead| {
-        audience_snapshot(&s.audience, &[FamilyHead { family, head }])
-    };
     assert_eq!(
-        one(&membership, &unrelated).expect_err("an articles head is not a membership head"),
+        proving(&s.founder, &membership, &unrelated)
+            .expect_err("an articles head is not a membership head"),
         AuthzRefusal::ScopeNotNarrowed
     );
 
     // ⛔ And the family cannot be bent to fit it either: a family of another kind is not a kind this
     //   audience's own policy admits on, however well its collection lines up.
     let wrong_kind = ClaimFamily::declared(
+        FOUNDER,
         articles.clone(),
         Primitive::Classification.claim_kind(),
         CoverageDomain::WholeCollection,
     );
     assert_eq!(
-        one(&wrong_kind, &unrelated)
+        audience_snapshot(&s.audience, &[proved(&s.founder, &wrong_kind, &unrelated)])
             .expect_err("a classification family does not file this audience's membership"),
         AuthzRefusal::MissingEvidence(
-            "a family of a claim kind this audience's own policy admits on"
+            "a family of an issuer and claim kind this audience's own policy admits on"
         )
     );
 
     // ⛔⛔ **The one `77e9d1a` accepted**: a family of the crate's own `audience` token, over the very
     //   collection the honest family names, with a genuine head. The Space admits on `membership`, so
     //   this head is not the head membership moves.
-    let honest = head_at(&s.founder, &s.authority, &members(&s.space), 5);
+    let honest = head_at(&s.founder, &members(&s.space), 5);
     let engine_token = membership_family(&s.space, Primitive::Audience.claim_kind());
     assert_eq!(
-        one(&engine_token, &honest).expect_err("the engine's own token is not this Space's kind"),
+        audience_snapshot(&s.audience, &[proved(&s.founder, &engine_token, &honest)])
+            .expect_err("the engine's own token is not this Space's kind"),
         AuthzRefusal::MissingEvidence(
-            "a family of a claim kind this audience's own policy admits on"
+            "a family of an issuer and claim kind this audience's own policy admits on"
         )
     );
 
     // ⛔ Nor a family that enumerates only a slice of the collection: a generation is over the whole
-    //   membership or it is a number about part of it.
+    //   membership or it is a number about part of it. ⓘ Refused one layer earlier now, by the family
+    //   verifier, so no path reaches a snapshot with a partial survey in it.
     let slice = ClaimFamily::declared(
+        FOUNDER,
         members(&s.space),
         MEMBERSHIP,
         CoverageDomain::Within(Scope::new(s.space.clone(), Vec::<String>::new())),
     );
     assert_eq!(
-        one(&slice, &honest).expect_err("a partial survey is not a generation"),
+        proving(&s.founder, &slice, &honest).expect_err("a partial survey is not a generation"),
         AuthzRefusal::ScopeNotNarrowed
     );
 
     // ⓘ The positive control: the audience's own membership family, over its own head, resolves.
-    let good = one(&membership, &honest).expect("the audience's own membership head");
-    assert_eq!(good.marks(), vec![5]);
+    let good = audience_snapshot(&s.audience, &[proved(&s.founder, &membership, &honest)])
+        .expect("the audience's own membership head");
+    assert_eq!(good.revisions(), vec![5]);
     assert_eq!(good.family_count(), 1);
+}
+
+/// ⛔⛔ **Two issuers writing the same word are two families, and the second one used to vanish.**
+///
+/// ⚡⚡ This is §A's first seam. A leaf was keyed on its **claim kind**, so a policy reading the
+/// founder's `membership` *and* a partner account's `membership` produced **one** entry: whichever
+/// head happened to be offered first decided the generation, and the other issuer's collection could
+/// move without re-keying anybody. ⇒ the identity is `(issuer, kind, scope)` and both are in.
+#[test]
+fn two_issuers_of_one_kind_are_two_families() {
+    let s = stage();
+    let partner = person(9, ISSUER);
+    let partner_collection = vec![ISSUER.to_string(), "members".to_string()];
+    let both = audience_at(
+        &s.founder,
+        &s.authority,
+        &s.space,
+        6,
+        &Predicate::AllOf(vec![
+            leaf_of(&s.space, MEMBERSHIP),
+            leaf_by(ISSUER, &s.space, MEMBERSHIP),
+        ]),
+    );
+    let ours = membership_family(&s.space, MEMBERSHIP);
+    let theirs = foreign_family(ISSUER, &partner_collection, MEMBERSHIP);
+    let m5 = head_at(&s.founder, &members(&s.space), 5);
+    let p = |r| head_of_at(&partner, &partner_collection, r, &["member-a"]);
+    let (p2, p3) = (p(2), p(3));
+
+    // ⚡⚡ **The external issuer's own Engine-proved head works** — the positive control §A needs, and
+    //     the thing the Space-authority verifier could never have accepted.
+    let snap = |theirs_head: &EngineCollectionHead| {
+        audience_snapshot(
+            &both,
+            &[
+                proved(&s.founder, &ours, &m5),
+                proved(&partner, &theirs, theirs_head),
+            ],
+        )
+    };
+    let base = snap(&p2).expect("two issuers, two proved heads");
+    assert_eq!(base.family_count(), 2);
+    // ⛔⛔ Ours untouched, theirs moved — a new generation. Under the old key this was silent.
+    assert_ne!(base.generation(), snap(&p3).unwrap().generation());
+    // ⓘ Order is still the caller's accident.
+    assert_eq!(
+        base.generation(),
+        audience_snapshot(
+            &both,
+            &[
+                proved(&partner, &theirs, &p2),
+                proved(&s.founder, &ours, &m5),
+            ]
+        )
+        .unwrap()
+        .generation()
+    );
+    // ⛔⛔ And **one issuer's head cannot answer the other's leaf.** The family names the founder and
+    //     the head is the partner's, so it never becomes evidence at all.
+    assert_eq!(
+        proving(&partner, &ours, &p2).expect_err("that is not the founder's collection"),
+        AuthzRefusal::WrongIssuer
+    );
+    // ⛔ Nor can the founder cover the partner's leaf by declaring a family in their name: the head
+    //   offered beside it is the founder's, and the Engine proved whose repository it is over.
+    assert_eq!(
+        proving(&s.founder, &theirs, &m5).expect_err("that is not the partner's collection"),
+        AuthzRefusal::WrongIssuer
+    );
+    // ⛔ Covering only our own half is refused — the caller cannot drop the issuer it would rather
+    //   not follow.
+    assert_eq!(
+        audience_snapshot(&both, &[proved(&s.founder, &ours, &m5)])
+            .expect_err("one issuer is not the set"),
+        AuthzRefusal::MissingEvidence(
+            "a verified head for every claim family this audience's policy admits on"
+        )
+    );
+}
+
+/// ⛔⛔ **A head signed by a retired key needs the issuer's own carriage, and it is the issuer's line
+/// that is walked — not the Space's.**
+///
+/// ⚡ [[Q39]]'s rule, re-used rather than re-stated. The point of the test is *whose* line: an
+/// external issuer rotates its key on its own schedule, and asking the Space's authority whether that
+/// rotation carried anything is asking the wrong account.
+#[test]
+fn a_retired_issuers_head_needs_that_issuers_own_carriage() {
+    let partner = person(9, ISSUER);
+    let collection = vec![ISSUER.to_string(), "members".to_string()];
+    // The account rotates, and the head is one its **retired** position signed — read back against
+    // the whole line, which is what makes `signer_is_current` false.
+    let rotated = fixtures::rotate(&partner, 10);
+    let head = head_of(
+        &partner,
+        &rotated.line,
+        1,
+        &collection,
+        4,
+        Some("head-3"),
+        &["member-a".to_string()],
+    );
+    let family = foreign_family(ISSUER, &collection, MEMBERSHIP);
+    let signers = wisy_engine::verified_signers(&rotated.line).expect("the whole line resolves");
+
+    // ⛔⛔ Nothing carried it forward, so the authority stopped at the rotation.
+    assert_eq!(
+        verified_family_head(&family, &signers, &head, &[])
+            .expect_err("a retired key's head with no carriage"),
+        AuthzRefusal::RecoveryRequired
+    );
+
+    // ⓘ The positive control: a real dual-signed checkpoint carrying this very head, and it resolves.
+    let checkpoint = fixtures::checkpoint(
+        &partner,
+        &rotated,
+        &[wisy_protocol::authz::AcceptedHead {
+            collection: collection.clone(),
+            head_id: head.id().to_string(),
+            revision: head.revision(),
+        }],
+    );
+    let carried = crate::carried_forward(&checkpoint, &head, &["member-a".to_string()])
+        .expect("the checkpoint names this head");
+    let proof = verified_family_head(&family, &signers, &head, &[carried])
+        .expect("carried forward, hop by hop");
+    assert_eq!(proof.revision(), 4);
+    assert_eq!(proof.head_id(), head.id());
+}
+
+/// ⛔⛔ **One issuer, one kind, two scopes are two entries — narrowing the scope re-keys.**
+///
+/// ⚡ A leaf says *a `membership` claim by this issuer covering **this** scope*. `membership` over the
+/// whole Space and `membership` over one section admit different people, so an expression reading both
+/// reads two admissions. A generation keyed on the kind folded them into one and could not tell the
+/// two policies apart.
+#[test]
+fn one_kind_at_two_scopes_is_two_entries() {
+    let s = stage();
+    let section = under(&s.space, "wing");
+    let wide = audience_at(
+        &s.founder,
+        &s.authority,
+        &s.space,
+        6,
+        &Predicate::AllOf(vec![
+            leaf_of(&s.space, MEMBERSHIP),
+            leaf_by(FOUNDER, &section, MEMBERSHIP),
+        ]),
+    );
+    let membership = membership_family(&s.space, MEMBERSHIP);
+    let m5 = head_at(&s.founder, &members(&s.space), 5);
+    let two = audience_snapshot(&wide, &[proved(&s.founder, &membership, &m5)])
+        .expect("one family answers both leaves");
+    // ⛔⛔ **Two entries over one family.** The evidence is a record layout and there is one of those;
+    //     the *admissions* are two, and both are inside the commitment.
+    assert_eq!(two.family_count(), 2);
+    assert_eq!(two.revisions(), vec![5, 5]);
+
+    // ⇒ and the same issuer, kind and head at only the wider scope is a **different** generation.
+    let only_wide = audience_at(
+        &s.founder,
+        &s.authority,
+        &s.space,
+        6,
+        &Predicate::AllOf(vec![leaf_of(&s.space, MEMBERSHIP)]),
+    );
+    let one = audience_snapshot(&only_wide, &[proved(&s.founder, &membership, &m5)])
+        .expect("the wider leaf alone");
+    assert_eq!(one.family_count(), 1);
+    assert_ne!(one.generation(), two.generation());
+
+    // ⓘ The control: the *same* leaf written twice is one statement written twice.
+    let twice = audience_at(
+        &s.founder,
+        &s.authority,
+        &s.space,
+        6,
+        &Predicate::AllOf(vec![
+            leaf_of(&s.space, MEMBERSHIP),
+            leaf_of(&s.space, MEMBERSHIP),
+        ]),
+    );
+    assert_eq!(
+        audience_snapshot(&twice, &[proved(&s.founder, &membership, &m5)])
+            .unwrap()
+            .family_count(),
+        1
+    );
+}
+
+/// ⛔⛔ **Two different heads at one revision are a contest, and a mark could never have said so.**
+///
+/// ⚡⚡ The generation used to be made of revisions. Two rival heads both at revision 5 — two signed
+/// statements committing to different sets — produced the same mark, so a snapshot could be built
+/// over either and neither reader could tell. ⇒ the head's **derived name** is in the commitment, and
+/// a rival is refused before that.
+#[test]
+fn two_heads_at_one_revision_are_a_contest_not_a_duplicate() {
+    let s = stage();
+    let membership = membership_family(&s.space, MEMBERSHIP);
+    let mine = head_of_at(&s.founder, &members(&s.space), 5, &["member-a", "member-b"]);
+    let rival = head_of_at(&s.founder, &members(&s.space), 5, &["member-a", "member-c"]);
+    assert_ne!(mine.id(), rival.id());
+    assert_eq!(mine.revision(), rival.revision());
+
+    let pair = |a: &EngineCollectionHead, b: &EngineCollectionHead| {
+        audience_snapshot(
+            &s.audience,
+            &[
+                proved(&s.founder, &membership, a),
+                proved(&s.founder, &membership, b),
+            ],
+        )
+    };
+    for (a, b) in [(&mine, &rival), (&rival, &mine)] {
+        assert_eq!(
+            pair(a, b).expect_err("one revision, two signed sets — nothing here picks"),
+            AuthzRefusal::AmbiguousAuthority
+        );
+    }
+    // ⓘ The control: the same head twice is one record served twice, and is ordinary.
+    assert!(pair(&mine, &mine).is_ok());
+
+    // ⛔⛔ And a snapshot over the rival is a **different generation** even though every mark matches,
+    //     which is exactly what a commitment of revisions could not express.
+    let a = audience_snapshot(&s.audience, &[proved(&s.founder, &membership, &mine)]).unwrap();
+    let b = audience_snapshot(&s.audience, &[proved(&s.founder, &membership, &rival)]).unwrap();
+    assert_eq!(a.revisions(), b.revisions());
+    assert_ne!(a.marks(), b.marks());
+    assert_ne!(a.generation(), b.generation());
 }
 
 /// ⛔⛔ **Every family the audience's own expression reads must be covered, and a caller cannot
@@ -610,23 +886,17 @@ fn every_family_the_policy_reads_is_in_the_generation() {
     );
     let membership = membership_family(&s.space, MEMBERSHIP);
     let supporters = family_in(&s.space, "supporters", SUPPORTER);
-    let m5 = head_at(&s.founder, &s.authority, &members(&s.space), 5);
-    let m6 = head_at(&s.founder, &s.authority, &members(&s.space), 6);
-    let sup = |r| head_at(&s.founder, &s.authority, &under(&s.space, "supporters"), r);
+    let m5 = head_at(&s.founder, &members(&s.space), 5);
+    let m6 = head_at(&s.founder, &members(&s.space), 6);
+    let sup = |r| head_at(&s.founder, &under(&s.space, "supporters"), r);
     let (s3, s4) = (sup(3), sup(4));
 
-    let snap = |m: &VerifiedCollectionHead, p: &VerifiedCollectionHead| {
+    let snap = |m: &EngineCollectionHead, p: &EngineCollectionHead| {
         audience_snapshot(
             &both,
             &[
-                FamilyHead {
-                    family: &membership,
-                    head: m,
-                },
-                FamilyHead {
-                    family: &supporters,
-                    head: p,
-                },
+                proved(&s.founder, &membership, m),
+                proved(&s.founder, &supporters, p),
             ],
         )
     };
@@ -644,14 +914,8 @@ fn every_family_the_policy_reads_is_in_the_generation() {
         audience_snapshot(
             &both,
             &[
-                FamilyHead {
-                    family: &supporters,
-                    head: &s3
-                },
-                FamilyHead {
-                    family: &membership,
-                    head: &m5
-                },
+                proved(&s.founder, &supporters, &s3),
+                proved(&s.founder, &membership, &m5),
             ]
         )
         .unwrap()
@@ -661,14 +925,8 @@ fn every_family_the_policy_reads_is_in_the_generation() {
     // ⛔⛔ **Leaving one out is refused**, in both directions — a caller cannot pick the family whose
     //     movement it would rather not follow.
     for offered in [
-        vec![FamilyHead {
-            family: &membership,
-            head: &m5,
-        }],
-        vec![FamilyHead {
-            family: &supporters,
-            head: &s3,
-        }],
+        vec![proved(&s.founder, &membership, &m5)],
+        vec![proved(&s.founder, &supporters, &s3)],
         vec![],
     ] {
         assert_eq!(
@@ -681,28 +939,19 @@ fn every_family_the_policy_reads_is_in_the_generation() {
 
     // ⛔ And an unrelated family cannot be padded in beside the real ones.
     let stranger = family_in(&s.space, "articles", "classification");
-    let art = head_at(&s.founder, &s.authority, &under(&s.space, "articles"), 2);
+    let art = head_at(&s.founder, &under(&s.space, "articles"), 2);
     assert_eq!(
         audience_snapshot(
             &both,
             &[
-                FamilyHead {
-                    family: &membership,
-                    head: &m5
-                },
-                FamilyHead {
-                    family: &supporters,
-                    head: &s3
-                },
-                FamilyHead {
-                    family: &stranger,
-                    head: &art
-                },
+                proved(&s.founder, &membership, &m5),
+                proved(&s.founder, &supporters, &s3),
+                proved(&s.founder, &stranger, &art),
             ]
         )
         .expect_err("this audience's policy does not read a classification family"),
         AuthzRefusal::MissingEvidence(
-            "a family of a claim kind this audience's own policy admits on"
+            "a family of an issuer and claim kind this audience's own policy admits on"
         )
     );
 }
@@ -725,26 +974,17 @@ fn an_any_of_audience_follows_every_branch_it_could_admit_through() {
     let membership = membership_family(&s.space, MEMBERSHIP);
     let roles = family_in(&s.space, "roles", "role");
     let labels = family_in(&s.space, "labels", "label");
-    let m = head_at(&s.founder, &s.authority, &members(&s.space), 5);
-    let r = head_at(&s.founder, &s.authority, &under(&s.space, "roles"), 2);
-    let l = |rev| head_at(&s.founder, &s.authority, &under(&s.space, "labels"), rev);
+    let m = head_at(&s.founder, &members(&s.space), 5);
+    let r = head_at(&s.founder, &under(&s.space, "roles"), 2);
+    let l = |rev| head_at(&s.founder, &under(&s.space, "labels"), rev);
 
-    let snap = |labels_head: &VerifiedCollectionHead| {
+    let snap = |labels_head: &EngineCollectionHead| {
         audience_snapshot(
             &either,
             &[
-                FamilyHead {
-                    family: &membership,
-                    head: &m,
-                },
-                FamilyHead {
-                    family: &roles,
-                    head: &r,
-                },
-                FamilyHead {
-                    family: &labels,
-                    head: labels_head,
-                },
+                proved(&s.founder, &membership, &m),
+                proved(&s.founder, &roles, &r),
+                proved(&s.founder, &labels, labels_head),
             ],
         )
     };
@@ -761,20 +1001,14 @@ fn an_any_of_audience_follows_every_branch_it_could_admit_through() {
 fn two_rival_heads_for_one_family_pick_no_winner() {
     let s = stage();
     let membership = membership_family(&s.space, MEMBERSHIP);
-    let five = head_at(&s.founder, &s.authority, &members(&s.space), 5);
-    let six = head_at(&s.founder, &s.authority, &members(&s.space), 6);
+    let five = head_at(&s.founder, &members(&s.space), 5);
+    let six = head_at(&s.founder, &members(&s.space), 6);
     let pair = |a, b| {
         audience_snapshot(
             &s.audience,
             &[
-                FamilyHead {
-                    family: &membership,
-                    head: a,
-                },
-                FamilyHead {
-                    family: &membership,
-                    head: b,
-                },
+                proved(&s.founder, &membership, a),
+                proved(&s.founder, &membership, b),
             ],
         )
     };
@@ -802,16 +1036,10 @@ fn a_named_account_needs_no_family_and_anyone_has_no_recipient_set() {
     );
     // ⇒ and it does not matter what is offered beside it.
     let membership = membership_family(&s.space, MEMBERSHIP);
-    let head = head_at(&s.founder, &s.authority, &members(&s.space), 5);
+    let head = head_at(&s.founder, &members(&s.space), 5);
     assert_eq!(
-        audience_snapshot(
-            &anyone,
-            &[FamilyHead {
-                family: &membership,
-                head: &head
-            }]
-        )
-        .expect_err("a family does not narrow an audience that admits anybody"),
+        audience_snapshot(&anyone, &[proved(&s.founder, &membership, &head)])
+            .expect_err("a family does not narrow an audience that admits anybody"),
         AuthzRefusal::PublicAudience
     );
     // ⛔ An `Anyone` inside an `AnyOf` still admits anybody — the branch is what makes it public.
@@ -823,14 +1051,8 @@ fn a_named_account_needs_no_family_and_anyone_has_no_recipient_set() {
         &Predicate::AnyOf(vec![leaf_of(&s.space, MEMBERSHIP), Predicate::Anyone]),
     );
     assert_eq!(
-        audience_snapshot(
-            &any_branch,
-            &[FamilyHead {
-                family: &membership,
-                head: &head
-            }]
-        )
-        .expect_err("one open branch opens the whole audience"),
+        audience_snapshot(&any_branch, &[proved(&s.founder, &membership, &head)])
+            .expect_err("one open branch opens the whole audience"),
         AuthzRefusal::PublicAudience
     );
 
@@ -861,16 +1083,10 @@ fn a_named_account_needs_no_family_and_anyone_has_no_recipient_set() {
     );
     // ⛔ And a family cannot be pushed into it to change the answer.
     assert_eq!(
-        audience_snapshot(
-            &named,
-            &[FamilyHead {
-                family: &membership,
-                head: &head
-            }]
-        )
-        .expect_err("this audience's policy reads no claim family"),
+        audience_snapshot(&named, &[proved(&s.founder, &membership, &head)])
+            .expect_err("this audience's policy reads no claim family"),
         AuthzRefusal::MissingEvidence(
-            "a family of a claim kind this audience's own policy admits on"
+            "a family of an issuer and claim kind this audience's own policy admits on"
         )
     );
 
@@ -883,14 +1099,7 @@ fn a_named_account_needs_no_family_and_anyone_has_no_recipient_set() {
         9,
         &Predicate::AllOf(vec![Predicate::Anyone, leaf_of(&s.space, MEMBERSHIP)]),
     );
-    assert!(audience_snapshot(
-        &vacuous,
-        &[FamilyHead {
-            family: &membership,
-            head: &head
-        }]
-    )
-    .is_ok());
+    assert!(audience_snapshot(&vacuous, &[proved(&s.founder, &membership, &head)]).is_ok());
 }
 
 /// ⛔⛔ **A generation that cannot be ordered is said to be unorderable, never called superseded.**
@@ -914,20 +1123,14 @@ fn two_generations_that_cannot_be_ordered_are_not_called_superseded() {
     );
     let membership = membership_family(&s.space, MEMBERSHIP);
     let supporters = family_in(&s.space, "supporters", SUPPORTER);
-    let mh = |r| head_at(&s.founder, &s.authority, &members(&s.space), r);
-    let sh = |r| head_at(&s.founder, &s.authority, &under(&s.space, "supporters"), r);
-    let snap = |m: &VerifiedCollectionHead, p: &VerifiedCollectionHead| {
+    let mh = |r| head_at(&s.founder, &members(&s.space), r);
+    let sh = |r| head_at(&s.founder, &under(&s.space, "supporters"), r);
+    let snap = |m: &EngineCollectionHead, p: &EngineCollectionHead| {
         audience_snapshot(
             &both,
             &[
-                FamilyHead {
-                    family: &membership,
-                    head: m,
-                },
-                FamilyHead {
-                    family: &supporters,
-                    head: p,
-                },
+                proved(&s.founder, &membership, m),
+                proved(&s.founder, &supporters, p),
             ],
         )
         .expect("both heads")
@@ -1425,7 +1628,10 @@ fn every_coordinate_an_authority_sets_reaches_the_sealed_header() {
             ..object.header().binding()
         },
         EnvelopeBinding {
-            generation_marks: &[99],
+            generation_marks: &[wisy_protocol::envelope::GenerationMark {
+                head_id: "head-99".into(),
+                revision: 99,
+            }],
             ..object.header().binding()
         },
         EnvelopeBinding {
@@ -1574,14 +1780,7 @@ fn evidence_stage() -> (Stage, AudienceSnapshot) {
             scope: Scope::new(s.space.clone(), Vec::<String>::new()),
         },
     );
-    let generation = generation_at(
-        &s.founder,
-        &s.authority,
-        &s.space,
-        &moderators,
-        MODERATION,
-        5,
-    );
+    let generation = generation_at(&s.founder, &s.space, &moderators, MODERATION, 5);
     (
         Stage {
             audience: moderators,
@@ -1982,14 +2181,7 @@ fn a_reader_decides_nothing_until_it_has_opened_the_private_header() {
             scope: Scope::new(s.space.clone(), Vec::<String>::new()),
         },
     );
-    let other_generation = generation_at(
-        &s.founder,
-        &s.authority,
-        &s.space,
-        &elsewhere,
-        "subscriber",
-        5,
-    );
+    let other_generation = generation_at(&s.founder, &s.space, &elsewhere, "subscriber", 5);
 
     // Without the key there is no `SealedObject` at all, so there is nothing to ask.
     let (_, stranger_key) = s.object("article-2", 1, b"body");
@@ -2009,14 +2201,7 @@ fn a_reader_decides_nothing_until_it_has_opened_the_private_header() {
         envelope_standing(&opened, &other_generation),
         EnvelopeStanding::NotThisAudience
     );
-    let later = generation_at(
-        &s.founder,
-        &s.authority,
-        &s.space,
-        &s.audience,
-        MEMBERSHIP,
-        6,
-    );
+    let later = generation_at(&s.founder, &s.space, &s.audience, MEMBERSHIP, 6);
     assert_eq!(
         envelope_standing(&opened, &later),
         EnvelopeStanding::Superseded {
@@ -2065,17 +2250,9 @@ fn a_consumer_can_walk_the_whole_honest_path() {
         Some("head-4"),
         &["member-a".to_string()],
     );
-    let bound = VerifiedCollectionHead::of(&authority, &head).unwrap();
     let family = membership_family(&space, MEMBERSHIP);
-    let generation = audience_snapshot(
-        &audience,
-        &[FamilyHead {
-            family: &family,
-            head: &bound,
-        }],
-    )
-    .unwrap();
-    assert_eq!(generation.marks(), vec![5]);
+    let generation = audience_snapshot(&audience, &[proved(&founder, &family, &head)]).unwrap();
+    assert_eq!(generation.revisions(), vec![5]);
     assert_eq!(generation.audience_id(), audience.identity());
 
     // 4. Bob is attested a member and publishes two device keys.

@@ -102,6 +102,7 @@
 //! one. Any surface that renders a re-key as *unshared* is lying on this module's behalf — the same
 //! sentence [`crate::channel`]'s leave semantics and [`crate::authz`]'s revocation already carry.
 
+use crate::authz::Scope;
 use crate::device::DeviceKeyPair;
 use crate::framing::{transcript, Reader};
 use crate::info::{
@@ -376,13 +377,20 @@ pub struct EnvelopeBinding<'a> {
     /// only the whole answer for an audience whose admission reads exactly one claim family. Anything
     /// real reads several, and a number taken from one of them is a re-key that ignores the rest.
     pub generation: &'a str,
-    /// The revision of each family that commitment is over, in the same canonical order.
+    /// The head each leaf of that commitment stood at, in the same canonical order.
     ///
     /// ⚡ Carried **beside** the commitment because the commitment answers *which generation* and
-    /// these answer *which came first*. A reader recomputes the commitment from its own families and
-    /// these marks: if it reproduces the header's, the marks are the ones the sealer committed to and
-    /// a component-wise comparison is honest. See [`crate::envelope`]'s header.
-    pub generation_marks: &'a [u64],
+    /// these answer *which came first*. A reader recomputes the commitment from its own leaf
+    /// identities and these marks: if it reproduces the header's, the marks are the ones the sealer
+    /// committed to and a component-wise comparison is honest. See [`crate::envelope`]'s header.
+    ///
+    /// ⛔⛔ **A mark is a head, not a number, and that is not decoration.** The commitment covers each
+    /// leaf's `head_id`, so marks made only of revisions could never reproduce an *earlier*
+    /// generation's name — the earlier head has a different derived name, and a reader substituting
+    /// its own would compute something the sealer never wrote. Carrying the head name makes
+    /// [`GenerationMark`] exactly the evidence half of a leaf, and everything else in the commitment
+    /// is the reader's own.
+    pub generation_marks: &'a [GenerationMark],
     /// Whether the plaintext is the body or a reference to one.
     pub representation: PayloadRepresentation,
     /// Who sealed it.
@@ -464,6 +472,9 @@ pub fn private_header_bytes(b: &EnvelopeBinding) -> Result<Vec<u8>, EnvelopeRefu
     if b.generation_marks.len() > MAX_GENERATION_MARKS {
         return Err(EnvelopeRefusal::Malformed("generationMarks"));
     }
+    for mark in b.generation_marks {
+        check_text("generationMarks.headId", &mark.head_id)?;
+    }
     if b.resource.is_empty() || b.resource.len() > MAX_RESOURCE_DEPTH {
         return Err(EnvelopeRefusal::Malformed("resource"));
     }
@@ -475,7 +486,7 @@ pub fn private_header_bytes(b: &EnvelopeBinding) -> Result<Vec<u8>, EnvelopeRefu
         check_text("target.cid", t.cid)?;
     }
 
-    let w = transcript(social_envelope_domain())
+    let mut w = transcript(social_envelope_domain())
         .u64(b.v as u64)
         .u64(b.suite.tag())
         .u64(b.purpose.tag())
@@ -486,9 +497,11 @@ pub fn private_header_bytes(b: &EnvelopeBinding) -> Result<Vec<u8>, EnvelopeRefu
         .text(b.audience_id)
         .u64(b.policy_revision)
         .text(b.generation)
-        .u64s(b.generation_marks)
-        .u64(b.representation.tag())
-        .text(b.author);
+        .u64(b.generation_marks.len() as u64);
+    for mark in b.generation_marks {
+        w = w.text(&mark.head_id).u64(mark.revision);
+    }
+    let w = w.u64(b.representation.tag()).text(b.author);
     // ⓘ The optional is a tag byte and then two fields plus a number, so *absent* and *present with
     // empty strings* are different bytes — [`crate::framing`]'s rule, not a convention here.
     let w = match b.target {
@@ -515,7 +528,7 @@ pub struct OpenedHeader {
     audience_id: String,
     policy_revision: u64,
     generation: String,
-    generation_marks: Vec<u64>,
+    generation_marks: Vec<GenerationMark>,
     representation: PayloadRepresentation,
     author: String,
     target: Option<(String, String, u64)>,
@@ -559,12 +572,12 @@ impl OpenedHeader {
     pub fn generation(&self) -> &str {
         &self.generation
     }
-    /// The per-family revisions that generation commits to, in canonical order.
+    /// The head each leaf of that generation stood at, in canonical order.
     ///
     /// ⚠ Meaningless on their own: they are only the marks of *this header's* claim, and a reader
     /// that has not reproduced the commitment from them has not established that they are the marks
     /// the sealer committed to.
-    pub fn generation_marks(&self) -> &[u64] {
+    pub fn generation_marks(&self) -> &[GenerationMark] {
         &self.generation_marks
     }
     /// Whether the plaintext is the body or a reference to one.
@@ -642,7 +655,17 @@ pub fn decode_private_header(bytes: &[u8]) -> Result<OpenedHeader, EnvelopeRefus
     let audience_id = r.text().map_err(malformed)?;
     let policy_revision = r.u64().map_err(malformed)?;
     let generation = r.text().map_err(malformed)?;
-    let generation_marks = r.u64s().map_err(malformed)?;
+    let mark_count = r.u64().map_err(malformed)?;
+    if mark_count > MAX_GENERATION_MARKS as u64 {
+        return Err(EnvelopeRefusal::Malformed("generationMarks"));
+    }
+    let mut generation_marks = Vec::with_capacity(mark_count as usize);
+    for _ in 0..mark_count {
+        generation_marks.push(GenerationMark {
+            head_id: r.text().map_err(malformed)?,
+            revision: r.u64().map_err(malformed)?,
+        });
+    }
     let representation = PayloadRepresentation::from_tag(r.u64().map_err(malformed)?)?;
     let author = r.text().map_err(malformed)?;
     let target = if r.flag().map_err(malformed)? {
@@ -695,20 +718,67 @@ pub fn audience_identity(policy_ids: &[String]) -> String {
     ))
 }
 
-/// One claim family an audience's admission reads, at the revision a reader proved it at.
+/// One claim leaf an audience's admission reads, and the verified head that answers it.
+///
+/// ## ⛔⛔ Six coordinates, and `kind` alone was never one of them
+///
+/// The first cut identified a leaf by its **claim kind**. Every one of the following is a different
+/// statement about who may read, and all of them collapse onto one lookup key under that model:
+///
+/// | | |
+/// |---|---|
+/// | two issuers, both `membership` | two different people's word, and a policy that reads both reads **two** families |
+/// | one issuer, one kind, two scopes | `membership` over the Space and `membership` over one section are two admissions |
+/// | one collection, two heads at one revision | a **contest** — two signed statements about the same set, and neither wins by being listed first |
+///
+/// ⇒ the identity is `(issuer, kind, scope)`, the evidence is `(collection, head_id, revision)`, and
+/// all six enter the commitment. ⓘ `head_id` is in there for the third row: revisions collide, derived
+/// head names do not, so two rival heads at one revision cannot produce one generation.
 ///
 /// ⓘ Borrowed and public, like [`EnvelopeBinding`]: it is the *shape* of a coordinate and proves
-/// nothing. What makes a generation authoritative is that `wisy-social` builds these out of verified
-/// heads and verified families, and that it derives the **set** from the audience's own signed policy
-/// rather than accepting a list.
+/// nothing. What makes a generation authoritative is that `wisy-social` builds these out of heads
+/// verified against the leaf's **own** issuer, and derives the **set** from the audience's signed
+/// policy rather than accepting a list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GenerationLeaf<'a> {
+    /// Whose word this leaf reads — the `issuer` of the policy's own [`crate::authz::Predicate::Claim`].
+    pub issuer: &'a str,
     /// The claim kind this family holds.
     pub kind: &'a str,
+    /// The exact scope the policy leaf demands the claim cover.
+    pub scope: &'a Scope,
     /// The collection it is filed in.
     pub collection: &'a [String],
-    /// The revision of the verified head over that collection.
+    /// The derived name of the verified head over that collection.
+    pub head_id: &'a str,
+    /// The revision of that head.
     pub revision: u64,
+}
+
+/// The evidence half of one generation leaf, as a header carries it beside the commitment.
+///
+/// ⛔⛔ **The identity half is deliberately absent.** A mark says *which head this leaf stood at* and
+/// nothing about whose word it was, which kind, or at what scope — those come from the **reader's**
+/// own resolved families, and a header that carried them would be publishing an audience's shape to
+/// anybody who could open one object of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GenerationMark {
+    /// The derived name of the head that leaf stood at.
+    pub head_id: String,
+    /// Its revision.
+    pub revision: u64,
+}
+
+/// The canonical order leaves are committed to and marked in — **one function, so the two cannot
+/// drift.**
+fn leaf_order(a: &GenerationLeaf, b: &GenerationLeaf) -> core::cmp::Ordering {
+    a.issuer
+        .cmp(b.issuer)
+        .then_with(|| a.kind.cmp(b.kind))
+        .then_with(|| a.scope.path.cmp(&b.scope.path))
+        .then_with(|| a.scope.actions.cmp(&b.scope.actions))
+        .then_with(|| a.collection.cmp(b.collection))
+        .then_with(|| a.head_id.cmp(b.head_id))
 }
 
 /// The derived name of one audience generation: a commitment over the audience's identity, its policy
@@ -728,7 +798,9 @@ pub struct GenerationLeaf<'a> {
 ///
 /// ## ⚡ Canonical here rather than in the caller
 ///
-/// The leaves are sorted on `(kind, collection)` inside this function. Two readers that fetched the
+/// The leaves are sorted on their full identity — issuer, kind, scope, collection, head name — inside
+/// this function, by [`leaf_order`], which is the same comparison [`generation_marks`] uses. Two
+/// readers that fetched the
 /// same heads in different orders must commit to the same value, and *the caller sorts first* is a rule
 /// somebody eventually does not follow. ⓘ Duplicate coordinates are **not** collapsed: two families of
 /// one kind over one collection at two revisions is a contest, and this layer holds no authority to
@@ -739,34 +811,39 @@ pub fn generation_commitment(
     leaves: &[GenerationLeaf],
 ) -> String {
     let mut ordered: Vec<&GenerationLeaf> = leaves.iter().collect();
-    ordered.sort_by(|a, b| {
-        a.kind
-            .cmp(b.kind)
-            .then_with(|| a.collection.cmp(b.collection))
-    });
+    ordered.sort_by(|a, b| leaf_order(a, b));
     let mut w = transcript(social_generation_domain())
         .text(audience_id)
         .u64(policy_revision)
         .u64(ordered.len() as u64);
     for leaf in ordered {
-        w = w.text(leaf.kind).texts(leaf.collection).u64(leaf.revision);
+        w = w
+            .text(leaf.issuer)
+            .text(leaf.kind)
+            .texts(&leaf.scope.path)
+            .texts(&leaf.scope.actions)
+            .texts(leaf.collection)
+            .text(leaf.head_id)
+            .u64(leaf.revision);
     }
     b64(&sha256(&w.into_bytes()))
 }
 
-/// The per-family revisions of the same leaves, in the same canonical order.
+/// The evidence half of the same leaves, in the same canonical order.
 ///
 /// ⚡ One function beside the other so the order the marks are written in and the order the commitment
 /// is taken in cannot drift apart — they are the same sort, in the same module, and a reader comparing
 /// marks is comparing the things the commitment covered.
-pub fn generation_marks(leaves: &[GenerationLeaf]) -> Vec<u64> {
+pub fn generation_marks(leaves: &[GenerationLeaf]) -> Vec<GenerationMark> {
     let mut ordered: Vec<&GenerationLeaf> = leaves.iter().collect();
-    ordered.sort_by(|a, b| {
-        a.kind
-            .cmp(b.kind)
-            .then_with(|| a.collection.cmp(b.collection))
-    });
-    ordered.iter().map(|l| l.revision).collect()
+    ordered.sort_by(|a, b| leaf_order(a, b));
+    ordered
+        .iter()
+        .map(|l| GenerationMark {
+            head_id: l.head_id.to_string(),
+            revision: l.revision,
+        })
+        .collect()
 }
 
 /// One object's content key.
@@ -1184,6 +1261,28 @@ mod tests {
         vec!["space:abc".to_string(), "section:def".to_string()]
     }
 
+    fn mark(head_id: &str, revision: u64) -> GenerationMark {
+        GenerationMark {
+            head_id: head_id.to_string(),
+            revision,
+        }
+    }
+
+    /// Two marks, as a header carries them.
+    ///
+    /// ⓘ Interned so the fixture binding can borrow them for `'static`, which keeps every one of the
+    /// forty-odd call sites below reading `binding(&r)` and nothing else.
+    fn marks() -> &'static [GenerationMark] {
+        static M: std::sync::OnceLock<Vec<GenerationMark>> = std::sync::OnceLock::new();
+        M.get_or_init(|| vec![mark("head-m", 7), mark("head-s", 11)])
+    }
+
+    /// The same two leaves, one of them moved on.
+    fn marks_moved() -> &'static [GenerationMark] {
+        static M: std::sync::OnceLock<Vec<GenerationMark>> = std::sync::OnceLock::new();
+        M.get_or_init(|| vec![mark("head-m", 7), mark("head-s2", 12)])
+    }
+
     fn binding(resource: &[String]) -> EnvelopeBinding<'_> {
         EnvelopeBinding {
             v: ENVELOPE_VERSION,
@@ -1196,7 +1295,7 @@ mod tests {
             audience_id: "audience-1",
             policy_revision: 2,
             generation: "generation-1",
-            generation_marks: &[7, 11],
+            generation_marks: marks(),
             representation: PayloadRepresentation::Inline,
             author: ISSUER,
             target: None,
@@ -1224,7 +1323,7 @@ mod tests {
         let header = open_private_header(&key, &sealed).unwrap();
         assert_eq!(header.audience_id(), "audience-1");
         assert_eq!(header.generation(), "generation-1");
-        assert_eq!(header.generation_marks(), &[7, 11]);
+        assert_eq!(header.generation_marks(), marks());
         assert_eq!(header.resource(), r.as_slice());
         assert_eq!(
             open_body(&key, &sealed, &header).unwrap(),
@@ -1369,7 +1468,7 @@ mod tests {
                 ..binding(&r)
             },
             EnvelopeBinding {
-                generation_marks: &[7, 12],
+                generation_marks: marks_moved(),
                 ..binding(&r)
             },
             EnvelopeBinding {
@@ -1476,7 +1575,7 @@ mod tests {
                 ..binding(&r)
             }),
             private_header_bytes(&EnvelopeBinding {
-                generation_marks: &[7, 12],
+                generation_marks: marks_moved(),
                 ..binding(&r)
             }),
             private_header_bytes(&EnvelopeBinding {
@@ -1641,22 +1740,40 @@ mod tests {
         );
     }
 
-    /// ⚡⚡ **A generation is a commitment over every family, so a change in any of them renames it —
-    /// and the order the families were handed in never does.**
+    /// ⚡⚡ **A generation is a commitment over every leaf's whole identity, so a change in any one of
+    /// six coordinates renames it — and the order the leaves were handed in never does.**
+    ///
+    /// ⛔⛔ Two of those coordinates are the ones the second cut lacked. `issuer` separates two
+    /// accounts' `membership`; `scope` separates one issuer's `membership` over a Space from the same
+    /// issuer's over a section; and `head_id` separates two **rival** heads that share a revision,
+    /// which is the pair a number can never tell apart.
     #[test]
-    fn a_generation_commitment_covers_every_family_and_no_ordering() {
+    fn a_generation_commitment_covers_every_leaf_coordinate_and_no_ordering() {
         let members = vec!["space:abc".to_string(), "members".to_string()];
         let supporters = vec!["space:abc".to_string(), "supporters".to_string()];
-        fn leaf<'a>(kind: &'a str, collection: &'a [String], revision: u64) -> GenerationLeaf<'a> {
+        let whole = Scope::new(vec!["space:abc"], Vec::<String>::new());
+        let section = Scope::new(vec!["space:abc", "wing"], Vec::<String>::new());
+        #[allow(clippy::too_many_arguments)]
+        fn leaf<'a>(
+            issuer: &'a str,
+            kind: &'a str,
+            scope: &'a Scope,
+            collection: &'a [String],
+            head_id: &'a str,
+            revision: u64,
+        ) -> GenerationLeaf<'a> {
             GenerationLeaf {
+                issuer,
                 kind,
+                scope,
                 collection,
+                head_id,
                 revision,
             }
         }
         let base = [
-            leaf("membership", &members, 4),
-            leaf("supporter", &supporters, 9),
+            leaf("did:plc:a", "membership", &whole, &members, "head-m", 4),
+            leaf("did:plc:a", "supporter", &whole, &supporters, "head-s", 9),
         ];
         let name = generation_commitment("audience-1", 2, &base);
 
@@ -1667,14 +1784,42 @@ mod tests {
         assert_eq!(name, generation_commitment("audience-1", 2, &swapped));
         assert_eq!(generation_marks(&base), generation_marks(&swapped));
 
-        // ⛔⛔ Every coordinate of every family moves it, and so does the policy it belongs to.
+        // ⛔⛔ Every coordinate of every leaf moves it, and so does the policy it belongs to.
         for moved in [
-            generation_commitment("audience-1", 2, &[leaf("membership", &members, 5), base[1]]),
-            generation_commitment(
-                "audience-1",
-                2,
-                &[base[0], leaf("supporter", &supporters, 10)],
-            ),
+            // the head revision
+            [
+                leaf("did:plc:a", "membership", &whole, &members, "head-m", 5),
+                base[1],
+            ],
+            // ⛔⛔ a **rival** head at the very same revision
+            [
+                leaf("did:plc:a", "membership", &whole, &members, "head-rival", 4),
+                base[1],
+            ],
+            // ⛔⛔ a different issuer's word
+            [
+                leaf("did:plc:b", "membership", &whole, &members, "head-m", 4),
+                base[1],
+            ],
+            // ⛔⛔ the same issuer and kind at a narrower scope
+            [
+                leaf("did:plc:a", "membership", &section, &members, "head-m", 4),
+                base[1],
+            ],
+            // a different collection
+            [
+                leaf("did:plc:a", "membership", &whole, &supporters, "head-m", 4),
+                base[1],
+            ],
+            // a different kind
+            [
+                leaf("did:plc:a", "role", &whole, &members, "head-m", 4),
+                base[1],
+            ],
+        ] {
+            assert_ne!(name, generation_commitment("audience-1", 2, &moved));
+        }
+        for moved in [
             generation_commitment("audience-1", 2, &[base[0]]),
             generation_commitment("audience-1", 3, &base),
             generation_commitment("audience-2", 2, &base),

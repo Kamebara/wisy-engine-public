@@ -140,7 +140,7 @@ fn coverage(
 fn family_of(a: &VerifiedAuthority, kind: &str, domain: CoverageDomain) -> ClaimFamily {
     let mut collection = a.scope_path().to_vec();
     collection.push(format!("kind:{kind}"));
-    ClaimFamily::declared(collection, kind, domain)
+    ClaimFamily::declared(a.did(), collection, kind, domain)
 }
 
 /// A real signed head over `collection`, committing to exactly the derived ids of `bodies`.
@@ -351,6 +351,7 @@ fn the_reach_of_a_survey_belongs_to_the_family_and_not_to_the_caller() {
 
     // The same collection, read under two different families. The **family** decides what it means.
     let narrow = ClaimFamily::declared(
+        a.did(),
         family_of(&a, "membership", CoverageDomain::WholeCollection)
             .collection()
             .to_vec(),

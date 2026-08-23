@@ -16,6 +16,7 @@ fn main() {
     // ⓘ There is no constructor to call and no literal to write, so the closest a consumer can get is
     //   naming the type in a position that needs a value.
     let family: ClaimFamily = ClaimFamily::declared(
+        "did:plc:whoever",
         vec!["space:alpha".to_string()],
         "audience",
         wisy_protocol::authz::CoverageDomain::WholeCollection,

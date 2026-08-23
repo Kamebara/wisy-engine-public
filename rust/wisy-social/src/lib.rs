@@ -55,6 +55,7 @@ mod authority;
 mod coverage;
 #[cfg(test)]
 mod envelope_tests;
+mod family;
 mod head;
 mod kinds;
 mod mutation;
@@ -73,6 +74,7 @@ pub use authority::VerifiedAuthority;
 pub use coverage::{
     carried_forward, verified_coverage, CarriedForward, ClaimFamily, VerifiedCoverage,
 };
+pub use family::{verified_family_head, VerifiedFamilyHead};
 pub use head::{
     current_collection_head, CollectionHeadFloor, HeadObservation, VerifiedCollectionHead,
 };
@@ -82,8 +84,7 @@ pub use object::{
     audience_snapshot, content_key_for_device, distribution, envelope_standing, open_envelope,
     open_object, published_bytes, recipient_standing, seal_evidence, seal_object, verified_devices,
     wrap_for_recipient, AdmittedRecipient, AudienceSnapshot, Distribution, EnvelopeStanding,
-    EvidenceRef, FamilyHead, ObjectRef, RecipientRefusal, RecipientStanding, SealedObject,
-    VerifiedDevices,
+    EvidenceRef, ObjectRef, RecipientRefusal, RecipientStanding, SealedObject, VerifiedDevices,
 };
 pub use policy::{
     current_audience_policy, CurrentAudiencePolicy, HistoricallyVerifiedPolicy, PolicyRevisionFloor,

@@ -1,0 +1,17 @@
+error[E0451]: fields `issuer`, `kind`, `collection`, `domain`, `head_id` and `revision` of struct `VerifiedFamilyHead` are private
+  --> tests/ui/a_family_head_cannot_be_declared.rs:18:9
+   |
+17 |     let _ = VerifiedFamilyHead {
+   |             ------------------ in this type
+18 |         issuer: "did:plc:whoever".to_string(),
+   |         ^^^^^^ private field
+19 |         kind: "membership".to_string(),
+   |         ^^^^ private field
+20 |         collection: vec!["space:alpha".to_string()],
+   |         ^^^^^^^^^^ private field
+21 |         domain: wisy_protocol::authz::CoverageDomain::WholeCollection,
+   |         ^^^^^^ private field
+22 |         head_id: "head-i-liked".to_string(),
+   |         ^^^^^^^ private field
+23 |         revision: 1,
+   |         ^^^^^^^^ private field

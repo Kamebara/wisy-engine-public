@@ -13,6 +13,7 @@ use wisy_social::ClaimFamily;
 
 fn main() {
     let _ = ClaimFamily::declared(
+        "did:plc:whoever",
         vec!["space:alpha".to_string()],
         "membership",
         CoverageDomain::WholeCollection,

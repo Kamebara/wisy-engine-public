@@ -1166,12 +1166,19 @@ pub const LABELS: &[Label] = &[
         // supporter, a role, a label — and a change in **any** of them changes who the next key may
         // reach. A number taken from one of them is a re-key that does not follow the others.
         //
+        // ⛔⛔ **And a leaf is not a kind.** The second cut keyed a leaf on its claim kind alone, so
+        // two issuers' `membership` were one lookup, one issuer's `membership` at two scopes were
+        // one lookup, and two rival heads at one revision were indistinguishable. ⇒ six coordinates
+        // per leaf — issuer, kind, exact scope, collection, the head's derived name and its
+        // revision — and the derived name is what separates rivals a revision cannot.
+        //
         // ⚡ Ordered by the leaf coordinates and never by the order evidence was handed in, so two
         // readers holding the same heads in different orders commit to the same value.
         purpose: "the identity of one audience generation: a commitment over the audience's own \
-                  derived identity, its policy revision, and every claim family its admission reads \
-                  — each family's kind, its collection and the revision of the verified head over \
-                  it, in canonical order (crate::envelope::generation_commitment)",
+                  derived identity, its policy revision, and every claim leaf its admission reads — \
+                  each leaf's issuer, claim kind and exact scope, and the collection, derived head \
+                  name and head revision of the verified family that answers it, in canonical order \
+                  (crate::envelope::generation_commitment)",
         inputs: &[],
         introduced_in: 6,
         retired_in: None,

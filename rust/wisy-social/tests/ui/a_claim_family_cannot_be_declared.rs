@@ -14,6 +14,7 @@ use wisy_social::ClaimFamily;
 
 fn main() {
     let _ = ClaimFamily {
+        issuer: "did:plc:whoever".into(),
         collection: vec!["space:alpha".to_string()],
         kind: "membership".into(),
         domain: CoverageDomain::WholeCollection,

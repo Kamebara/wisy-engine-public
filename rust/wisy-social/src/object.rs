@@ -35,12 +35,20 @@
 //! and the required set is derived from that expression rather than passed in, so a caller cannot leave
 //! one out.
 //!
+//! ⛔⛔ **And a family is not identified by the claim kind it holds**, which is the seam the second cut
+//! left. Two issuers can both write `membership`; one issuer's `membership` over a Space and over a
+//! section are two admissions; two signed heads can share a revision and disagree. ⇒ a leaf is
+//! `(issuer, kind, scope)`, its evidence is `(collection, head name, revision)`, and all six are in
+//! the commitment. A head is proved against the leaf's **own** issuer by
+//! [`crate::verified_family_head`] — never against the Space's authority, which is a different account
+//! and a different question.
+//!
 //! ⛔⛔ There is no constructor that takes a value. A caller that could type a generation could seal an
 //! object under a stale one, wrap it to the members it preferred, and present it as current. ⛔⛔ And
 //! *which* collection is a family is not the caller's either: [`audience_snapshot`] takes
-//! [`crate::ClaimFamily`] values, whose only producer is crate-internal until [[Q34]] names a record
-//! layout — so this producer is **unreachable outside this crate today**, deliberately, exactly as
-//! [`crate::verified_coverage`] is.
+//! [`VerifiedFamilyHead`] values, built from [`crate::ClaimFamily`], whose only producer is
+//! crate-internal until [[Q34]] names a record layout — so this producer is **unreachable outside this
+//! crate today**, deliberately, exactly as [`crate::verified_coverage`] is.
 //!
 //! ## ⛔⛔ What a re-key does and does not do
 //!
@@ -58,19 +66,18 @@
 //! `Admitted` and `Partial`; a reader that folded the two would tell somebody they had been excluded
 //! because a sealer had not finished writing.
 
-use wisy_protocol::authz::{AuthzRefusal, CoverageDomain, Predicate};
+use wisy_protocol::authz::{AuthzRefusal, Predicate, Scope};
 use wisy_protocol::device::{DeviceKeyPackage, DeviceKeyPair, DeviceRefusal};
 use wisy_protocol::envelope::{
     decode_private_header, delivery_tag, open_body, open_private_header, private_header_bytes,
     seal_envelope, wrap_content_key, ContentKey, EnvelopeBinding, EnvelopePurpose, EnvelopeRefusal,
-    EnvelopeSuite, OpenedHeader, PayloadRepresentation, SealedEnvelope, TargetRef, WrapBinding,
-    WrappedContentKey, ENVELOPE_VERSION,
+    EnvelopeSuite, GenerationMark, OpenedHeader, PayloadRepresentation, SealedEnvelope, TargetRef,
+    WrapBinding, WrappedContentKey, ENVELOPE_VERSION,
 };
 use wisy_protocol::renewal::{self, DeviceRenewal, RenewalRefusal};
 
 use crate::authority::VerifiedAuthority;
-use crate::coverage::ClaimFamily;
-use crate::head::VerifiedCollectionHead;
+use crate::family::VerifiedFamilyHead;
 use crate::verdict::{audience_verdict, AudienceQuestion, Verdict};
 
 use wisy_engine::VerifiedSigner;
@@ -164,12 +171,36 @@ pub struct AudienceSnapshot {
     commitment: String,
 }
 
-/// One family of a snapshot, in canonical order.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+/// One leaf of a snapshot, in canonical order: **who** the policy reads, **what** it reads of them,
+/// **where** it demands it, and the exact head that answered.
+///
+/// ⛔⛔ The first three fields are the leaf's *identity*, taken from the signed expression; the last
+/// three are the *evidence*, taken from a [`VerifiedFamilyHead`]. Neither half is a caller's word.
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct SnapshotLeaf {
+    issuer: String,
     kind: String,
+    scope: Scope,
     collection: Vec<String>,
+    head_id: String,
     revision: u64,
+}
+
+impl SnapshotLeaf {
+    /// The canonical order, mirroring [`wisy_protocol::envelope::generation_commitment`]'s own.
+    ///
+    /// ⚠ Hand-written rather than derived because [`Scope`] is not [`Ord`], and a derive that
+    /// silently ordered on a different tuple would put the marks in one order and the commitment in
+    /// another.
+    fn order(&self, other: &Self) -> core::cmp::Ordering {
+        self.issuer
+            .cmp(&other.issuer)
+            .then_with(|| self.kind.cmp(&other.kind))
+            .then_with(|| self.scope.path.cmp(&other.scope.path))
+            .then_with(|| self.scope.actions.cmp(&other.scope.actions))
+            .then_with(|| self.collection.cmp(&other.collection))
+            .then_with(|| self.head_id.cmp(&other.head_id))
+    }
 }
 
 impl AudienceSnapshot {
@@ -185,8 +216,19 @@ impl AudienceSnapshot {
     pub fn generation(&self) -> &str {
         &self.commitment
     }
-    /// The per-family head revisions, in the same canonical order the commitment took them in.
-    pub fn marks(&self) -> Vec<u64> {
+    /// The head each leaf stands at, in the same canonical order the commitment took them in.
+    pub fn marks(&self) -> Vec<GenerationMark> {
+        self.leaves
+            .iter()
+            .map(|l| GenerationMark {
+                head_id: l.head_id.clone(),
+                revision: l.revision,
+            })
+            .collect()
+    }
+
+    /// The revisions alone, in that same order — what an ordering is actually compared on.
+    pub fn revisions(&self) -> Vec<u64> {
         self.leaves.iter().map(|l| l.revision).collect()
     }
     /// What the audience governs.
@@ -203,14 +245,7 @@ impl AudienceSnapshot {
     }
 
     fn borrowed(&self) -> Vec<wisy_protocol::envelope::GenerationLeaf<'_>> {
-        self.leaves
-            .iter()
-            .map(|l| wisy_protocol::envelope::GenerationLeaf {
-                kind: &l.kind,
-                collection: &l.collection,
-                revision: l.revision,
-            })
-            .collect()
+        self.leaves.iter().map(borrow_leaf).collect()
     }
 
     /// What this audience's generation **would** be named if its families stood at `marks`.
@@ -220,7 +255,7 @@ impl AudienceSnapshot {
     /// comparing against the header's commitment establishes that the marks really are the ones the
     /// sealer committed to and that they belong to *these* families — and only then does comparing
     /// them component-wise mean anything.
-    fn name_for(&self, marks: &[u64]) -> Option<String> {
+    fn name_for(&self, marks: &[GenerationMark]) -> Option<String> {
         if marks.len() != self.leaves.len() {
             return None;
         }
@@ -228,19 +263,13 @@ impl AudienceSnapshot {
             .leaves
             .iter()
             .zip(marks)
-            .map(|(l, r)| SnapshotLeaf {
-                revision: *r,
+            .map(|(l, m)| SnapshotLeaf {
+                head_id: m.head_id.clone(),
+                revision: m.revision,
                 ..l.clone()
             })
             .collect();
-        let borrowed: Vec<_> = leaves
-            .iter()
-            .map(|l| wisy_protocol::envelope::GenerationLeaf {
-                kind: &l.kind,
-                collection: &l.collection,
-                revision: l.revision,
-            })
-            .collect();
+        let borrowed: Vec<_> = leaves.iter().map(borrow_leaf).collect();
         Some(wisy_protocol::envelope::generation_commitment(
             &self.audience_id,
             self.policy_revision,
@@ -249,15 +278,27 @@ impl AudienceSnapshot {
     }
 }
 
-/// One claim family and the verified head over it, as a caller offers it to [`audience_snapshot`].
-pub struct FamilyHead<'a> {
-    /// Which collection holds which claim kind — see [`ClaimFamily`].
-    pub family: &'a ClaimFamily,
-    /// The signed head over that collection.
-    pub head: &'a VerifiedCollectionHead,
+/// One claim leaf of a signed policy expression: **whose** word, of **what** kind, over **which**
+/// scope.
+///
+/// ## ⛔⛔ Only `kind` was the lookup key, and three different statements shared it
+///
+/// | | what collapsed onto one key |
+/// |---|---|
+/// | two issuers both writing `membership` | one of them decided the generation and the other was never asked |
+/// | one issuer's `membership` over a Space and over a section | one entry, so narrowing the scope did not re-key |
+/// | a leaf naming a custom label from a moderation service | matched by anybody's `label` collection |
+///
+/// ⇒ the identity is all three, taken from the expression, and never a caller's choice of one of them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PolicyLeaf {
+    issuer: String,
+    kind: String,
+    scope: Scope,
 }
 
-/// Every claim kind an audience's admission reads, in sorted order — the set a snapshot must cover.
+/// Every claim leaf an audience's admission reads, deduplicated on its **whole** identity, plus how
+/// many named-account leaves it has.
 ///
 /// ## ⛔⛔ The caller does not get to choose which branch counts
 ///
@@ -267,14 +308,18 @@ pub struct FamilyHead<'a> {
 /// generation that followed only the branch a caller nominated would be a re-key that misses whichever
 /// branch actually moved.
 ///
-/// ⓘ `Account` contributes nothing and is not an error: that leaf's recipient set is written in the
+/// ⓘ `Account` contributes no family and is not an error: that leaf's recipient set is written in the
 /// policy, so it moves when the **policy revision** moves and never otherwise. ⓘ `Anyone` under an
 /// `AllOf` is a vacuous conjunct and is skipped; anywhere it can actually admit, it is
 /// [`AuthzRefusal::PublicAudience`].
-fn admission_kinds(
+///
+/// ⚡ **Deduplication is on the whole identity and nothing less.** The same leaf written twice in one
+/// expression is one statement written twice; two leaves differing in issuer or in scope are two
+/// statements, and folding them would be the very collapse this type exists to prevent.
+fn admission_leaves(
     p: &Predicate,
-    out: &mut Vec<String>,
-    leaves: &mut usize,
+    out: &mut Vec<PolicyLeaf>,
+    accounts: &mut usize,
 ) -> Result<(), AuthzRefusal> {
     match p {
         // ⛔⛔ Not an error to be worked around and not an empty set: an audience anybody satisfies has
@@ -282,19 +327,27 @@ fn admission_kinds(
         // "everybody" is not available and would not be a recipient list if it were.
         Predicate::Anyone => Err(AuthzRefusal::PublicAudience),
         Predicate::Account(_) => {
-            *leaves += 1;
+            *accounts += 1;
             Ok(())
         }
-        Predicate::Claim { kind, .. } => {
-            *leaves += 1;
-            if !out.iter().any(|k| k == kind) {
-                out.push(kind.clone());
+        Predicate::Claim {
+            kind,
+            issuer,
+            scope,
+        } => {
+            let leaf = PolicyLeaf {
+                issuer: issuer.clone(),
+                kind: kind.clone(),
+                scope: scope.clone(),
+            };
+            if !out.contains(&leaf) {
+                out.push(leaf);
             }
             Ok(())
         }
         Predicate::AnyOf(branches) => {
             for b in branches {
-                admission_kinds(b, out, leaves)?;
+                admission_leaves(b, out, accounts)?;
             }
             Ok(())
         }
@@ -305,10 +358,21 @@ fn admission_kinds(
                 if matches!(b, Predicate::Anyone) {
                     continue;
                 }
-                admission_kinds(b, out, leaves)?;
+                admission_leaves(b, out, accounts)?;
             }
             Ok(())
         }
+    }
+}
+
+fn borrow_leaf(l: &SnapshotLeaf) -> wisy_protocol::envelope::GenerationLeaf<'_> {
+    wisy_protocol::envelope::GenerationLeaf {
+        issuer: &l.issuer,
+        kind: &l.kind,
+        scope: &l.scope,
+        collection: &l.collection,
+        head_id: &l.head_id,
+        revision: l.revision,
     }
 }
 
@@ -320,31 +384,46 @@ fn admission_kinds(
 /// added, removed or re-issued in any of those collections moves a head, and a head that moves means
 /// the next object draws a new key and is wrapped to a new set of devices.
 ///
-/// ## ⛔⛔ Why a [`ClaimFamily`] and not just a head, and what it costs today
+/// ## ⛔⛔ Why a [`VerifiedFamilyHead`] and not just a head, and what it costs today
 ///
-/// The first draft took a bare [`VerifiedCollectionHead`] and checked only that its collection was
-/// **inside** what the audience governs. That is not a proof that the head is a membership head — it is
-/// a proof that it belongs to the same authority. ⇒ **any** governed collection of the Space could be
-/// presented as the audience's generation: an articles head, an attachments head, a collection nobody
-/// files anything into.
+/// The first draft took a bare [`crate::VerifiedCollectionHead`] and checked only that its collection
+/// was **inside** what the audience governs. That is not a proof that the head is a membership head —
+/// it is a proof that it belongs to the same authority. ⇒ **any** governed collection of the Space
+/// could be presented as the audience's generation: an articles head, an attachments head, a
+/// collection nobody files anything into.
 ///
-/// A family is a statement about a **record layout**, which is exactly what [[Q34]] has not ruled on,
-/// so [`ClaimFamily::declared`] is crate-internal and there is no public route to one. ⇒ **this
-/// producer is unreachable outside this crate today**, and that is the honest state rather than an
-/// oversight: the mechanism is verified and exercised, and it is not authoritative until concrete
-/// record-family adapters and their wire schemas exist. Same ruling, same shape, as
-/// [`crate::verified_coverage`].
+/// ⛔⛔ **And that same containment was, one round later, the thing standing in the way.** A policy
+/// leaf names *whose word counts*, and the settled product's audiences read issuers who are not the
+/// Space's founder: a payments account's entitlements, a moderation service's labels. Their
+/// collections live in **their own** repositories, nowhere under the audience's resource path. ⇒ the
+/// containment test is gone and what replaced it is stronger where it matters: the family's issuer is
+/// compared against the **signed policy leaf**, and the head is proved to be that issuer's own by
+/// [`crate::verified_family_head`], so *whose* collection this is no longer rests on a path at all.
+///
+/// ⚠⚠ **What that leaves open, stated rather than implied.** *Which* collection of the named issuer's
+/// is still the family's word, which is [[Q34]] exactly where it already was — and one case rides
+/// inside it that containment used to catch: an issuer who governs two Spaces could have a family
+/// declared over the wrong one of them. A concrete record-family adapter derives the collection from
+/// the resource and closes it; nothing short of that does.
+///
+/// A family is a statement about a **record layout**, which is exactly what Q34 has not ruled on, so
+/// [`ClaimFamily::declared`](crate::ClaimFamily) is crate-internal and there is no public route to
+/// one. ⇒ **this producer is unreachable outside this crate today**, and that is the honest state
+/// rather than an oversight. Same ruling, same shape, as [`crate::verified_coverage`].
 ///
 /// ## ⛔ What each refusal closes
 ///
 /// | | |
 /// |---|---|
-/// | a kind the audience reads with no family offered | [`AuthzRefusal::MissingEvidence`] — ⛔⛔ **the caller cannot skip one**, which is the whole reason the required set is derived rather than passed |
-/// | a family the audience's policy does not read | the same sentence, from the other side: it decides nothing here and may not pad the commitment |
-/// | two families of one kind at different collections or revisions | [`AuthzRefusal::AmbiguousAuthority`] — ⛔⛔ a contest, **and listing order decides nothing** |
-/// | a family whose domain is not the whole collection | [`AuthzRefusal::ScopeNotNarrowed`] — else a slice of the membership decides the generation |
-/// | a head that is not over the family's own collection, or a collection outside what the audience governs | the same — somebody else's head, or somebody else's Space |
+/// | a leaf the audience reads with no family offered | [`AuthzRefusal::MissingEvidence`] — ⛔⛔ **the caller cannot skip one**, which is the whole reason the required set is derived rather than passed |
+/// | a family the audience's policy does not read, by issuer **or** by kind | the same sentence, from the other side: it decides nothing here and may not pad the commitment |
+/// | two families of one `(issuer, kind)` differing in collection, domain, head name or revision | [`AuthzRefusal::AmbiguousAuthority`] — ⛔⛔ a contest, **and listing order decides nothing** |
+/// | ⛔⛔ two heads at the **same** revision with different derived names | the same — a rival a mark could never have separated |
 /// | an expression anybody satisfies | [`AuthzRefusal::PublicAudience`] — there is no recipient set, and none can be invented |
+///
+/// ⓘ The domain and the head-over-the-family's-own-collection checks moved into
+/// [`crate::verified_family_head`], where the issuer is checked, so that no path reaches this function
+/// without them.
 ///
 /// ⚠⚠ **The honest residual, and it is the one [`crate::HeadObservation`] already names.** A head
 /// cannot see its own successor, so a reader on a first sight cannot know it is looking at the newest
@@ -352,70 +431,71 @@ fn admission_kinds(
 /// what to do with a `FirstSight`, and the reason it can decide is that the resolver told it.
 pub fn audience_snapshot(
     audience: &crate::EffectiveAudience,
-    evidence: &[FamilyHead<'_>],
+    evidence: &[VerifiedFamilyHead],
 ) -> Result<AudienceSnapshot, AuthzRefusal> {
-    // ⛔⛔ **The kinds come from the audience's own signed expression, and one of them used to be a
+    // ⛔⛔ **The leaves come from the audience's own signed expression, and one of them used to be a
     // constant.** An earlier cut compared a single family against `Primitive::Audience.claim_kind()` —
     // a token this crate chose, unrelated to what the policy reads — so adding or removing a member
-    // would not have moved the head at all.
-    let mut kinds: Vec<String> = Vec::new();
-    let mut leaf_count = 0usize;
-    admission_kinds(audience.expression(), &mut kinds, &mut leaf_count)?;
-    if leaf_count == 0 {
+    // would not have moved the head at all. A later cut read the kind from the expression and then
+    // threw the issuer and the scope away, which is the same mistake one field narrower.
+    let mut required: Vec<PolicyLeaf> = Vec::new();
+    let mut accounts = 0usize;
+    admission_leaves(audience.expression(), &mut required, &mut accounts)?;
+    if required.is_empty() && accounts == 0 {
         return Err(AuthzRefusal::MissingEvidence(
             "an audience whose admission reads at least one account or claim family",
         ));
     }
     // ⛔ Evidence this audience's policy does not read decides nothing and may not enter the
     // commitment. The same sentence as a missing one, because it is the same mistake seen from the
-    // other end: the offered set has to be exactly the read set.
+    // other end: the offered set has to be exactly the read set. ⛔⛔ Matched on **issuer and kind**,
+    // so one issuer's head cannot be spent on another issuer's leaf.
     for e in evidence {
-        if !kinds.iter().any(|k| k == e.family.kind()) {
+        if !required
+            .iter()
+            .any(|l| l.issuer == e.issuer() && l.kind == e.kind())
+        {
             return Err(AuthzRefusal::MissingEvidence(
-                "a family of a claim kind this audience's own policy admits on",
+                "a family of an issuer and claim kind this audience's own policy admits on",
             ));
         }
     }
 
-    let mut leaves: Vec<SnapshotLeaf> = Vec::with_capacity(kinds.len());
-    for kind in &kinds {
-        let mut offered = evidence.iter().filter(|e| e.family.kind() == kind);
+    let mut leaves: Vec<SnapshotLeaf> = Vec::with_capacity(required.len());
+    for leaf in &required {
+        let mut offered = evidence
+            .iter()
+            .filter(|e| e.issuer() == leaf.issuer && e.kind() == leaf.kind);
         let Some(first) = offered.next() else {
             return Err(AuthzRefusal::MissingEvidence(
                 "a verified head for every claim family this audience's policy admits on",
             ));
         };
         // ⛔⛔ Every rival, not the next one — the fault `88382f7` measured in the policy resolver.
-        // ⓘ A byte-identical duplicate is one record served twice and is ordinary; two that disagree
-        //   about the collection or the revision are two statements about who may read, and nothing
-        //   here picks between them.
+        // ⓘ A duplicate agreeing on all four coordinates is one record served twice and is ordinary;
+        //   two that disagree are two statements about who may read, and nothing here picks between
+        //   them. ⛔⛔ `head_id` is in the comparison because two rival heads can share a revision, and
+        //   a check that omitted it would call a contest a duplicate.
         if offered.any(|rival| {
-            rival.family.collection() != first.family.collection()
-                || rival.head.revision() != first.head.revision()
-                || rival.family.domain() != first.family.domain()
+            rival.collection() != first.collection()
+                || rival.revision() != first.revision()
+                || rival.head_id() != first.head_id()
+                || rival.domain() != first.domain()
         }) {
             return Err(AuthzRefusal::AmbiguousAuthority);
         }
-        if !matches!(first.family.domain(), CoverageDomain::WholeCollection) {
-            return Err(AuthzRefusal::ScopeNotNarrowed);
-        }
-        // ⛔⛔ Equality against the family, containment against the audience. A head merely *inside*
-        // the family's collection is a narrower collection wearing the family's name.
-        if first.head.collection() != first.family.collection() {
-            return Err(AuthzRefusal::ScopeNotNarrowed);
-        }
-        if !contains(audience.resource(), first.family.collection()) {
-            return Err(AuthzRefusal::ScopeNotNarrowed);
-        }
         leaves.push(SnapshotLeaf {
-            kind: kind.clone(),
-            collection: first.family.collection().to_vec(),
-            revision: first.head.revision(),
+            issuer: leaf.issuer.clone(),
+            kind: leaf.kind.clone(),
+            scope: leaf.scope.clone(),
+            collection: first.collection().to_vec(),
+            head_id: first.head_id().to_string(),
+            revision: first.revision(),
         });
     }
     // ⚡ Canonical before anything reads it, so two callers that fetched the same heads in different
     // orders hold the same snapshot and not merely the same information.
-    leaves.sort();
+    leaves.sort_by(SnapshotLeaf::order);
 
     let mut snapshot = AudienceSnapshot {
         audience_id: audience.identity(),
@@ -1109,8 +1189,9 @@ pub enum EnvelopeStanding {
 /// | a different policy revision, lower | [`EnvelopeStanding::Superseded`] — the policy revision is monotonic and both sides carry it |
 /// | a different policy revision, higher | [`EnvelopeStanding::Unordered`] — this reader is the stale one |
 /// | same revision, same commitment | [`EnvelopeStanding::Current`] |
-/// | same revision, every mark at or below and one below | [`EnvelopeStanding::Superseded`] |
-/// | anything else — marks that do not reproduce the commitment, a different family count, or two snapshots each ahead on a different family | [`EnvelopeStanding::Unordered`] |
+/// | same revision, a **different number of leaves** | [`EnvelopeStanding::NotThisAudience`] — one expression cannot yield two leaf sets |
+/// | same revision, every mark at or below and at least one strictly below | [`EnvelopeStanding::Superseded`] |
+/// | anything else — marks that do not reproduce the commitment, a rival head at an equal revision, or two snapshots each ahead on a different family | [`EnvelopeStanding::Unordered`] |
 ///
 /// ⓘ There is no *unsupported* variant. An envelope written to a rule this build does not implement is
 /// refused by [`open_envelope`] as [`EnvelopeRefusal::UnsupportedVersion`], from the public bytes and
@@ -1145,15 +1226,32 @@ pub fn envelope_standing(sealed: &SealedObject, current: &AudienceSnapshot) -> E
         return EnvelopeStanding::Current;
     }
     let marks = sealed.header.generation_marks();
+    // ⛔⛔ **A different number of leaves is a different audience, not an older one.** Within one
+    // policy revision the expression is the same document, so the leaf set it yields is the same set.
+    // Two sides that disagree about how many leaves there are are not looking at one audience, and
+    // calling that `Superseded` would order two things that were never comparable.
+    if marks.len() != current.leaves.len() {
+        return EnvelopeStanding::NotThisAudience;
+    }
     // ⛔⛔ **The marks are not believed until they reproduce the name.** Without this a sealer could
     // write a commitment of one generation beside the marks of another and be read as superseded — or
-    // as current — on numbers nothing committed to.
+    // as current — on numbers nothing committed to. ⓘ It is also what catches a **rival head**: the
+    // recomputation uses this reader's own `head_id`s, so an envelope sealed over a different head at
+    // the same revision cannot reproduce the name, and lands in `Unordered` rather than being ordered
+    // against a head nobody here has seen.
     match current.name_for(marks) {
         Some(name) if name == sealed.header.generation() => {}
         _ => return unordered(),
     }
-    let mine = current.marks();
-    if marks.iter().zip(&mine).all(|(a, b)| a <= b) {
+    let mine = current.revisions();
+    // ⛔⛔ **At or below is not behind — one has to be strictly below.** Every revision equal with a
+    // different commitment means the names differ for a reason the revisions do not carry — a rival
+    // head at the same position — and that is a contest, not an age. And a single revision above mine
+    // makes the pair incomparable however far the rest are behind: each side is ahead on a different
+    // family, which is the whole of why this is a partial order.
+    let behind = marks.iter().zip(&mine).any(|(a, b)| a.revision < *b);
+    let ahead = marks.iter().zip(&mine).any(|(a, b)| a.revision > *b);
+    if behind && !ahead {
         superseded()
     } else {
         unordered()
