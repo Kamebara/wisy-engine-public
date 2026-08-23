@@ -722,6 +722,12 @@ const TRANSCRIPT_HEADS: Record<string, string> = {
   'authz-grant-id': 'wisy|v5|authz-grant-id',
   'authz-revoke': 'wisy|v5|authz-revoke',
   'authz-policy': 'wisy|v5|authz-policy',
+  'authz-policy-id': 'wisy|v5|authz-policy-id',
+  'authz-head': 'wisy|v5|authz-head',
+  'authz-head-id': 'wisy|v5|authz-head-id',
+  'authz-live-set': 'wisy|v5|authz-live-set',
+  'authz-succession': 'wisy|v5|authz-succession',
+  'authz-succession-accept': 'wisy|v5|authz-succession-accept',
 };
 
 const catalog = JSON.parse(readFileSync(join(here, 'catalog.json'), 'utf8')) as {

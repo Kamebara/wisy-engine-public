@@ -60,21 +60,39 @@
 //! | the signing key | | |
 //! |---|---|---|
 //! | never in this account's line | **ignored** | a key that was never theirs says nothing in their name — and a stranger cannot provoke it into an error |
-//! | in the line, at a retired position | [`AuthzRefusal::SignerRetired`] | ⛔⛔ **dropping it silently is a downgrade**: revision 2 under the old key and revision 1 under the new one would hand the Space its own superseded policy back |
+//! | in the line, at a retired position | ⇒ see the section below | ⛔⛔ **dropping it silently is a downgrade**: revision 2 under the old key and revision 1 under the new one would hand the Space its own superseded policy back |
 //! | the current one | a candidate | |
 //!
 //! ⚠ Which is why this takes the authority's proved identity line and not merely its current key.
 //! ⓘ A stranger can never cause the middle row: only the account itself ever held those keys.
 //!
+//! ## ⛔⛔ The middle row used to be a full stop, and it was measured to be one
+//!
+//! An account that rotated properly, handed its Space over and re-signed its policy at a **higher**
+//! revision under the new key was still refused, because one superseded record signed by the old key
+//! remained in its repository. Both orders, so it was the set and not the listing. Nothing the account
+//! could sign cleared it. Safe — the alternative is the downgrade [[Q38.1]] refuses — and *unresolvable
+//! is not a state a product ships*. Measured on `574e04a`.
+//!
+//! ⇒ [[Q39]]'s ruling closes it, and **not** by relaxing anything. A retired key's policy is a
+//! candidate exactly when a rotation checkpoint the **successor** signed carried its collection
+//! forward *and* the policy's own derived id is inside the head that checkpoint named
+//! ([`crate::CarriedForward`]). Where no such proof exists, the answer is
+//! [`AuthzRefusal::RecoveryRequired`]: **not** an empty resource, and **not** a downgrade to whatever
+//! the old key last said.
+//!
+//! ⓘ [`AuthzRefusal::SignerRetired`] is still what a *statement-level* producer answers
+//! ([`crate::verified_claim`]). What changed is the resolver, which is the place that can see a
+//! rotation at all.
+//!
 //! ## ⚠⚠ The honest residual, named rather than hidden
 //!
 //! [`PolicyRevisionFloor`] is what this reader has itself established, carried forward — the same
 //! shape, and the same guarantee, as the Space authority floor: **monotonic, and the only direction is
-//! forward.** What it cannot do is protect a reader's *first* sight of a resource. A reader that has
-//! never seen revision 2 and is served only revision 1 has no way to know 2 exists; that needs a
-//! signed head, or a coverage proof, and both need a record shape nobody has ruled on ([[Q34]],
-//! [[Q36]]). ⇒ trust-on-first-observation, exactly as everywhere else in this workspace, said out loud
-//! rather than papered over.
+//! forward.** What it cannot do is protect a reader's *first* sight of a resource, and no artefact
+//! ever will: a head cannot see its own successor, so a signed head **moves** that trust rather than
+//! removing it ([[Q38]], and [`crate::current_collection_head`], which says which of the two kinds of
+//! observation a reader is looking at instead of hiding the difference inside an `Ok`).
 
 use wisy_engine::VerifiedSigner;
 use wisy_protocol::authz::{AuthzRefusal, Predicate, SignatureCheckedPolicy};
@@ -93,17 +111,29 @@ pub struct HistoricallyVerifiedPolicy {
 }
 
 impl HistoricallyVerifiedPolicy {
-    /// Bind a signature-checked policy to the authority that governs its resource.
+    /// Bind a signature-checked policy to the authority that governs its resource, through a **key
+    /// that account is proved to have held**.
     ///
     /// ⚠⚠ **Three checks, and dropping any one of them is silent.** Without the DID comparison the
     /// statement is about somebody else; without the **key** comparison anybody can write anybody's
     /// name into `issuer`; without the containment check a policy signed for one branch decides a
     /// sibling it never mentioned.
+    ///
+    /// ⇒ `signer` is a position of the authority account's own walked line, and the key comparison is
+    /// against **that** rather than against the authority's current key. ⓘ The narrower version was
+    /// right while a retired key's statement could never be in force; once [[Q39]]'s checkpoint made
+    /// one admissible, comparing against today's key would have refused exactly the statements the
+    /// successor had signed for. The property is unchanged: bound by key, to a key proved to be this
+    /// account's.
     pub fn of(
         authority: &VerifiedAuthority,
+        signer: &VerifiedSigner,
         policy: &SignatureCheckedPolicy,
     ) -> Result<Self, AuthzRefusal> {
-        if policy.issuer() != authority.did() || policy.signer_key() != authority.signing_public() {
+        if policy.issuer() != authority.did()
+            || signer.did() != authority.did()
+            || policy.signer_key() != signer.signing_public()
+        {
             return Err(AuthzRefusal::WrongIssuer);
         }
         if !authority.governs(policy.resource()) {
@@ -200,6 +230,7 @@ pub fn current_audience_policy(
     authority: &VerifiedAuthority,
     signers: &[VerifiedSigner],
     held: &[SignatureCheckedPolicy],
+    carried: &[crate::CarriedForward],
     floor: Option<&PolicyRevisionFloor>,
 ) -> Result<CurrentAudiencePolicy, AuthzRefusal> {
     // ⛔ The line has to be *this* authority's, and has to reach the key the Engine proved. Without
@@ -217,6 +248,7 @@ pub fn current_audience_policy(
     // ⛔ Bound before compared, every one of them. Choosing a head among candidates that had not yet
     // been proved to be this authority's is the shape that broke the identity resolver.
     let mut bound: Vec<HistoricallyVerifiedPolicy> = Vec::new();
+    let mut recovery_required = false;
     for p in held {
         if p.issuer() != authority.did() {
             continue; // somebody else's statement about their own resource
@@ -228,11 +260,41 @@ pub fn current_audience_policy(
             // ⚠⚠ A key this account has never held. Ignored, not raised: see the header — raising it
             // hands a stranger the power to make a Space unreadable.
             None => continue,
-            // ⛔⛔ A key this account really held and has since retired. Undecidable here, and
-            // silently dropping it is a downgrade, so it stops.
-            Some(s) if !s.is_current() => return Err(AuthzRefusal::SignerRetired),
-            Some(_) => bound.push(HistoricallyVerifiedPolicy::of(authority, p)?),
+            // ⇒ A key this account really held and has since retired. [[Q39]]: it still speaks, and
+            // only through a rotation the successor signed.
+            Some(s) if !s.is_current() => {
+                match carried
+                    .iter()
+                    .find(|c| c.collection() == p.resource() && c.from_seq() == s.identity_seq())
+                {
+                    // ⛔⛔ Carried forward, and this very statement is inside the head that was
+                    // handed on. A backdated statement dies exactly here: its bytes are
+                    // indistinguishable from an honest one's, and its **id** is not in a head the
+                    // successor already signed for.
+                    Some(c) if c.holds(p.id()) => {
+                        bound.push(HistoricallyVerifiedPolicy::of(authority, s, p)?)
+                    }
+                    // ⓘ Carried, and this statement was not in it — superseded within the rotation
+                    // rather than a gap in the reader's view. Dropped, and the accepted head names
+                    // what did survive, so nothing is silently lost.
+                    Some(_) => continue,
+                    // ⛔⛔ No verified rotation reaches this position. **Not** an absence of policy and
+                    // **not** a downgrade to whatever the old key last said.
+                    None => recovery_required = true,
+                }
+            }
+            Some(s) => bound.push(HistoricallyVerifiedPolicy::of(authority, s, p)?),
         }
+    }
+
+    // ⛔⛔ **This wins over a perfectly good current policy, and that is deliberate.** A retired-key
+    // statement no verified rotation accounts for means the reader cannot say which of this account's
+    // statements survived the change — the one it happens to be holding under the new key may be
+    // revision 2 while the rotation lawfully carried revision 3. ⇒ answering with the new one would be
+    // a guess wearing an `Ok`. ⓘ It is not the old downgrade either: nothing here returns the retired
+    // key's policy, it returns *this needs recovery*.
+    if recovery_required {
+        return Err(AuthzRefusal::RecoveryRequired);
     }
 
     let first = bound.first().ok_or(AuthzRefusal::MissingEvidence(

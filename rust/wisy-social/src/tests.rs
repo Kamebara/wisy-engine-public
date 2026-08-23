@@ -11,9 +11,10 @@ use wisy_crypto::sign::Ed25519KeyPair;
 use wisy_engine::types::{EngineDeviceList, EngineIdentityRecord};
 use wisy_engine::{current_signer, engine_space_authority, Engine, VerifiedSigner};
 use wisy_protocol::authz::{
-    check_policy_artefact, sign_claim, sign_policy, sign_revocation, AuthzRefusal, Claim,
-    CoverageObservation, PolicyStatement, Predicate, Revocation, Scope, SignatureCheckedPolicy,
-    AUTHZ_VERSION, MAX_TEXT_LEN,
+    check_policy_artefact, live_set_commitment, sign_claim, sign_head, sign_policy,
+    sign_revocation, AuthzRefusal, Claim, CollectionHead, CoverageDomain, HeadRepresentation,
+    PolicyStatement, Predicate, Revocation, Scope, SignatureCheckedPolicy, AUTHZ_VERSION,
+    MAX_TEXT_LEN,
 };
 use wisy_protocol::identity::Identity;
 
@@ -113,7 +114,50 @@ fn bind(
     p: &SignatureCheckedPolicy,
 ) -> Result<CurrentAudiencePolicy, AuthzRefusal> {
     let signers = wisy_engine::verified_signers(&person(7, FOUNDER).line).expect("a line resolves");
-    current_audience_policy(a, &signers, std::slice::from_ref(p), None)
+    current_audience_policy(a, &signers, std::slice::from_ref(p), &[], None)
+}
+
+/// A coverage proof over a **real** signed head, owned by the founder and bound to their authority.
+///
+/// ⚡ There is no shorter route to one, and that is the point: the founder signs a head over a
+/// collection inside the Space it governs, the Engine binds the signature to the founder's proved
+/// identity position, and the enumeration is recomputed against the head's own commitment. A caller
+/// asserting *I looked* reaches nothing.
+fn coverage(
+    founder: &Person,
+    a: &VerifiedAuthority,
+    kind: &str,
+    ids: &[String],
+) -> VerifiedCoverage {
+    let mut collection = a.scope_path().to_vec();
+    collection.push(format!("kind:{kind}"));
+    let root = live_set_commitment(ids);
+    let mut canonical: Vec<&str> = ids.iter().map(String::as_str).collect();
+    canonical.sort_unstable();
+    canonical.dedup();
+    let signer = founder.signer();
+    let h = CollectionHead {
+        v: AUTHZ_VERSION,
+        owner: &founder.did,
+        collection: &collection,
+        revision: 1,
+        previous: None,
+        live_set: &root,
+        count: canonical.len() as u64,
+        signer_record_id: signer.identity_record_id(),
+        signer_seq: signer.identity_seq(),
+        representation: HeadRepresentation::Public,
+        authority_version: None,
+    };
+    let sig = sign_head(founder.keypair(), &h);
+    let signers = wisy_engine::verified_signers(&founder.line).expect("a line resolves");
+    let proved =
+        wisy_engine::engine_collection_head(&h, &sig, &signers).expect("the founder's own");
+    // ⓘ The authority is still walked, so this fixture is not shorter than the real path — it is used
+    //   to pick the collection the head sits under.
+    let _ = a;
+    verified_coverage(&proved, kind, CoverageDomain::WholeCollection, ids)
+        .expect("an enumeration matching the head it was computed from")
 }
 
 /// A claim about [`READER`], issued and signed by `who`, proved against their own signer.
@@ -145,6 +189,7 @@ fn claim_about(
 }
 
 fn evidence(claims: Vec<VerifiedClaim>, surveyed: Vec<&str>) -> Evidence {
+    let (a, founder, _) = authority();
     let mut e = Evidence::about(READER);
     for c in &claims {
         e = e
@@ -152,7 +197,7 @@ fn evidence(claims: Vec<VerifiedClaim>, surveyed: Vec<&str>) -> Evidence {
             .expect("the fixture's claims are about the reader");
     }
     for kind in surveyed {
-        e = e.covering(CoverageObservation::observed(kind));
+        e = e.covered(&coverage(&founder, &a, kind, &[]));
     }
     e
 }
@@ -778,12 +823,16 @@ fn a_policy_from_the_wrong_authority_is_never_this_objects_policy() {
         stranger_authority.scope_path(),
         &Predicate::Anyone,
     );
+    // ⛔⛔ The stranger's own proved signer, handed in with the stranger's own policy, and *this*
+    //    authority: still refused. The binding is to the authority's account, not to whoever signed.
     assert_eq!(
-        HistoricallyVerifiedPolicy::of(&a, &theirs).unwrap_err(),
+        HistoricallyVerifiedPolicy::of(&a, &stranger.signer(), &theirs).unwrap_err(),
         AuthzRefusal::WrongIssuer
     );
     // ⚡ The control: bound to the authority that did sign it, the same policy is accepted.
-    assert!(HistoricallyVerifiedPolicy::of(&stranger_authority, &theirs).is_ok());
+    assert!(
+        HistoricallyVerifiedPolicy::of(&stranger_authority, &stranger.signer(), &theirs).is_ok()
+    );
 }
 
 #[test]
@@ -793,7 +842,7 @@ fn an_authority_cannot_write_policy_for_a_resource_it_does_not_govern() {
     let elsewhere = vec!["space".to_string(), "some-other-space".to_string()];
     let stray = policy_of(signer, FOUNDER, &elsewhere, &Predicate::Anyone);
     assert_eq!(
-        HistoricallyVerifiedPolicy::of(&a, &stray).unwrap_err(),
+        HistoricallyVerifiedPolicy::of(&a, &founder.signer(), &stray).unwrap_err(),
         AuthzRefusal::ScopeNotNarrowed
     );
 }
@@ -845,7 +894,7 @@ fn a_policy_signed_for_one_branch_does_not_answer_about_another() {
 }
 
 #[test]
-fn an_unsurveyed_kind_leaves_the_door_undecided_rather_than_shut() {
+fn an_unproved_kind_leaves_the_door_undecided_and_a_proved_one_shuts_it() {
     let (a, founder, space) = authority();
     let signer = founder.keypair();
     let predicate = Predicate::Claim {
@@ -867,13 +916,14 @@ fn an_unsurveyed_kind_leaves_the_door_undecided_rather_than_shut() {
         ask(&evidence(vec![], vec![])),
         Verdict::Undecided(_)
     ));
-    // ⛔⛔ **And a surveyed-but-empty view is *still* undecided, which used to be `NotAdmitted`.** The
-    //    survey is the reader's own word and nothing signs one ([[Q36]]), so promoting it to a
-    //    definitive no would let an index that answered `[]` become a statement about a person.
-    assert!(matches!(
+    // ⇒ **And a proved-empty view is a definitive `NotAdmitted`**, which it was not two rounds ago.
+    //    The difference is what earns it: not a caller's word about a kind, but an enumeration
+    //    recomputed against a head the issuer signed, keyed on `(issuer, kind, domain)` ([[Q36]]). ⓘ An
+    //    index that answered `[]` still reaches the line above, because `[]` is not a commitment.
+    assert_eq!(
         ask(&evidence(vec![], vec!["entitlement"])),
-        Verdict::Undecided(_)
-    ));
+        Verdict::NotAdmitted
+    );
     assert_eq!(
         ask(&evidence(
             vec![claim_held(
@@ -931,10 +981,9 @@ fn a_child_audience_cannot_broaden_its_parent_whatever_it_says() {
         }),
         Verdict::Admitted
     );
-    assert!(matches!(
-        ask(&evidence(vec![], vec![])),
-        Verdict::Undecided(_)
-    ));
+    // ⇒ and inside the conjunction it is a definitive `NotAdmitted`: the parent names an **account**,
+    //   which needs no survey at all — the subject was given rather than fetched.
+    assert_eq!(ask(&evidence(vec![], vec![])), Verdict::NotAdmitted);
 
     // ⚡ The control, so the test above is not passing on an expression that refuses everybody: for
     // the account the parent does admit, the effective audience admits.
@@ -1005,15 +1054,15 @@ fn inheritance_can_be_nested_and_still_only_narrows() {
         )],
         vec!["membership"],
     );
-    assert!(matches!(
+    assert_eq!(
         audience_verdict(&AudienceQuestion {
             audience: &two,
             resource: &section,
             evidence: &ev_no,
             now_ms: T0,
         }),
-        Verdict::Undecided(_)
-    ));
+        Verdict::NotAdmitted
+    );
     assert_eq!(
         audience_verdict(&AudienceQuestion {
             audience: &two,
@@ -1027,15 +1076,15 @@ fn inheritance_can_be_nested_and_still_only_narrows() {
     // rule** — which is only true because the parent of the second call is the accumulated audience
     // and not the section's own policy. A version that narrowed one step at a time would answer
     // `Admitted` here, and the Space's membership requirement would have been dropped two levels down.
-    assert!(matches!(
+    assert_eq!(
         audience_verdict(&AudienceQuestion {
             audience: &three,
             resource: &topic,
             evidence: &ev_no,
             now_ms: T0,
         }),
-        Verdict::Undecided(_)
-    ));
+        Verdict::NotAdmitted
+    );
     // ⚡ The control: the member is admitted all the way down.
     assert_eq!(
         audience_verdict(&AudienceQuestion {

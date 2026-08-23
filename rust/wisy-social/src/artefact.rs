@@ -348,13 +348,15 @@ impl Evidence {
         Ok(self)
     }
 
-    /// Record that a kind was surveyed to the end.
+    /// Add a coverage proof, checked against a head this reader proved.
     ///
-    /// ⚠⚠ **A caller's word, and it stays one.** Nothing signs a coverage statement ([[Q36]]), so what
-    /// this buys is that a *positive* answer can be reached at all — it can never turn an absence into
-    /// a definitive `no`. See [`crate::audience_verdict`].
-    pub fn covering(mut self, observed: wisy_protocol::authz::CoverageObservation) -> Self {
-        self.raw = self.raw.covering(observed);
+    /// ⚡⚡ **This replaced a caller's word.** It used to take `CoverageObservation` — a bare kind a
+    /// reader asserted it had surveyed — which earned a *wrong* negative about any issuer it had not
+    /// looked at, because a policy leaf names a kind **and an issuer**. [[Q36]]'s ruling changed the
+    /// unit; [`crate::verified_coverage`] is the only producer, and it recomputes the enumeration
+    /// against a signed head.
+    pub fn covered(mut self, proof: &crate::VerifiedCoverage) -> Self {
+        self.raw = self.raw.covered(proof.unit().clone());
         self
     }
 

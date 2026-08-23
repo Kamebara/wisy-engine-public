@@ -867,6 +867,7 @@ mod signer;
 mod space_authority;
 mod space_records;
 mod spaces;
+mod succession;
 
 #[cfg(test)]
 mod tests;
@@ -887,4 +888,8 @@ pub use spaces::{
     verify_space_founder_transition, verify_space_founder_transition_record, verify_space_genesis,
     verify_space_policy, verify_space_policy_record, verify_space_profile,
     verify_space_profile_record,
+};
+pub use succession::{
+    engine_collection_head, verify_rotation_checkpoint, EngineCollectionHead,
+    VerifiedRotationCheckpoint,
 };

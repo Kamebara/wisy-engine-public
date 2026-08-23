@@ -8,10 +8,10 @@
 //! ⓘ An integration test is compiled as its own crate, so nothing private is reachable here — the same
 //! view a downstream consumer has, rather than the module-internal one `src/tests.rs` has.
 
-use wisy_protocol::authz::{CoverageObservation, Predicate, Scope};
+use wisy_protocol::authz::{CoverageDomain, Predicate, Scope};
 use wisy_social::{
-    audience_verdict, current_audience_policy, AudienceQuestion, EffectiveAudience, Evidence,
-    Verdict, VerifiedAuthority,
+    audience_verdict, current_audience_policy, verified_coverage, AudienceQuestion,
+    EffectiveAudience, Evidence, Verdict, VerifiedAuthority,
 };
 
 mod fixtures;
@@ -40,7 +40,7 @@ fn a_consumer_can_walk_the_whole_honest_path() {
     let signed = policy_at(founder.keypair(), FOUNDER, &space, 1, &predicate);
     let signers =
         wisy_engine::verified_signers(&founder.line).expect("the founder's line resolves");
-    let head = current_audience_policy(&authority, &signers, &[signed], None).unwrap();
+    let head = current_audience_policy(&authority, &signers, &[signed], &[], None).unwrap();
     let audience = EffectiveAudience::from(&head);
 
     // 3. The founder attests one member, and the claim is bound to the founder's proved signer.
@@ -69,21 +69,40 @@ fn a_consumer_can_walk_the_whole_honest_path() {
             now_ms: T0,
         })
     };
+    // 5. The founder signs a head over its membership collection, and the reader recomputes the
+    //    enumeration against it. ⓘ This is the whole of a coverage witness — nothing is published for
+    //    it, and nothing about it is a second authority statement ([[Q34]]).
+    let mut collection = space.clone();
+    collection.push("kind:membership".to_string());
+    let ids = vec![held.id().to_string()];
+    let proved = fixtures::head_of(&founder, &founder.line, 1, &collection, 1, None, &ids);
+    let complete =
+        verified_coverage(&proved, "membership", CoverageDomain::WholeCollection, &ids).unwrap();
+
     assert_eq!(
         ask(&Evidence::about(READER)
             .with(&held)
             .unwrap()
-            .covering(CoverageObservation::observed("membership"))),
+            .covered(&complete)),
         Verdict::Admitted
     );
 
     // ⇒ and the honest negatives, so the `Admitted` above is not an API that says yes to everything.
-    //   ⚠⚠ Both come back **undecided** rather than as a refusal: a reader that surveyed and found
-    //   nothing has only its own word for the survey, and nothing signs one ([[Q36]]).
-    assert!(matches!(
-        ask(&Evidence::about(READER).covering(CoverageObservation::observed("membership"))),
-        Verdict::Undecided(_)
-    ));
+    //   ⚡⚡ These two are now **different answers**, which is [[Q36]]'s whole ruling: a reader holding a
+    //   coverage proof and finding nothing has a definitive `NotAdmitted`; a reader holding no proof
+    //   is `Undecided`, and an index that answered `[]` reaches only the second.
+    let empty_head = fixtures::head_of(&founder, &founder.line, 1, &collection, 1, None, &[]);
+    let surveyed_empty = verified_coverage(
+        &empty_head,
+        "membership",
+        CoverageDomain::WholeCollection,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        ask(&Evidence::about(READER).covered(&surveyed_empty)),
+        Verdict::NotAdmitted
+    );
     assert!(matches!(
         ask(&Evidence::about(READER)),
         Verdict::Undecided(_)

@@ -1,0 +1,5 @@
+error[E0639]: cannot create non-exhaustive variant using struct expression
+  --> tests/ui/a_first_sight_cannot_be_relabelled_as_established.rs:13:13
+   |
+13 |     let _ = HeadObservation::Established { head };
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

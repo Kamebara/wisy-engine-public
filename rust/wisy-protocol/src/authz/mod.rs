@@ -51,10 +51,12 @@
 
 mod claim;
 mod grant;
+mod head;
 mod policy;
 mod predicate;
 mod revocation;
 mod scope;
+mod succession;
 #[cfg(test)]
 mod tests;
 
@@ -66,16 +68,28 @@ pub use grant::{
     check_delegation_chain, check_grant, check_grant_signature, grant_id, grant_signing_transcript,
     sign_grant, ChainLink, Grant, LinkIssuer, SignatureCheckedGrant,
 };
-pub use policy::{
-    check_policy_artefact, check_policy_signature, policy_signing_transcript, sign_policy,
-    PolicyStatement, SignatureCheckedPolicy,
+pub use head::{
+    check_head, check_head_artefact, check_head_signature, coverage_unit, head_id,
+    head_signing_transcript, live_set_commitment, sign_head, CollectionHead, HeadRepresentation,
+    SignatureCheckedHead, MAX_LIVE_SET,
 };
-pub use predicate::{evaluate, CoverageObservation, Evidence, EvidenceClaim, Outcome, Predicate};
+pub use policy::{
+    check_policy_artefact, check_policy_signature, policy_id, policy_signing_transcript,
+    sign_policy, PolicyStatement, SignatureCheckedPolicy,
+};
+pub use predicate::{
+    evaluate, CoverageDomain, CoverageUnit, Evidence, EvidenceClaim, Outcome, Predicate,
+};
 pub use revocation::{
     check_revocation, check_revocation_artefact, check_revocation_signature,
     revocation_signing_transcript, sign_revocation, Revocation, SignatureCheckedRevocation,
 };
 pub use scope::Scope;
+pub use succession::{
+    accept_succession, check_succession, check_succession_artefact, sign_succession,
+    succession_accept_transcript, succession_signing_transcript, AcceptedHead,
+    SignatureCheckedCheckpoint, SuccessionCheckpoint, MAX_ACCEPTED_HEADS,
+};
 
 // ⛔⛔ `RootAuthority: private::Sealed` stood here and is **gone**, and its removal is a correction
 // rather than a loosening. It made the *root* of a delegation chain unforgeable and left every link
@@ -243,6 +257,19 @@ pub enum AuthzRefusal {
     MissingEvidence(&'static str),
     /// A predicate deeper than [`MAX_PREDICATE_DEPTH`] or wider than [`MAX_PREDICATE_NODES`].
     PredicateTooLarge,
+    /// The account rotated its key and no verified checkpoint carries this collection forward.
+    ///
+    /// ⛔⛔ **Its own sentence, and the alternatives are both wrong.** Reading it as
+    /// [`AuthzRefusal::MissingEvidence`] says *fetch more* about a state no amount of fetching mends —
+    /// there is nothing left to find. Reading it as an empty result says *this collection is empty*,
+    /// which is the downstream half of *absence means removal* and would silently discard an account's
+    /// whole authority at a rotation. ⇒ *the old state does not automatically continue, and somebody
+    /// has to re-issue or recover it.*
+    ///
+    /// ⚠⚠ **Not reached by DID equality or by a timestamp.** [[Q39]]'s ruling is explicit: continuity
+    /// is a checkpoint the successor signed, or it is nothing. A rotated account whose predecessor is
+    /// unreachable lands here rather than being waved through on the strength of having the same DID.
+    RecoveryRequired,
 }
 
 impl AuthzRefusal {
@@ -308,6 +335,10 @@ impl AuthzRefusal {
             }
             AuthzRefusal::PredicateTooLarge => {
                 "this policy expression is larger than this build evaluates"
+            }
+            AuthzRefusal::RecoveryRequired => {
+                "this account changed its key and nothing carries this collection forward, so it \
+                 has to be re-issued or recovered"
             }
         }
     }

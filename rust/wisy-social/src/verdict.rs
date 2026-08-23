@@ -12,16 +12,28 @@
 //! could be replayed over the one that replaced it. That is closed by [`crate::CurrentAudiencePolicy`],
 //! which is now the only thing an [`EffectiveAudience`] can be built from.
 //!
-//! ## ⛔⛔ And there is no definitive *no* in this build
+//! ## ⛔⛔ The definitive *no* is back, and only because the thing that earns it exists
 //!
-//! [`Verdict`] has two values, not three. A negative answer here would rest entirely on
-//! [`wisy_protocol::authz::CoverageObservation`] — a caller's word that it surveyed a kind to the end —
-//! and nothing signs one ([[Q36]]). ⇒ *I looked and found nothing* and *I could not look* both come
-//! back as [`Verdict::Undecided`], and the type does not offer a way to say otherwise.
+//! [`Verdict::NotAdmitted`] was removed in an earlier round and the removal was right: a negative
+//! answer rested entirely on `CoverageObservation` — a caller's word that it had surveyed a *kind* —
+//! and nothing signed one. Worse than unsigned, it was **keyed wrong**: a leaf names a kind *and an
+//! issuer*, so a complete survey of issuer A earned a negative about issuer B, whom the reader had
+//! never looked at. Not unearned; **wrong**.
 //!
-//! ⚠⚠ **This is a real loss and it is the right one.** A `NotAdmitted` that an outage can produce is
-//! worse than no `NotAdmitted` at all: it turns a server being slow into a statement about a person.
-//! The variant returns when a coverage proof exists to earn it.
+//! ⇒ [[Q36]]'s ruling changed the unit before the variant returned. A negative now needs a
+//! [`crate::VerifiedCoverage`]: an enumeration recomputed against a **signed head**, keyed on
+//! `(issuer, kind, domain)`, bound to a proved signer. ⓘ *I looked and found nothing* and *I could not
+//! look* are finally different sentences, because only the first can be proved.
+//!
+//! ⚠⚠ **A `NotAdmitted` an outage can produce is worse than none at all**, and that has not changed —
+//! it is what the head, the recomputation and the domain marker are all for. An index that answered
+//! `[]` still reaches [`Verdict::Undecided`], because `[]` is not a commitment anybody signed.
+//!
+//! ## ⚡ What a definitive negative costs, from the evaluator's own short-circuits
+//!
+//! `AllOf` needs **one** named issuer's proof: one branch decided *no* ends it. `AnyOf` needs **every**
+//! named issuer's, because every branch has to be decided. ⓘ Finite only because a leaf names a
+//! specific issuer — a second reason [[Q35]] was right to refuse an *any issuer* expression.
 //!
 //! ## ⚡⚡ Inheritance is an intersection, so broadening is unrepresentable
 //!
@@ -44,11 +56,16 @@ use crate::policy::CurrentAudiencePolicy;
 pub enum Verdict {
     /// The policy is satisfied.
     Admitted,
-    /// It is not satisfied, or could not be decided, and why.
+    /// The policy is **not** satisfied, and the evidence was complete enough to say so.
+    ///
+    /// ⛔⛔ Reachable only through a [`crate::VerifiedCoverage`], or from a leaf that needs no survey
+    /// at all ([`Predicate::Account`], where the subject was given rather than fetched). ⓘ A reader
+    /// that simply saw no records reaches [`Verdict::Undecided`] and always will.
+    NotAdmitted,
+    /// It could not be decided, and why.
     ///
     /// ⚠⚠ **A surface must not render this as a refusal.** *I could not decide* and *no* are different
-    /// answers, and showing a locked door for the first is how an outage becomes an accusation. See
-    /// this module's header for why there is no third value.
+    /// answers, and showing a locked door for the first is how an outage becomes an accusation.
     Undecided(AuthzRefusal),
 }
 
@@ -127,12 +144,12 @@ pub fn audience_verdict(q: &AudienceQuestion) -> Verdict {
     }
     match evaluate(&q.audience.policy, q.evidence.raw()) {
         Outcome::Satisfied => Verdict::Admitted,
-        // ⛔⛔ **Collapsed on purpose.** The evaluator's `NotSatisfied` is earned by a survey nothing
-        // signs, so promoting it to a product *no* would let a reader's incomplete view — or an index
-        // that simply answered `[]` — become a statement about a person. See the module header.
-        Outcome::NotSatisfied => Verdict::Undecided(AuthzRefusal::MissingEvidence(
-            "a proof that this reader saw every claim there was",
-        )),
+        // ⇒ **No longer collapsed**, because the evaluator's `NotSatisfied` is no longer earned by a
+        // caller's word about a kind. It now needs a proof keyed on `(issuer, kind, domain)` and
+        // recomputed against a signed head, and an evidence set holding no such proof still lands in
+        // the arm below. See the module header for the round that removed this variant and the ruling
+        // that brought it back.
+        Outcome::NotSatisfied => Verdict::NotAdmitted,
         Outcome::Undecided(refusal) => Verdict::Undecided(refusal),
     }
 }

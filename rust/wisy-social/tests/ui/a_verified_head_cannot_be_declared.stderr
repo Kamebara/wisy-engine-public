@@ -1,0 +1,17 @@
+error[E0451]: field `proof` of struct `VerifiedCollectionHead` is private
+  --> tests/ui/a_verified_head_cannot_be_declared.rs:17:9
+   |
+16 |     let _ = VerifiedCollectionHead {
+   |             ---------------------- in this type
+17 |         proof: Option::<EngineCollectionHead>::None.unwrap(),
+   |         ^^^^^ private field
+
+error[E0451]: fields `collection` and `revision` of struct `CollectionHeadFloor` are private
+  --> tests/ui/a_verified_head_cannot_be_declared.rs:20:9
+   |
+19 |     let _ = CollectionHeadFloor {
+   |             ------------------- in this type
+20 |         collection: vec!["space:alpha".to_string()],
+   |         ^^^^^^^^^^ private field
+21 |         revision: 9,
+   |         ^^^^^^^^ private field

@@ -7,13 +7,17 @@
 //!
 //! ## ⚡⚡ How *not satisfied* is earned rather than assumed
 //!
-//! [`Evidence::surveyed`] is the list of claim kinds the caller went looking for and can vouch it saw
-//! all of. A leaf naming a surveyed kind and finding nothing is a **real negative**. A leaf naming a
-//! kind nobody looked for is [`Outcome::Undecided`].
+//! [`CoverageUnit`] is a proof, checked against a **signed head**, that one issuer's collection of one
+//! kind was enumerated to the end within a stated domain. A leaf covered by such a proof and finding
+//! nothing is a **real negative**. A leaf nothing covers is [`Outcome::Undecided`].
 //!
 //! ⛔ **That is why there is no `complete: bool` here.** A flag saying *my evidence is complete* is a
-//! claim the caller makes about everything at once, and it is wrong the first time one kind was fetched
-//! and another was not. The survey is per kind because the fetching is.
+//! claim the caller makes about everything at once, and it is wrong the first time one issuer was
+//! fetched and another was not. The proof is per `(issuer, kind, domain)` because the fetching is.
+//!
+//! ⛔⛔ **And it used to be per *kind alone*, which was not a gap but a bug.** A leaf names a kind
+//! **and an issuer**; a survey keyed on the kind therefore earned a negative about an issuer nobody
+//! had looked at, and a real claim from that issuer satisfied the very same leaf. See [`CoverageUnit`].
 //!
 //! ## ⛔⛔ There is no negation, and that is a decision rather than an omission
 //!
@@ -87,33 +91,100 @@ impl From<&super::SignatureCheckedClaim> for EvidenceClaim {
     }
 }
 
-/// A reader's statement that it went looking for one claim kind and saw everything there was.
+/// How far a coverage proof reaches — **stated in the type, never assumed from a comment.**
 ///
-/// ⚠⚠ **An observation, and the type is named that way because it is not a proof.** Nothing in this
-/// crate can verify that a reader's survey was exhaustive — that would need the producer of the index
-/// to sign a coverage statement, which is a record shape nobody has ruled on ([[Q34]], [[Q36]]). What
-/// this type buys is that a caller cannot pass one *by accident*: the old field took a bare
-/// `Vec<String>`, so a list assembled from an index's silence looked exactly like a survey somebody
-/// had actually done.
-///
-/// ⛔⛔ **A failed fetch, an empty page and a server that answered `[]` are all *not* coverage.** The
-/// only thing that goes in here is a kind this reader itself enumerated to the end.
+/// ⚡⚡ A signed head says what a collection contains. Whether that collection *is* the whole of an
+/// issuer's statements of one kind, or only the part of it under one scope, is a fact about how the
+/// issuer files its records — and it is a fact the verifier must be told rather than infer. ⇒ two
+/// variants, chosen by whoever builds the proof, and the evaluator applies whichever it was given.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CoverageObservation {
-    kind: String,
+pub enum CoverageDomain {
+    /// The head commits to **every** statement of this kind by this issuer, at any scope.
+    ///
+    /// ⓘ Only honest when the issuer keeps one collection per kind and files nothing of that kind
+    /// anywhere else. That is a property of the record layout, which is why it is declared here.
+    WholeCollection,
+    /// The head commits only to statements at or inside this scope.
+    ///
+    /// ⛔⛔ **A narrow proof never answers a broad question.** A survey of one section says nothing
+    /// about the Space above it, and a reader that let it would earn a definitive negative from
+    /// evidence that never looked where the question pointed.
+    Within(Scope),
 }
 
-impl CoverageObservation {
-    /// Record that this reader enumerated `kind` to the end and holds every claim of it there was.
-    ///
-    /// ⚠ The word *observed* is doing the work: the caller is asserting it, and no signature backs it.
-    pub fn observed(kind: impl Into<String>) -> Self {
-        CoverageObservation { kind: kind.into() }
-    }
+/// What a definitive negative is earned in: **one issuer, one kind, one domain, at one head.**
+///
+/// ## ⛔⛔ The unit that replaced a wrong one, and the old one was bug-shaped
+///
+/// This used to be `CoverageObservation(kind)` — a bare kind a caller asserted it had surveyed. A
+/// [`Predicate::Claim`] leaf names a kind **and an issuer**, so a reader that enumerated issuer A's
+/// collection to the end and marked the kind observed got [`Outcome::NotSatisfied`] on a branch naming
+/// issuer **B, whom it never looked at** — and a genuine claim from B satisfies that same branch, so
+/// the negative was not merely unearned, it was **wrong**. Measured on `574e04a`, `tests/heads.rs`.
+///
+/// ⓘ It was unreachable as a product *no* only because [`crate::authz`]'s consumer had already
+/// collapsed the negative verdict away, which is precisely what earning it back would undo. ⇒ the unit
+/// changed before the variant returned.
+///
+/// ## ⚡ Five fields, and each one is a way the old shape was wrong
+///
+/// | | |
+/// |---|---|
+/// | issuer | whose collection was enumerated — the field whose absence was the bug |
+/// | kind | which statements |
+/// | domain | how far the proof reaches ([`CoverageDomain`]) |
+/// | revision | which head it was proved at, so a stale proof is a comparable thing |
+/// | root | the commitment the enumeration was checked against |
+///
+/// ⓘ The **subject** is deliberately not here: an [`Evidence`] is about one subject by construction,
+/// so the query the absence is being checked against is already the verifier's input.
+///
+/// ## ⛔⛔ Private fields, and the only producer is a check against a signed head
+///
+/// [`super::head::coverage_unit`] takes a [`super::SignatureCheckedHead`] and the ids a reader
+/// actually enumerated, and refuses unless the two agree. There is no constructor that takes an
+/// issuer and a promise. ⚠ That producer is still a **mechanism** surface — a signature-checked head's
+/// `owner` is a string the record chose — so the authoritative path is `wisy_social`, which binds the
+/// head to a proved signer first.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CoverageUnit {
+    pub(super) issuer: String,
+    pub(super) kind: String,
+    pub(super) domain: CoverageDomain,
+    pub(super) revision: u64,
+    pub(super) root: [u8; 32],
+}
 
-    /// Which kind was surveyed.
+impl CoverageUnit {
+    /// Whose collection was enumerated.
+    pub fn issuer(&self) -> &str {
+        &self.issuer
+    }
+    /// Which kind of statement.
     pub fn kind(&self) -> &str {
         &self.kind
+    }
+    /// How far it reaches.
+    pub fn domain(&self) -> &CoverageDomain {
+        &self.domain
+    }
+    /// The head revision it was proved at.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+    /// The commitment the enumeration was checked against.
+    pub fn root(&self) -> &[u8; 32] {
+        &self.root
+    }
+
+    /// Whether this proof answers a leaf naming `kind`, `issuer` and `scope`.
+    fn answers(&self, kind: &str, issuer: &str, scope: &Scope) -> bool {
+        self.kind == kind
+            && self.issuer == issuer
+            && match &self.domain {
+                CoverageDomain::WholeCollection => true,
+                CoverageDomain::Within(domain) => scope.is_within(domain),
+            }
     }
 }
 
@@ -126,7 +197,7 @@ impl CoverageObservation {
 pub struct Evidence {
     subject: String,
     claims: Vec<EvidenceClaim>,
-    surveyed: Vec<String>,
+    coverage: Vec<CoverageUnit>,
 }
 
 impl Evidence {
@@ -138,7 +209,7 @@ impl Evidence {
         Evidence {
             subject: subject.into(),
             claims: Vec::new(),
-            surveyed: Vec::new(),
+            coverage: Vec::new(),
         }
     }
 
@@ -154,9 +225,13 @@ impl Evidence {
         self
     }
 
-    /// Record that a kind was surveyed exhaustively — the one thing that turns an absence into a *no*.
-    pub fn covering(mut self, observed: CoverageObservation) -> Self {
-        self.surveyed.push(observed.kind);
+    /// Add a coverage proof — the one thing that turns an absence into a *no*.
+    ///
+    /// ⚠ Mechanism, like [`Self::with`] beside it: the unit's issuer came from a head whose `owner` is
+    /// a string the record chose. The authoritative path is `wisy_social::Evidence::covered`, which
+    /// takes one bound to a proved signer.
+    pub fn covered(mut self, proof: CoverageUnit) -> Self {
+        self.coverage.push(proof);
         self
     }
 
@@ -223,7 +298,7 @@ pub fn evaluate(policy: &Predicate, evidence: &Evidence) -> Outcome {
     if let Err(refusal) = policy.check() {
         return Outcome::Undecided(refusal);
     }
-    if evidence.claims.len() > MAX_EVIDENCE || evidence.surveyed.len() > MAX_EVIDENCE {
+    if evidence.claims.len() > MAX_EVIDENCE || evidence.coverage.len() > MAX_EVIDENCE {
         return Outcome::Undecided(AuthzRefusal::PredicateTooLarge);
     }
     decide(policy, evidence)
@@ -251,10 +326,21 @@ fn decide(policy: &Predicate, evidence: &Evidence) -> Outcome {
                 .any(|c| c.kind == *kind && c.issuer == *issuer && scope.is_within(&c.scope));
             if held {
                 Outcome::Satisfied
-            } else if evidence.surveyed.iter().any(|k| k == kind) {
+            } else if evidence
+                .coverage
+                .iter()
+                .any(|u| u.answers(kind, issuer, scope))
+            {
+                // ⛔⛔ **Per `(issuer, kind, domain)`, and every one of the three is load-bearing.** A
+                // proof about issuer A cannot answer a leaf naming issuer B; a proof about one kind
+                // cannot answer another; and a proof over a narrow scope cannot answer a question
+                // about a wider one. The shape this replaced had only the kind, and earned a *wrong*
+                // negative on all three counts.
                 Outcome::NotSatisfied
             } else {
-                Outcome::Undecided(AuthzRefusal::MissingEvidence("claim kind not surveyed"))
+                Outcome::Undecided(AuthzRefusal::MissingEvidence(
+                    "a coverage proof for this issuer, kind and scope",
+                ))
             }
         }
         Predicate::AllOf(branches) => {

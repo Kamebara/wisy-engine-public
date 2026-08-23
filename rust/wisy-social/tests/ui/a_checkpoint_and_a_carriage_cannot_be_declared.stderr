@@ -1,0 +1,37 @@
+error[E0451]: fields `account`, `from_seq`, `to_seq` and `heads` of struct `VerifiedRotationCheckpoint` are private
+  --> tests/ui/a_checkpoint_and_a_carriage_cannot_be_declared.rs:14:9
+   |
+13 |     let _ = VerifiedRotationCheckpoint {
+   |             -------------------------- in this type
+14 |         account: "did:plc:me".into(),
+   |         ^^^^^^^ private field
+15 |         from_seq: 1,
+   |         ^^^^^^^^ private field
+16 |         to_seq: 2,
+   |         ^^^^^^ private field
+17 |         heads: Vec::new(),
+   |         ^^^^^ private field
+
+error[E0451]: fields `collection`, `from_seq`, `to_seq`, `head_id` and `members` of struct `CarriedForward` are private
+  --> tests/ui/a_checkpoint_and_a_carriage_cannot_be_declared.rs:20:9
+   |
+19 |     let _ = CarriedForward {
+   |             -------------- in this type
+20 |         collection: vec!["space:alpha".to_string()],
+   |         ^^^^^^^^^^ private field
+21 |         from_seq: 1,
+   |         ^^^^^^^^ private field
+22 |         to_seq: 2,
+   |         ^^^^^^ private field
+23 |         head_id: "head:whatever".into(),
+   |         ^^^^^^^ private field
+24 |         members: vec!["statement:i-signed-this-afterwards".to_string()],
+   |         ^^^^^^^ private field
+
+error[E0451]: field `unit` of struct `wisy_social::VerifiedCoverage` is private
+  --> tests/ui/a_checkpoint_and_a_carriage_cannot_be_declared.rs:28:9
+   |
+27 |     let _ = VerifiedCoverage {
+   |             ---------------- in this type
+28 |         unit: Option::<wisy_protocol::authz::CoverageUnit>::None.unwrap(),
+   |         ^^^^ private field

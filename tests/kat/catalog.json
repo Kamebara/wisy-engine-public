@@ -449,5 +449,41 @@
     "feeds": "transcript",
     "introducedIn": 6,
     "bytesHex": "14000000776973797c76357c617574687a2d706f6c696379"
+  },
+  {
+    "name": "authz-policy-id",
+    "feeds": "transcript",
+    "introducedIn": 6,
+    "bytesHex": "17000000776973797c76357c617574687a2d706f6c6963792d6964"
+  },
+  {
+    "name": "authz-head",
+    "feeds": "transcript",
+    "introducedIn": 6,
+    "bytesHex": "12000000776973797c76357c617574687a2d68656164"
+  },
+  {
+    "name": "authz-head-id",
+    "feeds": "transcript",
+    "introducedIn": 6,
+    "bytesHex": "15000000776973797c76357c617574687a2d686561642d6964"
+  },
+  {
+    "name": "authz-live-set",
+    "feeds": "transcript",
+    "introducedIn": 6,
+    "bytesHex": "16000000776973797c76357c617574687a2d6c6976652d736574"
+  },
+  {
+    "name": "authz-succession",
+    "feeds": "transcript",
+    "introducedIn": 6,
+    "bytesHex": "18000000776973797c76357c617574687a2d73756363657373696f6e"
+  },
+  {
+    "name": "authz-succession-accept",
+    "feeds": "transcript",
+    "introducedIn": 6,
+    "bytesHex": "1f000000776973797c76357c617574687a2d73756363657373696f6e2d616363657074"
   }
 ]

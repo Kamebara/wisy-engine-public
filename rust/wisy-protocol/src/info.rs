@@ -990,6 +990,71 @@ pub const LABELS: &[Label] = &[
         introduced_in: 6,
         retired_in: None,
     },
+    Label {
+        name: "authz-policy-id",
+        head: "wisy|v5|authz-policy-id",
+        feeds: Feeds::Transcript,
+        purpose: "derivation of a policy statement's own name — what a collection head commits to, so \
+                  that a rotation checkpoint can carry one policy forward and not another \
+                  (crate::authz::policy_id)",
+        inputs: &[],
+        introduced_in: 6,
+        retired_in: None,
+    },
+    Label {
+        name: "authz-head",
+        head: "wisy|v5|authz-head",
+        feeds: Feeds::Transcript,
+        purpose: "one account's signed statement of what a collection of its own currently contains: \
+                  a monotonic revision, the previous head it continues, a commitment over the live \
+                  set and its count (crate::authz::CollectionHead)",
+        inputs: &[],
+        introduced_in: 6,
+        retired_in: None,
+    },
+    Label {
+        name: "authz-head-id",
+        head: "wisy|v5|authz-head-id",
+        feeds: Feeds::Transcript,
+        purpose: "derivation of a collection head's own name — what the next head names as its \
+                  predecessor and what a rotation checkpoint commits to (crate::authz::head_id)",
+        inputs: &[],
+        introduced_in: 6,
+        retired_in: None,
+    },
+    Label {
+        name: "authz-live-set",
+        head: "wisy|v5|authz-live-set",
+        feeds: Feeds::Transcript,
+        purpose: "commitment over the canonical live set of a collection — sorted, de-duplicated and \
+                  counted, so that two readers holding the same members compute one root \
+                  (crate::authz::live_set_commitment)",
+        inputs: &[],
+        introduced_in: 6,
+        retired_in: None,
+    },
+    Label {
+        name: "authz-succession",
+        head: "wisy|v5|authz-succession",
+        feeds: Feeds::Transcript,
+        purpose: "the retiring half of a rotation checkpoint: the account, the position being left, \
+                  the position being taken, and every collection head the retiring key hands forward \
+                  (crate::authz::SuccessionCheckpoint)",
+        inputs: &[],
+        introduced_in: 6,
+        retired_in: None,
+    },
+    Label {
+        name: "authz-succession-accept",
+        head: "wisy|v5|authz-succession-accept",
+        feeds: Feeds::Transcript,
+        purpose: "the successor's half of a rotation checkpoint, over the whole of the retiring \
+                  half — the signature a retired key cannot author afterwards \
+                  (crate::authz::accept_succession)",
+        inputs: &[],
+        introduced_in: 6,
+        retired_in: None,
+    },
 ];
 
 /// Look a row up by [`Label::name`]. Panics if the name is not registered, or is registered for the
@@ -1683,6 +1748,53 @@ pub fn authz_revocation_domain() -> &'static str {
 /// subject it names.
 pub fn authz_policy_domain() -> &'static str {
     domain("authz-policy")
+}
+
+/// Head of the derivation of a policy statement's own name.
+///
+/// ⚡ A policy needs a derived name for the same reason a claim does, and the reason arrived late: a
+/// collection head commits to **ids**, so a rotation checkpoint can only carry one policy forward and
+/// not another if a policy has a name derived from its own signed bytes.
+pub fn authz_policy_id_domain() -> &'static str {
+    domain("authz-policy-id")
+}
+
+/// Head of the transcript a signed collection head covers ([`crate::authz::CollectionHead`]).
+///
+/// ⚡ Its own head rather than a policy's. A policy is the rule statements are weighed by; a head says
+/// *what my collection contains right now*. One head for both would let a reader spend a statement
+/// about a collection's contents as the rule governing it.
+pub fn authz_head_domain() -> &'static str {
+    domain("authz-head")
+}
+
+/// Head of the derivation of a collection head's own name.
+pub fn authz_head_id_domain() -> &'static str {
+    domain("authz-head-id")
+}
+
+/// Head of the commitment over a collection's canonical live set.
+///
+/// ⚡⚡ **Separate from the head transcript that carries it**, so the commitment can be recomputed by a
+/// reader from the ids it enumerated without reconstructing anything the issuer signed. That
+/// recomputation is the whole of a coverage witness.
+pub fn authz_live_set_domain() -> &'static str {
+    domain("authz-live-set")
+}
+
+/// Head of the retiring half of a rotation checkpoint ([`crate::authz::SuccessionCheckpoint`]).
+pub fn authz_succession_domain() -> &'static str {
+    domain("authz-succession")
+}
+
+/// Head of the successor's accepting half of a rotation checkpoint.
+///
+/// ⚡⚡ **A second head, and it is the entire point of the ceremony.** The retiring key can sign its
+/// own half at any time, before or after it is retired, and the bytes are identical either way. What
+/// it can never author is a signature under the successor's key — so the acceptance is what dates the
+/// checkpoint, and the two halves must not be confusable for one another.
+pub fn authz_succession_accept_domain() -> &'static str {
+    domain("authz-succession-accept")
 }
 
 #[cfg(test)]

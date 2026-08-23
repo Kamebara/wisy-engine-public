@@ -46,7 +46,10 @@
 
 mod artefact;
 mod authority;
+mod coverage;
+mod head;
 mod kinds;
+mod mutation;
 mod policy;
 mod standing;
 #[cfg(test)]
@@ -58,7 +61,12 @@ pub use artefact::{
     HistoricalStatement, VerifiedClaim, VerifiedGrant, VerifiedRevocation,
 };
 pub use authority::VerifiedAuthority;
+pub use coverage::{carried_forward, verified_coverage, CarriedForward, VerifiedCoverage};
+pub use head::{
+    current_collection_head, CollectionHeadFloor, HeadObservation, VerifiedCollectionHead,
+};
 pub use kinds::{Primitive, ScopedName};
+pub use mutation::{mutation_plan, MutationPlan, Write};
 pub use policy::{
     current_audience_policy, CurrentAudiencePolicy, HistoricallyVerifiedPolicy, PolicyRevisionFloor,
 };

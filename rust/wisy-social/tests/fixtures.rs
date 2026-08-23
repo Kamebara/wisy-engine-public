@@ -15,8 +15,10 @@ use wisy_engine::{
     current_signer, engine_space_authority, Engine, EngineSpaceAuthority, VerifiedSigner,
 };
 use wisy_protocol::authz::{
-    check_claim_artefact, check_policy_artefact, sign_claim, sign_policy, AuthzRefusal, Claim,
-    PolicyStatement, Predicate, Scope, SignatureCheckedPolicy, AUTHZ_VERSION,
+    accept_succession, check_claim_artefact, check_policy_artefact, live_set_commitment,
+    sign_claim, sign_head, sign_policy, sign_succession, AuthzRefusal, Claim, CollectionHead,
+    HeadRepresentation, PolicyStatement, Predicate, Scope, SignatureCheckedPolicy,
+    SuccessionCheckpoint, AUTHZ_VERSION,
 };
 use wisy_protocol::identity::Identity;
 
@@ -141,6 +143,80 @@ pub fn hands_over(
         .accept_space_founder_transition(&half)
         .expect("the successor accepts the whole of it");
     vec![whole]
+}
+
+/// A collection head over `collection`, signed by `who` at the position `at_seq` of `line`, and
+/// verified back through the Engine.
+///
+/// ⓘ `line` is passed separately because a head signed by a **retired** key has to be checked against
+/// the account's *whole* line — which, after a rotation, is the successor's copy of it.
+pub fn head_of(
+    who: &Person,
+    line: &[EngineIdentityRecord],
+    at_seq: u64,
+    collection: &[String],
+    revision: u64,
+    previous: Option<&str>,
+    ids: &[String],
+) -> wisy_engine::EngineCollectionHead {
+    let signers = wisy_engine::verified_signers(line).expect("a published line resolves");
+    let signer = signers
+        .iter()
+        .find(|s| s.identity_seq() == at_seq)
+        .expect("that position is in the line");
+    let root = live_set_commitment(ids);
+    let mut canonical: Vec<&str> = ids.iter().map(String::as_str).collect();
+    canonical.sort_unstable();
+    canonical.dedup();
+    let h = CollectionHead {
+        v: AUTHZ_VERSION,
+        owner: &who.did,
+        collection,
+        revision,
+        previous,
+        live_set: &root,
+        count: canonical.len() as u64,
+        signer_record_id: signer.identity_record_id(),
+        signer_seq: signer.identity_seq(),
+        representation: HeadRepresentation::Public,
+        authority_version: None,
+    };
+    let sig = sign_head(who.keypair(), &h);
+    wisy_engine::engine_collection_head(&h, &sig, &signers).expect("the account's own head")
+}
+
+/// A rotation checkpoint from `from`'s position to `to`'s, carrying `heads`, dual-signed and verified.
+///
+/// ⚡ Both halves for real: the retiring key signs the handover, and the successor signs over the
+/// retiring signature. Neither alone reaches [`wisy_engine::verify_rotation_checkpoint`].
+pub fn checkpoint(
+    from: &Person,
+    to: &Person,
+    heads: &[wisy_protocol::authz::AcceptedHead],
+) -> wisy_engine::VerifiedRotationCheckpoint {
+    let signers = wisy_engine::verified_signers(&to.line).expect("the whole line resolves");
+    let at = |seq: u64| {
+        signers
+            .iter()
+            .find(|s| s.identity_seq() == seq)
+            .expect("that position is in the line")
+            .clone()
+    };
+    let (old, new) = (at(1), at(2));
+    let c = SuccessionCheckpoint {
+        v: AUTHZ_VERSION,
+        account: &to.did,
+        from_record_id: old.identity_record_id(),
+        from_seq: old.identity_seq(),
+        to_record_id: new.identity_record_id(),
+        to_seq: new.identity_seq(),
+        heads,
+        authority_version: None,
+    };
+    let retiring = sign_succession(from.keypair(), &c);
+    let accepting = accept_succession(to.keypair(), &c, &retiring);
+    wisy_engine::verify_rotation_checkpoint(&c, &retiring, &accepting, &signers)
+        .expect("a real ceremony between two consecutive positions")
 }
 
 /// A policy over `resource`, issued by `did` and signed by `signer` — checked, not yet bound.

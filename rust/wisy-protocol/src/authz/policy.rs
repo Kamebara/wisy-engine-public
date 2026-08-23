@@ -26,7 +26,8 @@
 
 use super::{check_text, check_version, check_window, AuthzRefusal, Predicate, MAX_SCOPE_DEPTH};
 use crate::framing::{transcript, Writer};
-use crate::info::authz_policy_domain;
+use crate::info::{authz_policy_domain, authz_policy_id_domain};
+use crate::wire::derived_id;
 use wisy_crypto::error::Result as CryptoResult;
 use wisy_crypto::sign::{verify, Ed25519KeyPair};
 
@@ -109,6 +110,15 @@ pub fn policy_signing_transcript(s: &PolicyStatement) -> Vec<u8> {
         .into_bytes()
 }
 
+/// A policy statement's derived name. ⚡ Computed, never supplied — [[D64]]'s first clause.
+///
+/// ⓘ It arrived with the collection head, which commits to **ids**: without a derived name there is no
+/// way for a rotation checkpoint to carry one policy forward and leave another behind, and *which
+/// statements a retired key handed on* is exactly [[Q39]]'s question.
+pub fn policy_id(s: &PolicyStatement) -> String {
+    derived_id(authz_policy_id_domain(), &policy_signing_transcript(s))
+}
+
 /// Sign a policy statement.
 pub fn sign_policy(signing: &Ed25519KeyPair, s: &PolicyStatement) -> [u8; 64] {
     signing.sign(&policy_signing_transcript(s))
@@ -139,6 +149,7 @@ pub fn check_policy_signature(
 /// resource, and whether this revision is the one in force, are both settled a layer up.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SignatureCheckedPolicy {
+    id: String,
     issuer: String,
     resource: Vec<String>,
     revision: u64,
@@ -149,6 +160,10 @@ pub struct SignatureCheckedPolicy {
 }
 
 impl SignatureCheckedPolicy {
+    /// Its derived name — what a collection head commits to.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
     /// Who the record **says** signed it. ⚠ Compare [`Self::signer_key`], never this, when the question
     /// is authority.
     pub fn issuer(&self) -> &str {
@@ -191,6 +206,7 @@ pub fn check_policy_artefact(
     check_policy_signature(signer_key, s, signature).map_err(|_| AuthzRefusal::SignatureInvalid)?;
     super::check_live(s.not_before, s.not_after, now_ms)?;
     Ok(SignatureCheckedPolicy {
+        id: policy_id(s),
         issuer: s.issuer.to_string(),
         resource: s.resource.to_vec(),
         revision: s.revision,

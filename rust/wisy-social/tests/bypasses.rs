@@ -68,13 +68,16 @@ fn a_policy_in_the_authorities_name_signed_by_somebody_else_is_refused() {
 
     // ⇒ and the signer evidence is what closes it: the policy carries the key that checked it, the
     //   authority carries the key the Engine proved, and those are compared rather than the strings.
+    //   ⚠⚠ Mallory's *own* proved signer is handed in, which is the strongest form of the attack:
+    //   she really does hold that key, and the record really does name the founder. Refused, because
+    //   the signer's DID is not the authority's.
     assert_eq!(
-        HistoricallyVerifiedPolicy::of(&authority, &checked).unwrap_err(),
+        HistoricallyVerifiedPolicy::of(&authority, &mallory.signer(), &checked).unwrap_err(),
         AuthzRefusal::WrongIssuer
     );
     // ⚡ The control: the founder's own policy over the same resource binds.
     let honest = policy_at(founder.keypair(), FOUNDER, &space, 1, &anyone);
-    assert!(HistoricallyVerifiedPolicy::of(&authority, &honest).is_ok());
+    assert!(HistoricallyVerifiedPolicy::of(&authority, &founder.signer(), &honest).is_ok());
 }
 
 // ---------------------------------------------------------------------------
@@ -309,13 +312,13 @@ fn a_replaced_policy_cannot_be_presented_as_the_one_in_force() {
 
     // A reader that has seen both resolves the head, and it is the second.
     let head =
-        current_audience_policy(&authority, &signers, &[first.clone(), second], None).unwrap();
+        current_audience_policy(&authority, &signers, &[first.clone(), second], &[], None).unwrap();
     assert_eq!(head.revision(), 2);
 
     // ⇒ and a reader that has already established revision 2 refuses to be walked back to 1.
     let floor = head.floor();
     assert_eq!(
-        current_audience_policy(&authority, &signers, &[first], Some(&floor)).unwrap_err(),
+        current_audience_policy(&authority, &signers, &[first], &[], Some(&floor)).unwrap_err(),
         AuthzRefusal::Superseded {
             by: "2".to_string()
         }
@@ -337,9 +340,9 @@ fn two_policies_at_one_revision_are_contested() {
     let signers = [founder.signer()];
 
     assert_eq!(
-        current_audience_policy(&authority, &signers, &[a.clone(), b], None).unwrap_err(),
+        current_audience_policy(&authority, &signers, &[a.clone(), b], &[], None).unwrap_err(),
         AuthzRefusal::AmbiguousAuthority
     );
     // ⚡ A repository serving one record twice is not a contest, and must not brick a Space.
-    assert!(current_audience_policy(&authority, &signers, &[a.clone(), a], None).is_ok());
+    assert!(current_audience_policy(&authority, &signers, &[a.clone(), a], &[], None).is_ok());
 }

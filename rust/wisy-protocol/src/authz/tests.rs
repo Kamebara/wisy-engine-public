@@ -827,13 +827,43 @@ fn held(kind: &str, issuer: &str, scope: Scope) -> SignatureCheckedClaim {
     check_claim_artefact(&c, &sig, &signer.public_bytes(), T0).unwrap()
 }
 
+/// A coverage proof over a real signed head — the only way to reach one now that a kind on its own is
+/// not coverage.
+///
+/// ⓘ Mechanism-level on purpose: this signs a head with an arbitrary key and calls the record's owner
+/// `did:plc:authority`, which is exactly the gap `wisy_social` closes and this layer does not.
+fn coverage_of(kind: &str, issuer: &'static str, ids: &[String]) -> CoverageUnit {
+    let signer = key(31);
+    let collection = vec![format!("collection:{kind}")];
+    let root = live_set_commitment(ids);
+    let mut canonical: Vec<&str> = ids.iter().map(String::as_str).collect();
+    canonical.sort_unstable();
+    canonical.dedup();
+    let h = CollectionHead {
+        v: AUTHZ_VERSION,
+        owner: issuer,
+        collection: &collection,
+        revision: 1,
+        previous: None,
+        live_set: &root,
+        count: canonical.len() as u64,
+        signer_record_id: "record:one",
+        signer_seq: 1,
+        representation: HeadRepresentation::Public,
+        authority_version: None,
+    };
+    let sig = sign_head(&signer, &h);
+    let checked = check_head_artefact(&h, &sig, &signer.public_bytes()).unwrap();
+    coverage_unit(&checked, kind, CoverageDomain::WholeCollection, ids).unwrap()
+}
+
 fn evidence(claims: Vec<SignatureCheckedClaim>, surveyed: Vec<&str>) -> Evidence {
     let mut e = Evidence::about("did:plc:subject");
     for c in &claims {
         e = e.with(c);
     }
     for kind in surveyed {
-        e = e.covering(CoverageObservation::observed(kind));
+        e = e.covered(coverage_of(kind, "did:plc:authority", &[]));
     }
     e
 }
@@ -849,7 +879,9 @@ fn an_absent_claim_nobody_looked_for_is_undecided_and_not_a_refusal() {
     };
     assert_eq!(
         evaluate(&policy, &evidence(vec![], vec![])),
-        Outcome::Undecided(AuthzRefusal::MissingEvidence("claim kind not surveyed"))
+        Outcome::Undecided(AuthzRefusal::MissingEvidence(
+            "a coverage proof for this issuer, kind and scope"
+        ))
     );
     // ⇒ and the same absence, once the reader can vouch it looked, is a real negative.
     assert_eq!(
@@ -1019,7 +1051,8 @@ fn a_policy_deeper_or_wider_than_this_build_evaluates_is_refused_before_it_is_wa
 fn evidence_larger_than_this_build_reads_is_refused_and_not_truncated() {
     // ⛔ Truncating would answer a question about a subset while reporting on the whole — a silent
     // cap, which is the one thing a bound must never be.
-    let mut ev = Evidence::about("did:plc:subject").covering(CoverageObservation::observed("role"));
+    let mut ev =
+        Evidence::about("did:plc:subject").covered(coverage_of("role", "did:plc:authority", &[]));
     let one = held("role", "did:plc:authority", space_scope());
     for _ in 0..MAX_EVIDENCE + 1 {
         ev = ev.with(&one);
