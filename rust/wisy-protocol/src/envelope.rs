@@ -868,6 +868,19 @@ impl ContentKey {
     fn bytes(&self) -> &[u8; KEY_LEN] {
         &self.0
     }
+
+    /// Lend this key to [`crate::attachment`], which derives an attachment's wrapping key under it.
+    ///
+    /// ⛔⛔ **Not an accessor, and the difference is the whole of why it is allowed to exist.**
+    /// [`crate::attachment::ContentKeyRef`] has a private field, no accessor of its own and the
+    /// lifetime of this borrow, so nothing downstream can take bytes out, store them, or put them
+    /// into a second envelope. What it can do is exactly one thing: derive under the
+    /// `social-attachment-wrap` label. ⓘ Which is the point — a file key that reached a reader by any
+    /// other route would be a second recipient set, and a second recipient set is a second thing to
+    /// get wrong.
+    pub fn lend(&self) -> crate::attachment::ContentKeyRef<'_> {
+        crate::attachment::ContentKeyRef::new(&self.0)
+    }
 }
 
 impl core::fmt::Debug for ContentKey {

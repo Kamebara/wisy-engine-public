@@ -12,6 +12,7 @@
 #![deny(missing_docs)]
 
 pub mod archive;
+pub mod attachment;
 pub mod authz;
 pub mod capability;
 pub mod channel;

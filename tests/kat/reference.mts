@@ -746,6 +746,15 @@ const TRANSCRIPT_HEADS: Record<string, string> = {
   // ⚡⚡ The name of one audience generation. Not a counter: an audience reading several claim
   // families re-keys when *any* of them moves, so the generation commits to all of them at once.
   'social-generation': 'wisy|v5|social-generation',
+  // ⚡ An attachment's manifest — never published, because it holds the filename, the media type,
+  // the exact length and the file key, and it travels inside the parent object's sealed payload.
+  'social-attachment': 'wisy|v5|social-attachment',
+  // ⚡⚡ The shape, kept apart from the manifest because a chunk has to reconstruct it and a chunk
+  // cannot know a filename. Restating any of it stops every chunk of the attachment opening.
+  'social-attachment-plan': 'wisy|v5|social-attachment-plan',
+  // ⛔⛔ One chunk's authenticated data, and the index lives here and nowhere else. Reorder,
+  // omission, duplication and a chunk of another file are one refusal because of this head.
+  'social-attachment-chunk': 'wisy|v5|social-attachment-chunk',
 };
 
 const catalog = JSON.parse(readFileSync(join(here, 'catalog.json'), 'utf8')) as {
@@ -823,6 +832,22 @@ const ACCOUNT_LABELS: Record<string, Uint8Array[]> = {
     text('recipient'),
     text('identityRecordId'),
     text('keyId'),
+  ],
+  // ⚡ The one rule a file key ever travels by: derived from the parent object's **content key** and
+  // named by this envelope, this attachment and this manifest. There is no second wrap to devices,
+  // so an attachment has no recipient set of its own to get wrong.
+  'social-attachment-wrap': [
+    text('wisy|v5|social-attachment-wrap'),
+    text('envelopeId'),
+    text('attachmentId'),
+    text('manifestId'),
+  ],
+  // ⚡⚡ **Derived, never drawn.** A whole attachment costs one draw — the file key — and every chunk
+  // nonce comes from here, so nonce reuse within a file key cannot happen rather than being unlikely.
+  'social-attachment-nonce': [
+    text('wisy|v5|social-attachment-nonce'),
+    text('manifestId'),
+    u64(1), // index
   ],
 };
 for (const [name, parts] of Object.entries(ACCOUNT_LABELS)) {

@@ -528,5 +528,35 @@
     "feeds": "hkdf",
     "introducedIn": 6,
     "bytesHex": "13000000776973797c76357c736f6369616c2d7772617001000000000000000a000000656e76656c6f706549640e000000656e76656c6f706544696765737409000000726563697069656e74100000006964656e746974795265636f72644964050000006b65794964"
+  },
+  {
+    "name": "social-attachment",
+    "feeds": "transcript",
+    "introducedIn": 6,
+    "bytesHex": "19000000776973797c76357c736f6369616c2d6174746163686d656e74"
+  },
+  {
+    "name": "social-attachment-plan",
+    "feeds": "transcript",
+    "introducedIn": 6,
+    "bytesHex": "1e000000776973797c76357c736f6369616c2d6174746163686d656e742d706c616e"
+  },
+  {
+    "name": "social-attachment-chunk",
+    "feeds": "transcript",
+    "introducedIn": 6,
+    "bytesHex": "1f000000776973797c76357c736f6369616c2d6174746163686d656e742d6368756e6b"
+  },
+  {
+    "name": "social-attachment-wrap",
+    "feeds": "hkdf",
+    "introducedIn": 6,
+    "bytesHex": "1e000000776973797c76357c736f6369616c2d6174746163686d656e742d777261700a000000656e76656c6f706549640c0000006174746163686d656e7449640a0000006d616e69666573744964"
+  },
+  {
+    "name": "social-attachment-nonce",
+    "feeds": "hkdf",
+    "introducedIn": 6,
+    "bytesHex": "1f000000776973797c76357c736f6369616c2d6174746163686d656e742d6e6f6e63650a0000006d616e696665737449640100000000000000"
   }
 ]

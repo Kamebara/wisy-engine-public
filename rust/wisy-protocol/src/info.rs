@@ -1202,6 +1202,86 @@ pub const LABELS: &[Label] = &[
         introduced_in: 6,
         retired_in: None,
     },
+    Label {
+        name: "social-attachment",
+        head: "wisy|v5|social-attachment",
+        feeds: Feeds::Transcript,
+        // ⛔⛔ **These bytes are never published.** The manifest is what a caller puts *inside* the
+        // object's own sealed payload, so it is encrypted by the envelope that carries it — and it
+        // holds the filename, the media type, the exact length and the wrapped file key. Handing it
+        // to a store is handing over everything this layer hides.
+        purpose: "one attachment's manifest, carried inside the parent object's sealed payload: \
+                  format and suite, the parent envelope's locator, the attachment's own drawn \
+                  locator, the chunk size, the total and the exact plaintext length, the filename \
+                  and media type, and the file key sealed under a key derived from the content key \
+                  (crate::attachment::manifest_bytes)",
+        inputs: &[],
+        introduced_in: 6,
+        retired_in: None,
+    },
+    Label {
+        name: "social-attachment-plan",
+        head: "wisy|v5|social-attachment-plan",
+        feeds: Feeds::Transcript,
+        // ⚡⚡ **Separate from the manifest because a chunk cannot reconstruct a filename.** Every
+        // chunk is authenticated against this commitment, so it may only cover values both sides
+        // hold; the descriptive half stays in the manifest, which only a reader sees.
+        purpose: "the derived name of one attachment's shape — format, suite, the parent envelope's \
+                  locator, the attachment's locator, the chunk size, the total and the exact \
+                  plaintext length. Every chunk is authenticated against it, so restating any part \
+                  of the plan stops every chunk opening (crate::attachment::manifest_id)",
+        inputs: &[],
+        introduced_in: 6,
+        retired_in: None,
+    },
+    Label {
+        name: "social-attachment-chunk",
+        head: "wisy|v5|social-attachment-chunk",
+        feeds: Feeds::Transcript,
+        // ⛔⛔ **The index is in here and nowhere else.** A chunk that carried its own index could
+        // rename itself; asserted by the caller and checked by the cipher, a reorder, an omission, a
+        // duplicate and a chunk of another file are all one refusal.
+        purpose: "the authenticated data of one attachment chunk: format and suite, the parent \
+                  envelope's locator, the attachment's locator, the manifest's derived name, this \
+                  chunk's index, the total, the exact plaintext length and the chunk size \
+                  (crate::attachment::seal_chunk)",
+        inputs: &[],
+        introduced_in: 6,
+        retired_in: None,
+    },
+    Label {
+        name: "social-attachment-wrap",
+        head: "wisy|v5|social-attachment-wrap",
+        feeds: Feeds::Hkdf,
+        // ⚡ One rule, and it is the only way a file key reaches anybody: derived from the **object's
+        // content key**, named by this envelope, this attachment and this manifest. ⇒ an object's key
+        // cannot be replayed against another attachment, and a manifest that escaped its body yields
+        // nothing.
+        purpose: "the key one attachment's file key is sealed under, derived from the parent \
+                  object's content key and bound to this envelope, this attachment and this \
+                  manifest (crate::attachment::manifest_bytes)",
+        inputs: &[
+            text("envelopeId"),
+            text("attachmentId"),
+            text("manifestId"),
+        ],
+        introduced_in: 6,
+        retired_in: None,
+    },
+    Label {
+        name: "social-attachment-nonce",
+        head: "wisy|v5|social-attachment-nonce",
+        feeds: Feeds::Hkdf,
+        // ⚡⚡ **Derived, never drawn.** A drawn nonce is unique with high probability; one derived
+        // from the file key and the index cannot repeat within a file key at all, and a file key is
+        // drawn per file. ⇒ one draw for a whole attachment, and nonce reuse stops being a thing that
+        // can happen rather than a thing that is unlikely.
+        purpose: "the AES-GCM nonce for one chunk, derived from that attachment's own file key, its \
+                  manifest name and the chunk index (crate::attachment::seal_chunk)",
+        inputs: &[text("manifestId"), num("index")],
+        introduced_in: 6,
+        retired_in: None,
+    },
 ];
 
 /// Look a row up by [`Label::name`]. Panics if the name is not registered, or is registered for the
@@ -2027,6 +2107,56 @@ pub fn social_wrap_info(ctx: &SocialWrapCtx) -> Vec<u8> {
         Seg::Text(ctx.identity_record_id),
         Seg::Text(ctx.key_id),
     ])
+}
+
+/// Head of one attachment's **manifest** ([`crate::attachment::manifest_bytes`]).
+///
+/// ⛔⛔ **Never published.** The manifest lives inside the parent object's sealed payload, so the
+/// envelope encrypts it; it names the file and carries its key.
+pub fn social_attachment_domain() -> &'static str {
+    domain("social-attachment")
+}
+
+/// Head of the commitment that names one attachment's shape ([`crate::attachment::manifest_id`]).
+///
+/// ⚡⚡ Kept apart from the manifest because a chunk has to reconstruct it and a chunk cannot know a
+/// filename. ⇒ this covers only what both sides hold, and restating any of it stops every chunk of
+/// the attachment opening.
+pub fn social_attachment_plan_domain() -> &'static str {
+    domain("social-attachment-plan")
+}
+
+/// Head of one attachment chunk's authenticated data ([`crate::attachment::seal_chunk`]).
+///
+/// ⛔⛔ **The index lives here and nowhere else.** A chunk carrying its own index could rename itself;
+/// asserted by the caller and checked by the cipher, reorder, omission, duplication and a chunk of
+/// another file are one refusal.
+pub fn social_attachment_chunk_domain() -> &'static str {
+    domain("social-attachment-chunk")
+}
+
+/// The key one attachment's file key is sealed under, derived from the parent object's content key.
+///
+/// ⚡ One rule, and the only route a file key ever takes: there is no second wrap to devices and no
+/// second recipient set. ⇒ an attachment cannot get a re-keying rule wrong, because it has none.
+pub fn social_attachment_wrap_info(
+    envelope_id: &str,
+    attachment_id: &str,
+    manifest_id: &str,
+) -> Vec<u8> {
+    label("social-attachment-wrap").render(&[
+        Seg::Text(envelope_id),
+        Seg::Text(attachment_id),
+        Seg::Text(manifest_id),
+    ])
+}
+
+/// The AES-GCM nonce material for one chunk ([`crate::attachment::seal_chunk`]).
+///
+/// ⚡⚡ **Derived from the file key and the index, never drawn.** Uniqueness by construction rather
+/// than by probability, and a whole attachment costs exactly one draw.
+pub fn social_attachment_nonce_info(manifest_id: &str, index: u64) -> Vec<u8> {
+    label("social-attachment-nonce").render(&[Seg::Text(manifest_id), Seg::Num(index)])
 }
 
 /// The coordinates one content-key wrap is bound to — see [`social_wrap_info`].
