@@ -214,6 +214,50 @@ fn provision_at(
     )
 }
 
+/// Mint at a height under a **stated policy** — which is what a rules change is, there being no other
+/// way to express one. ⓘ Fallible, because a policy incoherent with its own membership is refused at
+/// the minter (Q32/D3.1) and a test needs to be able to say so.
+fn try_provision_under(
+    minter: &mut Engine,
+    number: u64,
+    previous: Option<&EngineBundle>,
+    members: Vec<EngineMember>,
+    policy: EnginePolicy,
+) -> Result<EngineBundle> {
+    minter.provision_epoch(EngineProvisionParams {
+        channel: chan(),
+        epoch_id: format!("chan_epoch_{number}"),
+        epoch_number: number,
+        previous_epoch_id: previous.map(|p| p.epoch_id.clone()),
+        previous_member_set_hash: previous.map(|p| p.member_set_hash.clone()),
+        previous_branch_id: previous.map(|p| branch_id_of(p).unwrap()),
+        created_at: NOW,
+        policy,
+        members,
+        admissions: vec![],
+        renewals: vec![],
+    })
+}
+
+fn provision_under(
+    minter: &mut Engine,
+    number: u64,
+    previous: Option<&EngineBundle>,
+    members: Vec<EngineMember>,
+    policy: EnginePolicy,
+) -> EngineBundle {
+    try_provision_under(minter, number, previous, members, policy).unwrap()
+}
+
+/// The open door, plus the excluded set as this epoch signs it (Q32/D3.1).
+fn refusing(dids: &[&str]) -> EnginePolicy {
+    EnginePolicy {
+        rules_version: wisy_protocol::policy::RULES_VERSION_EXCLUSION,
+        excluded: dids.iter().map(|s| (*s).to_string()).collect(),
+        ..open_policy()
+    }
+}
+
 /// The general form: the channel named outright and the predecessor's CID stated separately, so a
 /// test can mint in somebody else's channel, or an epoch built on the *rival* record of the same
 /// height.
@@ -346,7 +390,6 @@ fn accept(
         next: next.clone(),
         founded_by: "did:plc:alice".into(),
         resolved,
-        exclusion: EngineExclusion::nobody(),
     })
 }
 

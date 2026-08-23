@@ -40,7 +40,6 @@ use wisy_protocol::epoch::{
     epoch_key_commitment, generate_epoch_key, unwrap_epoch_key_for_device,
     wrap_epoch_key_for_device, DeviceWrapContext, WrappedEpochKey, EPOCH_KEY_LEN,
 };
-use wisy_protocol::exclusion;
 use wisy_protocol::fork::{MintAuthority, Renunciations, Statements};
 use wisy_protocol::gate;
 use wisy_protocol::identity::{
@@ -77,13 +76,13 @@ use crate::types::{
     EngineChannelIdentity, EngineDeviceContest, EngineDeviceKey, EngineDeviceKeyMint,
     EngineDeviceList, EngineDeviceRenewal, EngineDeviceRenewalMint, EngineDeviceSnapshot,
     EngineDna, EngineEncryptedRef, EngineEnrolled, EngineEnrollment, EngineEnrollmentClaim,
-    EngineEnrollmentGrant, EngineEnrollmentProposal, EngineEpochRef, EngineExclusion,
-    EngineFingerprints, EngineForkStatement, EngineGate, EngineGateSecrets, EngineIdentityRecord,
-    EngineKeyring, EngineMember, EngineMemberSetEntry, EngineNotWrapped, EnginePolicy,
-    EngineProvisionParams, EngineRebase, EngineRecoveryFault, EngineRedemption,
-    EngineResolvedDevices, EngineResolvedIdentity, EngineRevocation, EngineRotationProof,
-    EngineSealedCode, EngineSealedField, EngineSealedMessage, EngineSealedQuote, EngineSeqFloor,
-    EngineShadowSeal, EngineTransitionDelta, EngineWrappedKey,
+    EngineEnrollmentGrant, EngineEnrollmentProposal, EngineEpochRef, EngineFingerprints,
+    EngineForkStatement, EngineGate, EngineGateSecrets, EngineIdentityRecord, EngineKeyring,
+    EngineMember, EngineMemberSetEntry, EngineNotWrapped, EnginePolicy, EngineProvisionParams,
+    EngineRebase, EngineRecoveryFault, EngineRedemption, EngineResolvedDevices,
+    EngineResolvedIdentity, EngineRevocation, EngineRotationProof, EngineSealedCode,
+    EngineSealedField, EngineSealedMessage, EngineSealedQuote, EngineSeqFloor, EngineShadowSeal,
+    EngineTransitionDelta, EngineWrappedKey,
 };
 
 /// A session authority, the device keys it can open wraps with, and the epoch keys it holds.

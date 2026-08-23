@@ -284,6 +284,21 @@ pub struct EnginePolicy {
     /// ⓘ `selfAdmit` used to follow this field and is gone: it was `invite` with the signature left
     /// off, and what authorises a newcomer to carry their own mint is now their proof.
     pub may_change_policy: String,
+    /// The DIDs this epoch's rules refuse — **sorted, unique, and signed with the rest** (Q32/D3.1).
+    ///
+    /// ⚡⚡ **A field of the record, where it used to be an argument to `accept_epoch`.** The list lived
+    /// on the creator's channel record and each reader decided which heights it governed, which made
+    /// arrival order durable state: two honest readers, the same records, different canonical heads.
+    /// Here it is judged against the member set of the very epoch that carries it, so every reader
+    /// answers from the same bytes.
+    ///
+    /// ⚠ Only meaningful from [`wisy_protocol::policy::RULES_VERSION_EXCLUSION`]; below it a non-empty
+    /// list is refused rather than ignored, because it would be a denial nobody signed.
+    ///
+    /// ⓘ `#[serde(default)]` so a stored bundle written before this field decodes as *nobody refused*,
+    /// which is what it meant.
+    #[serde(default)]
+    pub excluded: Vec<String>,
 }
 
 /// One newcomer's proof of entry as it crosses the engine boundary: the capability that authorised
@@ -633,46 +648,6 @@ pub struct EngineAcceptParams {
     /// resolved; a record here that does not verify refuses the whole acceptance — a corrupt exhibit
     /// is a fault, not an absence.
     pub resolved: Vec<EngineResolvedIdentity>,
-    /// What this reader established about who the channel's creator **excludes** (D3).
-    ///
-    /// ⚡⚡ **The exclusion list is not on the wire this engine reads.** It lives on the channel
-    /// record — a record in the creator's own repository, which is what makes the denial durable —
-    /// and fetching it is the host's, exactly as `resolved` is. What the engine will not delegate is
-    /// the *judgement*: the set an epoch adds is [`EngineTransitionDelta::added`], computed here from
-    /// the two signed member sets, and this constraint is applied to that value and to no other.
-    ///
-    /// ⚠⚠ **Not an `Option`.** A caller that forgot it would get a silently unenforced security rule,
-    /// which is [[D64.1]] again — an unread field is one somebody eventually reports as checked. The
-    /// *could not read them* case is a value ([`EngineExclusion::Unreadable`]), and it refuses.
-    pub exclusion: EngineExclusion,
-}
-
-/// What a reader established about a channel's exclusion rules — see
-/// [`wisy_protocol::exclusion`], which holds the rule itself and the two bounds on it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", tag = "standing")]
-pub enum EngineExclusion {
-    /// The reader read the channel's rules, or holds a pinned copy of them.
-    Known {
-        /// The DIDs the creator excludes.
-        excluded: Vec<String>,
-        /// The lowest epoch number this reader will judge. Below it the reader is replaying history
-        /// it did not decide about, and refusing there would break the chain rather than the
-        /// membership. ⓘ `0` judges everything.
-        binds_from: u64,
-    },
-    /// The reader could not establish them. Any epoch that adds anybody is refused.
-    Unreadable,
-}
-
-impl EngineExclusion {
-    /// Rules read, and they exclude nobody — the protocol exactly as it behaved before D3.
-    pub fn nobody() -> Self {
-        EngineExclusion::Known {
-            excluded: Vec::new(),
-            binds_from: 0,
-        }
-    }
 }
 
 /// What accepting one epoch established — and the only value that can have installed its root.

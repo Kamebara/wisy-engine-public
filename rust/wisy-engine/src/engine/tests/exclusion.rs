@@ -1,32 +1,11 @@
-//! **D3's accept side**: the constraint applied to the delta `accept_epoch` computed for itself.
+//! **Durable denial, as a field of the signed policy** (Q32/D3.1) — the attack side.
 //!
-//! The protocol-level rule and its bounds are unit-tested in [`wisy_protocol::exclusion`]. What is
-//! asserted here is the thing those tests structurally cannot reach: that the constraint sits
-//! *inside* one acceptance, judged against a delta derived from two signed member sets, so a rogue
-//! cannot get past it by choosing a friendlier minter, a rival branch, or a client that forgets.
+//! The rule itself is unit-tested in [`wisy_protocol::exclusion`] and its convergence property is
+//! [`super::convergence`]. What is asserted here is what neither of those can reach: that a whole
+//! acceptance, with real signatures and real identity records, cannot be talked out of the denial by
+//! choosing a friendlier minter, a rival branch, an older rules version or a client that forgets.
 
 use super::*;
-
-fn out(dids: &[&str]) -> EngineExclusion {
-    EngineExclusion::Known {
-        excluded: dids.iter().map(|s| (*s).to_string()).collect(),
-        binds_from: 0,
-    }
-}
-
-fn accept_under(
-    reader: &mut Engine,
-    next: &EngineBundle,
-    resolved: Vec<EngineResolvedIdentity>,
-    exclusion: EngineExclusion,
-) -> Result<EngineAcceptedEpoch> {
-    reader.accept_epoch(EngineAcceptParams {
-        next: next.clone(),
-        founded_by: "did:plc:alice".into(),
-        resolved,
-        exclusion,
-    })
-}
 
 /// Alice founds the channel alone; a successor adds Carol.
 ///
@@ -35,6 +14,7 @@ fn accept_under(
 /// so calling it twice for one person makes two people the reader cannot reconcile.
 struct Chain {
     alice: Account,
+    carol: Account,
     am: EngineMember,
     cm: EngineMember,
     first: EngineBundle,
@@ -52,6 +32,7 @@ fn a_chain_admitting_carol() -> Chain {
     let second = provision_at(&mut alice, 2, Some(&first), vec![am.clone(), cm.clone()]);
     Chain {
         alice,
+        carol,
         am,
         cm,
         first,
@@ -60,179 +41,234 @@ fn a_chain_admitting_carol() -> Chain {
     }
 }
 
+/// ⚡⚡ **One signed successor is the whole kick.** It publishes the rules that refuse Carol and the
+/// membership without her, and it draws a fresh root in the same act — so there is no owed second
+/// step for anybody to forget, and no window in which she is named and still holds the current key.
 #[test]
-fn an_excluded_newcomer_is_refused_at_acceptance() {
-    let c = a_chain_admitting_carol();
-    let mut reader = engine("did:plc:reader", 7);
-
-    accept_under(
-        &mut reader,
-        &c.first,
-        c.readings.clone(),
-        out(&["did:plc:carol"]),
-    )
-    .unwrap();
-    let refusal = accept_under(&mut reader, &c.second, c.readings, out(&["did:plc:carol"]))
-        .expect_err("the epoch admits somebody this channel's rules exclude");
-    assert_eq!(
-        refusal,
-        EngineError::Invalid("it admits somebody this channel's own rules exclude")
-    );
-}
-
-/// ⚡⚡ **The rogue's whole move, and it is the reason the check is here rather than in a client.**
-/// The minter is not the creator, the reader is a third party, and nothing about the record is wrong
-/// — it is the ordinary self-admission an `open` door allows. What refuses it is the constraint, on
-/// a delta this engine computed.
-#[test]
-fn a_rogue_cannot_readmit_by_finding_a_different_minter() {
-    let mut alice = engine("did:plc:alice", 1);
-    let mut carol = engine("did:plc:carol", 4);
-    let am = member_of(&mut alice, true);
-    let cm = member_of(&mut carol, false);
-    let readings = vec![reading_of(&alice, &am), reading_of(&carol, &cm)];
-
-    let first = provision_at(&mut alice, 1, None, vec![am.clone()]);
-    // Carol mints her own arrival — a portable admission, and Alice never touched it.
-    let hers = provision_at(&mut carol, 2, Some(&first), vec![am, cm]);
-
-    let mut reader = engine("did:plc:reader", 7);
-    accept_under(
-        &mut reader,
-        &first,
-        readings.clone(),
-        out(&["did:plc:carol"]),
-    )
-    .unwrap();
-    assert!(accept_under(
-        &mut reader,
-        &hers,
-        readings.clone(),
-        out(&["did:plc:carol"])
-    )
-    .is_err());
-
-    // ⓘ And the positive control: with nobody excluded, the very same record is accepted. Without
-    // this the test above would pass for any reason at all.
-    let mut open_reader = engine("did:plc:reader2", 8);
-    accept_under(&mut open_reader, &first, readings.clone(), out(&[])).unwrap();
-    accept_under(&mut open_reader, &hers, readings, out(&[])).unwrap();
-}
-
-/// An excluded member already inside the current head does **not** invalidate that head. What their
-/// presence means is a rotation is owed, and the answer is the next mint.
-#[test]
-fn a_present_member_does_not_invalidate_the_head_they_are_in() {
-    let c = a_chain_admitting_carol();
-    let mut reader = engine("did:plc:reader", 7);
-
-    // Read the chain while nobody is excluded — Carol is now in the head.
-    accept_under(&mut reader, &c.first, c.readings.clone(), out(&[])).unwrap();
-    accept_under(&mut reader, &c.second, c.readings.clone(), out(&[])).unwrap();
-
-    // The creator now excludes her. Re-presenting the head is still accepted: it adds nobody.
-    let again = accept_under(&mut reader, &c.second, c.readings, out(&["did:plc:carol"])).unwrap();
-    assert_eq!(again.epoch_id, c.second.epoch_id);
-}
-
-/// ⚡ And the next lawful successor is what actually removes them — a mint, not a refusal.
-#[test]
-fn the_next_lawful_successor_takes_them_off() {
+fn one_signed_successor_removes_the_member_and_rekeys() {
     let mut c = a_chain_admitting_carol();
-    let third = provision_at(&mut c.alice, 3, Some(&c.second), vec![c.am.clone()]);
+    let third = provision_under(
+        &mut c.alice,
+        3,
+        Some(&c.second),
+        vec![c.am.clone()],
+        refusing(&["did:plc:carol"]),
+    );
 
     let mut reader = engine("did:plc:reader", 7);
-    accept_under(&mut reader, &c.first, c.readings.clone(), out(&[])).unwrap();
-    accept_under(&mut reader, &c.second, c.readings.clone(), out(&[])).unwrap();
+    accept(&mut reader, &c.first, c.readings.clone()).unwrap();
+    accept(&mut reader, &c.second, c.readings.clone()).unwrap();
+    let accepted = accept(&mut reader, &third, c.readings).unwrap();
 
-    // It adds nobody, so the constraint does not touch it, and Carol is gone from the member set.
-    let accepted = accept_under(&mut reader, &third, c.readings, out(&["did:plc:carol"])).unwrap();
     assert_eq!(accepted.delta.removed, vec!["did:plc:carol".to_string()]);
     assert!(accepted.delta.added.is_empty());
+    assert_eq!(third.policy.excluded, vec!["did:plc:carol".to_string()]);
+    // ⓘ A fresh root, which is what makes the removal mean anything: the commitment is over this
+    // epoch's own key, so two heights cannot share one.
+    assert_ne!(third.epoch_key_commitment, c.second.epoch_key_commitment);
 }
 
-/// ⛔⛔ Fail-closed. A reader that could not establish the rules accepts no admission at all — the
-/// alternative reads *I could not ask* as *nobody is excluded*, which hands an excluded member a
-/// fresh key on the creator's first bad minute.
+/// ⛔⛔ **The rogue's whole move.** The minter is not the creator, the reader is a third party, and
+/// nothing about the record is irregular — it is the ordinary self-admission an `open` door allows.
+/// What refuses it is the candidate's own signed policy, which the rogue inherited and may not touch.
 #[test]
-fn unreadable_rules_stop_an_admission() {
-    let c = a_chain_admitting_carol();
-    let mut reader = engine("did:plc:reader", 7);
-
-    accept_under(
-        &mut reader,
-        &c.first,
-        c.readings.clone(),
-        EngineExclusion::Unreadable,
-    )
-    .unwrap();
-    assert_eq!(
-        accept_under(
-            &mut reader,
-            &c.second,
-            c.readings,
-            EngineExclusion::Unreadable
-        )
-        .expect_err("it admits somebody and the rules could not be read"),
-        EngineError::Invalid("it admits somebody and this channel's rules could not be read")
-    );
-}
-
-/// ⚡ A quiet channel survives an unreachable channel record. Genesis and any epoch that adds
-/// nobody are outside this rule entirely, so reading does not stop when the creator's server does.
-#[test]
-fn unreadable_rules_do_not_stop_reading_a_channel_that_admits_nobody() {
+fn a_rogue_cannot_readmit_by_finding_a_different_minter() {
     let mut c = a_chain_admitting_carol();
-    let third = provision_at(&mut c.alice, 3, Some(&c.second), vec![c.am.clone()]);
-
-    let mut reader = engine("did:plc:reader", 7);
-    accept_under(
-        &mut reader,
-        &c.first,
-        c.readings.clone(),
-        EngineExclusion::Unreadable,
-    )
-    .unwrap();
-    accept_under(&mut reader, &c.second, c.readings.clone(), out(&[])).unwrap();
-    accept_under(&mut reader, &third, c.readings, EngineExclusion::Unreadable).unwrap();
-}
-
-/// ⚠⚠ **History below the bound is replayed, not judged.** A device restoring an account walks the
-/// chain from genesis; if today's exclusion refused the epoch that admitted the person *before* the
-/// creator excluded them, the chain would break at that height and the whole channel would be lost
-/// to enforce one membership decision.
-#[test]
-fn history_below_the_bound_is_replayed_rather_than_judged() {
-    let mut c = a_chain_admitting_carol();
-    // Epoch 3 takes Carol off; epoch 4 puts her back — the readmission the exclusion exists to stop.
-    let third = provision_at(&mut c.alice, 3, Some(&c.second), vec![c.am.clone()]);
-    let fourth = provision_at(
+    let third = provision_under(
         &mut c.alice,
+        3,
+        Some(&c.second),
+        vec![c.am.clone()],
+        refusing(&["did:plc:carol"]),
+    );
+
+    // Carol mints her own arrival at height 4, carrying the rules forward honestly — which is the
+    // only thing she may do with them, and is exactly what refuses her.
+    let hers = try_provision_under(
+        &mut c.carol,
         4,
         Some(&third),
         vec![c.am.clone(), c.cm.clone()],
+        refusing(&["did:plc:carol"]),
     );
-    let (first, second, readings) = (c.first, c.second, c.readings);
+    assert_eq!(
+        hers.expect_err("her own mint publishes rules that refuse her"),
+        EngineError::Invalid("its own rules exclude somebody its own member set contains")
+    );
 
-    // What a device restoring this account knows: Carol is excluded, and the height it is deciding
-    // about starts at 4. Everything below is history it is walking, not judging.
-    let bound = EngineExclusion::Known {
-        excluded: vec!["did:plc:carol".to_string()],
-        binds_from: 4,
-    };
-    let mut restoring = engine("did:plc:restoring", 7);
-    accept_under(&mut restoring, &first, readings.clone(), bound.clone()).unwrap();
-    // ⚡ Epoch 2 admits Carol and is accepted anyway — refusing here would break the chain and lose
-    // the channel, rather than removing one member from it.
-    accept_under(&mut restoring, &second, readings.clone(), bound.clone()).unwrap();
-    accept_under(&mut restoring, &third, readings.clone(), bound.clone()).unwrap();
-    // And the candidate at the bound is judged.
-    assert!(accept_under(&mut restoring, &fourth, readings, bound).is_err());
+    // ⓘ And the positive control: with the exclusion lifted by an authorised policy change, the very
+    // same self-admission is accepted. Without this the assertion above would pass for any reason.
+    let lifted = provision_under(
+        &mut c.alice,
+        4,
+        Some(&third),
+        vec![c.am.clone()],
+        refusing(&[]),
+    );
+    let welcome = provision_under(
+        &mut c.carol,
+        5,
+        Some(&lifted),
+        vec![c.am.clone(), c.cm.clone()],
+        refusing(&[]),
+    );
+    let mut reader = engine("did:plc:reader", 7);
+    for bundle in [&c.first, &c.second, &third, &lifted, &welcome] {
+        accept(&mut reader, bundle, c.readings.clone()).unwrap();
+    }
+    assert_eq!(reader.channel_head(&chan()).unwrap().epoch_number, 5);
 }
 
-/// ⚡ The constraint is applied to **each candidate on its own**, so a contested height is judged
-/// twice rather than once. A rival that admits nobody excluded is accepted; its twin that does is
-/// refused, and the refusal of one says nothing about the other.
+/// ⛔ **Dropping the list is a rules change like any other**, so a member who is not the policy
+/// authority cannot do it — which is what stops the readmission being one hop longer than the
+/// refusal above.
+#[test]
+fn an_ordinary_member_cannot_lift_the_exclusion_to_get_back_in() {
+    let mut c = a_chain_admitting_carol();
+    // ⓘ `mayChangePolicy` defaults to the creator, and Carol is not the creator.
+    let third = provision_under(
+        &mut c.alice,
+        3,
+        Some(&c.second),
+        vec![c.am.clone()],
+        refusing(&["did:plc:carol"]),
+    );
+    let hers = provision_under(
+        &mut c.carol,
+        4,
+        Some(&third),
+        vec![c.am.clone(), c.cm.clone()],
+        refusing(&[]),
+    );
+
+    let mut reader = engine("did:plc:reader", 7);
+    for bundle in [&c.first, &c.second, &third] {
+        accept(&mut reader, bundle, c.readings.clone()).unwrap();
+    }
+    assert_eq!(
+        accept(&mut reader, &hers, c.readings).expect_err("she rewrote rules she does not govern"),
+        EngineError::Invalid("its minter is not allowed to change this channel's rules")
+    );
+}
+
+/// ⚡ **Lifting the refusal admits nobody.** An authorised policy change takes Carol off the list, and
+/// she is still outside: the epoch that lifts it does not name her, and getting back in is a separate
+/// admission through whatever door the channel has.
+#[test]
+fn allowing_them_again_is_not_an_admission() {
+    let mut c = a_chain_admitting_carol();
+    let third = provision_under(
+        &mut c.alice,
+        3,
+        Some(&c.second),
+        vec![c.am.clone()],
+        refusing(&["did:plc:carol"]),
+    );
+    let fourth = provision_under(
+        &mut c.alice,
+        4,
+        Some(&third),
+        vec![c.am.clone()],
+        refusing(&[]),
+    );
+
+    let mut reader = engine("did:plc:reader", 7);
+    for bundle in [&c.first, &c.second, &third, &fourth] {
+        accept(&mut reader, bundle, c.readings.clone()).unwrap();
+    }
+    assert_eq!(reader.channel_head(&chan()).unwrap().epoch_number, 4);
+    assert!(fourth.policy.excluded.is_empty());
+    assert!(!fourth.member_set.iter().any(|m| m.did == "did:plc:carol"));
+}
+
+/// ⛔⛔ **A list under rules that do not sign one is refused, not ignored.** Below
+/// `RULES_VERSION_EXCLUSION` the field is outside the transcript, so whoever hosts the record could
+/// have written it — and quietly dropping it would let a creator believe a kick had happened.
+#[test]
+fn an_unsigned_exclusion_is_refused_rather_than_ignored() {
+    let mut c = a_chain_admitting_carol();
+    let unsigned = EnginePolicy {
+        rules_version: wisy_protocol::policy::RULES_VERSION_EXCLUSION - 1,
+        excluded: vec!["did:plc:carol".to_string()],
+        ..open_policy()
+    };
+    assert_eq!(
+        try_provision_under(
+            &mut c.alice,
+            3,
+            Some(&c.second),
+            vec![c.am.clone()],
+            unsigned
+        )
+        .expect_err("the list would not be covered by the signature"),
+        EngineError::Invalid("it names an excluded list under rules that do not sign one")
+    );
+}
+
+/// ⛔ **And the same for a list written in any order but the canonical one.** Two orderings of one set
+/// are two transcripts and two branch ids; a reader that tidied it would be deciding what the minter
+/// signed.
+#[test]
+fn an_unsorted_or_repeated_list_is_refused() {
+    let mut c = a_chain_admitting_carol();
+    for written in [
+        vec!["did:plc:zed".to_string(), "did:plc:abe".to_string()],
+        vec!["did:plc:abe".to_string(), "did:plc:abe".to_string()],
+    ] {
+        let policy = EnginePolicy {
+            rules_version: wisy_protocol::policy::RULES_VERSION_EXCLUSION,
+            excluded: written,
+            ..open_policy()
+        };
+        assert_eq!(
+            try_provision_under(&mut c.alice, 3, Some(&c.second), vec![c.am.clone()], policy)
+                .expect_err("not the one form this field is signed in"),
+            EngineError::Invalid(
+                "its excluded list is not written in ascending order without repeats"
+            )
+        );
+    }
+}
+
+/// ⛔ **A channel may not be talked back down to rules that do not sign the list.** The version floor
+/// on a chain is monotonic, so once a channel is refusing somebody, *forget how to refuse* is not a
+/// move available to anybody, authorised or not.
+#[test]
+fn the_rules_version_cannot_be_walked_back_after_an_exclusion() {
+    let mut c = a_chain_admitting_carol();
+    let third = provision_under(
+        &mut c.alice,
+        3,
+        Some(&c.second),
+        vec![c.am.clone()],
+        refusing(&["did:plc:carol"]),
+    );
+    let downgraded = provision_under(
+        &mut c.alice,
+        4,
+        Some(&third),
+        vec![c.am.clone()],
+        EnginePolicy {
+            rules_version: wisy_protocol::policy::RULES_VERSION_EXCLUSION - 1,
+            excluded: Vec::new(),
+            ..open_policy()
+        },
+    );
+
+    let mut reader = engine("did:plc:reader", 7);
+    for bundle in [&c.first, &c.second, &third] {
+        accept(&mut reader, bundle, c.readings.clone()).unwrap();
+    }
+    assert_eq!(
+        accept(&mut reader, &downgraded, c.readings)
+            .expect_err("a downgrade of checks this verifier has"),
+        EngineError::Invalid("it moves the channel's rules backwards")
+    );
+}
+
+/// ⚡ **A contested height is judged one candidate at a time**, against each candidate's own policy —
+/// and, unlike the falsified rule, both readers get the same answer for each, because the answer is
+/// in the record.
 #[test]
 fn a_contested_height_is_judged_one_candidate_at_a_time() {
     let mut alice = engine("did:plc:alice", 1);
@@ -249,37 +285,63 @@ fn a_contested_height_is_judged_one_candidate_at_a_time() {
         reading_of(&carol, &cm),
     ];
 
-    let first = provision_at(&mut alice, 1, None, vec![am.clone()]);
-    // ⓘ Two rivals at one height, each minted by the newcomer it carries — the ordinary shape of a
-    // contest under an `open` door, and the only way one engine can produce both.
-    let harmless = provision_at(&mut bob, 2, Some(&first), vec![am.clone(), bm]);
-    let rival = provision_at(&mut carol, 2, Some(&first), vec![am, cm]);
+    let first = provision_under(
+        &mut alice,
+        1,
+        None,
+        vec![am.clone()],
+        refusing(&["did:plc:carol"]),
+    );
+    // Bob arrives lawfully, carrying the rules forward.
+    let harmless = provision_under(
+        &mut bob,
+        2,
+        Some(&first),
+        vec![am.clone(), bm],
+        refusing(&["did:plc:carol"]),
+    );
+    // Carol's rival at the same height cannot be minted at all: her own bundle would refuse her.
+    let rival = try_provision_under(
+        &mut carol,
+        2,
+        Some(&first),
+        vec![am, cm],
+        refusing(&["did:plc:carol"]),
+    );
+    assert!(rival.is_err());
 
     let mut reader = engine("did:plc:reader", 7);
-    accept_under(
-        &mut reader,
-        &first,
-        readings.clone(),
-        out(&["did:plc:carol"]),
-    )
-    .unwrap();
-    accept_under(
-        &mut reader,
-        &harmless,
-        readings.clone(),
-        out(&["did:plc:carol"]),
-    )
-    .unwrap();
-    assert!(accept_under(&mut reader, &rival, readings, out(&["did:plc:carol"])).is_err());
+    accept(&mut reader, &first, readings.clone()).unwrap();
+    accept(&mut reader, &harmless, readings).unwrap();
+    assert!(!reader.channel_head(&chan()).unwrap().contested);
 }
 
-/// An empty exclusion is the protocol exactly as it behaved before D3 — the whole ordinary chain,
-/// admissions and all, accepted unchanged.
+/// ⛔⛔ **The forged-record case, which is the one a minter-side check cannot cover.** An honest
+/// engine will not sign a bundle that refuses its own member — so the attack is a hand-built record,
+/// and the reader has to refuse it on its own.
+#[test]
+fn a_record_that_keeps_somebody_it_refuses_is_refused_by_the_reader() {
+    let mut c = a_chain_admitting_carol();
+    // Minted honestly with nobody excluded, then the list is written in afterwards — which breaks
+    // the signature, and is refused for that first. ⓘ What this pins is the *ordering*: a forger who
+    // re-signs is caught by the coherence rule, and one who does not is caught by the signature.
+    let mut tampered = provision_at(&mut c.alice, 3, Some(&c.second), vec![c.am.clone(), c.cm]);
+    tampered.policy.rules_version = wisy_protocol::policy::RULES_VERSION_EXCLUSION;
+    tampered.policy.excluded = vec!["did:plc:carol".to_string()];
+
+    let mut reader = engine("did:plc:reader", 7);
+    accept(&mut reader, &c.first, c.readings.clone()).unwrap();
+    accept(&mut reader, &c.second, c.readings.clone()).unwrap();
+    assert!(accept(&mut reader, &tampered, c.readings).is_err());
+}
+
+/// An empty exclusion is the protocol exactly as it behaved before any of this — the whole ordinary
+/// chain, admissions and all, accepted unchanged.
 #[test]
 fn an_empty_exclusion_preserves_the_old_behaviour() {
     let c = a_chain_admitting_carol();
     let mut reader = engine("did:plc:reader", 7);
-    accept_under(&mut reader, &c.first, c.readings.clone(), out(&[])).unwrap();
-    let accepted = accept_under(&mut reader, &c.second, c.readings, out(&[])).unwrap();
+    accept(&mut reader, &c.first, c.readings.clone()).unwrap();
+    let accepted = accept(&mut reader, &c.second, c.readings).unwrap();
     assert_eq!(accepted.delta.added, vec!["did:plc:carol".to_string()]);
 }

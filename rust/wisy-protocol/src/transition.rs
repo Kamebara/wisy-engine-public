@@ -44,6 +44,7 @@
 use crate::capability::{
     capability_id, AdmitCapability, AdmitMode, Redemption, CAPABILITY_VERSION, REDEMPTION_VERSION,
 };
+use crate::exclusion;
 use crate::instant::representable;
 use crate::member_set::{MemberSetEntry, Role};
 use crate::policy::{
@@ -412,18 +413,25 @@ pub enum Refusal {
         /// The version the document claims.
         claimed: u16,
     },
-    /// The epoch adds somebody the channel's own rules exclude (D3).
+    /// The epoch's own signed policy refuses somebody its own member set contains (Q32/D3.1).
     ///
-    /// ⚡⚡ **The one refusal here that is about a set the caller supplied**, and it is judged against
-    /// the delta *this* crate computed rather than one the caller worked out. See
-    /// [`crate::exclusion`], which is where the rule and its bounds live.
-    AdmitsAnExcludedMember(String),
-    /// The epoch adds somebody, and the reader could not establish who the channel excludes.
+    /// ⚡⚡ **Nothing the caller supplied is in this answer.** The list and the membership are both
+    /// fields of the one record being judged, which is what makes two readers with different histories
+    /// agree about it. It replaces a pair of refusals — *admits an excluded member*, judged against a
+    /// boundary each reader chose, and *rules unreadable*, which existed only because the list used to
+    /// live on somebody else's server. See [`crate::exclusion`].
+    ExcludedMemberIsInTheSet(String),
+    /// The epoch's excluded list is not written in the one canonical way: strictly ascending.
     ///
-    /// ⚠⚠ **Fail-closed, and its own variant so a surface can say which of the two happened.** *You
-    /// admitted an excluded member* is somebody misbehaving; this is the reader unable to ask, which
-    /// is answered by fetching the channel record again — a distinction a person acts on.
-    ExclusionRulesUnreadable,
+    /// ⚠ Refused rather than sorted. A signed field with two orderings is two transcripts and two
+    /// branch ids, and a reader that tidied it would be deciding what the minter signed.
+    ExclusionNotCanonical,
+    /// The epoch names an excluded list below [`crate::policy::RULES_VERSION_EXCLUSION`], where the
+    /// field is outside the signing transcript.
+    ///
+    /// ⛔ An unsigned denial is one whoever hosts the record could have written. Refused rather than
+    /// ignored, because ignoring it would let a creator believe a kick had taken effect.
+    ExclusionPredatesItsVersion,
 }
 
 impl Refusal {
@@ -515,11 +523,14 @@ impl Refusal {
             Refusal::AdmissionVersionUnsupported { .. } => {
                 "an admission proof is written in a format this build does not read"
             }
-            Refusal::AdmitsAnExcludedMember(_) => {
-                "it admits somebody this channel's own rules exclude"
+            Refusal::ExcludedMemberIsInTheSet(_) => {
+                "its own rules exclude somebody its own member set contains"
             }
-            Refusal::ExclusionRulesUnreadable => {
-                "it admits somebody and this channel's rules could not be read"
+            Refusal::ExclusionNotCanonical => {
+                "its excluded list is not written in ascending order without repeats"
+            }
+            Refusal::ExclusionPredatesItsVersion => {
+                "it names an excluded list under rules that do not sign one"
             }
             Refusal::AdmissionModeMismatch(_) => {
                 "an admission proof is for a different kind of door"
@@ -735,12 +746,16 @@ impl core::fmt::Display for Refusal {
                 f,
                 "{did}'s proof is version {claimed}, which this build does not implement"
             ),
-            Refusal::AdmitsAnExcludedMember(did) => {
-                write!(f, "it admits {did}, whom this channel's rules exclude")
+            Refusal::ExcludedMemberIsInTheSet(did) => {
+                write!(f, "it holds {did}, whom its own signed rules exclude")
             }
-            Refusal::ExclusionRulesUnreadable => write!(
+            Refusal::ExclusionNotCanonical => write!(
                 f,
-                "it admits somebody, and who this channel excludes could not be read"
+                "its excluded list is not ascending and free of repeats, which is the only form it is signed in"
+            ),
+            Refusal::ExclusionPredatesItsVersion => write!(
+                f,
+                "it names an excluded list at a rulesVersion that leaves the list unsigned"
             ),
         }
     }
@@ -991,6 +1006,16 @@ pub fn verify_epoch_transition(
     if rotates {
         the_gate_was_redrawn(policy, next.policy, next.created_at)?;
     }
+
+    // ⚡⚡ **Durable denial, and it reads one record** (Q32/D3.1). The candidate's own signed rules
+    // against the candidate's own signed membership — so a fresh device replaying from genesis, a
+    // device catching up after a week offline and a reader that never left all answer identically,
+    // and nothing about *when* any of them learned anything is an input. ⓘ Authority for the list
+    // itself was settled above, by `mayChangePolicy` on the predecessor, like every other field.
+    exclusion::policy_and_membership_agree(
+        next.policy,
+        &after.keys().cloned().collect::<Vec<_>>(),
+    )?;
 
     // `BTreeMap` iterates in key order, so both lists are already DID-sorted and two clients that
     // agree on the sets agree on the delta byte for byte.
@@ -1517,6 +1542,14 @@ pub fn verify_epoch_genesis(first: &EpochView, creator_did: &str) -> Result<(), 
     if !members.contains_key(creator_did) {
         return Err(Refusal::CreatorNotInGenesis);
     }
+    // ⚡ The same coherence rule as every successor's, and it belongs here for the reason the version
+    // check does: at genesis the policy governing the check *is* the policy being checked. ⓘ A channel
+    // founded refusing its own founder is the one case this catches in practice, and it is a record
+    // nobody should be able to start a chain from.
+    exclusion::policy_and_membership_agree(
+        first.policy,
+        &members.keys().cloned().collect::<Vec<_>>(),
+    )?;
     Ok(())
 }
 

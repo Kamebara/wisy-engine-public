@@ -63,7 +63,7 @@ pub const RULES_VERSION_FLOOR: u16 = 1;
 
 /// The highest `rulesVersion` this build implements. Above it the channel is asking for arithmetic
 /// this engine does not have **yet**, which is the same answer as not having it any more.
-pub const RULES_VERSION_CEILING: u16 = 2;
+pub const RULES_VERSION_CEILING: u16 = 3;
 
 /// The `rulesVersion` at which an `epoch-code` gate **rotates at every epoch** (D32.1j).
 ///
@@ -77,6 +77,25 @@ pub const RULES_VERSION_CEILING: u16 = 2;
 /// rules**, which is the honest unsupported state: its door predates the rule and its creator has to
 /// re-found it. See [`crate::transition::Refusal::GatePredatesTheRotation`].
 pub const RULES_VERSION_ROTATING_GATE: u16 = 2;
+
+/// The `rulesVersion` at which a channel's **exclusion set is a field of this policy** (Q32/D3.1).
+///
+/// ⚡⚡ **A registered successor and not a silent widening, for the reason [`RULES_VERSION_ROTATING_GATE`]
+/// was one.** The excluded set is covered by the signature, so writing it unconditionally would change
+/// the bytes under every signature already published. ⇒ the version that names the arithmetic decides
+/// the shape, [`Policy::excluded`] is outside the transcript below this version, and a channel that has
+/// never adopted it emits and verifies exactly the bytes it always did.
+///
+/// ⚠⚠ **A build that does not implement this refuses such a channel as unsupported, not as corrupt** —
+/// [`RULES_VERSION_CEILING`] is what makes *I do not have this arithmetic* an answer rather than an
+/// approximation, and it is why the whole change needs no dual read anywhere.
+///
+/// ⛔⛔ **Why the set had to move here at all.** D3 put it on the creator's channel record and left the
+/// *boundary* — which heights it governs — to the reader, which made **arrival order durable state**:
+/// two honest readers of the same signed records ended on different canonical heads because one
+/// refreshed a record a second before the other. A policy field has no boundary question: a candidate
+/// is judged by the set **it itself publishes**, which every reader reads off the same bytes.
+pub const RULES_VERSION_EXCLUSION: u16 = 3;
 
 /// How long a rotating gate stands: seven days from the instant of the epoch that minted it.
 ///
@@ -254,6 +273,24 @@ pub struct Policy {
     /// the initial rules, and for nothing else. If they vanish, members keep minting, self-admission
     /// keeps working, and only the rules stop moving.
     pub may_change_policy: Authority,
+    /// The DIDs this epoch's rules refuse: **sorted, unique, and signed with the rest of the policy**
+    /// (Q32/D3.1). Empty below [`RULES_VERSION_EXCLUSION`], where it is outside the transcript.
+    ///
+    /// ⚡⚡ **It governs the member set of the epoch that carries it, not of the next one.** A candidate
+    /// is the one artefact both readers hold in full, so *is this list satisfied* is a question about
+    /// bytes that are already in front of them — no boundary, no lookup, no dependence on the creator's
+    /// server being up, and no way for two honest readers to answer it differently.
+    ///
+    /// ⚡ **Which is not a bundle authorising itself.** *May this list be what it is* is still the
+    /// predecessor's question, answered by [`Policy::may_change_policy`] like every other field. This
+    /// field only adds an **internal coherence** rule: a candidate may not publish rules its own
+    /// membership breaks. ⇒ one signed successor removes somebody and rekeys, and there is no owed
+    /// second step for anybody to forget.
+    ///
+    /// ⚠⚠ **Removing a DID from here admits nobody.** It lifts a refusal and does nothing else — no
+    /// membership is restored, no key is delivered, and the door is still whatever [`Policy::join`]
+    /// says it is.
+    pub excluded: Vec<String>,
 }
 
 impl Policy {
@@ -276,7 +313,18 @@ impl Policy {
             may_mint: Authority::AnyMember,
             may_admit: Authority::AnyMember,
             may_change_policy: Authority::Creator,
+            excluded: Vec::new(),
         }
+    }
+
+    /// Whether [`Policy::excluded`] is written the one way it may be written: **strictly ascending**,
+    /// which is sorted and duplicate-free in a single comparison.
+    ///
+    /// ⚡⚡ **Canonical because it is signed.** Two orderings of one set are two transcripts, two branch
+    /// ids and two answers to *did the rules move* — so the shape is pinned rather than tolerated, and
+    /// a re-sorting reader would be a second implementation of the one thing this field decides.
+    pub fn exclusion_is_canonical(&self) -> bool {
+        self.excluded.windows(2).all(|pair| pair[0] < pair[1])
     }
 }
 

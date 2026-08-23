@@ -344,6 +344,10 @@ pub(super) fn to_policy(p: &EnginePolicy) -> Result<Policy> {
         may_mint: to_authority(&p.may_mint)?,
         may_admit: to_authority(&p.may_admit)?,
         may_change_policy: to_authority(&p.may_change_policy)?,
+        // ⓘ Carried across exactly as read, never sorted or deduplicated here. The one canonical form
+        // is what the minter signed, so tidying it on the way in would verify a transcript nobody
+        // wrote — [`wisy_protocol::exclusion`] refuses the other forms instead.
+        excluded: p.excluded.clone(),
     })
 }
 
@@ -465,6 +469,7 @@ pub fn default_policy() -> EnginePolicy {
         may_mint: Authority::AnyMember.as_wire().to_string(),
         may_admit: Authority::AnyMember.as_wire().to_string(),
         may_change_policy: Authority::Creator.as_wire().to_string(),
+        excluded: Vec::new(),
     }
 }
 

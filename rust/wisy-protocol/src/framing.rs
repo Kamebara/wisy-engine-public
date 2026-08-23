@@ -56,6 +56,16 @@ impl Writer {
             None => self.flag(false),
         }
     }
+    /// A list of texts: its **length first**, then each element as a field.
+    ///
+    /// ⚡ The count is what keeps it injective against whatever follows — without it `["a"]` followed
+    /// by `text("b")` and `["a", "b"]` followed by nothing are the same bytes, which is the collision
+    /// [`Self::text`]'s length prefix removes *within* a field and cannot remove *between* two.
+    pub(crate) fn texts<S: AsRef<str>>(self, items: &[S]) -> Self {
+        items
+            .iter()
+            .fold(self.u64(items.len() as u64), |w, s| w.text(s.as_ref()))
+    }
     pub(crate) fn opt_field(self, b: Option<&[u8]>) -> Self {
         match b {
             Some(v) => self.flag(true).field(v),

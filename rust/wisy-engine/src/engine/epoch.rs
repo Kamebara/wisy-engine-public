@@ -96,6 +96,17 @@ impl Engine {
         };
         let policy = to_policy(&params.policy)?;
 
+        // ⚡⚡ **The minter is held to the rule every reader will apply** (Q32/D3.1). A bundle whose own
+        // signed rules refuse a member of its own signed set is one nobody accepts — so it is refused
+        // *here*, before a root exists and before anything is published, rather than signed and left
+        // for the channel to discover. ⓘ This is also what makes a kick one operation: the caller
+        // writes the exclusion and drops the member in the same mint, or it does not mint.
+        wisy_protocol::exclusion::policy_and_membership_agree(
+            &policy,
+            &member_set.iter().map(|m| m.did.clone()).collect::<Vec<_>>(),
+        )
+        .map_err(refused)?;
+
         let mut wraps: Vec<EngineWrappedKey> = Vec::new();
         let mut snapshot: Vec<EngineDeviceSnapshot> = Vec::new();
         let mut not_wrapped: Vec<EngineNotWrapped> = Vec::new();
@@ -267,7 +278,6 @@ impl Engine {
             next: bundle,
             founded_by,
             resolved,
-            exclusion,
         } = params;
         let bundle = &bundle;
         // ⚡⚡ Which channel this is, and it is not the rkey. The same rkey in another repository is
@@ -474,36 +484,12 @@ impl Engine {
             Some(previous) => check_transition_rule(previous, bundle, &founded_by, &issuer_fps)?,
         };
 
-        // 7a · ⚡⚡ **D3's other half, and the whole of what makes a removal stick.** Leaving somebody
-        // out when minting removes them from exactly one epoch: a removed member's own record still
-        // says `active` and they are no longer in the signed set, which makes them arithmetically
-        // indistinguishable from a newcomer — so the next honest mint by anybody let them back in and
-        // nothing anywhere was wrong. ⓘ Judged against `delta.added`, which this engine computed one
-        // statement above from the two signed member sets; the caller supplies who is excluded and
-        // never who was added. See [`wisy_protocol::exclusion`] for the bounds — an excluded member
-        // already *inside* the head does not invalidate it, and history below the reader's own bound
-        // is replayed rather than judged.
-        //
-        // ⚠ Genesis is untouched: it has no predecessor, so its delta is empty and the founding
-        // membership is the record's own first statement.
-        exclusion::admits_nobody_excluded(
-            bundle.epoch_number,
-            &TransitionDelta {
-                added: delta.added.clone(),
-                removed: Vec::new(),
-            },
-            &match &exclusion {
-                EngineExclusion::Unreadable => exclusion::Exclusion::Unreadable,
-                EngineExclusion::Known {
-                    excluded,
-                    binds_from,
-                } => exclusion::Exclusion::Known {
-                    excluded,
-                    binds_from: *binds_from,
-                },
-            },
-        )
-        .map_err(refused)?;
+        // ⓘ **Durable denial is no longer a step here** (Q32/D3.1). It used to be: the caller handed in
+        // the creator's exclusion list and a boundary saying which heights it governed, and that
+        // boundary was a fact about *this reader's* refresh timing — two honest readers of the same
+        // records ended on different heads. The list is a field of the signed policy now, so
+        // `check_transition_rule` and `verify_epoch_genesis` above answer it from the record itself,
+        // and there is nothing left for a caller to supply or to forget.
 
         // 7b · ⚡⚡ **And the bytes were made by the parties the rule just said they had to be.** The
         // chain rule establishes that a proof exists, says what it must say, names a key its issuer

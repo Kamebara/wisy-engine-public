@@ -37,7 +37,7 @@ use crate::info::{
     epoch_ref_key_info, fork_vote_domain, fork_withdrawal_domain, identity_domain,
     identity_record_id_domain, identity_rotation_domain,
 };
-use crate::policy::{Policy, RULES_VERSION_ROTATING_GATE};
+use crate::policy::{Policy, RULES_VERSION_EXCLUSION, RULES_VERSION_ROTATING_GATE};
 use crate::transition::Admission;
 use wisy_crypto::aead::{self, NONCE_LEN};
 use wisy_crypto::error::{CryptoError, Result};
@@ -282,12 +282,23 @@ fn policy_transcript(w: Writer, p: &Policy) -> Writer {
         return w;
     }
     let s = p.gate.as_ref().and_then(|g| g.secrets.as_ref());
-    w.opt_text(s.map(|s| s.sealed_seed.salt.as_str()))
+    let w = w
+        .opt_text(s.map(|s| s.sealed_seed.salt.as_str()))
         .opt_text(s.map(|s| s.sealed_seed.iv.as_str()))
         .opt_text(s.map(|s| s.sealed_seed.ciphertext.as_str()))
         .opt_text(s.map(|s| s.code.iv.as_str()))
         .opt_text(s.map(|s| s.code.ciphertext.as_str()))
-        .u64(s.map_or(0, |s| s.not_after))
+        .u64(s.map_or(0, |s| s.not_after));
+    // ⚡⚡ **The excluded set, and only from [`RULES_VERSION_EXCLUSION`]** (Q32/D3.1) — the same
+    // compatibility story as the three fields above, for the same reason: this list is what a
+    // signature has to cover for the denial to be durable, so appending it unconditionally would
+    // change the bytes under every signature already published. ⓘ Written as a **count then its
+    // elements**, because a list that ended where the transcript ended could be extended by whoever
+    // hosts the record.
+    if p.rules_version < RULES_VERSION_EXCLUSION {
+        return w;
+    }
+    w.texts(&p.excluded)
 }
 
 /// Sign a protocol-5 epoch-bundle header with the provisioner's Ed25519 key.

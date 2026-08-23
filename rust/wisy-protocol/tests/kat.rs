@@ -612,6 +612,10 @@ struct PolicyVec {
     may_admit: String,
     #[serde(rename = "mayChangePolicy")]
     may_change_policy: String,
+    /// ⓘ Absent in every vector written before the field existed, which is exactly what it means:
+    /// those bundles are at a `rulesVersion` where the list is outside the transcript.
+    #[serde(default)]
+    excluded: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -1463,6 +1467,7 @@ fn policy_of(p: &PolicyVec) -> Policy {
         may_mint: authority_of(&p.may_mint),
         may_admit: authority_of(&p.may_admit),
         may_change_policy: authority_of(&p.may_change_policy),
+        excluded: p.excluded.clone(),
     }
 }
 

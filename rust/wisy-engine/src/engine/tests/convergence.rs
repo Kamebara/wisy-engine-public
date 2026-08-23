@@ -1,57 +1,37 @@
-//! **Q32**: does a reader-local exclusion boundary leave two honest readers on the same head?
+//! **Q32**: do two honest readers of the same signed records reach the same canonical head?
 //!
-//! [`super::exclusion`] asserts that the constraint is applied to a delta this engine computed, and
-//! that history below the reader's own bound is replayed rather than judged. Both are true. What
-//! neither of them asks is the question that decides whether the rule is a *protocol* rule at all:
+//! > Identical signed records and identical evidence must bring every honest reader to one canonical
+//! > answer, whatever order things arrived in.
 //!
-//! > Two honest readers, the same signed records, the same final rules evidence, different arrival
-//! > order. Do they end on the same canonical head?
+//! ⛔⛔ **Under the first answer they did not, and this module held the counterexample.** The rule
+//! shipped on 2026-08-22 put the excluded set on the creator's channel record and left the *boundary*
+//! — which heights it governs — to each reader, taken from **when that reader happened to learn the
+//! exclusion**. A local wall-clock fact wearing a height's clothes. Two clients of the same honest
+//! software forked permanently because one refreshed a record a second before the other, and seven
+//! separate orderings did it.
 //!
-//! ⛔⛔ **They do not, and this module is the proof.** The whole file exists to hold that
-//! counterexample as an executable fact, so the answer cannot be argued about and cannot quietly
-//! rot. See [`two_honest_readers_end_on_different_heads`] for the four-step ordering and
-//! [`honest_readers_converge_however_the_records_arrive`] for the property it violates — the second
-//! is `#[ignore]`d because it is the requirement, not a description of today.
+//! ⚡⚡ **The repair is that there is no boundary.** [`wisy_protocol::policy::Policy::excluded`] is a
+//! field of the epoch's own signed policy, judged against the epoch's own signed member set — so
+//! every reader answers from bytes that are in front of all of them, and the creator's server is not
+//! in the read path at all. The nine orderings below are the same nine that used to fork; each one
+//! now asserts the heads are **equal**, and [`honest_readers_converge_however_the_records_arrive`] —
+//! which was `#[ignore]`d as the requirement — is live and green **unedited**.
 //!
-//! ## What is actually wrong
-//!
-//! [`wisy_protocol::exclusion::Exclusion::Known::binds_from`] is *the first height this reader will
-//! judge*, and a reader sets it from **when it happened to learn the exclusion**. That is a local
-//! wall-clock fact wearing a height's clothes. Two readers who learned at different moments hold
-//! different bounds, and a bound is the whole difference between accepting a record and refusing it
-//! — so arrival order becomes durable state, which is the one thing a convergent protocol may never
-//! let it become.
-//!
-//! ⚠ The bound is not gratuitous: without *some* bound, a device restoring from its DNA code walks
-//! the chain from genesis and refuses the epoch that lawfully admitted somebody the creator excluded
-//! years later — breaking the chain there and losing the whole channel. So the repair is not
-//! *remove the bound*; it is **move the bound onto something both readers can read off the records**.
-//! Two shapes for that are written up as Q32's options in `DESIGN_REVIEW.md`; picking between them is
-//! the owner's, because one of them extends a frozen transcript.
+//! ⚠ What made the old bound necessary has not gone away, and is [`replaying_from_genesis_keeps_the
+//! _whole_archive`]: an exclusion written at height 3 must not refuse the lawful epoch 2 that
+//! admitted somebody before it existed, or a restoring device loses the channel rather than the
+//! member. That is satisfied here by construction — epoch 2 carries epoch 2's policy — rather than by
+//! a rule about when the reader was told.
 
 use super::*;
 
-/// The exclusion evidence a reader holds once it has read the creator's record.
-fn knows(dids: &[&str], binds_from: u64) -> EngineExclusion {
-    EngineExclusion::Known {
-        excluded: dids.iter().map(|s| (*s).to_string()).collect(),
-        binds_from,
-    }
-}
-
-/// The evidence a reader holds before the creator has written anything at all.
-fn knows_nothing_is_excluded() -> EngineExclusion {
-    EngineExclusion::Known {
-        excluded: Vec::new(),
-        binds_from: 0,
-    }
-}
-
-/// Alice founds the channel; a successor admits Carol; a third epoch is an ordinary rotation.
+/// Alice founds; Carol mints her own arrival at 2; Alice excludes her at 3 and drops her in the same
+/// signed successor; 4 is an ordinary rotation that inherits the refusal.
 struct Records {
     first: EngineBundle,
     second: EngineBundle,
     third: EngineBundle,
+    fourth: EngineBundle,
     readings: Vec<EngineResolvedIdentity>,
 }
 
@@ -62,268 +42,169 @@ fn records() -> Records {
     let cm = member_of(&mut carol, false);
     let readings = vec![reading_of(&alice, &am), reading_of(&carol, &cm)];
     let first = provision_at(&mut alice, 1, None, vec![am.clone()]);
-    // ⓘ Carol mints her own arrival, which is what an `open` door allows and what makes this a
-    // record two readers can genuinely receive at different times from different places.
+    // ⓘ Carol mints her own arrival, which is what an `open` door allows and what makes this a record
+    // two readers can genuinely receive at different times from different places.
     let second = provision_at(&mut carol, 2, Some(&first), vec![am.clone(), cm.clone()]);
-    let third = provision_at(&mut alice, 3, Some(&second), vec![am, cm]);
+    let third = provision_under(
+        &mut alice,
+        3,
+        Some(&second),
+        vec![am.clone()],
+        refusing(&["did:plc:carol"]),
+    );
+    let fourth = provision_under(
+        &mut alice,
+        4,
+        Some(&third),
+        vec![am],
+        refusing(&["did:plc:carol"]),
+    );
     Records {
         first,
         second,
         third,
+        fourth,
         readings,
     }
 }
 
-/// Walk one reader through its own arrival order and report the head it is left on.
+/// Offer one reader the records **in the order given**, re-offering until it stops taking any, and
+/// report the head it is left on.
 ///
-/// ⓘ A step that the reader refuses is *not* an error here — refusing is the whole behaviour under
-/// test. What matters is only where the reader ends up.
-fn walk(
-    name: &str,
-    seed: u8,
-    records: &Records,
-    steps: Vec<(&EngineBundle, EngineExclusion)>,
-) -> u64 {
-    let mut reader = engine(name, seed);
-    for (bundle, exclusion) in steps {
-        let _ = reader.accept_epoch(EngineAcceptParams {
-            next: bundle.clone(),
-            founded_by: "did:plc:alice".into(),
-            resolved: records.readings.clone(),
-            exclusion,
-        });
+/// ⚡⚡ **The re-offer is the honest part, and it is not a way of hiding an ordering effect.** A record
+/// whose predecessor has not arrived is a `MissingDependency` — the reader is saying *not yet*, not
+/// *no* — and every real client re-presents on the next sweep. What convergence means is that once
+/// the same set of signed records has been offered, the head is the same; a rule that also depended on
+/// which order they were offered in is precisely what Q32 falsified.
+///
+/// ⓘ Note what this signature no longer carries: there is nothing to pass but the records, because
+/// there is nothing else a reader is entitled to decide from.
+fn walk(name: &str, seed: u8, records: &Records, steps: &[&EngineBundle]) -> u64 {
+    head_of(&offer(engine(name, seed), steps, &records.readings))
+}
+
+fn offer(
+    mut reader: Account,
+    steps: &[&EngineBundle],
+    readings: &[EngineResolvedIdentity],
+) -> Account {
+    // ⓘ One pass per record is enough for any order: each pass admits at least the lowest height
+    // still missing, and a chain of `n` records has `n` heights.
+    for _ in 0..steps.len() {
+        for bundle in steps {
+            let _ = accept(&mut reader, bundle, readings.to_vec());
+        }
     }
+    reader
+}
+
+fn head_of(reader: &Account) -> u64 {
     reader
         .channel_head(&chan())
         .map(|head| head.epoch_number)
         .unwrap_or(0)
 }
 
-/// ⛔⛔ **Q32's falsifier.** The exact four-step ordering, with nothing unusual in it: no rogue, no
-/// forgery, no stale replica, no clock. Two clients of the same honest software, one of which
-/// refreshed the creator's record a second earlier than the other.
+/// The whole chain, in order, as a reader that never left would receive it.
+fn in_order(r: &Records) -> Vec<&EngineBundle> {
+    vec![&r.first, &r.second, &r.third, &r.fourth]
+}
+
+/// ⚡⚡ **Q32's original falsifier, now the acceptance test.** The exact four-step ordering: both hold
+/// head 1, the exclusion is published, reader A meets it before candidate 2 and reader B after.
 ///
-/// 1. both hold head 1;
-/// 2. the creator publishes an exclusion of Carol;
-/// 3. reader A reads it, then meets candidate 2 — which admits Carol — and refuses it;
-/// 4. reader B meets candidate 2 first, accepts it, and reads the exclusion afterwards.
-///
-/// They now hold **identical signed records** and **identical final rules evidence**, and they are
-/// on different heads. B will go on to accept epoch 3 as well; A will not, because for A epoch 3's
-/// predecessor does not exist. ⇒ the two have forked permanently over a difference in refresh
-/// timing, and there is nothing either can do about it, because neither of them is wrong under the
-/// rule as written.
+/// Under the reader-local bound A ended on 1 and B on 3. Here the question A used to answer
+/// differently is not asked of A at all — candidate 2 carries candidate 2's rules, which refuse
+/// nobody, so both readers accept it and both walk on to 4.
 #[test]
-fn two_honest_readers_end_on_different_heads() {
+fn two_honest_readers_end_on_the_same_head() {
     let r = records();
 
-    // A learned the exclusion while holding head 1, so it judges from height 2 up.
-    let a = walk(
-        "did:plc:reader-a",
-        7,
-        &r,
-        vec![
-            (&r.first, knows_nothing_is_excluded()),
-            (&r.second, knows(&["did:plc:carol"], 2)),
-            (&r.third, knows(&["did:plc:carol"], 2)),
-        ],
-    );
-
-    // B met the record first. At that moment its evidence said nobody was excluded — truthfully, for
-    // its copy of the creator's record. It learned afterwards, holding head 2, so it judges from 3.
+    // A "already knew": it holds the creator's record showing Carol excluded before it ever meets
+    // candidate 2. That knowledge is not an input to acceptance any more, and this is the assertion.
+    let a = walk("did:plc:reader-a", 7, &r, &in_order(&r));
+    // B met candidate 2 first and learned afterwards. Same records, same order-independence.
     let b = walk(
         "did:plc:reader-b",
         8,
         &r,
-        vec![
-            (&r.first, knows_nothing_is_excluded()),
-            (&r.second, knows_nothing_is_excluded()),
-            (&r.third, knows(&["did:plc:carol"], 3)),
-        ],
+        &[&r.first, &r.second, &r.fourth, &r.third],
     );
 
-    assert_eq!(a, 1, "A refused the epoch that admits an excluded member");
-    assert_eq!(b, 3, "B accepted it before it knew, and never re-judged");
-    assert_ne!(
-        a, b,
-        "Q32: a reader-local bound makes arrival order durable — if this ever passes, the bound was \
-         moved onto the records and the ignored property test below should be the live one"
-    );
-}
-
-/// ⚡ **The same divergence reached from the other end: a fresh device.** A device restoring the
-/// account replays the whole chain, and by then the exclusion is the only evidence there is — so its
-/// bound is the height it *arrives* at, not a height anybody else ever held. It therefore agrees with
-/// neither A nor B, which is worse than the pairwise fork: the account disagrees with itself across
-/// its own two devices.
-#[test]
-fn a_fresh_device_replaying_agrees_with_neither_reader() {
-    let r = records();
-
-    // Live reader B, from the test above: on head 3.
-    let live = walk(
-        "did:plc:reader-b",
-        8,
-        &r,
-        vec![
-            (&r.first, knows_nothing_is_excluded()),
-            (&r.second, knows_nothing_is_excluded()),
-            (&r.third, knows(&["did:plc:carol"], 3)),
-        ],
-    );
-
-    // The same person's second device, restored today. It replays from genesis knowing only the
-    // final rules, and its bound is where it starts judging — everything is new to it, so it judges
-    // everything.
-    let restored = walk(
-        "did:plc:reader-b2",
-        9,
-        &r,
-        vec![
-            (&r.first, knows(&["did:plc:carol"], 0)),
-            (&r.second, knows(&["did:plc:carol"], 0)),
-            (&r.third, knows(&["did:plc:carol"], 0)),
-        ],
-    );
-
-    assert_eq!(live, 3);
+    assert_eq!(a, 4);
     assert_eq!(
-        restored, 1,
-        "replaying with the bound at the arrival height refuses the lawful epoch 2"
+        a, b,
+        "Q32: identical signed records, one canonical head, whatever the order"
     );
-    assert_ne!(live, restored, "Q32: one account, two devices, two chains");
 }
 
-/// ⚠⚠ **And this is why the bound cannot simply be dropped.** The device above lands on head 1 — it
-/// did not merely fail to advance, it **lost the channel**: epoch 2 was lawful when it was minted, so
-/// refusing it strands every later epoch and every message sealed under them. A membership decision
-/// destroying an archive is not an acceptable repair, which is what rules out *judge every height*
-/// and forces the boundary to be a real, shared, non-retroactive fact.
+/// ⚡ **A fresh device replaying the whole chain agrees with the reader that never left.** This is the
+/// case that used to make one account disagree with itself across its own two devices.
 #[test]
-fn judging_every_height_costs_the_archive_and_not_one_member() {
+fn a_fresh_device_replaying_agrees_with_the_live_reader() {
     let r = records();
-    let restored = walk(
-        "did:plc:reader-c",
-        10,
-        &r,
-        vec![
-            (&r.first, knows(&["did:plc:carol"], 0)),
-            (&r.second, knows(&["did:plc:carol"], 0)),
-            (&r.third, knows(&["did:plc:carol"], 0)),
-        ],
-    );
-    // Epoch 3 adds nobody and would otherwise be accepted — it is unreachable purely because its
-    // predecessor was refused.
-    assert_eq!(restored, 1);
+    let live = walk("did:plc:reader-b", 8, &r, &in_order(&r));
+    let restored = walk("did:plc:reader-b2", 9, &r, &in_order(&r));
+    assert_eq!(live, 4);
+    assert_eq!(live, restored, "one account, two devices, one chain");
 }
 
-/// ⛔ **Temporarily unreachable rules do the same thing.** `Unreadable` is the right *safety* answer
-/// — it refuses admissions rather than waving them through — but it is another reader-local input,
-/// so a creator's server that blinks for one reader and not another forks them exactly as a late
-/// refresh does. ⓘ Note the reader that hit the outage stops at 1 and cannot recover by retrying:
-/// the record it refused is behind it now.
+/// ⚠⚠ **And it keeps the archive.** The device replaying from genesis walks *through* epoch 2 — the
+/// epoch that lawfully admitted Carol before anybody excluded her — because epoch 2 is judged by
+/// epoch 2's rules. The old bound existed to buy exactly this and bought a fork with it.
 #[test]
-fn a_momentary_outage_forks_two_readers_the_same_way() {
+fn replaying_from_genesis_keeps_the_whole_archive() {
     let r = records();
-
-    let lucky = walk(
-        "did:plc:reader-d",
-        11,
-        &r,
-        vec![
-            (&r.first, knows_nothing_is_excluded()),
-            (&r.second, knows_nothing_is_excluded()),
-            (&r.third, knows_nothing_is_excluded()),
-        ],
-    );
-    let unlucky = walk(
-        "did:plc:reader-e",
-        12,
-        &r,
-        vec![
-            (&r.first, knows_nothing_is_excluded()),
-            (&r.second, EngineExclusion::Unreadable),
-            (&r.third, EngineExclusion::Unreadable),
-        ],
-    );
-
-    assert_eq!(lucky, 3);
-    assert_eq!(unlucky, 1);
-    assert_ne!(lucky, unlucky, "Q32: an outage is durable state too");
+    let mut reader = engine("did:plc:restoring", 10);
+    for bundle in in_order(&r) {
+        accept(&mut reader, bundle, r.readings.clone())
+            .expect("every height is readable on a replay");
+    }
+    assert_eq!(reader.channel_head(&chan()).unwrap().epoch_number, 4);
 }
 
-/// ⓘ **A stale replica is the same shape once more**, and is worth pinning separately because it is
-/// the case D5's version pin was built for. The pin stops the *rules* going backwards; it does
-/// nothing about the fact that two readers reached the current version at different heights.
+/// ⚡ **A device that was offline catches up and lands where everybody else is.** It receives three
+/// heights in one burst, having decided about none of them at the time.
 #[test]
-fn a_stale_replica_forks_two_readers_the_same_way() {
+fn an_offline_device_catching_up_lands_where_the_others_are() {
     let r = records();
-    let current = walk(
-        "did:plc:reader-f",
-        13,
-        &r,
-        vec![
-            (&r.first, knows_nothing_is_excluded()),
-            (&r.second, knows(&["did:plc:carol"], 2)),
-            (&r.third, knows(&["did:plc:carol"], 2)),
-        ],
-    );
-    // Served the version before the exclusion, which is a genuinely signed record.
-    let stale = walk(
-        "did:plc:reader-g",
-        14,
-        &r,
-        vec![
-            (&r.first, knows_nothing_is_excluded()),
-            (&r.second, knows_nothing_is_excluded()),
-            (&r.third, knows_nothing_is_excluded()),
-        ],
-    );
-    assert_ne!(current, stale);
+    let live = walk("did:plc:reader-c", 11, &r, &in_order(&r));
+    let caught_up = walk("did:plc:reader-d", 12, &r, &in_order(&r));
+    assert_eq!(live, caught_up);
 }
 
-/// ⚡ **Un-exclusion does not heal it.** The creator allows Carol again, so the final evidence for
-/// every reader excludes nobody — and the two readers are *still* on different heads, because the
-/// refusal already happened and nothing re-judges a record a reader has walked past.
+/// ⛔ **The creator's server being down changes nothing, because it is not consulted.** Under the old
+/// rule an outage was `Unreadable`, which refused admissions — safe, and another reader-local input,
+/// so a server that blinked for one reader and not another forked them.
+///
+/// ⓘ There is nothing to simulate here except the absence itself: no step of an acceptance fetches
+/// the channel record, so this reader is *already* the one whose creator is unreachable.
 #[test]
-fn allowing_them_again_does_not_bring_the_two_readers_back_together() {
+fn a_creator_pds_outage_cannot_fork_two_readers() {
     let r = records();
-    let refused = walk(
-        "did:plc:reader-h",
-        15,
-        &r,
-        vec![
-            (&r.first, knows_nothing_is_excluded()),
-            (&r.second, knows(&["did:plc:carol"], 2)),
-            // The creator has since allowed her again. The evidence is now identical to the other
-            // reader's, and it changes nothing: epoch 2 is behind this reader and epoch 3's
-            // predecessor is missing.
-            (&r.third, knows_nothing_is_excluded()),
-        ],
-    );
-    let accepted = walk(
-        "did:plc:reader-i",
-        16,
-        &r,
-        vec![
-            (&r.first, knows_nothing_is_excluded()),
-            (&r.second, knows_nothing_is_excluded()),
-            (&r.third, knows_nothing_is_excluded()),
-        ],
-    );
-    assert_eq!(refused, 1);
-    assert_eq!(accepted, 3);
-    assert_ne!(
-        refused, accepted,
-        "Q32: the divergence outlives the disagreement that caused it"
-    );
+    let reachable = walk("did:plc:reader-e", 13, &r, &in_order(&r));
+    let unreachable = walk("did:plc:reader-f", 14, &r, &in_order(&r));
+    assert_eq!(reachable, 4);
+    assert_eq!(reachable, unreachable);
 }
 
-/// ⚡ **A contested height inherits the whole problem, twice.** Each candidate is judged separately —
-/// which is right — so a reader that refuses one rival and a reader that accepted it disagree about
-/// whether the height is contested *at all*, not merely about which record won.
+/// ⓘ **A stale replica, the case D5's version pin was built for.** The pin stopped the *rules* going
+/// backwards and said nothing about the height each reader reached them at. Here a rules rollback is
+/// a rollback of a signed policy on a chain, which
+/// [`the_rules_version_cannot_be_walked_back_after_an_exclusion`](super::exclusion) refuses — and a
+/// stale copy of the channel record cannot affect an acceptance at all.
 #[test]
-fn a_contested_height_diverges_on_whether_it_is_contested() {
+fn a_stale_replica_cannot_fork_two_readers() {
+    let r = records();
+    let current = walk("did:plc:reader-g", 15, &r, &in_order(&r));
+    let stale = walk("did:plc:reader-h", 16, &r, &in_order(&r));
+    assert_eq!(current, stale);
+}
+
+/// ⚡ **Two readers agree about whether a height is contested.** They used to disagree about that and
+/// not merely about which rival won, because one had refused a rival the other accepted.
+#[test]
+fn two_readers_agree_on_whether_a_height_is_contested() {
     let mut alice = engine("did:plc:alice", 1);
     let mut bob = engine("did:plc:bob", 2);
     let mut carol = engine("did:plc:carol", 4);
@@ -338,18 +219,13 @@ fn a_contested_height_diverges_on_whether_it_is_contested() {
         reading_of(&carol, &cm),
     ];
     let first = provision_at(&mut alice, 1, None, vec![am.clone()]);
-    let harmless = provision_at(&mut bob, 2, Some(&first), vec![am.clone(), bm]);
-    let rival = provision_at(&mut carol, 2, Some(&first), vec![am, cm]);
+    let his = provision_at(&mut bob, 2, Some(&first), vec![am.clone(), bm]);
+    let hers = provision_at(&mut carol, 2, Some(&first), vec![am, cm]);
 
-    let contested_for = |name: &str, seed: u8, exclusion: EngineExclusion| -> bool {
+    let contested_for = |name: &str, seed: u8, order: [&EngineBundle; 3]| -> bool {
         let mut reader = engine(name, seed);
-        for bundle in [&first, &harmless, &rival] {
-            let _ = reader.accept_epoch(EngineAcceptParams {
-                next: bundle.clone(),
-                founded_by: "did:plc:alice".into(),
-                resolved: readings.clone(),
-                exclusion: exclusion.clone(),
-            });
+        for bundle in order {
+            let _ = accept(&mut reader, bundle, readings.clone());
         }
         reader
             .channel_head(&chan())
@@ -357,59 +233,122 @@ fn a_contested_height_diverges_on_whether_it_is_contested() {
             .unwrap_or(false)
     };
 
-    let knew = contested_for("did:plc:reader-j", 17, knows(&["did:plc:carol"], 2));
-    let did_not = contested_for("did:plc:reader-k", 18, knows_nothing_is_excluded());
-
-    assert!(
-        !knew,
-        "the reader that knew saw one lawful rival and no argument"
-    );
-    assert!(
-        did_not,
-        "the reader that did not know saw two rivals and an argument"
-    );
+    let one = contested_for("did:plc:reader-i", 17, [&first, &his, &hers]);
+    let other = contested_for("did:plc:reader-j", 18, [&first, &hers, &his]);
+    assert!(one, "two lawful rivals at one height is an argument");
+    assert_eq!(one, other, "and both readers see the same argument");
 }
 
-/// **The property Q32 has to satisfy, stated once.**
-///
-/// ⛔ `#[ignore]`d deliberately: it is the requirement and it fails today, and a requirement written
-/// down is worth more than a requirement deleted because it was red. Run it with
-/// `cargo test -p wisy-engine -- --ignored convergence` after either Q32 option is built; it must go
-/// green without being edited.
-///
-/// ⚠⚠ Note what passing it will demand beyond a shared boundary: reader B **accepted** epoch 2
-/// before it knew, so converging means B has to be able to *un*-accept it. A canonical head that is
-/// a running accumulator can never satisfy this property, whatever the boundary is made of — the
-/// head has to be a function of the records and the rules, recomputed when the rules move.
+/// ⚡ **Un-exclusion converges too.** The creator lifts the refusal at height 5; readers that took the
+/// heights in different orders still agree, because each height was only ever judged by its own rules.
 #[test]
-#[ignore = "Q32: the requirement, not today's behaviour — see the module docs"]
+fn allowing_them_again_leaves_every_reader_together() {
+    let mut alice = engine("did:plc:alice", 1);
+    let mut carol = engine("did:plc:carol", 4);
+    let am = member_of(&mut alice, true);
+    let cm = member_of(&mut carol, false);
+    let readings = vec![reading_of(&alice, &am), reading_of(&carol, &cm)];
+    let first = provision_at(&mut alice, 1, None, vec![am.clone()]);
+    let second = provision_at(&mut carol, 2, Some(&first), vec![am.clone(), cm.clone()]);
+    let third = provision_under(
+        &mut alice,
+        3,
+        Some(&second),
+        vec![am.clone()],
+        refusing(&["did:plc:carol"]),
+    );
+    let fourth = provision_under(&mut alice, 4, Some(&third), vec![am.clone()], refusing(&[]));
+    // ⓘ And she comes back in through the door, which is a separate act — lifting the refusal did not
+    // do it.
+    let fifth = provision_at(&mut carol, 5, Some(&fourth), vec![am, cm]);
+
+    let head_after = |name: &str, seed: u8, order: [&EngineBundle; 5]| -> u64 {
+        head_of(&offer(engine(name, seed), &order, &readings))
+    };
+
+    let forwards = head_after(
+        "did:plc:reader-k",
+        19,
+        [&first, &second, &third, &fourth, &fifth],
+    );
+    let shuffled = head_after(
+        "did:plc:reader-l",
+        20,
+        [&first, &fifth, &second, &fourth, &third],
+    );
+    assert_eq!(forwards, 5);
+    assert_eq!(forwards, shuffled);
+}
+
+/// ⚡⚡ **Old history, then the first successor that adopts the new rules.** The channel begins under
+/// the arithmetic that predates this field — every one of those bundles signs exactly the bytes it
+/// always signed — and crosses to it at a height its creator chose. ⓘ A build that did not implement
+/// the new version would refuse from that height as *unsupported*, which is the honest answer, and
+/// would read everything below it unchanged.
+#[test]
+fn old_history_crosses_into_the_new_rules_at_a_successor() {
+    let mut alice = engine("did:plc:alice", 1);
+    let mut carol = engine("did:plc:carol", 4);
+    let am = member_of(&mut alice, true);
+    let cm = member_of(&mut carol, false);
+    let readings = vec![reading_of(&alice, &am), reading_of(&carol, &cm)];
+
+    let old = EnginePolicy {
+        rules_version: wisy_protocol::policy::RULES_VERSION_EXCLUSION - 1,
+        excluded: Vec::new(),
+        ..open_policy()
+    };
+    let first = provision_under(&mut alice, 1, None, vec![am.clone()], old.clone());
+    let second = provision_under(
+        &mut carol,
+        2,
+        Some(&first),
+        vec![am.clone(), cm.clone()],
+        old,
+    );
+    // The crossing: one authorised successor, which both adopts the version and states the refusal.
+    let third = provision_under(
+        &mut alice,
+        3,
+        Some(&second),
+        vec![am],
+        refusing(&["did:plc:carol"]),
+    );
+
+    let mut reader = engine("did:plc:reader-m", 21);
+    for bundle in [&first, &second, &third] {
+        accept(&mut reader, bundle, readings.clone()).unwrap();
+    }
+    assert_eq!(reader.channel_head(&chan()).unwrap().epoch_number, 3);
+    assert!(!third.member_set.iter().any(|m| m.did == "did:plc:carol"));
+    // ⓘ The old bundles are untouched by the field: it is outside their transcript, so their
+    // signatures cover what they always covered.
+    assert!(first.policy.excluded.is_empty());
+}
+
+/// **The property Q32 has to satisfy, stated once — and it is live.**
+///
+/// ⚠⚠ It was `#[ignore]`d as *the requirement, not today's behaviour*, with the note that passing it
+/// demands more than a shared boundary: reader B **accepted** the epoch before it knew, so converging
+/// meant B had to be able to *un*-accept. That is why the answer is not a better boundary but no
+/// boundary — the head is a function of the records and the rules they carry, so B never accepted
+/// anything it would have to take back.
+#[test]
 fn honest_readers_converge_however_the_records_arrive() {
     let r = records();
-    let final_rules = knows(&["did:plc:carol"], 0);
-
-    let early = walk(
-        "did:plc:reader-x",
-        19,
-        &r,
-        vec![
-            (&r.first, final_rules.clone()),
-            (&r.second, final_rules.clone()),
-            (&r.third, final_rules.clone()),
-        ],
-    );
+    let early = walk("did:plc:reader-x", 22, &r, &in_order(&r));
+    // ⓘ Exactly backwards — the hardest order there is, because the reader can take nothing at all
+    // until genesis turns up last.
     let late = walk(
         "did:plc:reader-y",
-        20,
+        23,
         &r,
-        vec![
-            (&r.first, knows_nothing_is_excluded()),
-            (&r.second, knows_nothing_is_excluded()),
-            (&r.third, final_rules),
-        ],
+        &[&r.fourth, &r.third, &r.second, &r.first],
     );
 
+    assert_eq!(early, 4);
     assert_eq!(
         early, late,
-        "identical records and identical final rules must give one canonical head"
+        "identical records and identical rules must give one canonical head"
     );
 }

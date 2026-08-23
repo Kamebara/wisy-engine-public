@@ -517,7 +517,6 @@ fn an_identity_this_engine_anchored_holds_in_every_channel() {
             next: hers,
             founded_by: "did:plc:mallory".into(),
             resolved: vec![reading_of(&mallory, &mm), forged_reading, bobs],
-            exclusion: EngineExclusion::nobody(),
         })
         .err(),
         Some(EngineError::Invalid(
@@ -537,7 +536,6 @@ fn accept_elsewhere(
         next: bundle.clone(),
         founded_by: founder.into(),
         resolved,
-        exclusion: EngineExclusion::nobody(),
     })
 }
 
@@ -689,7 +687,6 @@ fn a_retired_signing_key_no_longer_advances_a_chain_the_rotation_never_reached()
             next: stolen,
             founded_by: "did:plc:mallory".into(),
             resolved: vec![reading_of(&mallory, &mm), reading_of(&alice, &am), bobs],
-            exclusion: EngineExclusion::nobody(),
         })
         .err();
     assert_eq!(

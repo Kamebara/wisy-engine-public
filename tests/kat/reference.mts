@@ -225,8 +225,14 @@ async function admissionsDigest(exhibits: Exhibit[]): Promise<string> {
 // key are different bytes.
 type PolicyFields = {
   rulesVersion: number; join: string;
-  gate: { kind: string; verifyKey: string } | null;
+  gate: { kind: string; verifyKey: string; secrets?: GateSecretFields | null } | null;
   mayMint: string; mayAdmit: string; mayChangePolicy: string;
+  excluded?: string[];
+};
+type GateSecretFields = {
+  sealedSeed: { salt: string; iv: string; ciphertext: string };
+  code: { iv: string; ciphertext: string };
+  notAfter: number;
 };
 type HeaderFields = {
   protocolVersion: number; channelId: string; epochId: string; epochNumber: number;
@@ -247,8 +253,33 @@ const epochBundleTranscript = (h: HeaderFields): Uint8Array =>
     optText(h.policy.gate ? h.policy.gate.kind : null),
     optText(h.policy.gate ? h.policy.gate.verifyKey : null),
     text(h.policy.mayMint), text(h.policy.mayAdmit), text(h.policy.mayChangePolicy),
+    policyTail(h.policy),
     text(h.deviceWrapsDigest), text(h.deviceClaimsDigest), text(h.admissionsDigest),
   );
+
+// ⚡⚡ The two VERSION-GATED tails, and they are the whole compatibility story of this transcript.
+// Each was added by a `rulesVersion` that also names the arithmetic it belongs to, so a channel below
+// that version emits exactly the bytes it always emitted and every signature already published still
+// verifies. ⇒ the version is read first and decides the shape; it is not a flag beside the fields.
+//
+//   >= 2  the rotating gate's two envelopes and its derived window (D32.1j)
+//   >= 3  the excluded set, written as a COUNT then its elements, so a list cannot be extended by
+//         whoever hosts the record (Q32/D3.1)
+function policyTail(p: PolicyFields): Uint8Array {
+  if (p.rulesVersion < 2) return new Uint8Array();
+  const s = p.gate?.secrets ?? null;
+  const gate = concat(
+    optText(s ? s.sealedSeed.salt : null),
+    optText(s ? s.sealedSeed.iv : null),
+    optText(s ? s.sealedSeed.ciphertext : null),
+    optText(s ? s.code.iv : null),
+    optText(s ? s.code.ciphertext : null),
+    u64(s ? s.notAfter : 0),
+  );
+  if (p.rulesVersion < 3) return gate;
+  const excluded = p.excluded ?? [];
+  return concat(gate, u64(excluded.length), ...excluded.map(text));
+}
 
 // The member-set snapshot is not a label either — it is a signing transcript, hashed rather than fed to
 // a KDF — but it is built with the same encoder: the domain, the count, then a did and a role per entry.

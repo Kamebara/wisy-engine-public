@@ -94,7 +94,6 @@ fn a_wrap_opens_wherever_the_record_was_served_from() {
             next: bundle.clone(),
             founded_by: "did:plc:alice".into(),
             resolved: readings.clone(),
-            exclusion: EngineExclusion::nobody(),
         })
         .unwrap();
     assert!(accepted.held);
@@ -529,7 +528,6 @@ fn the_founder_anchor_is_the_channels_name_and_not_a_field_to_re_state() {
             next: second,
             founded_by: "did:plc:eve".into(),
             resolved: readings,
-            exclusion: EngineExclusion::nobody(),
         })
         .err(),
         Some(EngineError::MissingDependency(

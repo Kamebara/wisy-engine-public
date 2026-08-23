@@ -2,8 +2,8 @@
 //!
 //! [`crate::transition`] answers *is this epoch the chain's next height, and was its minter entitled
 //! to mint it*. It deliberately does not answer *should this person be in it* — see
-//! [`TransitionDelta::removed`], which is reported and never validated, because this layer cannot
-//! tell a confirmed departure from a server that was down for a second.
+//! [`crate::transition::TransitionDelta::removed`], which is reported and never validated, because
+//! that layer cannot tell a confirmed departure from a server that was down for a second.
 //!
 //! ⛔⛔ **That asymmetry had a hole on the other side.** A removal is expressed by *omitting* somebody
 //! from the next member set, and every reader accepts an omission. So taking a member off a roster
@@ -12,248 +12,175 @@
 //! no longer in the signed set — which makes them **arithmetically indistinguishable from a
 //! newcomer**. The next honest mint let them straight back in, and nothing anywhere was wrong.
 //!
-//! ⇒ D3: the channel's creator names excluded DIDs on the channel record — a record only they can
-//! write, in their own repository, so the denial is durable with no new record type and no new
-//! signal. This module is the half a **reader** enforces: a candidate epoch that *adds* an excluded
-//! DID is refused, so a rogue or out-of-date minter cannot readmit somebody by choosing a different
-//! client. The other half — leaving them out when minting — is the writer's, and both now stand on
-//! the one set.
+//! ## ⛔⛔ Where the set lives, and why it moved — Q32
 //!
-//! ⚡⚡ **It is judged against the delta the transition rule computed, never against a set the caller
-//! worked out.** Who an epoch adds is `next.memberSet − previous.memberSet`, and a caller that
-//! computed it itself would be a second implementation of the one thing this crate exists to compute
-//! — and one an attacker only has to find a disagreement with.
+//! D3 put it on the **creator's channel record**: a record only they can write, in their own
+//! repository, so the denial was durable with no new record type. What that shape could not answer is
+//! *which heights the list governs*. The answer shipped was reader-local — the first height each
+//! reader happened to learn the exclusion at — and it is **falsified**:
+//!
+//! ⇒ **a reader-local bound makes arrival order durable state.** Two honest readers, the same signed
+//! records, the same final rules evidence, and **different canonical heads**, because one refreshed a
+//! record a second before the other. Seven orderings forked; an eighth showed that simply judging
+//! every height costs the *archive* rather than one member, because a replaying device would refuse
+//! the epoch that lawfully admitted somebody before the exclusion existed and lose everything above
+//! it. ⓘ `wisy_engine::engine::tests::convergence` still holds the whole counterexample, now as the
+//! acceptance test this rule passes.
+//!
+//! ⚡⚡ **So the set is a field of the signed policy** ([`crate::policy::Policy::excluded`],
+//! [`crate::policy::RULES_VERSION_EXCLUSION`]) and the boundary question does not exist. A candidate
+//! is judged by the exclusion set **it itself publishes**, over the member set **it itself results
+//! in** — both inside one artefact, both under one signature, both in front of every reader that has
+//! the record at all. There is nothing left for arrival order, a cache, a device's age, a creator's
+//! server or a replay direction to be an input to.
+//!
+//! ## What this costs, stated
+//!
+//! - **A kick is a mint.** One signed successor removes the member, publishes the rules that refuse
+//!   them and draws a fresh root — removal and rekey in one transition, with no owed second step for
+//!   anybody to forget or for a surface to lie about.
+//! - **Only a policy authority may do it.** Adding *or* removing a DID here is a policy change like
+//!   any other, so it is [`crate::policy::Policy::may_change_policy`] that governs it, measured on
+//!   the **predecessor**. An ordinary rotation carries the list forward unchanged or it is refused as
+//!   a rules change nobody authorised.
+//! - **Past epochs stay valid.** Each was judged against the policy it carried. A list written at
+//!   height 9 says nothing about height 4, which is what makes a full replay from genesis land on the
+//!   same head as a live reader that never left.
 //!
 //! ## Two things it deliberately is not
 //!
-//! - **Not a verdict on the head.** An excluded member already inside the current member set does
-//!   *not* invalidate that epoch. They arrived when the rules allowed it, or before the exclusion was
-//!   written; refusing the head over it would take the whole channel away from everybody to punish
-//!   one person. What their presence means is that a rotation is **owed** — see
-//!   [`rotation_owed_for`] — and the answer is the next mint, not a refusal.
-//! - **Not retroactive.** [`Exclusion::Known::binds_from`] is the epoch number the reader first knew
-//!   the exclusion at, and everything below it is history this reader is replaying rather than
-//!   deciding about. ⚠⚠ Without that bound a device restoring an account would refuse the very epoch
-//!   that admitted the person the creator excluded *later*, break the chain at that height, and lose
-//!   the channel — a rule that destroys the archive to enforce a membership decision.
-//!
-//! ## ⛔⛔ The bound is reader-local, and that is falsified — Q32
-//!
-//! `binds_from` was reader-local **on purpose**, on the reasoning that dating the exclusion on the
-//! record would let a creator name a past height and revoke a chain everybody had accepted. That
-//! reasoning still stands against *creator-dated* boundaries. It does not rescue this one.
-//!
-//! ⇒ **A reader-local bound makes arrival order durable state**, and
-//! `wisy_engine::engine::tests::convergence` holds the executable counterexample: two honest readers
-//! of the same honest software, the same signed records and the same final rules evidence, ending on
-//! **different canonical heads** because one refreshed the creator's record a second before the
-//! other. Seven orderings fork — a late refresh, a fresh device replaying, a one-minute outage, a
-//! stale replica, a contested height, and an un-exclusion that heals none of it.
-//!
-//! ⚠ So this module's rule is sound about *what* to refuse and unsettled about *from where*. The
-//! boundary has to become something both readers read off the records; the two shapes for that are
-//! Q32's options in `DESIGN_REVIEW.md`, and choosing between them is the owner's because one extends
-//! a frozen transcript. ⛔ Until then nothing downstream should treat `binds_from` as a settled
-//! protocol input — see `wisy-web`, which deliberately does not pass this constraint yet.
-//!
-//! ## Unreadable is not permissive
-//!
-//! [`Exclusion::Unreadable`] refuses **any** epoch that adds anybody. A reader that treated *I could
-//! not ask* as *nobody is excluded* would hand an excluded member a fresh key on the creator's first
-//! bad minute, which is precisely the minute an attacker arranges. ⓘ It still accepts epochs that add
-//! nobody, so ordinary reading of a quiet channel survives an unreachable channel record.
+//! - **Not an admission.** Taking a DID *out* of the list lifts a refusal and does nothing else: no
+//!   membership is restored, no key is delivered, and the door is still whatever `join` says.
+//! - **Not retroactive.** Nothing here reaches an epoch that already exists. The list governs the
+//!   epoch carrying it and every successor that inherits it, and history below is replayed rather
+//!   than re-judged — the same protection the falsified bound was reaching for, obtained from the
+//!   records instead of from the reader's clock.
 
-use crate::transition::{Refusal, TransitionDelta};
+use crate::policy::{Policy, RULES_VERSION_EXCLUSION};
+use crate::transition::Refusal;
 
-/// What a reader established about a channel's exclusion rules, and the authority it is judged by.
+/// Whether an epoch's own policy is consistent with its own membership.
 ///
-/// ⚠⚠ **There is no `None`.** An absent constraint would be a field a caller can forget, and a
-/// forgotten security rule reads exactly like a satisfied one — so the *unreadable* case is a value
-/// a caller has to state, and stating it is a refusal rather than a pass.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Exclusion<'a> {
-    /// The reader read the channel's rules, or holds a pinned copy of them.
-    Known {
-        /// The DIDs the channel's creator excludes.
-        excluded: &'a [String],
-        /// The first epoch number this reader will judge. Epochs below it are replayed history.
-        binds_from: u64,
-    },
-    /// The reader could not establish the rules at all.
-    Unreadable,
-}
-
-impl Exclusion<'_> {
-    /// The empty constraint: rules read, and they exclude nobody.
-    ///
-    /// ⓘ Behaviourally identical to the protocol before this rule existed, which is what makes it the
-    /// right value for a channel whose creator has never excluded anyone.
-    pub const NOBODY: Exclusion<'static> = Exclusion::Known {
-        excluded: &[],
-        binds_from: 0,
-    };
-}
-
-/// Whether one transition may be accepted, given what its reader knows about who is excluded.
+/// ⚡ The whole of the reader's half of D3, and it takes **one epoch** — the candidate. `member_dids`
+/// is that epoch's resulting member set, and `policy` is the policy it publishes.
 ///
-/// `next_number` is the candidate's own epoch number, and `delta` is what
-/// [`crate::transition::verify_epoch_transition`] computed for it — the caller passes the value it
-/// got back, not one of its own.
-pub fn admits_nobody_excluded(
-    next_number: u64,
-    delta: &TransitionDelta,
-    exclusion: &Exclusion,
-) -> Result<(), Refusal> {
-    // ⓘ An epoch that adds nobody cannot admit anybody, so it is out of this rule's reach entirely —
-    // including under `Unreadable`. A rotation, a departure and an ordinary re-key all land here.
-    if delta.added.is_empty() {
+/// ⚠⚠ *Remains in* and *is added to* are the same refusal here, deliberately. The distinction needed a
+/// predecessor to compute a delta against, and a rule that needed one would be a rule two readers
+/// could hold different predecessors for at a contested height.
+pub fn policy_and_membership_agree(policy: &Policy, member_dids: &[String]) -> Result<(), Refusal> {
+    if policy.excluded.is_empty() {
         return Ok(());
     }
-    match exclusion {
-        Exclusion::Unreadable => Err(Refusal::ExclusionRulesUnreadable),
-        Exclusion::Known {
-            excluded,
-            binds_from,
-        } => {
-            if next_number < *binds_from {
-                return Ok(());
-            }
-            match delta.added.iter().find(|did| excluded.contains(did)) {
-                // ⓘ The first in sorted order, deterministically — the delta is sorted, so two readers
-                // refusing the same record name the same person.
-                Some(did) => Err(Refusal::AdmitsAnExcludedMember(did.clone())),
-                None => Ok(()),
-            }
-        }
+    // ⛔ A list below the version that puts it in the transcript is a list **nobody signed** — whoever
+    // hosts the record could have written it, and it would refuse members on their say-so. Refused
+    // rather than ignored: silently dropping it would let a creator believe a kick had happened.
+    if policy.rules_version < RULES_VERSION_EXCLUSION {
+        return Err(Refusal::ExclusionPredatesItsVersion);
     }
-}
-
-/// Which members of a signed member set the channel's rules exclude — the **rotation owed**, not a
-/// refusal.
-///
-/// ⚡ A creator excluding somebody already inside the channel changes nothing about the epochs that
-/// exist; it states what the next one must look like. A surface reads this to say so, and the answer
-/// is a mint.
-pub fn rotation_owed_for(members: &[String], excluded: &[String]) -> Vec<String> {
-    let mut owed: Vec<String> = members
-        .iter()
-        .filter(|did| excluded.contains(did))
-        .cloned()
-        .collect();
-    owed.sort();
-    owed.dedup();
-    owed
+    if !policy.exclusion_is_canonical() {
+        return Err(Refusal::ExclusionNotCanonical);
+    }
+    // ⓘ The first in the candidate's own sorted order, so two readers refusing one record name the
+    // same person.
+    match member_dids.iter().find(|did| policy.excluded.contains(did)) {
+        Some(did) => Err(Refusal::ExcludedMemberIsInTheSet(did.clone())),
+        None => Ok(()),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::policy::RULES_VERSION_CEILING;
 
-    fn delta(added: &[&str]) -> TransitionDelta {
-        TransitionDelta {
-            added: added.iter().map(|s| (*s).to_string()).collect(),
-            removed: Vec::new(),
+    fn dids(names: &[&str]) -> Vec<String> {
+        names.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    fn refusing(excluded: &[&str]) -> Policy {
+        Policy {
+            rules_version: RULES_VERSION_EXCLUSION,
+            excluded: dids(excluded),
+            ..Policy::unrestricted()
         }
     }
 
-    fn excluded(dids: &[&str]) -> Vec<String> {
-        dids.iter().map(|s| (*s).to_string()).collect()
-    }
-
     #[test]
-    fn an_excluded_newcomer_is_refused_at_acceptance() {
-        let out = excluded(&["did:plc:out"]);
-        let answer = admits_nobody_excluded(
-            7,
-            &delta(&["did:plc:out"]),
-            &Exclusion::Known {
-                excluded: &out,
-                binds_from: 5,
-            },
-        );
+    fn an_epoch_that_keeps_somebody_it_refuses_is_refused() {
+        let members = dids(&["did:plc:a", "did:plc:out"]);
         assert_eq!(
-            answer,
-            Err(Refusal::AdmitsAnExcludedMember("did:plc:out".to_string()))
+            policy_and_membership_agree(&refusing(&["did:plc:out"]), &members),
+            Err(Refusal::ExcludedMemberIsInTheSet("did:plc:out".to_string()))
         );
     }
 
     #[test]
-    fn an_epoch_that_adds_nobody_is_never_this_rules_business() {
-        let out = excluded(&["did:plc:out"]);
-        // The excluded member is still in the head; this epoch merely rotates. Accepted.
+    fn the_same_answer_however_the_member_arrived() {
+        // ⚡ The point of Q32's repair: this function is handed one epoch, so *newcomer* and *carried
+        // forward* are not distinguishable from here and do not need to be. Two readers holding
+        // different predecessors at a contested height still answer identically.
+        let arriving = dids(&["did:plc:out"]);
+        assert!(policy_and_membership_agree(&refusing(&["did:plc:out"]), &arriving).is_err());
+    }
+
+    #[test]
+    fn an_epoch_that_refuses_nobody_is_the_protocol_as_it_was() {
+        let members = dids(&["did:plc:a", "did:plc:b"]);
         assert_eq!(
-            admits_nobody_excluded(
-                7,
-                &delta(&[]),
-                &Exclusion::Known {
-                    excluded: &out,
-                    binds_from: 0
-                }
-            ),
+            policy_and_membership_agree(&Policy::unrestricted(), &members),
             Ok(())
         );
-        // And the same under an unreadable constraint: refusing here would stop a quiet channel
-        // being read at all whenever the creator's server blinked.
         assert_eq!(
-            admits_nobody_excluded(7, &delta(&[]), &Exclusion::Unreadable),
+            policy_and_membership_agree(&refusing(&["did:plc:elsewhere"]), &members),
             Ok(())
         );
     }
 
     #[test]
-    fn history_below_the_bound_is_replayed_rather_than_judged() {
-        let out = excluded(&["did:plc:out"]);
-        let known = Exclusion::Known {
-            excluded: &out,
-            binds_from: 9,
+    fn an_unsorted_or_repeated_list_is_refused_rather_than_tidied() {
+        let members = dids(&["did:plc:a"]);
+        for written in [
+            dids(&["did:plc:z", "did:plc:b"]),
+            dids(&["did:plc:b", "did:plc:b"]),
+        ] {
+            let policy = Policy {
+                rules_version: RULES_VERSION_EXCLUSION,
+                excluded: written,
+                ..Policy::unrestricted()
+            };
+            assert_eq!(
+                policy_and_membership_agree(&policy, &members),
+                Err(Refusal::ExclusionNotCanonical)
+            );
+        }
+    }
+
+    #[test]
+    fn a_list_below_the_version_that_signs_it_is_refused() {
+        let policy = Policy {
+            rules_version: RULES_VERSION_EXCLUSION - 1,
+            excluded: dids(&["did:plc:out"]),
+            ..Policy::unrestricted()
         };
-        // Epoch 4 admitted them long before the creator excluded them. A restoring device must be
-        // able to walk through it, or the channel is lost to enforce a decision about one member.
         assert_eq!(
-            admits_nobody_excluded(4, &delta(&["did:plc:out"]), &known),
-            Ok(())
-        );
-        // The very next candidate this reader is actually deciding about is refused.
-        assert!(admits_nobody_excluded(9, &delta(&["did:plc:out"]), &known).is_err());
-    }
-
-    #[test]
-    fn unreadable_rules_stop_an_admission_rather_than_waving_it_through() {
-        assert_eq!(
-            admits_nobody_excluded(3, &delta(&["did:plc:new"]), &Exclusion::Unreadable),
-            Err(Refusal::ExclusionRulesUnreadable)
+            policy_and_membership_agree(&policy, &dids(&["did:plc:a"])),
+            Err(Refusal::ExclusionPredatesItsVersion)
         );
     }
 
     #[test]
-    fn an_empty_exclusion_is_the_protocol_as_it_was() {
-        assert_eq!(
-            admits_nobody_excluded(1, &delta(&["did:plc:a", "did:plc:b"]), &Exclusion::NOBODY),
-            Ok(())
-        );
+    fn the_version_that_signs_it_is_one_this_build_implements() {
+        // ⚠ A guard on the constants themselves: an exclusion version above the ceiling would be a
+        // field this crate writes and refuses to read.
+        const { assert!(RULES_VERSION_EXCLUSION <= RULES_VERSION_CEILING) };
     }
 
     #[test]
-    fn the_refusal_names_the_first_excluded_did_in_sorted_order() {
-        let out = excluded(&["did:plc:b", "did:plc:c"]);
+    fn the_refusal_names_the_first_excluded_did_in_the_candidates_own_order() {
+        let members = dids(&["did:plc:a", "did:plc:b", "did:plc:c"]);
         assert_eq!(
-            admits_nobody_excluded(
-                2,
-                &delta(&["did:plc:a", "did:plc:b", "did:plc:c"]),
-                &Exclusion::Known {
-                    excluded: &out,
-                    binds_from: 0
-                }
-            ),
-            Err(Refusal::AdmitsAnExcludedMember("did:plc:b".to_string()))
+            policy_and_membership_agree(&refusing(&["did:plc:b", "did:plc:c"]), &members),
+            Err(Refusal::ExcludedMemberIsInTheSet("did:plc:b".to_string()))
         );
-    }
-
-    #[test]
-    fn a_present_member_is_a_rotation_owed_and_not_a_refusal() {
-        let members = excluded(&["did:plc:a", "did:plc:out", "did:plc:z"]);
-        let out = excluded(&["did:plc:out", "did:plc:absent"]);
-        assert_eq!(rotation_owed_for(&members, &out), vec!["did:plc:out"]);
-        assert!(rotation_owed_for(&members, &[]).is_empty());
     }
 }
