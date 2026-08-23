@@ -1,65 +1,79 @@
-//! The Space authority, as something this crate **receives** rather than computes.
+//! The Space authority, as something this crate **receives** and cannot mint.
 //!
-//! ⛔⛔ **The authority walk is not repeated here, and the type is shaped so it cannot be.** The Engine
-//! already resolves who currently speaks for a Space — through founder succession, the identity line
-//! and the authority floor, with every counterexample D68.1 to D68.5 cost a round each. A second walk
-//! in this crate would be a second answer to a settled question, and the two would disagree the first
-//! time only one of them was fixed.
+//! ## ⛔⛔ The seam this module used to be
 //!
-//! ⇒ [`VerifiedAuthority`]'s fields are private and there is exactly **one** constructor, whose name
-//! states its own precondition. ⓘ That does not make a caller honest — nothing can — but it makes the
-//! precondition impossible to meet by accident, and it puts the word *verified* at every call site
-//! that asserts it.
+//! The first cut had `VerifiedAuthority::from_engine_verified(did, key, scope)` — public, with the
+//! precondition written in the name and in a `⚠⚠` above it. That is not a boundary. Any caller could
+//! type a DID and thirty-two bytes and hand back the result as the Engine's answer, and every exact
+//! check downstream of it was exact about a value nobody had verified. ⓘ The doc comment on it even
+//! said *that does not make a caller honest — nothing can*, which was true and was also the whole of
+//! the defence.
+//!
+//! ⇒ the only way in now is [`VerifiedAuthority::of`], which takes a
+//! [`VerifiedSpaceAuthority`] — a type with private fields whose one constructor is the Engine's walk
+//! over a signed genesis, its signed succession and the founder's proved identity line. There is no
+//! `new`, no `From<(String, [u8; 32])>`, and no field a caller can reach.
+//!
+//! ## ⚠⚠ And it must be `current`, not merely readable
+//!
+//! A Space whose founder line could not be read still *reads* — that is D68.5, and it is why the whole
+//! Space surface survives its founder's server going dark. But *who governs this now* is a claim about
+//! an account's key at this instant, and there is no honest version of it without the line. ⇒ an
+//! authority whose standing is `incomplete` or `unknown` is refused here rather than downgraded: a
+//! verifier that answered *not admitted* from it would turn an outage into a statement about a person.
 
-use wisy_protocol::authz::{AuthzRefusal, Scope};
+use wisy_protocol::authz::AuthzRefusal;
+use wisy_protocol::founding::{SpaceFounderStanding, VerifiedSpaceAuthority};
 
-/// Who the Engine says currently speaks for a scope.
+/// Who the Engine **proved** currently speaks for a scope.
+///
+/// ⓘ A thin, deliberate wrapper: it adds the *current-standing* rule, which is a product decision, and
+/// carries nothing the Engine did not already establish.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedAuthority {
-    did: String,
-    signing_public: [u8; 32],
-    scope_path: Vec<String>,
+    proof: VerifiedSpaceAuthority,
 }
 
 impl VerifiedAuthority {
-    /// Take an authority the **Engine has already verified**.
+    /// Take an authority the Engine walked, if it is the one in force.
     ///
-    /// ⚠⚠ The caller is asserting that `did` and `signing_public` came out of the Engine's own Space
-    /// authority resolution at the height being judged — not from a record's own claim about itself,
-    /// and not from a server's answer. ⓘ There is no other way to build this type, so every authority
-    /// in this crate can be traced to a call site that made that assertion in so many words.
-    pub fn from_engine_verified(
-        did: impl Into<String>,
-        signing_public: [u8; 32],
-        scope_path: Vec<String>,
-    ) -> Result<Self, AuthzRefusal> {
-        let did = did.into();
-        if did.is_empty() || did.len() > wisy_protocol::authz::MAX_TEXT_LEN {
-            return Err(AuthzRefusal::Malformed("authority did"));
+    /// ⛔ Refuses [`SpaceFounderStanding::Incomplete`] and [`SpaceFounderStanding::Unknown`] — see the
+    /// module header.
+    pub fn of(proof: &VerifiedSpaceAuthority) -> Result<Self, AuthzRefusal> {
+        match proof.standing() {
+            SpaceFounderStanding::Current => Ok(VerifiedAuthority {
+                proof: proof.clone(),
+            }),
+            // ⓘ `MissingEvidence` rather than a refusal about the subject, because that is what it is:
+            // the fact needed to answer was not established, and the caller's move is to fetch the
+            // founder's identity line, not to tell somebody they are not welcome.
+            SpaceFounderStanding::Incomplete => Err(AuthzRefusal::MissingEvidence(
+                "the space has not followed the account that founded it",
+            )),
+            SpaceFounderStanding::Unknown => Err(AuthzRefusal::MissingEvidence(
+                "the founder identity line behind this space was not read",
+            )),
         }
-        // ⓘ Checked through `Scope` rather than by hand, so the path bounds are the same bounds the
-        // Engine walks — one rule, not a copy of one.
-        Scope::new(scope_path.clone(), Vec::<String>::new()).check()?;
-        Ok(VerifiedAuthority {
-            did,
-            signing_public,
-            scope_path,
-        })
     }
 
     /// The DID that speaks for this scope.
     pub fn did(&self) -> &str {
-        &self.did
+        self.proof.founder_did()
     }
 
-    /// Its verified signing key.
+    /// Its proved signing key.
     pub fn signing_public(&self) -> &[u8; 32] {
-        &self.signing_public
+        self.proof.founder_signing_public()
     }
 
     /// The scope this authority covers.
     pub fn scope_path(&self) -> &[String] {
-        &self.scope_path
+        self.proof.scope_path()
+    }
+
+    /// The Engine's proof, for a caller that needs to root a delegation chain on it.
+    pub fn proof(&self) -> &VerifiedSpaceAuthority {
+        &self.proof
     }
 
     /// Whether this authority covers `resource`.
@@ -67,7 +81,6 @@ impl VerifiedAuthority {
     /// ⚠ Containment one way only: an authority over a Space covers a section inside it, and an
     /// authority over one section covers nothing above it.
     pub fn governs(&self, resource: &[String]) -> bool {
-        self.scope_path.len() <= resource.len()
-            && self.scope_path.iter().zip(resource).all(|(a, b)| a == b)
+        self.proof.governs(resource)
     }
 }

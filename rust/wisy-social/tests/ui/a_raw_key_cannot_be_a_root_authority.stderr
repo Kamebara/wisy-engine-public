@@ -1,0 +1,42 @@
+error[E0277]: the trait bound `WhateverISay: authz::private::Sealed` is not satisfied
+  --> tests/ui/a_raw_key_cannot_be_a_root_authority.rs:14:24
+   |
+14 | impl RootAuthority for WhateverISay {
+   |                        ^^^^^^^^^^^^ unsatisfied trait bound
+   |
+help: the trait `authz::private::Sealed` is not implemented for `WhateverISay`
+  --> tests/ui/a_raw_key_cannot_be_a_root_authority.rs:9:1
+   |
+ 9 | struct WhateverISay {
+   | ^^^^^^^^^^^^^^^^^^^
+help: the trait `authz::private::Sealed` is implemented for `VerifiedSpaceAuthority`
+  --> $WORKSPACE/rust/wisy-protocol/src/founding.rs
+   |
+   | impl crate::authz::private::Sealed for VerifiedSpaceAuthority {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: required by a bound in `RootAuthority`
+  --> $WORKSPACE/rust/wisy-protocol/src/authz/mod.rs
+   |
+   | pub trait RootAuthority: private::Sealed {
+   |                          ^^^^^^^^^^^^^^^ required by this bound in `RootAuthority`
+   = note: `RootAuthority` is a "sealed trait", because to implement it you also need to implement `wisy_protocol::authz::private::Sealed`, which is not accessible; this is usually done to force you to use one of the provided types that already implement it
+   = help: the following type implements the trait:
+             wisy_protocol::founding::VerifiedSpaceAuthority
+
+error[E0277]: the trait bound `[u8; 32]: RootAuthority` is not satisfied
+  --> tests/ui/a_raw_key_cannot_be_a_root_authority.rs:26:44
+   |
+26 |     let _ = verify_delegation_chain(&[], &[&raw], 0);
+   |                                            ^^^^ the trait `RootAuthority` is not implemented for `[u8; 32]`
+   |
+help: the following other types implement trait `RootAuthority`
+  --> tests/ui/a_raw_key_cannot_be_a_root_authority.rs:14:1
+   |
+14 | impl RootAuthority for WhateverISay {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `WhateverISay`
+   |
+  ::: $WORKSPACE/rust/wisy-protocol/src/founding.rs
+   |
+   | impl crate::authz::RootAuthority for VerifiedSpaceAuthority {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `VerifiedSpaceAuthority`
+   = note: required for the cast from `&[u8; 32]` to `&dyn RootAuthority`

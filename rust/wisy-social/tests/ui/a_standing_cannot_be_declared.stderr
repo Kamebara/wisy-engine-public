@@ -1,0 +1,13 @@
+error[E0369]: binary operation `<` cannot be applied to type `StandingKind`
+  --> tests/ui/a_standing_cannot_be_declared.rs:19:35
+   |
+19 |     let _ = StandingKind::Support < StandingKind::Authority;
+   |             --------------------- ^ ----------------------- StandingKind
+   |             |
+   |             StandingKind
+   |
+note: `StandingKind` does not implement `PartialOrd`
+  --> src/standing.rs
+   |
+   | pub enum StandingKind {
+   | ^^^^^^^^^^^^^^^^^^^^^ `StandingKind` is defined in another crate

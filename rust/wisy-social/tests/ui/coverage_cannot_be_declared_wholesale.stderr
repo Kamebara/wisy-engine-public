@@ -1,0 +1,11 @@
+error[E0451]: fields `subject`, `claims` and `surveyed` of struct `Evidence` are private
+  --> tests/ui/coverage_cannot_be_declared_wholesale.rs:10:9
+   |
+ 9 |     let _ = Evidence {
+   |             -------- in this type
+10 |         subject: "did:plc:me".into(),
+   |         ^^^^^^^ private field
+11 |         claims: Vec::<EvidenceClaim>::new(),
+   |         ^^^^^^ private field
+12 |         surveyed: vec!["membership".into(), "entitlement".into()],
+   |         ^^^^^^^^ private field

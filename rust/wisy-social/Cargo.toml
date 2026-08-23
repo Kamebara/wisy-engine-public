@@ -18,3 +18,16 @@ wisy-protocol = { path = "../wisy-protocol" }
 # ⓘ No `wisy-crypto`, deliberately. This crate holds no key, signs nothing and opens nothing — every
 # signature it depends on was checked before anything reached it. Taking the dependency would make
 # that a convention instead of a fact the manifest states.
+
+[dev-dependencies]
+# ⚠⚠ **Under test only, and the distinction is the whole point.** The tests have to *produce* the
+# things this crate consumes — a signed genesis, a signed policy, a signed claim — and producing them
+# needs a key. What ships needs none, which is why this sits here and the assertion in `tests.rs`
+# reads the `[dependencies]` section alone rather than the whole file.
+wisy-crypto = { path = "../wisy-crypto" }
+wisy-protocol = { path = "../wisy-protocol" }
+
+[dev-dependencies.trybuild]
+# ⓘ Compile-fail tests. A behavioural test can show that a verified type refuses bad input; only a
+# test that fails to *compile* can show that a downstream caller cannot build one at all.
+version = "1"

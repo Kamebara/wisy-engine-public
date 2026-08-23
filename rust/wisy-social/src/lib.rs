@@ -28,7 +28,7 @@
 //!
 //! ## ⛔⛔ Supporter is not Member, and no code path may make it one
 //!
-//! [`Standing`] is the settled invariant with a type behind it. Financial support, membership, paid
+//! [`ObservedStanding`] is the settled invariant with a type behind it. Financial support, membership, paid
 //! access and governing authority are four different relationships to a Space, and **none of them
 //! implies another by default**. A policy may explicitly map active support into an audience; that is
 //! a statement somebody signs, not an inference this crate makes. ⓘ There is deliberately no
@@ -53,5 +53,7 @@ mod verdict;
 
 pub use authority::VerifiedAuthority;
 pub use kinds::{Primitive, ScopedName};
-pub use standing::{Standing, StandingKind};
-pub use verdict::{audience_verdict, inherit, AudienceQuestion, Verdict};
+pub use standing::{ObservedStanding, StandingKind};
+pub use verdict::{
+    audience_verdict, inherit, AudienceQuestion, EffectiveAudience, Verdict, VerifiedAudiencePolicy,
+};

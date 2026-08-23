@@ -1,0 +1,41 @@
+error[E0753]: expected outer doc comment
+ --> tests/ui/authority_cannot_be_asserted.rs:8:1
+  |
+8 | //! ⓘ The field half is `authority_fields_are_private.rs` — one seam per file, since the compiler
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: inner doc comments like this (starting with `//!` or `/*!`) can only appear before items
+help: you might have meant to write a regular comment
+  |
+8 - //! ⓘ The field half is `authority_fields_are_private.rs` — one seam per file, since the compiler
+8 + // ⓘ The field half is `authority_fields_are_private.rs` — one seam per file, since the compiler
+  |
+
+error[E0753]: expected outer doc comment
+  --> tests/ui/authority_cannot_be_asserted.rs:9:1
+   |
+ 9 |   //! stops at the first error and a second case here would never be reached.
+   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+10 |
+11 | / fn main() {
+12 | |     let _ = VerifiedAuthority::from_engine_verified("did:plc:me", [0u8; 32], vec!["space".into()]);
+13 | | }
+   | |_- the inner doc comment doesn't annotate this function
+   |
+help: to annotate the function, change the doc comment from inner to outer style
+   |
+ 9 - //! stops at the first error and a second case here would never be reached.
+ 9 + /// stops at the first error and a second case here would never be reached.
+   |
+
+error[E0599]: no associated function or constant named `from_engine_verified` found for struct `VerifiedAuthority` in the current scope
+  --> tests/ui/authority_cannot_be_asserted.rs:12:32
+   |
+12 |     let _ = VerifiedAuthority::from_engine_verified("did:plc:me", [0u8; 32], vec!["space".into()]);
+   |                                ^^^^^^^^^^^^^^^^^^^^ associated function or constant not found in `VerifiedAuthority`
+   |
+note: if you're trying to build a new `VerifiedAuthority`, consider using `VerifiedAuthority::of` which returns `Result<VerifiedAuthority, wisy_protocol::authz::AuthzRefusal>`
+  --> src/authority.rs
+   |
+   |     pub fn of(proof: &VerifiedSpaceAuthority) -> Result<Self, AuthzRefusal> {
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
