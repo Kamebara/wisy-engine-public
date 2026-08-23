@@ -113,6 +113,7 @@ use crate::authority::VerifiedAuthority;
 /// policy in the founder's name the Space's audience.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HistoricallyVerifiedPolicy {
+    id: String,
     resource: Vec<String>,
     revision: u64,
     policy: Predicate,
@@ -148,12 +149,17 @@ impl HistoricallyVerifiedPolicy {
             return Err(AuthzRefusal::ScopeNotNarrowed);
         }
         Ok(HistoricallyVerifiedPolicy {
+            id: policy.id().to_string(),
             resource: policy.resource().to_vec(),
             revision: policy.revision(),
             policy: policy.policy().clone(),
         })
     }
 
+    /// Its derived name.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
     /// What it governs.
     pub fn resource(&self) -> &[String] {
         &self.resource
@@ -202,12 +208,22 @@ impl PolicyRevisionFloor {
 /// The policy in force for a resource, as far as this reader can establish it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CurrentAudiencePolicy {
+    id: String,
     resource: Vec<String>,
     revision: u64,
     policy: Predicate,
 }
 
 impl CurrentAudiencePolicy {
+    /// Its derived name.
+    ///
+    /// ⚡⚡ **Carried because a revision number is one authority's counter and not an identity.** A
+    /// ciphertext bound to *revision 3* would be bound to every revision 3 there has ever been; bound
+    /// to this id it is bound to the bytes somebody signed. See
+    /// [`crate::EffectiveAudience::identity`].
+    pub fn id(&self) -> &str {
+        &self.id
+    }
     /// What it governs.
     pub fn resource(&self) -> &[String] {
         &self.resource
@@ -341,7 +357,16 @@ pub fn current_audience_policy(
             None => head = Some(p),
             // ⚡ Restatements of one policy are not a contest, however many arrive — a repository
             // serving the same record twice is an ordinary thing and must not brick a Space.
-            Some(h) if h.policy != p.policy => return Err(AuthzRefusal::AmbiguousAuthority),
+            //
+            // ⛔⛔ **Compared by derived id, and it used to be compared by expression.** Two records at
+            // one revision carrying the same predicate under different windows are two signed
+            // statements, not one served twice — so the old test called them a restatement and kept
+            // **whichever the repository listed first**. That was invisible while nothing downstream
+            // read the identity of the winner. It is visible the moment a ciphertext is bound to it:
+            // the audience identity, and therefore what opens, would have depended on listing order.
+            // ⓘ [`crate::current_collection_head`] already compared ids; this resolver was the odd one
+            // out, and the two now say the same sentence.
+            Some(h) if h.id != p.id => return Err(AuthzRefusal::AmbiguousAuthority),
             Some(_) => {}
         }
     }
@@ -356,6 +381,7 @@ pub fn current_audience_policy(
     }
 
     Ok(CurrentAudiencePolicy {
+        id: head.id.clone(),
         resource: head.resource.clone(),
         revision: head.revision,
         policy: head.policy.clone(),

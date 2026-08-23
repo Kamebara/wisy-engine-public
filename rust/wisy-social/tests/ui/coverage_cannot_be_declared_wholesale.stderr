@@ -1,4 +1,4 @@
-error[E0451]: fields `subject`, `claims` and `coverage` of struct `Evidence` are private
+error[E0451]: fields `subject`, `claims` and `coverage` of struct `wisy_protocol::authz::Evidence` are private
   --> tests/ui/coverage_cannot_be_declared_wholesale.rs:11:9
    |
 10 |     let _ = Evidence {

@@ -1055,6 +1055,72 @@ pub const LABELS: &[Label] = &[
         introduced_in: 6,
         retired_in: None,
     },
+    // ⚡⚡ **The four rows below are the sealed-envelope family, and they keep the `wisy|v5|`
+    // namespace token for the reason the eleven `authz-*` rows above it do**: a domain head separates
+    // a purpose, and the version fact lives in `introduced_in`.
+    //
+    // ⛔⛔ **Nothing here may ever be derivable from a Channel epoch's material, and nothing there
+    // from this.** An epoch root and a content key are both 32 drawn bytes and would be
+    // interchangeable if a label were shared — so the separation is not tidiness, it is the whole of
+    // *a channel key cannot open a social object and a social key cannot open a channel*.
+    Label {
+        name: "social-envelope",
+        head: "wisy|v5|social-envelope",
+        feeds: Feeds::Transcript,
+        purpose: "the authenticated metadata of a sealed object: format and suite, purpose, proved \
+                  issuer, the exact resource path, the immutable object and revision, the audience \
+                  identity, its revision and generation, the payload commitment, the representation \
+                  marker, the author and the exact target — the bytes AES-GCM authenticates and \
+                  never encrypts (crate::envelope::envelope_aad)",
+        inputs: &[],
+        introduced_in: 6,
+        retired_in: None,
+    },
+    Label {
+        name: "social-payload",
+        head: "wisy|v5|social-payload",
+        feeds: Feeds::Transcript,
+        purpose: "commitment to a sealed object's plaintext, so the metadata names the body it \
+                  actually carries and an opener can say so after decrypting \
+                  (crate::envelope::payload_commitment)",
+        inputs: &[],
+        introduced_in: 6,
+        retired_in: None,
+    },
+    Label {
+        name: "social-audience",
+        head: "wisy|v5|social-audience",
+        feeds: Feeds::Transcript,
+        purpose: "the identity of a resolved audience: a commitment over the ordered derived names \
+                  of every policy in the inheritance chain, so a ciphertext is bound to the audience \
+                  that decided it and not merely to a revision number \
+                  (crate::envelope::audience_identity)",
+        inputs: &[],
+        introduced_in: 6,
+        retired_in: None,
+    },
+    Label {
+        name: "social-wrap",
+        head: "wisy|v5|social-wrap",
+        feeds: Feeds::Hkdf,
+        purpose: "hybrid wrap that carries one object's content key to one device key of one \
+                  admitted recipient — bound to the object revision, the audience generation, the \
+                  recipient account, the identity record its device list was read from, and the \
+                  device key itself (crate::envelope::wrap_content_key)",
+        inputs: &[
+            num("suite"),
+            num("purpose"),
+            text("objectId"),
+            num("revision"),
+            text("audienceId"),
+            num("generation"),
+            text("recipient"),
+            text("identityRecordId"),
+            text("keyId"),
+        ],
+        introduced_in: 6,
+        retired_in: None,
+    },
 ];
 
 /// Look a row up by [`Label::name`]. Panics if the name is not registered, or is registered for the
@@ -1795,6 +1861,85 @@ pub fn authz_succession_domain() -> &'static str {
 /// checkpoint, and the two halves must not be confusable for one another.
 pub fn authz_succession_accept_domain() -> &'static str {
     domain("authz-succession-accept")
+}
+
+/// Head of the authenticated metadata of a sealed object ([`crate::envelope::envelope_aad`]).
+///
+/// ⛔⛔ **These bytes are authenticated and never encrypted, which is what makes the field list a
+/// privacy decision as well as an integrity one.** Anything in this transcript is something a reader
+/// has to be able to reconstruct in order to open the object, so it is something a relay can see.
+/// ⇒ the body, the attachments, their names and their types are **payload** and appear nowhere here.
+pub fn social_envelope_domain() -> &'static str {
+    domain("social-envelope")
+}
+
+/// Head of the commitment to a sealed object's plaintext.
+///
+/// ⚡ Separate from the envelope transcript that carries it, for [`authz_live_set_domain`]'s reason: an
+/// opener recomputes it from the bytes it just decrypted, without reconstructing anything the sealer
+/// signed. ⓘ That is what turns *the tag verified* into *and the body is the one the metadata names*.
+pub fn social_payload_domain() -> &'static str {
+    domain("social-payload")
+}
+
+/// Head of the commitment that names a resolved audience ([`crate::envelope::audience_identity`]).
+///
+/// ⚡⚡ **An audience is a chain of policies, not a number.** A revision alone is one authority's
+/// counter, so two different inheritance chains ending at revision 3 would be one name — and a
+/// ciphertext bound to that name would open under an audience nobody resolved. ⇒ the identity is a
+/// commitment over the ordered derived names of every policy in the chain, outermost first.
+pub fn social_audience_domain() -> &'static str {
+    domain("social-audience")
+}
+
+/// Hybrid wrap that carries one content key to one device key of one admitted recipient.
+///
+/// ⚡⚡ **Nine fields, and every one of them is an attack that stops working.** The object and its
+/// revision stop a wrap moving to another revision; the audience identity and generation stop it
+/// moving to another audience or surviving a re-key; the recipient DID and the identity record id stop
+/// it moving to another account or to a device list read at another moment; the key id stops it moving
+/// to another device of the same person; the suite and purpose stop it being read as a wrap of another
+/// kind entirely.
+///
+/// ⚠⚠ **The key id alone would not have been enough here, and that is the difference from
+/// [`epoch_wrap_info_v5`].** There the key id is a hash of a package that already names the DID and the
+/// device, and the recipient is the *only* thing being bound. Here the same device key legitimately
+/// receives wraps for many objects, many revisions and many audiences — so the thing being separated
+/// is not the recipient, it is every other coordinate.
+pub fn social_wrap_info(ctx: &SocialWrapCtx) -> Vec<u8> {
+    label("social-wrap").render(&[
+        Seg::Num(ctx.suite),
+        Seg::Num(ctx.purpose),
+        Seg::Text(ctx.object_id),
+        Seg::Num(ctx.revision),
+        Seg::Text(ctx.audience_id),
+        Seg::Num(ctx.generation),
+        Seg::Text(ctx.recipient),
+        Seg::Text(ctx.identity_record_id),
+        Seg::Text(ctx.key_id),
+    ])
+}
+
+/// The coordinates one content-key wrap is bound to — see [`social_wrap_info`].
+pub struct SocialWrapCtx<'a> {
+    /// The cipher suite's closed-enum tag.
+    pub suite: u64,
+    /// The envelope purpose's closed-enum tag.
+    pub purpose: u64,
+    /// The object's immutable identity.
+    pub object_id: &'a str,
+    /// Its immutable revision.
+    pub revision: u64,
+    /// The resolved audience's derived identity.
+    pub audience_id: &'a str,
+    /// The audience generation this key belongs to.
+    pub generation: u64,
+    /// The recipient account.
+    pub recipient: &'a str,
+    /// The identity record the recipient's device list was read from.
+    pub identity_record_id: &'a str,
+    /// The addressed device key id.
+    pub key_id: &'a str,
 }
 
 #[cfg(test)]

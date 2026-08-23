@@ -98,6 +98,8 @@ pub enum Verdict {
 pub struct EffectiveAudience {
     resource: Vec<String>,
     policy: Predicate,
+    policy_ids: Vec<String>,
+    revision: u64,
 }
 
 impl From<&CurrentAudiencePolicy> for EffectiveAudience {
@@ -105,7 +107,41 @@ impl From<&CurrentAudiencePolicy> for EffectiveAudience {
         EffectiveAudience {
             resource: p.resource().to_vec(),
             policy: p.expression().clone(),
+            policy_ids: vec![p.id().to_string()],
+            revision: p.revision(),
         }
+    }
+}
+
+impl EffectiveAudience {
+    /// What this audience governs.
+    pub fn resource(&self) -> &[String] {
+        &self.resource
+    }
+
+    /// The revision of the innermost policy that decided it.
+    ///
+    /// ⓘ The innermost rather than the outermost: it is the one a caller edits, and the whole chain is
+    /// already named by [`Self::identity`].
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// The derived names of every policy in the chain, outermost first.
+    pub fn policy_ids(&self) -> &[String] {
+        &self.policy_ids
+    }
+
+    /// The name this audience is bound by — a commitment over that ordered chain.
+    ///
+    /// ⚡⚡ **This is what a ciphertext is bound to, and it is a path rather than a number.** Two
+    /// different inheritance chains ending at revision 3 are two audiences; a binding over the number
+    /// alone would make them one, and an object sealed for a section would open under the Space's own
+    /// audience. ⓘ The commitment function is
+    /// [`wisy_protocol::envelope::audience_identity`] — this crate holds no key and computes no
+    /// digest of its own.
+    pub fn identity(&self) -> String {
+        wisy_protocol::envelope::audience_identity(&self.policy_ids)
     }
 }
 
@@ -130,9 +166,13 @@ pub fn inherit(
     if !contains(&parent.resource, child.resource()) {
         return Err(AuthzRefusal::ScopeNotNarrowed);
     }
+    let mut policy_ids = parent.policy_ids.clone();
+    policy_ids.push(child.id().to_string());
     Ok(EffectiveAudience {
         resource: child.resource().to_vec(),
         policy: Predicate::AllOf(vec![parent.policy.clone(), child.expression().clone()]),
+        policy_ids,
+        revision: child.revision(),
     })
 }
 

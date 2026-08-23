@@ -1,0 +1,11 @@
+error: cannot construct `AdmittedRecipient` with struct literal syntax due to private fields
+  --> tests/ui/a_recipient_cannot_be_declared.rs:17:13
+   |
+17 |     let _ = AdmittedRecipient {
+   |             ^^^^^^^^^^^^^^^^^
+18 |         did: "did:plc:bob".to_string(),
+   |         ------------------------------ private field
+19 |         identity_record_id: "whatever".to_string(),
+   |         ------------------------------------------ private field
+   |
+   = note: ...and other private fields `audience` and `live` that were not provided

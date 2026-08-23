@@ -728,6 +728,12 @@ const TRANSCRIPT_HEADS: Record<string, string> = {
   'authz-live-set': 'wisy|v5|authz-live-set',
   'authz-succession': 'wisy|v5|authz-succession',
   'authz-succession-accept': 'wisy|v5|authz-succession-accept',
+  // ⛔⛔ The sealed-envelope family. `social-envelope` is the metadata AES-GCM authenticates and never
+  // encrypts, so getting its framing wrong on one implementation is not a compatibility bug — it is a
+  // ciphertext that opens under metadata the other side never agreed to.
+  'social-envelope': 'wisy|v5|social-envelope',
+  'social-payload': 'wisy|v5|social-payload',
+  'social-audience': 'wisy|v5|social-audience',
 };
 
 const catalog = JSON.parse(readFileSync(join(here, 'catalog.json'), 'utf8')) as {
@@ -783,6 +789,23 @@ const ACCOUNT_LABELS: Record<string, Uint8Array[]> = {
   'account-index': [text('wisy|v5|account-index'), u64(1)],
   'account-checkpoint': [text('wisy|v5|account-checkpoint'), u64(1)],
   'account-authority': [text('wisy|v5|account-authority'), u64(1)],
+  // ⚡⚡ **Nine segments, and their ORDER is the whole binding.** A second author writing suite and
+  // purpose the other way round, or the recipient before the audience, produces a wrapping key that
+  // differs on every field and agrees on none — so a wrap made by a browser would silently fail to
+  // open on a phone, for exactly the people who use both. ⓘ Rendered over the catalog's own fixed
+  // inputs: a text segment is its own name, a number is 1.
+  'social-wrap': [
+    text('wisy|v5|social-wrap'),
+    u64(1), // suite
+    u64(1), // purpose
+    text('objectId'),
+    u64(1), // revision
+    text('audienceId'),
+    u64(1), // generation
+    text('recipient'),
+    text('identityRecordId'),
+    text('keyId'),
+  ],
 };
 for (const [name, parts] of Object.entries(ACCOUNT_LABELS)) {
   const row = catalog.find((e) => e.name === name);

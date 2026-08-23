@@ -20,6 +20,7 @@ use wisy_protocol::authz::{
     HeadRepresentation, PolicyStatement, Predicate, Scope, SignatureCheckedPolicy,
     SuccessionCheckpoint, AUTHZ_VERSION,
 };
+use wisy_protocol::device::{DeviceKeyPackage, DeviceKeyPair};
 use wisy_protocol::identity::Identity;
 
 pub const T0: u64 = 1_721_800_000_000;
@@ -72,6 +73,26 @@ impl Person {
     /// This account's proved current signer.
     pub fn signer(&self) -> VerifiedSigner {
         current_signer(&self.line).expect("a published line resolves")
+    }
+
+    /// Mint `count` real device keys for this account, identity-signed the way the protocol requires.
+    ///
+    /// ⓘ Real pairs, not stubs: the private halves come back so a test can actually unwrap, which is
+    /// the only way an attack about *whose device this is* can be measured rather than asserted.
+    pub fn devices(&self, count: usize) -> (Vec<DeviceKeyPair>, Vec<DeviceKeyPackage>) {
+        let mut pairs = Vec::with_capacity(count);
+        let mut packages = Vec::with_capacity(count);
+        for n in 0..count {
+            let (pair, _) = DeviceKeyPair::generate().expect("a device draws its own key");
+            packages.push(pair.package(
+                self.keypair(),
+                &self.did,
+                &format!("{}-device-{n}", self.did),
+                T0,
+            ));
+            pairs.push(pair);
+        }
+        (pairs, packages)
     }
 
     /// Found a Space and take the Engine's proof of who governs it.

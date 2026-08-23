@@ -22,6 +22,7 @@ pub mod delegation;
 pub mod device;
 pub mod dna;
 pub mod enrollment;
+pub mod envelope;
 pub mod epoch;
 pub mod exclusion;
 pub mod fork;
