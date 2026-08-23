@@ -110,6 +110,33 @@ impl VerifiedCoverage {
 /// [`NotAdmitted`](crate::Verdict::NotAdmitted) can reach a product. ⓘ The mechanism stays, verified
 /// and reachable in tests, which is what the ruling asked for: a verified-but-not-authoritative
 /// surface rather than a deleted one.
+///
+/// ## ⚡⚡ Q34.3 — what a survey of the **real** signed records found, 2026-08-23
+///
+/// Three of this type's four facts can already be derived from something signed. Only one cannot, and
+/// naming it is the whole of what is left here:
+///
+/// | field | where it comes from today |
+/// |---|---|
+/// | `kind` | ⚡ **derived**, from the audience's own signed policy expression — see [`crate::audience_generation`]. It was a constant this crate picked, which was the bypass that round closed. |
+/// | `domain` | ⚡ **derived**: a generation is over the whole collection or it is a number about part of one, so [`CoverageDomain::WholeCollection`] is the only value that reaches a generation at all. |
+/// | `collection` | ⛔⛔ **the caller's, and there is nothing signed to compare it against.** This is Q34, and it is now the *only* field of this type that is. |
+/// | the head over it | ⚡ already a proved [`crate::VerifiedCollectionHead`]. |
+///
+/// ⛔⛔ **And a Space has no membership record to point that collection at.** Its signed records are a
+/// genesis, a profile and a policy ([`wisy_protocol::space`]) — and a policy says *which keys speak for
+/// this Space*, which is authority and not membership. Nothing anywhere lists a Space's members.
+///
+/// ⛔⛔ **A Channel does have one — and it is deliberately not wired here.** The signed epoch bundle
+/// carries a canonical `memberSet`, its hash, and a monotonic `epochNumber`, all verified by
+/// `wisy_engine::verify_epoch_bundle`. It is real, live and published. But a Channel epoch **already
+/// distributes its own keys** ([`wisy_protocol::epoch`]), so making it feed an audience generation
+/// would give one question two authorities — the fault this whole layer is shaped against — and it
+/// would need a resource path and an authority token a Channel does not have, which is schema this
+/// build must not invent.
+///
+/// ⇒ **nothing became publicly reachable this round, and that is the measurement rather than a
+/// shortfall.**
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClaimFamily {
     collection: Vec<String>,

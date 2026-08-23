@@ -142,12 +142,35 @@ impl<'a> Reader<'a> {
             self.take(8)?.try_into().expect("8 bytes"),
         ))
     }
-    pub(crate) fn opt_text(&mut self) -> Result<Option<String>> {
+    pub(crate) fn flag(&mut self) -> Result<bool> {
         match self.take(1)?[0] {
-            0 => Ok(None),
-            1 => Ok(Some(self.text()?)),
+            0 => Ok(false),
+            1 => Ok(true),
+            // ⛔ Any other byte is a document this build does not read, never a *truthy* one. A
+            // decoder that took `!= 0` as present would let two encoders disagree about bytes that
+            // both "worked".
             _ => Err(CryptoError::InvalidEncoding),
         }
+    }
+    pub(crate) fn opt_text(&mut self) -> Result<Option<String>> {
+        if self.flag()? {
+            Ok(Some(self.text()?))
+        } else {
+            Ok(None)
+        }
+    }
+    /// A counted list of texts, as [`Writer::texts`] wrote it.
+    ///
+    /// ⚠⚠ **The count is not trusted with an allocation.** A hostile four-byte length would otherwise
+    /// reserve gigabytes before the first field failed to read, so the elements are pushed one at a
+    /// time and a short buffer refuses on its own.
+    pub(crate) fn texts(&mut self) -> Result<Vec<String>> {
+        let n = self.u64()?;
+        let mut out = Vec::new();
+        for _ in 0..n {
+            out.push(self.text()?);
+        }
+        Ok(out)
     }
     pub(crate) fn end(&self) -> Result<()> {
         if self.pos == self.buf.len() {

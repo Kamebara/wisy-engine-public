@@ -132,6 +132,14 @@ impl EffectiveAudience {
         &self.policy_ids
     }
 
+    /// The expression admission is actually decided by.
+    ///
+    /// ⚡ Exposed so a re-keying rule can be derived from **what this audience reads** rather than
+    /// from a constant beside it — see [`crate::audience_generation`].
+    pub fn expression(&self) -> &Predicate {
+        &self.policy
+    }
+
     /// The name this audience is bound by — a commitment over that ordered chain.
     ///
     /// ⚡⚡ **This is what a ciphertext is bound to, and it is a path rather than a number.** Two

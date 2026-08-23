@@ -51,19 +51,19 @@
 //! `Admitted` and `Partial`; a reader that folded the two would tell somebody they had been excluded
 //! because a sealer had not finished writing.
 
-use wisy_protocol::authz::{AuthzRefusal, CoverageDomain};
+use wisy_protocol::authz::{AuthzRefusal, CoverageDomain, Predicate};
 use wisy_protocol::device::{DeviceKeyPackage, DeviceKeyPair, DeviceRefusal};
 use wisy_protocol::envelope::{
-    envelope_aad, open_payload, seal_payload, wrap_content_key, ContentKey, EnvelopeBinding,
-    EnvelopePurpose, EnvelopeRefusal, EnvelopeSuite, PayloadRepresentation, SealedPayload,
-    TargetRef, WrapBinding, WrappedContentKey, ENVELOPE_VERSION, SUPPORTED_ENVELOPE_VERSIONS,
+    decode_private_header, delivery_tag, open_body, open_private_header, private_header_bytes,
+    seal_envelope, wrap_content_key, ContentKey, EnvelopeBinding, EnvelopePurpose, EnvelopeRefusal,
+    EnvelopeSuite, OpenedHeader, PayloadRepresentation, SealedEnvelope, TargetRef, WrapBinding,
+    WrappedContentKey, ENVELOPE_VERSION,
 };
 use wisy_protocol::renewal::{self, DeviceRenewal, RenewalRefusal};
 
 use crate::authority::VerifiedAuthority;
 use crate::coverage::ClaimFamily;
 use crate::head::VerifiedCollectionHead;
-use crate::kinds::Primitive;
 use crate::verdict::{audience_verdict, AudienceQuestion, Verdict};
 
 use wisy_engine::VerifiedSigner;
@@ -165,6 +165,36 @@ impl AudienceGeneration {
     }
 }
 
+/// The one claim kind an audience's admission is decided by.
+///
+/// ⛔⛔ **An audience that reads two different kinds has no single membership family**, and picking
+/// one of them would be this crate deciding which half of a Space's own policy governs its keys. ⇒
+/// [`AuthzRefusal::AmbiguousAuthority`], which is the same sentence every other contest in this crate
+/// gets. ⓘ `Anyone` and `Account` decide admission with no records at all, so there is nothing for a
+/// generation to follow and the honest answer is that this audience does not re-key.
+fn audience_claim_kind(p: &Predicate) -> Result<&str, AuthzRefusal> {
+    match p {
+        Predicate::Claim { kind, .. } => Ok(kind),
+        Predicate::AllOf(branches) | Predicate::AnyOf(branches) => {
+            let mut seen: Option<&str> = None;
+            for branch in branches {
+                let kind = audience_claim_kind(branch)?;
+                match seen {
+                    None => seen = Some(kind),
+                    Some(first) if first != kind => return Err(AuthzRefusal::AmbiguousAuthority),
+                    Some(_) => {}
+                }
+            }
+            seen.ok_or(AuthzRefusal::MissingEvidence(
+                "an audience whose admission reads a claim family",
+            ))
+        }
+        Predicate::Anyone | Predicate::Account(_) => Err(AuthzRefusal::MissingEvidence(
+            "an audience whose admission reads a claim family",
+        )),
+    }
+}
+
 /// Derive the current generation of one resolved audience — the **only** producer of
 /// [`AudienceGeneration`].
 ///
@@ -192,7 +222,7 @@ impl AudienceGeneration {
 ///
 /// | | |
 /// |---|---|
-/// | the family is a membership family | else *any* claim kind's collection re-keys the audience |
+/// | the family's kind is the kind **this audience's own signed policy admits on** | else the head that moves is not the head membership moves, and a removed member is never re-keyed away from |
 /// | its domain is the whole collection | else a slice of the membership decides the generation |
 /// | the head is over the family's **own** collection, and that collection is inside what the audience governs | else somebody else's head, or somebody else's Space |
 ///
@@ -206,9 +236,16 @@ pub fn audience_generation(
     family: &ClaimFamily,
     membership: &VerifiedCollectionHead,
 ) -> Result<AudienceGeneration, AuthzRefusal> {
-    if family.kind() != Primitive::Audience.claim_kind() {
+    // ⛔⛔ **The kind comes from the audience's own signed expression, and it used to be a constant.**
+    // The first draft compared it against `Primitive::Audience.claim_kind()` — a token this crate
+    // chose, unrelated to what the policy reads. So a Space whose audience admits on a `membership`
+    // claim could have its generation moved by a collection of `audience`-kind claims: the two sets
+    // are different, and **adding or removing a member would then not move the head at all**. A
+    // re-key that does not follow the membership is a removed member keeping their key, which is the
+    // whole property the generation exists for.
+    if family.kind() != audience_claim_kind(audience.expression())? {
         return Err(AuthzRefusal::MissingEvidence(
-            "a family that files this audience's own membership",
+            "a family of the claim kind this audience's own policy admits on",
         ));
     }
     if !matches!(family.domain(), CoverageDomain::WholeCollection) {
@@ -414,138 +451,54 @@ pub fn recipient_standing(
 // the sealed object
 // ---------------------------------------------------------------------------
 
-/// The **only** fields of a sealed object that leave in the clear.
+/// One sealed object, **as somebody who sealed it or opened it holds it**: the published envelope and
+/// the private header that came out of it.
 ///
-/// ⚡⚡ **This type is the authenticated metadata, not a summary of it.** [`PublicHeader::binding`]
-/// renders the very bytes AES-GCM authenticates, so there is no second list of fields to drift from the
-/// first — the fault a table beside a registry has, one layer down.
+/// ## ⛔⛔ Holding one of these is proof of holding the content key
 ///
-/// ⛔⛔ **And therefore what is *not* here is the privacy decision.** The body, its comment, its
-/// attachments, their names, their types, the content key and the audience's member list have no field
-/// in this struct and cannot acquire one without changing what a relay can see. The audience is named
-/// by a **commitment** over its policy chain, so the expression itself never leaves either.
+/// There is no public constructor and no way to assemble one from parts a caller was handed. Its two
+/// producers are [`seal_object`] / [`seal_evidence`], which take an authority, a derived generation
+/// and a proved author, and [`open_envelope`], which needs the key. ⇒ a relay never holds a
+/// `SealedObject` — it holds [`published_bytes`], which is a different and much shorter list.
 ///
-/// ⛔⛔ **Nothing derived from the plaintext is here either**, which is the stronger rule and the one
-/// this struct broke on `620e700`: it carried an unkeyed digest of the body, which is a verifier for
-/// guesses in the hands of anybody who can read the header. See
+/// ## ⛔⛔ What the relay actually gets, and what it does not
+///
+/// | in the clear | sealed |
+/// |---|---|
+/// | format version, cipher suite, a **drawn** per-envelope locator | issuer, resource path, object id and revision |
+/// | two nonces and two ciphertexts | audience identity, its policy revision and its generation |
+/// | one wrap per addressed device, each under a per-envelope label | representation, author, and the exact target |
+///
+/// ⚡⚡ **The locator is drawn and derived from nothing**, so two objects of one audience share no
+/// value at all in the clear — which is Q40's ruling and the reason none of the right-hand column is
+/// on the left. ⓘ The audience was already named by a **commitment** over its policy chain, so the
+/// expression itself never leaves even to an opener who is not in it.
+///
+/// ⛔⛔ **Nothing derived from the plaintext is anywhere either**, which is the stronger rule and the
+/// one the first draft broke separately: it carried an unkeyed digest of the body, which is a verifier
+/// for guesses in the hands of anybody who can read the published bytes. See
 /// [`wisy_protocol::envelope`]'s module header.
 ///
-/// ## ⚠⚠ Two residuals this layer does **not** close, stated rather than implied
+/// ## ⚠⚠ The residual, stated rather than implied
 ///
-/// Neither is a decision this code is entitled to take on its own, and both are open as **Q40**:
-///
-/// | | |
-/// |---|---|
-/// | `audience_id` is stable across every object of one audience | ⇒ a relay can group a Space's ciphertexts into audience-shaped sets, count them and watch them move, without opening any of them. It cannot learn *who* is in the audience; it can learn that these things are for the same people. |
-/// | an evidence envelope's `author` is the **reporter** and its `target` is exactly what was reported | ⇒ what this hides is the **evidence**, never the fact that a report exists. A report record names its target in the open anyway. |
-///
-/// ⛔ So the claim this file may make is *the private comment, the attachments, their names and types,
-/// the keys and the audience's membership never leave in the clear* — and **not** *the report graph
-/// does not leak*, which was a broader sentence than the bytes support.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PublicHeader {
-    v: u16,
-    suite: EnvelopeSuite,
-    purpose: EnvelopePurpose,
-    issuer: String,
-    resource: Vec<String>,
-    object_id: String,
-    revision: u64,
-    audience_id: String,
-    policy_revision: u64,
-    generation: u64,
-    representation: PayloadRepresentation,
-    author: String,
-    target: Option<(String, String, u64)>,
-}
-
-impl PublicHeader {
-    /// Format version.
-    pub fn v(&self) -> u16 {
-        self.v
-    }
-    /// What kind of envelope this is.
-    pub fn purpose(&self) -> EnvelopePurpose {
-        self.purpose
-    }
-    /// Whose authority the object sits under.
-    pub fn issuer(&self) -> &str {
-        &self.issuer
-    }
-    /// The exact resource path.
-    pub fn resource(&self) -> &[String] {
-        &self.resource
-    }
-    /// The object's immutable identity.
-    pub fn object_id(&self) -> &str {
-        &self.object_id
-    }
-    /// Its immutable revision.
-    pub fn revision(&self) -> u64 {
-        self.revision
-    }
-    /// The audience's derived identity.
-    pub fn audience_id(&self) -> &str {
-        &self.audience_id
-    }
-    /// The audience generation this ciphertext belongs to.
-    pub fn generation(&self) -> u64 {
-        self.generation
-    }
-    /// Who sealed it.
-    pub fn author(&self) -> &str {
-        &self.author
-    }
-    /// The exact thing it is about, where that is something other than itself.
-    pub fn target(&self) -> Option<(&str, &str, u64)> {
-        self.target
-            .as_ref()
-            .map(|(uri, cid, rev)| (uri.as_str(), cid.as_str(), *rev))
-    }
-
-    /// The authenticated metadata, in the shape the cipher reads.
-    pub fn binding(&self) -> EnvelopeBinding<'_> {
-        EnvelopeBinding {
-            v: self.v,
-            suite: self.suite,
-            purpose: self.purpose,
-            issuer: &self.issuer,
-            resource: &self.resource,
-            object_id: &self.object_id,
-            revision: self.revision,
-            audience_id: &self.audience_id,
-            policy_revision: self.policy_revision,
-            generation: self.generation,
-            representation: self.representation,
-            author: &self.author,
-            target: self.target.as_ref().map(|(uri, cid, revision)| TargetRef {
-                uri,
-                cid,
-                revision: *revision,
-            }),
-        }
-    }
-}
-
-/// One sealed object: its authenticated metadata and its ciphertext, and nothing else.
-///
-/// ⛔ **No public constructor.** Both producers ([`seal_object`], [`seal_evidence`]) take an authority,
-/// a derived generation and a proved author, and there is no way to assemble one from a header and a
-/// payload a caller was handed.
+/// What is left in the clear is the **shape of the traffic**: that an envelope exists, roughly how
+/// long its body is, and how many devices were addressed. ⇒ a relay counting wraps learns the *size*
+/// of an audience without learning a member of it. Padding is the only answer to that and is not built
+/// here.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SealedObject {
-    header: PublicHeader,
-    payload: SealedPayload,
+    envelope: SealedEnvelope,
+    header: OpenedHeader,
 }
 
 impl SealedObject {
-    /// The authenticated metadata.
-    pub fn header(&self) -> &PublicHeader {
-        &self.header
+    /// The bytes a relay may hold.
+    pub fn envelope(&self) -> &SealedEnvelope {
+        &self.envelope
     }
-    /// The ciphertext.
-    pub fn payload(&self) -> &SealedPayload {
-        &self.payload
+    /// The private coordinates — **never** to be published beside the envelope.
+    pub fn header(&self) -> &OpenedHeader {
+        &self.header
     }
 }
 
@@ -608,27 +561,34 @@ fn seal(
         return Err(RecipientRefusal::SignerRetired);
     }
 
-    let header = PublicHeader {
+    let audience_id = audience.audience_id().to_string();
+    let issuer = authority.did().to_string();
+    let author_did = author.did().to_string();
+    let binding = EnvelopeBinding {
         v: ENVELOPE_VERSION,
         suite: EnvelopeSuite::AesGcmHybridV1,
         purpose,
-        issuer: authority.did().to_string(),
-        resource: resource.to_vec(),
-        object_id: object_id.to_string(),
+        issuer: &issuer,
+        resource,
+        object_id,
         revision,
-        audience_id: audience.audience_id().to_string(),
+        audience_id: &audience_id,
         policy_revision: audience.policy_revision(),
         generation: audience.generation(),
         representation,
-        author: author.did().to_string(),
-        target: target.map(|t| (t.uri.to_string(), t.cid.to_string(), t.revision)),
+        author: &author_did,
+        target,
     };
     // ⛔⛔ **Drawn here, and there is no argument for it.** A content key a caller supplied would be a
     // caller's opportunity to reuse one across two objects, two revisions or two audiences — and the
     // whole of *a generation change means a new key* would be a convention.
     let key = ContentKey::draw()?;
-    let payload = seal_payload(&key, &header.binding(), plaintext)?;
-    Ok((SealedObject { header, payload }, key))
+    let envelope = seal_envelope(&key, &binding, plaintext)?;
+    // ⓘ The sealer reads its own header back through the decoder rather than keeping a second copy of
+    //   the fields. One field list, one encoding, and the round trip is free — the bytes are already
+    //   in hand.
+    let header = decode_private_header(&private_header_bytes(&binding)?)?;
+    Ok((SealedObject { envelope, header }, key))
 }
 
 /// Seal an object's own content for an audience.
@@ -685,34 +645,58 @@ pub fn seal_evidence(
     )
 }
 
-/// Open a sealed object against its own metadata.
+/// Open an envelope's private header — **the first thing a reader does after unwrapping, and the only
+/// way to reach any coordinate at all.**
+///
+/// ⛔⛔ A reader holding the published bytes and no key learns the format version and nothing else. It
+/// cannot say which audience this is for, which generation, who wrote it, where it sits or what it is
+/// about, and it therefore cannot decide [`EnvelopeStanding`] either — that decision moved behind the
+/// key with the fields it is made of.
+///
+/// ⛔ An envelope written to a rule this build does not implement is refused **here**, as
+/// [`EnvelopeRefusal::UnsupportedVersion`], from the public bytes and before the cipher is touched.
+/// That is why [`EnvelopeStanding`] has no *unsupported* variant: the sentence belongs where it can be
+/// said without a key.
+pub fn open_envelope(
+    envelope: &SealedEnvelope,
+    key: &ContentKey,
+) -> Result<SealedObject, RecipientRefusal> {
+    let header = open_private_header(key, envelope)?;
+    Ok(SealedObject {
+        envelope: envelope.clone(),
+        header,
+    })
+}
+
+/// Open a sealed object's body against the header it was sealed beside.
 pub fn open_object(sealed: &SealedObject, key: &ContentKey) -> Result<Vec<u8>, RecipientRefusal> {
-    Ok(open_payload(
-        key,
-        &sealed.header.binding(),
-        &sealed.payload,
-    )?)
+    Ok(open_body(key, &sealed.envelope, &sealed.header)?)
 }
 
 // ---------------------------------------------------------------------------
 // wrapping
 // ---------------------------------------------------------------------------
 
+/// The wrap context, from what a **recipient** can know before it holds anything.
+///
+/// ⛔⛔ Every field is either in the published bytes or is the recipient's own proved fact about
+/// itself. That is a requirement rather than a description: a recipient derives this *before* it holds
+/// the content key, so a private coordinate here would have to be published to be usable — which is
+/// the correlation Q40 removed.
 fn wrap_binding<'a>(
-    header: &'a PublicHeader,
-    recipient: &'a AdmittedRecipient,
+    envelope: &'a SealedEnvelope,
+    digest: &'a str,
+    did: &'a str,
+    identity_record_id: &'a str,
     key_id: &'a str,
 ) -> WrapBinding<'a> {
     WrapBinding {
-        v: header.v,
-        suite: header.suite,
-        purpose: header.purpose,
-        object_id: &header.object_id,
-        revision: header.revision,
-        audience_id: &header.audience_id,
-        generation: header.generation,
-        recipient: &recipient.did,
-        identity_record_id: &recipient.identity_record_id,
+        v: envelope.v,
+        suite: envelope.suite,
+        envelope_id: &envelope.envelope_id,
+        envelope_digest: digest,
+        recipient: did,
+        identity_record_id,
         key_id,
     }
 }
@@ -734,22 +718,34 @@ pub fn wrap_for_recipient(
     sealed: &SealedObject,
     key: &ContentKey,
 ) -> Result<Vec<WrappedContentKey>, RecipientRefusal> {
-    if sealed.header.audience_id != recipient.audience.audience_id
-        || sealed.header.generation != recipient.audience.generation
-        || sealed.header.policy_revision != recipient.audience.policy_revision
+    if sealed.header.audience_id() != recipient.audience.audience_id
+        || sealed.header.generation() != recipient.audience.generation
+        || sealed.header.policy_revision() != recipient.audience.policy_revision
     {
         return Err(AuthzRefusal::Superseded {
             by: recipient.audience.generation.to_string(),
         }
         .into());
     }
+    let digest = sealed.envelope.digest();
     let mut out = Vec::with_capacity(recipient.live.len());
     for package in &recipient.live {
         out.push(wrap_content_key(
             key,
             &package.ecdh_public,
             &package.mlkem_public,
-            &wrap_binding(&sealed.header, recipient, &package.key_id),
+            &wrap_binding(
+                &sealed.envelope,
+                &digest,
+                &recipient.did,
+                &recipient.identity_record_id,
+                &package.key_id,
+            ),
+            &delivery_tag(
+                &sealed.header,
+                &sealed.envelope.envelope_id,
+                &package.key_id,
+            ),
         )?);
     }
     Ok(out)
@@ -757,29 +753,51 @@ pub fn wrap_for_recipient(
 
 /// Take the content key out of the wrap addressed to one of this device's keys.
 ///
-/// ⛔⛔ **Duplicate wraps for one device are read as a contest and never resolved by order.** Two
-/// byte-identical wraps are one record served twice, which is ordinary. Two **different** wraps for one
-/// key id are two statements about which key this device is meant to hold, and nothing here picks —
-/// the same sentence [`crate::current_audience_policy`] and [`crate::carriage`] already keep.
+/// ## ⛔⛔ There is no public label to look it up by, and that is the cost Q40 was worth
+///
+/// A device key id is published in its owner's identity record, so a wrap carrying one let a relay
+/// group a Space's envelopes by the set of devices addressed — an audience fingerprint under another
+/// name. ⇒ the wraps of one envelope are **tried**, and the binding is the whole test: a wrap opens
+/// exactly when it was made for this envelope, this account, this identity record and this key.
+///
+/// ⚠ The price is real and is stated rather than hidden: a reader does one hybrid unwrap per wrap in
+/// the worst case, so finding a key in an audience of *n* devices costs *O(n)*. Every candidate label
+/// this layer could publish instead is one a relay could recompute, because everything a label could
+/// be made of is public — see [`delivery_tag`] for the one that is not, and why it does not help a
+/// device that has opened nothing yet.
+///
+/// ⛔⛔ **Two wraps that both open are a contest and are never resolved by order.** Byte-identical
+/// wraps are one record served twice, which is ordinary; two **different** wraps that both open for
+/// this device are two statements about which key it is meant to hold, and nothing here picks — the
+/// same sentence [`crate::current_audience_policy`] and [`crate::carriage`] already keep.
 pub fn content_key_for_device(
-    sealed: &SealedObject,
+    envelope: &SealedEnvelope,
     wraps: &[WrappedContentKey],
     me: &DeviceKeyPair,
-    recipient: &AdmittedRecipient,
+    devices: &VerifiedDevices,
     key_id: &str,
 ) -> Result<ContentKey, RecipientRefusal> {
-    let mut addressed = wraps.iter().filter(|w| w.key_id == key_id);
-    let first = addressed.next().ok_or(AuthzRefusal::MissingEvidence(
-        "a wrap addressed to this device key",
-    ))?;
-    if addressed.any(|rival| rival != first) {
-        return Err(AuthzRefusal::AmbiguousAuthority.into());
+    let digest = envelope.digest();
+    let binding = wrap_binding(
+        envelope,
+        &digest,
+        &devices.did,
+        &devices.identity_record_id,
+        key_id,
+    );
+    let mut mine: Option<(&WrappedContentKey, ContentKey)> = None;
+    for wrap in wraps {
+        let Ok(opened) = wisy_protocol::envelope::unwrap_content_key(me, wrap, &binding) else {
+            continue;
+        };
+        match &mine {
+            None => mine = Some((wrap, opened)),
+            Some((seen, _)) if *seen != wrap => return Err(AuthzRefusal::AmbiguousAuthority.into()),
+            Some(_) => {}
+        }
     }
-    Ok(wisy_protocol::envelope::unwrap_content_key(
-        me,
-        first,
-        &wrap_binding(&sealed.header, recipient, key_id),
-    )?)
+    mine.map(|(_, key)| key)
+        .ok_or_else(|| AuthzRefusal::MissingEvidence("a wrap addressed to this device key").into())
 }
 
 // ---------------------------------------------------------------------------
@@ -815,10 +833,16 @@ pub enum Distribution {
 
 /// What one recipient has actually been given, from the wraps a reader holds.
 ///
+/// ⚡⚡ **Answerable by somebody who has opened the envelope, and by nobody else.** The wraps carry a
+/// [`delivery_tag`] taken over the private header's own bytes, so a caller that can compute the tags
+/// can audit delivery in one pass — and a relay holding the published bytes and every published device
+/// key can compute nothing. ⇒ this takes the whole [`SealedObject`], not a bag of wraps.
+///
 /// ⛔ A conflicting pair of wraps for one device is [`AuthzRefusal::AmbiguousAuthority`], in both
 /// listing orders.
 pub fn distribution(
     recipient: &AdmittedRecipient,
+    sealed: &SealedObject,
     wraps: &[WrappedContentKey],
 ) -> Result<Distribution, RecipientRefusal> {
     let wanted = recipient.key_ids();
@@ -827,7 +851,8 @@ pub fn distribution(
     }
     let mut delivered: Vec<String> = Vec::new();
     for key_id in &wanted {
-        let mut addressed = wraps.iter().filter(|w| &w.key_id == key_id);
+        let tag = delivery_tag(&sealed.header, &sealed.envelope.envelope_id, key_id);
+        let mut addressed = wraps.iter().filter(|w| w.delivery_tag == tag);
         let Some(first) = addressed.next() else {
             continue;
         };
@@ -873,27 +898,29 @@ pub enum EnvelopeStanding {
     },
     /// Sealed for a different audience entirely.
     NotThisAudience,
-    /// Written to a format this build does not implement.
-    ///
-    /// ⛔⛔ Its own sentence rather than a decryption failure. Reporting *I cannot read this rule* as
-    /// *this is tampered with* is the fault Q32.4 measured against a published artefact.
-    Unsupported {
-        /// The version it declares.
-        version: u16,
-    },
 }
 
-/// Compare a sealed envelope with the audience generation a reader has established.
+/// Compare an **opened** envelope with the audience generation a reader has established.
+///
+/// ## ⛔⛔ Three answers, and reaching any of them costs a key
+///
+/// Every field this decision is made of — the audience identity and the generation — is inside the
+/// private header since Q40, so a reader that has not unwrapped cannot say *not for me* any more than
+/// it can say *for me*. ⇒ this takes a [`SealedObject`], which only [`open_envelope`] and the sealers
+/// produce.
+///
+/// ⓘ There is no *unsupported* variant. An envelope written to a rule this build does not implement is
+/// refused by [`open_envelope`] as [`EnvelopeRefusal::UnsupportedVersion`], from the public bytes and
+/// before a key is involved — which is a **stronger** placement of the sentence Q32.4 asked for, not a
+/// weaker one: it is now sayable by a reader that holds nothing.
+///
+/// ⓘ *Corrupt* and *forged* are deliberately not variants either: this function holds no key, so it
+/// cannot tell them from a wrong key. They are [`EnvelopeRefusal::NotOpenable`].
 pub fn envelope_standing(sealed: &SealedObject, current: &AudienceGeneration) -> EnvelopeStanding {
-    if !SUPPORTED_ENVELOPE_VERSIONS.contains(&sealed.header.v) {
-        return EnvelopeStanding::Unsupported {
-            version: sealed.header.v,
-        };
-    }
-    if sealed.header.audience_id != current.audience_id {
+    if sealed.header.audience_id() != current.audience_id {
         return EnvelopeStanding::NotThisAudience;
     }
-    if sealed.header.generation < current.generation {
+    if sealed.header.generation() < current.generation {
         return EnvelopeStanding::Superseded {
             by_generation: current.generation,
         };
@@ -901,14 +928,11 @@ pub fn envelope_standing(sealed: &SealedObject, current: &AudienceGeneration) ->
     EnvelopeStanding::Current
 }
 
-/// The exact bytes a relay may see for one sealed object: its metadata and its ciphertext.
+/// The exact bytes a relay may hold for one sealed object and its wraps.
 ///
-/// ⓘ Rendered from [`PublicHeader::binding`], so it **is** the authenticated metadata rather than a
-/// second rendering of it. A test asserts that the plaintext, the audience expression and the content
-/// key appear nowhere in what this returns.
-pub fn published_bytes(sealed: &SealedObject) -> Result<Vec<u8>, RecipientRefusal> {
-    let mut out = envelope_aad(&sealed.header.binding())?;
-    out.extend_from_slice(&sealed.payload.iv);
-    out.extend_from_slice(&sealed.payload.ciphertext);
-    Ok(out)
+/// ⛔⛔ **The complete published set, rendered from the very fields the cipher reads.** A test scans
+/// what this returns for the body, the audience identity, the generation, the resource path, the
+/// author, the reporter, the target and every device key id — and finds none of them.
+pub fn published_bytes(sealed: &SealedObject, wraps: &[WrappedContentKey]) -> Vec<u8> {
+    wisy_protocol::envelope::published_bytes(&sealed.envelope, wraps)
 }

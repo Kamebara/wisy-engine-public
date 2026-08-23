@@ -728,10 +728,16 @@ const TRANSCRIPT_HEADS: Record<string, string> = {
   'authz-live-set': 'wisy|v5|authz-live-set',
   'authz-succession': 'wisy|v5|authz-succession',
   'authz-succession-accept': 'wisy|v5|authz-succession-accept',
-  // ⛔⛔ The sealed-envelope family. `social-envelope` is the metadata AES-GCM authenticates and never
-  // encrypts, so getting its framing wrong on one implementation is not a compatibility bug — it is a
-  // ciphertext that opens under metadata the other side never agreed to.
+  // ⛔⛔ The sealed-envelope family. `social-envelope` is the **private header** AES-GCM authenticates
+  // and now also encrypts, and `social-routing` is the short public transcript beside it; getting
+  // either framing wrong on one implementation is not a compatibility bug — it is a ciphertext that
+  // opens under metadata the other side never agreed to.
   'social-envelope': 'wisy|v5|social-envelope',
+  // ⚡⚡ Q40: three fields in the clear and nothing else. A fifth implementation that put a coordinate
+  // here would be publishing what this whole layer exists to seal.
+  'social-routing': 'wisy|v5|social-routing',
+  // ⚡ The per-envelope, per-device delivery label, taken over the private header's own bytes.
+  'social-delivery': 'wisy|v5|social-delivery',
   'social-payload': 'wisy|v5|social-payload',
   'social-audience': 'wisy|v5|social-audience',
 };
@@ -793,19 +799,21 @@ const ACCOUNT_LABELS: Record<string, Uint8Array[]> = {
   'account-index': [text('wisy|v5|account-index'), u64(1)],
   'account-checkpoint': [text('wisy|v5|account-checkpoint'), u64(1)],
   'account-authority': [text('wisy|v5|account-authority'), u64(1)],
-  // ⚡⚡ **Nine segments, and their ORDER is the whole binding.** A second author writing suite and
-  // purpose the other way round, or the recipient before the audience, produces a wrapping key that
-  // differs on every field and agrees on none — so a wrap made by a browser would silently fail to
-  // open on a phone, for exactly the people who use both. ⓘ Rendered over the catalog's own fixed
-  // inputs: a text segment is its own name, a number is 1.
+  // ⚡⚡ **Six segments, and their ORDER is the whole binding.** A second author writing the digest
+  // before the locator, or the recipient before either, produces a wrapping key that differs on every
+  // field and agrees on none — so a wrap made by a browser would silently fail to open on a phone, for
+  // exactly the people who use both.
+  //
+  // ⛔⛔ **Four segments left on Q40 and their absence is load-bearing.** The object id, the revision,
+  // the audience identity and the generation used to be here, and a recipient has to derive this
+  // context *before* it holds the content key — so keeping them would have meant publishing them. The
+  // locator and the envelope digest are computable from the published bytes and name nothing.
+  // ⓘ Rendered over the catalog's own fixed inputs: a text segment is its own name, a number is 1.
   'social-wrap': [
     text('wisy|v5|social-wrap'),
     u64(1), // suite
-    u64(1), // purpose
-    text('objectId'),
-    u64(1), // revision
-    text('audienceId'),
-    u64(1), // generation
+    text('envelopeId'),
+    text('envelopeDigest'),
     text('recipient'),
     text('identityRecordId'),
     text('keyId'),

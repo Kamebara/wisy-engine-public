@@ -1067,12 +1067,49 @@ pub const LABELS: &[Label] = &[
         name: "social-envelope",
         head: "wisy|v5|social-envelope",
         feeds: Feeds::Transcript,
-        purpose: "the authenticated metadata of a sealed object: format and suite, purpose, proved \
+        // ⛔⛔ **These bytes moved behind the key on Q40's ruling, and the head is the same head.** It
+        // was the *public* metadata of a sealed object; it is now the **private header**, sealed
+        // under the content key and authenticated against `social-routing`. Nothing published ever
+        // derived under it in the old arrangement, so the row keeps its name, its number and its
+        // bytes — what changed is who can read the transcript, which no head can state.
+        purpose: "the sealed private header of an envelope: format and suite, purpose, proved \
                   issuer, the exact resource path, the immutable object and revision, the audience \
                   identity, its revision and generation, the representation marker, the author and \
-                  the exact target — the bytes AES-GCM authenticates and never encrypts, and \
-                  therefore also the exact list of what a relay may see \
-                  (crate::envelope::envelope_aad)",
+                  the exact target — encrypted under the content key and authenticated beside it, so \
+                  none of it is a coordinate a relay can read or correlate on \
+                  (crate::envelope::private_header_bytes)",
+        inputs: &[],
+        introduced_in: 6,
+        retired_in: None,
+    },
+    Label {
+        name: "social-routing",
+        head: "wisy|v5|social-routing",
+        feeds: Feeds::Transcript,
+        // ⛔⛔ **Three fields, and the shortness is the whole design.** Everything a relay is given
+        // has to be here, so every field added is a field a relay can correlate on. The envelope id
+        // is **drawn** per envelope and derived from nothing, so two objects of one audience share
+        // no value at all in the clear.
+        purpose: "the public routing bytes of a sealed envelope — format version, cipher suite and \
+                  a per-envelope drawn locator, and nothing else. Authenticates the sealed private \
+                  header beside it, and is the complete list of what a relay may see \
+                  (crate::envelope::routing_aad)",
+        inputs: &[],
+        introduced_in: 6,
+        retired_in: None,
+    },
+    Label {
+        name: "social-delivery",
+        head: "wisy|v5|social-delivery",
+        feeds: Feeds::Transcript,
+        // ⚡⚡ **Taken over the private header's own bytes**, so it is computable by anybody who has
+        // opened the envelope and by nobody else. A tag over public material would have been the
+        // stable per-device label this whole layer exists to remove: device key ids are published,
+        // so a relay could have recomputed it for every candidate and rebuilt the audience.
+        purpose: "the per-envelope, per-device delivery label a wrap is filed under — a commitment \
+                  over the envelope's private header and the addressed device key id, so a reader \
+                  that has opened the envelope can audit delivery and a relay holding only the \
+                  published bytes can compute nothing (crate::envelope::delivery_tag)",
         inputs: &[],
         introduced_in: 6,
         retired_in: None,
@@ -1116,17 +1153,14 @@ pub const LABELS: &[Label] = &[
         name: "social-wrap",
         head: "wisy|v5|social-wrap",
         feeds: Feeds::Hkdf,
-        purpose: "hybrid wrap that carries one object's content key to one device key of one \
-                  admitted recipient — bound to the object revision, the audience generation, the \
-                  recipient account, the identity record its device list was read from, and the \
-                  device key itself (crate::envelope::wrap_content_key)",
+        purpose: "hybrid wrap that carries one envelope's content key to one device key of one \
+                  admitted recipient — bound to the envelope's drawn locator and the digest of its \
+                  sealed bytes, the recipient account, the identity record its device list was read \
+                  from, and the device key itself (crate::envelope::wrap_content_key)",
         inputs: &[
             num("suite"),
-            num("purpose"),
-            text("objectId"),
-            num("revision"),
-            text("audienceId"),
-            num("generation"),
+            text("envelopeId"),
+            text("envelopeDigest"),
             text("recipient"),
             text("identityRecordId"),
             text("keyId"),
@@ -1876,14 +1910,35 @@ pub fn authz_succession_accept_domain() -> &'static str {
     domain("authz-succession-accept")
 }
 
-/// Head of the authenticated metadata of a sealed object ([`crate::envelope::envelope_aad`]).
+/// Head of the **sealed private header** of an envelope
+/// ([`crate::envelope::private_header_bytes`]).
 ///
-/// ⛔⛔ **These bytes are authenticated and never encrypted, which is what makes the field list a
-/// privacy decision as well as an integrity one.** Anything in this transcript is something a reader
-/// has to be able to reconstruct in order to open the object, so it is something a relay can see.
-/// ⇒ the body, the attachments, their names and their types are **payload** and appear nowhere here.
+/// ⛔⛔ **These bytes are encrypted, and that is Q40's ruling rather than a detail.** Anything a
+/// reader must reconstruct in order to open an object is something a relay can see, so for as long as
+/// the coordinates lived in the clear the field list was a privacy decision made by whoever added a
+/// field. ⇒ they moved behind the content key; what stays in the clear is
+/// [`social_routing_domain`], which names no object, no audience, no author and no target.
 pub fn social_envelope_domain() -> &'static str {
     domain("social-envelope")
+}
+
+/// Head of the **public routing bytes** of a sealed envelope ([`crate::envelope::routing_aad`]).
+///
+/// ⛔⛔ **This transcript is the whole of what a relay is given, so a field added here is a field a
+/// relay can correlate on.** It carries a format version, a suite tag and a locator **drawn** per
+/// envelope — derived from nothing, so two objects of one audience have no value in common.
+pub fn social_routing_domain() -> &'static str {
+    domain("social-routing")
+}
+
+/// Head of the per-envelope, per-device delivery label ([`crate::envelope::delivery_tag`]).
+///
+/// ⚡⚡ **Taken over the private header's own bytes**, so only somebody who has opened the envelope
+/// can compute it. ⛔ A tag over public material — the envelope id and the device key id, both in the
+/// clear — would have been recomputable by a relay for every published device key, which is the
+/// stable per-device label this layer exists to remove.
+pub fn social_delivery_domain() -> &'static str {
+    domain("social-delivery")
 }
 
 // ⛔⛔ `social-payload` has **no accessor**, and that is the retirement rather than a tidy-up. The row
@@ -1902,26 +1957,26 @@ pub fn social_audience_domain() -> &'static str {
 
 /// Hybrid wrap that carries one content key to one device key of one admitted recipient.
 ///
-/// ⚡⚡ **Nine fields, and every one of them is an attack that stops working.** The object and its
-/// revision stop a wrap moving to another revision; the audience identity and generation stop it
-/// moving to another audience or surviving a re-key; the recipient DID and the identity record id stop
-/// it moving to another account or to a device list read at another moment; the key id stops it moving
-/// to another device of the same person; the suite and purpose stop it being read as a wrap of another
-/// kind entirely.
+/// ⚡⚡ **Six fields, and the three that left are the whole of Q40 at this layer.** The object id, its
+/// revision, the audience identity and the generation used to be here, and every one of them is a
+/// private coordinate — so a recipient could not have computed this context before unwrapping unless
+/// those values were published beside the ciphertext, which is exactly the correlation the ruling
+/// removes.
 ///
-/// ⚠⚠ **The key id alone would not have been enough here, and that is the difference from
-/// [`epoch_wrap_info_v5`].** There the key id is a hash of a package that already names the DID and the
-/// device, and the recipient is the *only* thing being bound. Here the same device key legitimately
-/// receives wraps for many objects, many revisions and many audiences — so the thing being separated
-/// is not the recipient, it is every other coordinate.
+/// ⇒ what replaces all four is a pair a recipient **can** compute from the published bytes alone: the
+/// envelope's **drawn locator** and the **digest of its sealed bytes**. The locator is unique per
+/// envelope, so binding to it is binding to this object at this revision for this audience at this
+/// generation — without naming any of them. The digest closes the one thing a locator cannot: a
+/// sealer that reused a locator across two envelopes of its own.
+///
+/// ⚠⚠ **The key id alone would still not be enough**, and that is the difference from
+/// [`epoch_wrap_info_v5`]: there a key id is a hash of a package that already names the DID and the
+/// device, while here the same device key legitimately receives wraps for many envelopes.
 pub fn social_wrap_info(ctx: &SocialWrapCtx) -> Vec<u8> {
     label("social-wrap").render(&[
         Seg::Num(ctx.suite),
-        Seg::Num(ctx.purpose),
-        Seg::Text(ctx.object_id),
-        Seg::Num(ctx.revision),
-        Seg::Text(ctx.audience_id),
-        Seg::Num(ctx.generation),
+        Seg::Text(ctx.envelope_id),
+        Seg::Text(ctx.envelope_digest),
         Seg::Text(ctx.recipient),
         Seg::Text(ctx.identity_record_id),
         Seg::Text(ctx.key_id),
@@ -1929,19 +1984,17 @@ pub fn social_wrap_info(ctx: &SocialWrapCtx) -> Vec<u8> {
 }
 
 /// The coordinates one content-key wrap is bound to — see [`social_wrap_info`].
+///
+/// ⓘ Every field is either published or the recipient's own knowledge about itself. That is a
+/// requirement and not an observation: a recipient has to derive this **before** it holds the content
+/// key, so anything private in here would have to be published to be usable.
 pub struct SocialWrapCtx<'a> {
     /// The cipher suite's closed-enum tag.
     pub suite: u64,
-    /// The envelope purpose's closed-enum tag.
-    pub purpose: u64,
-    /// The object's immutable identity.
-    pub object_id: &'a str,
-    /// Its immutable revision.
-    pub revision: u64,
-    /// The resolved audience's derived identity.
-    pub audience_id: &'a str,
-    /// The audience generation this key belongs to.
-    pub generation: u64,
+    /// The envelope's per-envelope drawn locator.
+    pub envelope_id: &'a str,
+    /// Base64 SHA-256 over the envelope's routing bytes and its sealed private header.
+    pub envelope_digest: &'a str,
     /// The recipient account.
     pub recipient: &'a str,
     /// The identity record the recipient's device list was read from.

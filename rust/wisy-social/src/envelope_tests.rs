@@ -8,8 +8,20 @@
 //! cross-device open is the same word every time: **it opened.**
 //!
 //! ⓘ The attacks a `wisy-social` consumer cannot even express — a hand-built recipient token, a
-//! hand-assembled sealed object, a hand-written public header — live in `tests/ui/` as compile
-//! failures. An attack that will not compile is the strongest verdict available.
+//! hand-assembled sealed object — live in `tests/ui/` as compile failures. An attack that will not
+//! compile is the strongest verdict available.
+//!
+//! ## ⚡⚡ What Q40 changed about the *shape* of an attack here
+//!
+//! Half of these used to be written as *present the ciphertext under other metadata*, because the
+//! metadata was a struct a caller assembled and published. It is not any more: the coordinates are a
+//! **sealed private header**, so there is no metadata argument to substitute. ⇒ the attacks are now
+//! written the way a relay would actually have to mount them — by **recombining published bytes**,
+//! which [`SealedEnvelope`]'s public fields let a test do exactly as a relay could.
+//!
+//! ⛔⛔ **And the attacks the ruling adds are about what a relay learns without opening anything**:
+//! whether two envelopes of one audience share a value, whether a device can be followed across the
+//! objects it receives, and whether the published bytes name a reporter or a target.
 //!
 //! ## ⛔⛔ Why this file is **in the crate** and not in `tests/`
 //!
@@ -27,18 +39,18 @@
 use wisy_protocol::authz::{AuthzRefusal, CoverageDomain, Predicate, Scope};
 use wisy_protocol::device::DeviceKeyPair;
 use wisy_protocol::envelope::{
-    envelope_aad, open_payload, unwrap_content_key, ContentKey, EnvelopeBinding, EnvelopePurpose,
-    EnvelopeRefusal, EnvelopeSuite, PayloadRepresentation, TargetRef, WrapBinding,
-    WrappedContentKey, ENVELOPE_VERSION,
+    delivery_tag, private_header_bytes, routing_aad, unwrap_content_key, ContentKey,
+    EnvelopeBinding, EnvelopePurpose, EnvelopeRefusal, EnvelopeSuite, PayloadRepresentation,
+    SealedEnvelope, SealedPayload, TargetRef, WrapBinding, WrappedContentKey, ENVELOPE_VERSION,
 };
 
 use crate::{
     audience_generation, content_key_for_device, current_audience_policy, distribution,
-    envelope_standing, open_object, published_bytes, recipient_standing, seal_evidence,
-    seal_object, verified_devices, wrap_for_recipient, AdmittedRecipient, AudienceGeneration,
-    AudienceQuestion, ClaimFamily, Distribution, EffectiveAudience, EnvelopeStanding, Evidence,
-    EvidenceRef, ObjectRef, Primitive, RecipientRefusal, RecipientStanding, SealedObject,
-    VerifiedAuthority, VerifiedCollectionHead, VerifiedDevices,
+    envelope_standing, open_envelope, open_object, published_bytes, recipient_standing,
+    seal_evidence, seal_object, verified_devices, wrap_for_recipient, AdmittedRecipient,
+    AudienceGeneration, AudienceQuestion, ClaimFamily, Distribution, EffectiveAudience,
+    EnvelopeStanding, Evidence, EvidenceRef, ObjectRef, Primitive, RecipientRefusal,
+    RecipientStanding, SealedObject, VerifiedAuthority, VerifiedCollectionHead, VerifiedDevices,
 };
 
 #[path = "../tests/fixtures.rs"]
@@ -47,6 +59,10 @@ use fixtures::{claim_of, head_of, person, policy_at, Person, FOUNDER, T0};
 
 const BOB: &str = "did:plc:bob";
 const CAROL: &str = "did:plc:carol";
+/// The claim kind the stage's audience admits on. ⚡ The membership family's kind must be **this**,
+/// because a generation follows the head the audience's own policy reads — see
+/// [`crate::audience_generation`].
+const MEMBERSHIP: &str = "membership";
 
 /// One Space, one audience, two members with real devices — assembled only through public producers.
 struct Stage {
@@ -73,12 +89,8 @@ fn members(space: &[String]) -> Vec<String> {
 ///
 /// ⛔ Crate-internal, because [`ClaimFamily::declared`] is — see [`crate::audience_generation`] for
 /// why that is the honest state of [[Q34]] rather than a gap in this fixture.
-fn membership_family(space: &[String]) -> ClaimFamily {
-    ClaimFamily::declared(
-        members(space),
-        Primitive::Audience.claim_kind(),
-        CoverageDomain::WholeCollection,
-    )
+fn membership_family(space: &[String], kind: &str) -> ClaimFamily {
+    ClaimFamily::declared(members(space), kind, CoverageDomain::WholeCollection)
 }
 
 fn audience_at(
@@ -123,10 +135,11 @@ fn generation_at(
     authority: &VerifiedAuthority,
     space: &[String],
     audience: &EffectiveAudience,
+    kind: &str,
     revision: u64,
 ) -> AudienceGeneration {
     let bound = head_at(founder, authority, &members(space), revision);
-    audience_generation(audience, &membership_family(space), &bound)
+    audience_generation(audience, &membership_family(space, kind), &bound)
         .expect("this audience's own membership head")
 }
 
@@ -139,12 +152,12 @@ fn stage() -> Stage {
     let space = authority.scope_path().to_vec();
 
     let predicate = Predicate::Claim {
-        kind: "membership".into(),
+        kind: MEMBERSHIP.into(),
         issuer: FOUNDER.into(),
         scope: Scope::new(space.clone(), Vec::<String>::new()),
     };
     let audience = audience_at(&founder, &authority, &space, 1, &predicate);
-    let generation = generation_at(&founder, &authority, &space, &audience, 5);
+    let generation = generation_at(&founder, &authority, &space, &audience, MEMBERSHIP, 5);
 
     let (bob_pairs, bob_packages) = bob.devices(2);
     let bob_devices = verified_devices(&bob.signer(), &bob_packages, &[]).expect("bob's own list");
@@ -173,7 +186,7 @@ impl Stage {
         let claim = claim_of(
             self.founder.keypair(),
             &self.founder.signer(),
-            "membership",
+            MEMBERSHIP,
             FOUNDER,
             who,
             &scope,
@@ -228,42 +241,89 @@ impl Stage {
     }
 }
 
+/// What a relay can actually do: keep one envelope's published bytes and move a piece of them onto
+/// another envelope's.
+///
+/// ⓘ [`SealedEnvelope`]'s fields are public precisely because they **are** the published bytes — a
+/// test that could not assemble this could not measure the attack a host can mount for free.
+fn graft(
+    onto: &SealedObject,
+    header: Option<&SealedPayload>,
+    body: Option<&SealedPayload>,
+) -> SealedEnvelope {
+    let mut out = onto.envelope().clone();
+    if let Some(h) = header {
+        out.header = h.clone();
+    }
+    if let Some(b) = body {
+        out.payload = b.clone();
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------
-// 1 — a ciphertext transplanted onto another resource or revision
+// 1 — a ciphertext transplanted onto another object or revision
 // ---------------------------------------------------------------------------
 
 /// ⛔⛔ **Old answer: it opened.** With no metadata in the AAD a content key opened its ciphertext
 /// wherever the ciphertext was put, so a paid article's bytes could be re-published as a free one's and
 /// every holder of the free object's key read them.
+///
+/// ⚡ Written as a relay would mount it since Q40: the coordinates are sealed, so there is no metadata
+/// to substitute — what an attacker moves is the **body ciphertext**, onto an envelope whose header a
+/// victim can genuinely open.
 #[test]
-fn a_ciphertext_cannot_be_transplanted_onto_another_object_or_revision() {
+fn a_body_cannot_be_transplanted_onto_another_object_or_revision() {
     let s = stage();
-    let (article, key) = s.object("article-1", 3, b"the private body");
-    let (decoy, _) = s.object("article-2", 3, b"a different body");
-    let (later, _) = s.object("article-1", 4, b"the next revision");
+    let (article, _) = s.object("article-1", 3, b"the private body");
+    let (decoy, decoy_key) = s.object("article-2", 3, b"a different body");
+    let (later, later_key) = s.object("article-1", 4, b"the next revision");
 
-    // The attacker keeps the ciphertext and presents it under another object's metadata …
-    let moved = open_payload(&key, &decoy.header().binding(), article.payload());
-    assert_eq!(moved, Err(EnvelopeRefusal::NotOpenable));
-    // … and under another revision of the very same object.
-    let aged = open_payload(&key, &later.header().binding(), article.payload());
-    assert_eq!(aged, Err(EnvelopeRefusal::NotOpenable));
+    // The victim opens the decoy's own header — that part is honest — and then the grafted body does
+    // not open, because the body is authenticated against the header's exact bytes.
+    let moved = open_envelope(
+        &graft(&decoy, None, Some(&article.envelope().payload)),
+        &decoy_key,
+    )
+    .expect("the decoy's own header still opens");
+    assert_eq!(
+        open_object(&moved, &decoy_key),
+        Err(RecipientRefusal::Envelope(EnvelopeRefusal::NotOpenable))
+    );
 
-    // ⓘ The positive control: under its own metadata it opens, so the two refusals above are the
-    //   binding and not a broken fixture.
-    assert_eq!(open_object(&article, &key).unwrap(), b"the private body");
+    // … and the same across two revisions of one object.
+    let aged = open_envelope(
+        &graft(&later, None, Some(&article.envelope().payload)),
+        &later_key,
+    )
+    .expect("the later revision's own header still opens");
+    assert_eq!(
+        open_object(&aged, &later_key),
+        Err(RecipientRefusal::Envelope(EnvelopeRefusal::NotOpenable))
+    );
+
+    // ⓘ The positive control: each opens under its own key and its own envelope, so the two refusals
+    //   above are the binding and not a broken fixture.
+    assert_eq!(
+        open_object(&decoy, &decoy_key).unwrap(),
+        b"a different body"
+    );
+    assert_eq!(
+        open_object(&later, &later_key).unwrap(),
+        b"the next revision"
+    );
 }
 
 /// ⛔⛔ **Old answer: it opened.** A section's object presented as the Space's, or the Space's as a
 /// section's, was one path string nobody hashed.
 #[test]
-fn a_ciphertext_cannot_be_moved_between_a_place_and_the_place_above_it() {
+fn a_body_cannot_be_moved_between_a_place_and_the_place_above_it() {
     let s = stage();
-    let (inside, key) = s.object("article-1", 1, b"body");
+    let (inside, _) = s.object("article-1", 1, b"body");
     let mut section = s.space.clone();
     section.push("section:one".to_string());
 
-    let (in_section, _) = seal_object(
+    let (in_section, section_key) = seal_object(
         &s.authority,
         &s.generation,
         &s.founder.signer(),
@@ -277,9 +337,29 @@ fn a_ciphertext_cannot_be_moved_between_a_place_and_the_place_above_it() {
     )
     .unwrap();
 
+    let moved = open_envelope(
+        &graft(&in_section, None, Some(&inside.envelope().payload)),
+        &section_key,
+    )
+    .expect("the section object's own header still opens");
     assert_eq!(
-        open_payload(&key, &in_section.header().binding(), inside.payload()),
-        Err(EnvelopeRefusal::NotOpenable)
+        open_object(&moved, &section_key),
+        Err(RecipientRefusal::Envelope(EnvelopeRefusal::NotOpenable))
+    );
+    assert_eq!(moved.header().resource(), section.as_slice());
+}
+
+/// ⛔⛔ **A sealed private header cannot be moved to another envelope**, because its own AAD names the
+/// locator it was sealed under and that locator is drawn per envelope.
+#[test]
+fn a_private_header_cannot_be_moved_to_another_envelope() {
+    let s = stage();
+    let (one, key) = s.object("article-1", 1, b"body");
+    let (two, _) = s.object("article-2", 1, b"body");
+    assert_eq!(
+        open_envelope(&graft(&two, Some(&one.envelope().header), None), &key)
+            .expect_err("a header belongs to one envelope"),
+        RecipientRefusal::Envelope(EnvelopeRefusal::NotOpenable)
     );
 }
 
@@ -295,10 +375,27 @@ fn an_audience_policy_revision_cannot_be_substituted() {
     let s = stage();
     let (object, key) = s.object("article-1", 1, b"members only");
 
-    // The same authority's *other* policy — revision 2, admitting anyone.
-    let open_to_all = audience_at(&s.founder, &s.authority, &s.space, 2, &Predicate::Anyone);
-    let permissive = generation_at(&s.founder, &s.authority, &s.space, &open_to_all, 5);
-    let (as_public, _) = seal_object(
+    // The same authority's *other* policy — revision 2, on a different claim kind entirely.
+    let open_to_all = audience_at(
+        &s.founder,
+        &s.authority,
+        &s.space,
+        2,
+        &Predicate::Claim {
+            kind: "subscriber".into(),
+            issuer: FOUNDER.into(),
+            scope: Scope::new(s.space.clone(), Vec::<String>::new()),
+        },
+    );
+    let permissive = generation_at(
+        &s.founder,
+        &s.authority,
+        &s.space,
+        &open_to_all,
+        "subscriber",
+        5,
+    );
+    let (as_public, public_key) = seal_object(
         &s.authority,
         &permissive,
         &s.founder.signer(),
@@ -313,25 +410,39 @@ fn an_audience_policy_revision_cannot_be_substituted() {
     .unwrap();
 
     assert_ne!(permissive.audience_id(), s.generation.audience_id());
+    let moved = open_envelope(
+        &graft(&as_public, None, Some(&object.envelope().payload)),
+        &public_key,
+    )
+    .expect("the permissive object's own header opens");
     assert_eq!(
-        open_payload(&key, &as_public.header().binding(), object.payload()),
-        Err(EnvelopeRefusal::NotOpenable)
+        open_object(&moved, &public_key),
+        Err(RecipientRefusal::Envelope(EnvelopeRefusal::NotOpenable))
     );
-    // ⇒ and a reader can say *which* of the two it is looking at rather than only that it failed.
+    // ⇒ and a reader that has opened can say *which* of the two it is looking at rather than only
+    //   that something failed.
     assert_eq!(
         envelope_standing(&object, &permissive),
         EnvelopeStanding::NotThisAudience
     );
+    let _ = key;
 }
 
 /// ⚡⚡ A membership change moves the head, the head **is** the generation, and the generation is in the
-/// AAD — so a key from before a removal cannot open what was sealed after it.
+/// private header — so a key from before a removal cannot open what was sealed after it.
 #[test]
 fn a_re_keyed_audience_leaves_the_old_key_behind() {
     let s = stage();
     let (before, key) = s.object("article-1", 1, b"body");
-    let regenerated = generation_at(&s.founder, &s.authority, &s.space, &s.audience, 6);
-    let (after, _) = seal_object(
+    let regenerated = generation_at(
+        &s.founder,
+        &s.authority,
+        &s.space,
+        &s.audience,
+        MEMBERSHIP,
+        6,
+    );
+    let (after, after_key) = seal_object(
         &s.authority,
         &regenerated,
         &s.founder.signer(),
@@ -346,8 +457,9 @@ fn a_re_keyed_audience_leaves_the_old_key_behind() {
     .unwrap();
 
     assert_eq!(
-        open_payload(&key, &after.header().binding(), before.payload()),
-        Err(EnvelopeRefusal::NotOpenable)
+        open_envelope(&after.envelope().clone(), &key)
+            .expect_err("the old key opens nothing of the new generation"),
+        RecipientRefusal::Envelope(EnvelopeRefusal::NotOpenable)
     );
     assert_eq!(
         envelope_standing(&before, &regenerated),
@@ -358,6 +470,7 @@ fn a_re_keyed_audience_leaves_the_old_key_behind() {
     //   already-published ciphertext stops being — and a surface that claimed otherwise would be
     //   lying.
     assert_eq!(open_object(&before, &key).unwrap(), b"body");
+    assert_eq!(open_object(&after, &after_key).unwrap(), b"body");
 }
 
 // ---------------------------------------------------------------------------
@@ -373,6 +486,13 @@ fn a_re_keyed_audience_leaves_the_old_key_behind() {
 /// articles head pins the generation, so a re-key that should have left a removed member behind
 /// re-seals under the number they still hold; picking a further-along one skips generations nobody
 /// minted. Both are signed, and neither is about membership.
+///
+/// ⛔⛔ **And a second answer was still wrong on `77e9d1a`, which this now closes.** The kind was
+/// compared against `Primitive::Audience.claim_kind()` — a token *this crate* picked, unrelated to the
+/// kind the Space's own signed policy admits on. A Space whose audience reads a `membership` claim
+/// could therefore have its generation moved by a collection of `audience`-kind claims: two different
+/// sets, so **adding or removing a member would not move the head at all**, and a removed member's
+/// key would never be rotated away from. ⇒ the kind now comes from the audience's own expression.
 #[test]
 fn a_generation_cannot_be_taken_from_an_unrelated_governed_collection() {
     let s = stage();
@@ -382,13 +502,17 @@ fn a_generation_cannot_be_taken_from_an_unrelated_governed_collection() {
     // A perfectly genuine head, signed by the founder, over a collection the authority governs.
     let unrelated = head_at(&s.founder, &s.authority, &articles, 9);
     assert_eq!(
-        audience_generation(&s.audience, &membership_family(&s.space), &unrelated)
-            .expect_err("an articles head is not a membership head"),
+        audience_generation(
+            &s.audience,
+            &membership_family(&s.space, MEMBERSHIP),
+            &unrelated
+        )
+        .expect_err("an articles head is not a membership head"),
         AuthzRefusal::ScopeNotNarrowed
     );
 
-    // ⛔ And the family cannot be bent to fit it either: a family of another kind is not this
-    //   audience's, however well its collection lines up.
+    // ⛔ And the family cannot be bent to fit it either: a family of another kind is not the kind this
+    //   audience's own policy admits on, however well its collection lines up.
     let wrong_kind = ClaimFamily::declared(
         articles.clone(),
         Primitive::Classification.claim_kind(),
@@ -396,18 +520,32 @@ fn a_generation_cannot_be_taken_from_an_unrelated_governed_collection() {
     );
     assert_eq!(
         audience_generation(&s.audience, &wrong_kind, &unrelated)
-            .expect_err("a classification family does not file membership"),
-        AuthzRefusal::MissingEvidence("a family that files this audience's own membership")
+            .expect_err("a classification family does not file this audience's membership"),
+        AuthzRefusal::MissingEvidence(
+            "a family of the claim kind this audience's own policy admits on"
+        )
+    );
+
+    // ⛔⛔ **The one `77e9d1a` accepted**: a family of the crate's own `audience` token, over the very
+    //   collection the honest family names, with a genuine head. The Space admits on `membership`, so
+    //   this head is not the head membership moves.
+    let honest = head_at(&s.founder, &s.authority, &members(&s.space), 5);
+    let engine_token = membership_family(&s.space, Primitive::Audience.claim_kind());
+    assert_eq!(
+        audience_generation(&s.audience, &engine_token, &honest)
+            .expect_err("the engine's own token is not this Space's claim kind"),
+        AuthzRefusal::MissingEvidence(
+            "a family of the claim kind this audience's own policy admits on"
+        )
     );
 
     // ⛔ Nor a family that enumerates only a slice of the collection: a generation is over the whole
     //   membership or it is a number about part of it.
     let slice = ClaimFamily::declared(
         members(&s.space),
-        Primitive::Audience.claim_kind(),
+        MEMBERSHIP,
         CoverageDomain::Within(Scope::new(s.space.clone(), Vec::<String>::new())),
     );
-    let honest = head_at(&s.founder, &s.authority, &members(&s.space), 5);
     assert_eq!(
         audience_generation(&s.audience, &slice, &honest)
             .expect_err("a partial survey is not a generation"),
@@ -416,10 +554,62 @@ fn a_generation_cannot_be_taken_from_an_unrelated_governed_collection() {
 
     // ⓘ The positive control: the audience's own membership family, over its own head, resolves.
     assert_eq!(
-        audience_generation(&s.audience, &membership_family(&s.space), &honest)
-            .expect("the audience's own membership head")
-            .generation(),
+        audience_generation(
+            &s.audience,
+            &membership_family(&s.space, MEMBERSHIP),
+            &honest
+        )
+        .expect("the audience's own membership head")
+        .generation(),
         5
+    );
+}
+
+/// ⛔⛔ **An audience that admits on no records at all has no generation to follow**, and an audience
+/// that reads two different kinds has no single membership family. Neither gets a guess.
+#[test]
+fn an_audience_with_no_single_claim_family_gets_no_generation() {
+    let s = stage();
+    let honest = head_at(&s.founder, &s.authority, &members(&s.space), 5);
+    let anyone = audience_at(&s.founder, &s.authority, &s.space, 3, &Predicate::Anyone);
+    assert_eq!(
+        audience_generation(&anyone, &membership_family(&s.space, MEMBERSHIP), &honest)
+            .expect_err("nothing is filed, so nothing re-keys"),
+        AuthzRefusal::MissingEvidence("an audience whose admission reads a claim family")
+    );
+
+    let leaf = |kind: &str| Predicate::Claim {
+        kind: kind.into(),
+        issuer: FOUNDER.into(),
+        scope: Scope::new(s.space.clone(), Vec::<String>::new()),
+    };
+    let two_kinds = audience_at(
+        &s.founder,
+        &s.authority,
+        &s.space,
+        4,
+        &Predicate::AnyOf(vec![leaf(MEMBERSHIP), leaf("subscriber")]),
+    );
+    assert_eq!(
+        audience_generation(
+            &two_kinds,
+            &membership_family(&s.space, MEMBERSHIP),
+            &honest
+        )
+        .expect_err("nothing here picks which half of a Space's policy governs its keys"),
+        AuthzRefusal::AmbiguousAuthority
+    );
+
+    // ⓘ The control: two leaves of **one** kind are one family, and that resolves.
+    let one_kind = audience_at(
+        &s.founder,
+        &s.authority,
+        &s.space,
+        5,
+        &Predicate::AllOf(vec![leaf(MEMBERSHIP), leaf(MEMBERSHIP)]),
+    );
+    assert!(
+        audience_generation(&one_kind, &membership_family(&s.space, MEMBERSHIP), &honest).is_ok()
     );
 }
 
@@ -435,6 +625,7 @@ fn a_channel_epoch_wrap_cannot_be_replayed_as_a_content_key_wrap() {
     let s = stage();
     let device = &s.bob_pairs[0];
     let key_id = &s.bob_devices.live_key_ids_at(T0)[0];
+    let (object, content_key) = s.object("article-1", 1, b"body");
 
     let epoch_key = wisy_protocol::epoch::generate_epoch_key().unwrap();
     let epoch_wrap = wisy_protocol::epoch::wrap_epoch_key_for_device(
@@ -450,9 +641,10 @@ fn a_channel_epoch_wrap_cannot_be_replayed_as_a_content_key_wrap() {
     )
     .unwrap();
 
-    // The attacker relabels the epoch wrap as a content-key wrap for this very device.
+    // The attacker relabels the epoch wrap as a content-key wrap for this very device and envelope.
+    let digest = object.envelope().digest();
     let disguised = WrappedContentKey {
-        key_id: key_id.clone(),
+        delivery_tag: delivery_tag(object.header(), &object.envelope().envelope_id, key_id),
         ephemeral_public: epoch_wrap.ephemeral_public,
         iv: epoch_wrap.iv,
         encrypted_key: epoch_wrap.encrypted_key,
@@ -461,11 +653,8 @@ fn a_channel_epoch_wrap_cannot_be_replayed_as_a_content_key_wrap() {
     let binding = WrapBinding {
         v: ENVELOPE_VERSION,
         suite: EnvelopeSuite::AesGcmHybridV1,
-        purpose: EnvelopePurpose::Object,
-        object_id: "article-1",
-        revision: 1,
-        audience_id: s.generation.audience_id(),
-        generation: s.generation.generation(),
+        envelope_id: &object.envelope().envelope_id,
+        envelope_digest: &digest,
         recipient: BOB,
         identity_record_id: s.bob_devices.identity_record_id(),
         key_id,
@@ -477,9 +666,7 @@ fn a_channel_epoch_wrap_cannot_be_replayed_as_a_content_key_wrap() {
 
     // ⇒ and the other direction, because a separation that only holds one way is not one. A content
     //   key wrapped for this device is not an epoch key for it either.
-    let s2 = stage();
-    let bob = s2.admitted(BOB, &s2.bob_devices);
-    let (object, content_key) = s2.object("article-1", 1, b"body");
+    let bob = s.admitted(BOB, &s.bob_devices);
     let social = &wrap_for_recipient(&bob, &object, &content_key).unwrap()[0];
     let as_epoch = wisy_protocol::epoch::WrappedEpochKey {
         ephemeral_public: social.ephemeral_public,
@@ -487,31 +674,33 @@ fn a_channel_epoch_wrap_cannot_be_replayed_as_a_content_key_wrap() {
         encrypted_key: social.encrypted_key.clone(),
         kem_ciphertext: Some(social.kem_ciphertext.clone()),
     };
-    let pair = s2
+    for pair in &s.bob_pairs {
+        for id in bob.key_ids() {
+            assert!(wisy_protocol::epoch::unwrap_epoch_key_for_device(
+                pair,
+                &as_epoch,
+                &wisy_protocol::epoch::DeviceWrapContext {
+                    epoch_key_commitment: "commit",
+                    epoch_id: "chan_epoch_1",
+                    key_id: &id,
+                    created_by: FOUNDER,
+                },
+            )
+            .is_err());
+        }
+    }
+    // ⓘ The positive control: the same wrap really is one of Bob's, under this crate's own binding.
+    assert!(s
         .bob_pairs
         .iter()
-        .find(|p| {
-            content_key_for_device(
-                &object,
-                std::slice::from_ref(social),
-                p,
-                &bob,
-                &social.key_id,
-            )
-            .is_ok()
-        })
-        .expect("one of bob's devices holds it");
-    assert!(wisy_protocol::epoch::unwrap_epoch_key_for_device(
-        pair,
-        &as_epoch,
-        &wisy_protocol::epoch::DeviceWrapContext {
-            epoch_key_commitment: "commit",
-            epoch_id: "chan_epoch_1",
-            key_id: &social.key_id,
-            created_by: FOUNDER,
-        },
-    )
-    .is_err());
+        .any(|p| bob.key_ids().iter().any(|id| content_key_for_device(
+            object.envelope(),
+            std::slice::from_ref(social),
+            p,
+            &s.bob_devices,
+            id
+        )
+        .is_ok())));
 }
 
 // ---------------------------------------------------------------------------
@@ -532,36 +721,28 @@ fn one_persons_wrap_does_not_open_on_another_persons_device() {
     // ⓘ Carol is genuinely admitted and genuinely has a device — the refusal is about *which* device,
     //   not about her standing.
     assert!(!carol.key_ids().is_empty());
-    // ⇒ Carol holds the bytes, holds a private half, and is herself admitted. The wrap is bound to
-    //   **Bob's** account and **Bob's** identity record, so the key schedule differs and it does not
-    //   open. ⓘ The refusal is `NotOpenable` rather than *no such wrap*, and that is the stronger of
-    //   the two: the lookup succeeded and the cryptography still refused.
-    assert_eq!(
-        content_key_for_device(
-            &object,
-            &for_bob,
-            &s.carol_pairs[0],
-            &carol,
-            &for_bob[0].key_id
-        )
-        .expect_err("carol's device is not the addressed one"),
-        RecipientRefusal::Envelope(EnvelopeRefusal::NotOpenable)
-    );
-    // ⇒ and asking for her *own* device's wrap says what is actually missing rather than failing to
-    //   decrypt, which is the difference between *fetch this* and *something is wrong*.
-    assert_eq!(
-        content_key_for_device(
-            &object,
-            &for_bob,
-            &s.carol_pairs[0],
-            &carol,
-            &carol.key_ids()[0]
-        )
-        .expect_err("nobody wrapped this object for carol"),
-        RecipientRefusal::Question(AuthzRefusal::MissingEvidence(
-            "a wrap addressed to this device key"
-        ))
-    );
+    // ⇒ Carol holds the bytes, holds a private half, and is herself admitted. The wraps are bound to
+    //   **Bob's** account and **Bob's** identity record, so no key schedule of hers reproduces one.
+    for id in carol.key_ids().iter().chain(bob.key_ids().iter()) {
+        assert_eq!(
+            content_key_for_device(
+                object.envelope(),
+                &for_bob,
+                &s.carol_pairs[0],
+                &s.carol_devices,
+                id
+            )
+            .expect_err("none of these wraps is carol's"),
+            RecipientRefusal::Question(AuthzRefusal::MissingEvidence(
+                "a wrap addressed to this device key"
+            ))
+        );
+    }
+    // ⓘ The positive control: Bob's own device does find one, so the refusals are the binding and not
+    //   an empty wrap list.
+    assert!(s.bob_pairs.iter().any(|p| bob.key_ids().iter().any(|id| {
+        content_key_for_device(object.envelope(), &for_bob, p, &s.bob_devices, id).is_ok()
+    })));
 }
 
 /// ⛔ And within one account: the laptop's wrap does not open on the phone.
@@ -573,14 +754,15 @@ fn one_device_of_a_person_cannot_open_another_devices_wrap() {
     let wraps = wrap_for_recipient(&bob, &object, &key).unwrap();
     assert_eq!(wraps.len(), 2, "every live device, never one per person");
 
-    // Each pair opens its own and only its own.
+    // Each pair opens exactly one of the account's key ids and no other.
     for pair in &s.bob_pairs {
-        let mut opened = 0;
-        for wrap in &wraps {
-            if content_key_for_device(&object, &wraps, pair, &bob, &wrap.key_id).is_ok() {
-                opened += 1;
-            }
-        }
+        let opened = bob
+            .key_ids()
+            .iter()
+            .filter(|id| {
+                content_key_for_device(object.envelope(), &wraps, pair, &s.bob_devices, id).is_ok()
+            })
+            .count();
         assert_eq!(opened, 1, "a device opened a wrap that was not its own");
     }
 }
@@ -617,30 +799,24 @@ fn a_revoked_device_receives_no_further_wrap_and_keeps_what_it_had() {
     let (next, next_key) = s.object("article-2", 1, b"later body");
     let after = wrap_for_recipient(&bob_after, &next, &next_key).unwrap();
     assert_eq!(after.len(), 1);
-    assert!(!after.iter().any(|w| w.key_id == packages[1].key_id));
+    assert!(content_key_for_device(
+        next.envelope(),
+        &after,
+        &s.bob_pairs[1],
+        &after_revoke,
+        &packages[1].key_id
+    )
+    .is_err());
 
     // ⚠⚠ **And the honest half.** The wrap it already received still opens, because it was published
     //   and a published ciphertext cannot be recalled. Revocation is *no further wraps*, and any
     //   surface that renders it as *unshared* is lying.
-    let owed = before
-        .iter()
-        .find(|w| w.key_id == packages[1].key_id)
-        .unwrap();
-    assert!(unwrap_content_key(
+    assert!(content_key_for_device(
+        object.envelope(),
+        &before,
         &s.bob_pairs[1],
-        owed,
-        &WrapBinding {
-            v: ENVELOPE_VERSION,
-            suite: EnvelopeSuite::AesGcmHybridV1,
-            purpose: EnvelopePurpose::Object,
-            object_id: "article-1",
-            revision: 1,
-            audience_id: s.generation.audience_id(),
-            generation: s.generation.generation(),
-            recipient: BOB,
-            identity_record_id: devices.identity_record_id(),
-            key_id: &packages[1].key_id,
-        }
+        &devices,
+        &packages[1].key_id
     )
     .is_ok());
 }
@@ -659,28 +835,48 @@ fn two_conflicting_wraps_for_one_device_are_a_contest_in_both_orders() {
     let (object, key) = s.object("article-1", 1, b"body");
 
     let honest = wrap_for_recipient(&bob, &object, &key).unwrap();
-    // A second wrap of a *different* key to the same device: two statements about which key this
-    // device is meant to hold.
+    // A second wrap of a *different* key to the same devices: two statements about which key they are
+    // meant to hold.
     let (_, rival_key) = s.object("article-1", 1, b"body");
     let rival = wrap_for_recipient(&bob, &object, &rival_key).unwrap();
 
     let pair = |a: &WrappedContentKey, b: &WrappedContentKey| vec![a.clone(), b.clone()];
-    for order in [pair(&honest[0], &rival[0]), pair(&rival[0], &honest[0])] {
-        assert_eq!(
-            distribution(&bob, &order).expect_err("nothing picks between two"),
-            RecipientRefusal::Question(AuthzRefusal::AmbiguousAuthority)
-        );
-        assert_eq!(
-            content_key_for_device(&object, &order, &s.bob_pairs[0], &bob, &honest[0].key_id)
-                .expect_err("nothing picks between two"),
-            RecipientRefusal::Question(AuthzRefusal::AmbiguousAuthority)
-        );
+    for (i, j) in [(0usize, 0usize), (1, 1)] {
+        for order in [pair(&honest[i], &rival[j]), pair(&rival[j], &honest[i])] {
+            assert_eq!(
+                distribution(&bob, &object, &order).expect_err("nothing picks between two"),
+                RecipientRefusal::Question(AuthzRefusal::AmbiguousAuthority)
+            );
+        }
+    }
+    // ⇒ and on the device itself: whichever of its own key ids it asks under, two different wraps
+    //   that both open are a contest and never a preference.
+    for pair_of_bobs in &s.bob_pairs {
+        for id in bob.key_ids() {
+            let both = vec![
+                honest[0].clone(),
+                honest[1].clone(),
+                rival[0].clone(),
+                rival[1].clone(),
+            ];
+            match content_key_for_device(
+                object.envelope(),
+                &both,
+                pair_of_bobs,
+                &s.bob_devices,
+                &id,
+            ) {
+                Err(RecipientRefusal::Question(AuthzRefusal::AmbiguousAuthority)) => {}
+                Err(RecipientRefusal::Question(AuthzRefusal::MissingEvidence(_))) => {}
+                other => panic!("expected a contest or nothing addressed, got {other:?}"),
+            }
+        }
     }
 
     // ⚡ A repository serving one record twice is ordinary and must not brick anything.
     let twice = pair(&honest[0], &honest[0]);
     assert!(matches!(
-        distribution(&bob, &twice),
+        distribution(&bob, &object, &twice),
         Ok(Distribution::Partial { .. })
     ));
 }
@@ -699,7 +895,7 @@ fn a_missing_wrap_is_never_a_refusal() {
     let (object, key) = s.object("article-1", 1, b"body");
     let all = wrap_for_recipient(&bob, &object, &key).unwrap();
 
-    match distribution(&bob, &all[..1]).unwrap() {
+    match distribution(&bob, &object, &all[..1]).unwrap() {
         Distribution::Partial {
             delivered,
             awaiting,
@@ -715,13 +911,11 @@ fn a_missing_wrap_is_never_a_refusal() {
         RecipientStanding::Admitted(_)
     ));
     // ⇒ the device that already holds its wrap reads normally throughout.
-    assert!(
-        content_key_for_device(&object, &all[..1], &s.bob_pairs[0], &bob, &all[0].key_id).is_ok()
-            || content_key_for_device(&object, &all[..1], &s.bob_pairs[1], &bob, &all[0].key_id)
-                .is_ok()
-    );
+    assert!(s.bob_pairs.iter().any(|p| bob.key_ids().iter().any(|id| {
+        content_key_for_device(object.envelope(), &all[..1], p, &s.bob_devices, id).is_ok()
+    })));
     assert_eq!(
-        distribution(&bob, &all).unwrap(),
+        distribution(&bob, &object, &all).unwrap(),
         Distribution::Complete {
             delivered: bob.key_ids()
         }
@@ -775,37 +969,61 @@ fn a_stranger_is_undecided_and_not_silently_admitted() {
 }
 
 // ---------------------------------------------------------------------------
-// 10 · 14 — an unknown version, and metadata edited under a fixed ciphertext
+// 10 · 14 — an unknown version, and the coordinates edited under a fixed body
 // ---------------------------------------------------------------------------
 
 /// ⛔⛔ **Old answer: a decryption failure, reported as tampering.** Telling somebody their record is
 /// forged because the reader is out of date is the fault Q32.4 measured against a published artefact.
+///
+/// ⚡⚡ **And Q40 moved this sentence somewhere stronger**: the version is in the **public** bytes, so a
+/// reader holding no key at all is told *I do not implement this rule* rather than *this did not
+/// open*. That is why [`EnvelopeStanding`] no longer has an unsupported variant — the answer belongs
+/// where it can be given without the key.
 #[test]
 fn an_unknown_version_is_named_and_not_reported_as_a_forgery() {
     let s = stage();
     let (object, key) = s.object("article-1", 1, b"body");
-    let header = object.header().binding();
-    let future = EnvelopeBinding { v: 9, ..header };
+    let future = SealedEnvelope {
+        v: 9,
+        ..object.envelope().clone()
+    };
     assert_eq!(
-        open_payload(&key, &future, object.payload()),
-        Err(EnvelopeRefusal::UnsupportedVersion(9))
+        open_envelope(&future, &key),
+        Err(RecipientRefusal::Envelope(
+            EnvelopeRefusal::UnsupportedVersion(9)
+        ))
     );
+    let absent = SealedEnvelope {
+        v: 0,
+        ..object.envelope().clone()
+    };
     assert_eq!(
-        envelope_aad(&EnvelopeBinding {
-            v: 0,
-            ..object.header().binding()
-        }),
-        Err(EnvelopeRefusal::RedundantVersion)
+        open_envelope(&absent, &key),
+        Err(RecipientRefusal::Envelope(
+            EnvelopeRefusal::RedundantVersion
+        ))
+    );
+    // ⓘ And it is decidable from the published bytes alone, with no key in hand at all.
+    assert_eq!(
+        routing_aad(&future.routing()),
+        Err(EnvelopeRefusal::UnsupportedVersion(9))
     );
 }
 
 /// ⛔⛔ **Old answer: it opened.** Nothing was authenticated but the bytes, so every field beside them
 /// was free to be rewritten.
+///
+/// ⚡ Two halves, and together they are the whole sentence. **Here**: every coordinate an authority
+/// sets really does reach the private header's bytes, so none of them is decoration. **In
+/// `wisy_protocol::envelope`**: a body sealed beside one header does not open beside a header of
+/// different bytes, forged or otherwise — which is the half that needs the raw key and therefore
+/// belongs on that side of the boundary, since [`ContentKey`] deliberately has no accessor.
 #[test]
-fn editing_any_metadata_field_under_a_fixed_ciphertext_fails_closed() {
+fn every_coordinate_an_authority_sets_reaches_the_sealed_header() {
     let s = stage();
-    let (object, key) = s.object("article-1", 3, b"body");
+    let (object, _) = s.object("article-1", 3, b"body");
     let elsewhere = vec!["space:other".to_string()];
+    let honest = private_header_bytes(&object.header().binding()).unwrap();
 
     let edits = [
         EnvelopeBinding {
@@ -817,7 +1035,15 @@ fn editing_any_metadata_field_under_a_fixed_ciphertext_fails_closed() {
             ..object.header().binding()
         },
         EnvelopeBinding {
+            object_id: "article-2",
+            ..object.header().binding()
+        },
+        EnvelopeBinding {
             revision: 4,
+            ..object.header().binding()
+        },
+        EnvelopeBinding {
+            audience_id: "audience-other",
             ..object.header().binding()
         },
         EnvelopeBinding {
@@ -850,20 +1076,23 @@ fn editing_any_metadata_field_under_a_fixed_ciphertext_fails_closed() {
         },
     ];
     for (i, edit) in edits.iter().enumerate() {
-        assert_eq!(
-            open_payload(&key, edit, object.payload()),
-            Err(EnvelopeRefusal::NotOpenable),
-            "edit {i} was accepted"
+        assert_ne!(
+            private_header_bytes(edit).unwrap(),
+            honest,
+            "edit {i} moved nothing"
         );
     }
+    // ⓘ The positive control: the object's own binding round-trips to the very bytes it decoded from,
+    //   so the inequalities above are edits and not an encoder that never agrees with itself.
+    assert_eq!(honest, object.header().bytes());
 }
 
 // ---------------------------------------------------------------------------
 // 15 — the randomness boundary
 // ---------------------------------------------------------------------------
 
-/// ⚡⚡ **One `seal_object` takes exactly two draws — one key, one nonce — and both come from the one
-/// platform door.**
+/// ⚡⚡ **One `seal_object` takes exactly four draws — a key, a locator and one nonce per layer — and
+/// all four come from the one platform door.**
 ///
 /// ⛔⛔ **Old answer: `assert_ne!` on two nonces.** That is a probability dressed as a property, and a
 /// suite reporting it as *reuse is structurally impossible* is reporting something it never measured.
@@ -872,7 +1101,7 @@ fn editing_any_metadata_field_under_a_fixed_ciphertext_fails_closed() {
 /// repeated a draw, because no function in this crate takes one — `seal_object` draws its own key and
 /// there is no argument for it.
 #[test]
-fn one_seal_object_takes_exactly_one_key_draw_and_one_nonce_draw() {
+fn one_seal_object_takes_one_key_one_locator_and_two_nonces() {
     use wisy_crypto::random::fault;
     let s = stage();
 
@@ -880,20 +1109,20 @@ fn one_seal_object_takes_exactly_one_key_draw_and_one_nonce_draw() {
     let (_, _) = s.object("article-1", 1, b"body");
     assert_eq!(
         fault::draws(),
-        2,
-        "one content key and one nonce, and nothing else"
+        4,
+        "one content key, one locator and one nonce per layer, and nothing else"
     );
     fault::restore();
 }
 
-/// ⛔⛔ **A randomness failure refuses and never falls back**, at either of the two draws, and no
+/// ⛔⛔ **A randomness failure refuses and never falls back**, at every one of the four draws, and no
 /// sealed object comes back.
 #[test]
 fn a_randomness_failure_stops_a_seal_rather_than_weakening_it() {
     use wisy_crypto::random::fault;
     let s = stage();
 
-    for fail_at in [0u64, 1] {
+    for fail_at in 0u64..4 {
         fault::fail_after(fail_at);
         let refused = seal_object(
             &s.authority,
@@ -928,22 +1157,22 @@ fn every_object_draws_its_own_key() {
     let s = stage();
     let (first, first_key) = s.object("article-1", 1, b"identical body");
     let (second, _) = s.object("article-1", 1, b"identical body");
-    assert_ne!(first.payload().iv, second.payload().iv);
-    assert_ne!(first.payload().ciphertext, second.payload().ciphertext);
+    assert_ne!(first.envelope().envelope_id, second.envelope().envelope_id);
+    assert_ne!(first.envelope().payload.iv, second.envelope().payload.iv);
+    assert_ne!(
+        first.envelope().payload.ciphertext,
+        second.envelope().payload.ciphertext
+    );
 
     assert_eq!(
-        open_object(&second, &first_key).expect_err("a different key"),
+        open_envelope(second.envelope(), &first_key).expect_err("a different key"),
         RecipientRefusal::Envelope(EnvelopeRefusal::NotOpenable)
     );
 
     let (next_revision, _) = s.object("article-1", 2, b"identical body");
     assert_eq!(
-        open_payload(
-            &first_key,
-            &next_revision.header().binding(),
-            next_revision.payload()
-        ),
-        Err(EnvelopeRefusal::NotOpenable)
+        open_envelope(next_revision.envelope(), &first_key).expect_err("a different key"),
+        RecipientRefusal::Envelope(EnvelopeRefusal::NotOpenable)
     );
 }
 
@@ -951,21 +1180,30 @@ fn every_object_draws_its_own_key() {
 // 11 · 12 · 13 — the private evidence envelope
 // ---------------------------------------------------------------------------
 
+const MODERATION: &str = "moderation";
+
 fn evidence_stage() -> (Stage, AudienceGeneration) {
     let s = stage();
-    // A **separate** audience: only Carol is in it, attested under a different claim kind.
+    // A **separate** audience: attested under a different claim kind entirely.
     let moderators = audience_at(
         &s.founder,
         &s.authority,
         &s.space,
         7,
         &Predicate::Claim {
-            kind: "moderation".into(),
+            kind: MODERATION.into(),
             issuer: FOUNDER.into(),
             scope: Scope::new(s.space.clone(), Vec::<String>::new()),
         },
     );
-    let generation = generation_at(&s.founder, &s.authority, &s.space, &moderators, 5);
+    let generation = generation_at(
+        &s.founder,
+        &s.authority,
+        &s.space,
+        &moderators,
+        MODERATION,
+        5,
+    );
     (
         Stage {
             audience: moderators,
@@ -1008,10 +1246,10 @@ fn evidence_cannot_be_presented_as_an_ordinary_object() {
         cid: "bafyexact",
         revision: 2,
     };
-    let (sealed, key) = report(&s, &moderation, target, b"the private evidence");
+    let (sealed, _) = report(&s, &moderation, target, b"the private evidence");
 
     // An ordinary object with the *same* coordinates — everything equal except the purpose.
-    let (as_object, _) = seal_object(
+    let (as_object, object_key) = seal_object(
         &s.authority,
         &moderation,
         &s.bob.signer(),
@@ -1025,11 +1263,17 @@ fn evidence_cannot_be_presented_as_an_ordinary_object() {
     )
     .unwrap();
 
+    let moved = open_envelope(
+        &graft(&as_object, None, Some(&sealed.envelope().payload)),
+        &object_key,
+    )
+    .expect("the ordinary object's own header opens");
     assert_eq!(
-        open_payload(&key, &as_object.header().binding(), sealed.payload()),
-        Err(EnvelopeRefusal::NotOpenable)
+        open_object(&moved, &object_key),
+        Err(RecipientRefusal::Envelope(EnvelopeRefusal::NotOpenable))
     );
     assert_eq!(sealed.header().purpose(), EnvelopePurpose::Evidence);
+    assert_eq!(as_object.header().purpose(), EnvelopePurpose::Object);
 }
 
 /// ⛔⛔ **Old answer: it opened.** Evidence about one post could be re-attached to another, so a real
@@ -1037,7 +1281,7 @@ fn evidence_cannot_be_presented_as_an_ordinary_object() {
 #[test]
 fn evidence_cannot_be_moved_to_another_target() {
     let (s, moderation) = evidence_stage();
-    let (about_one, key) = report(
+    let (about_one, _) = report(
         &s,
         &moderation,
         TargetRef {
@@ -1064,10 +1308,16 @@ fn evidence_cannot_be_moved_to_another_target() {
             revision: 3,
         },
     ] {
-        let (about_another, _) = report(&s, &moderation, elsewhere, b"the private evidence");
+        let (about_another, another_key) =
+            report(&s, &moderation, elsewhere, b"the private evidence");
+        let moved = open_envelope(
+            &graft(&about_another, None, Some(&about_one.envelope().payload)),
+            &another_key,
+        )
+        .expect("the other report's own header opens");
         assert_eq!(
-            open_payload(&key, &about_another.header().binding(), about_one.payload()),
-            Err(EnvelopeRefusal::NotOpenable)
+            open_object(&moved, &another_key),
+            Err(RecipientRefusal::Envelope(EnvelopeRefusal::NotOpenable))
         );
     }
 }
@@ -1114,22 +1364,19 @@ fn managing_a_space_does_not_open_its_moderation_evidence() {
     let _ = key;
 }
 
-/// ⛔⛔ **What a relay may see, asserted rather than described — and *only* what this layer actually
-/// keeps.**
+// ---------------------------------------------------------------------------
+// Q40 — what a relay learns without opening anything
+// ---------------------------------------------------------------------------
+
+/// ⛔⛔ **What a relay may see, asserted rather than described.**
 ///
-/// ⚠⚠ Two things are deliberately **not** asserted here, because they are not true:
-///
-/// | in the clear | and it is a decision, open as **Q40** |
-/// |---|---|
-/// | the reporter and the exact `{uri, cid, revision}` | this hides the **evidence**, never the fact that a report exists |
-/// | a stable `audience_id` on every object of one audience | a relay can group ciphertexts into audience-shaped sets without opening one |
-///
-/// ⇒ the sentence this test is entitled to prove is the narrow one: the private comment, the
-/// attachments, their names and types, the keys and the audience's **membership** never leave.
+/// ⚡⚡ This test **was** the record of two things left in the clear — the reporter and the exact
+/// target — and of a stable `audience_id` on every object of one audience. The owner ruled Q40
+/// privacy-first on 2026-08-23, so the same three sentences are now asserted the other way round.
 #[test]
-fn the_published_bytes_carry_the_header_and_nothing_of_the_body() {
+fn the_published_bytes_carry_nothing_but_a_version_a_suite_and_a_drawn_locator() {
     let (s, moderation) = evidence_stage();
-    let (sealed, _) = report(
+    let (sealed, key) = report(
         &s,
         &moderation,
         TargetRef {
@@ -1139,55 +1386,175 @@ fn the_published_bytes_carry_the_header_and_nothing_of_the_body() {
         },
         b"attachment.png image/png and a private comment",
     );
-    let published = published_bytes(&sealed).unwrap();
+    let published = published_bytes(&sealed, &[]);
     let haystack = String::from_utf8_lossy(&published).to_string();
+    let _ = key;
 
     for secret in [
+        // the body and everything in it
         "attachment.png",
         "image/png",
         "a private comment",
-        // ⓘ The audience's own graph: its membership is named by a commitment, so no member's DID and
-        //   no claim kind reaches the wire.
+        // the audience and its graph
+        moderation.audience_id(),
+        MODERATION,
         CAROL,
-        "moderation",
+        // the coordinates
+        FOUNDER,
+        "report-1",
+        // ⛔⛔ the two Q40 named by name: the reporter, and the exact target
+        BOB,
+        "at://did:plc:someone/post/1",
     ] {
         assert!(
             !haystack.contains(secret),
             "{secret} left in the clear on the published bytes"
         );
     }
-    // ⓘ The positive control for the assertion above: the fields that are *meant* to be public are
-    //   there, so this is not a test that passes because nothing was published.
-    assert!(haystack.contains(FOUNDER));
-    assert!(haystack.contains("report-1"));
+    // ⓘ The positive control: the bytes that are *meant* to be public are there, so this is not a
+    //   test that passes because nothing was published.
+    assert!(!published.is_empty());
+    assert!(haystack.contains(&sealed.envelope().envelope_id));
+}
 
-    // ⚠⚠ And the residual, asserted rather than left to a comment. Both of these **are** in the clear,
-    //   and a later ruling that changed either would break this test on purpose.
-    assert!(haystack.contains(BOB), "the reporter is in the clear");
+/// ⛔⛔ **And no device key id survives into a published wrap either** — that was the audience
+/// fingerprint hiding one layer down. Device key ids are published in their owner's identity record,
+/// so a stable one on every wrap let a relay group a Space's envelopes by the set of devices
+/// addressed, which is the audience under another name.
+#[test]
+fn the_published_wraps_name_no_device_and_no_account() {
+    let s = stage();
+    let bob = s.admitted(BOB, &s.bob_devices);
+    let (object, key) = s.object("article-1", 1, b"body");
+    let wraps = wrap_for_recipient(&bob, &object, &key).unwrap();
+    assert_eq!(wraps.len(), 2);
+
+    let published = published_bytes(&object, &wraps);
+    let haystack = String::from_utf8_lossy(&published).to_string();
+    for id in s.bob_devices.live_key_ids_at(T0) {
+        assert!(!haystack.contains(&id), "a device key id is in the clear");
+    }
+    assert!(!haystack.contains(BOB), "the recipient is in the clear");
     assert!(
-        haystack.contains("at://did:plc:someone/post/1"),
-        "the exact target is in the clear"
+        !haystack.contains(s.bob_devices.identity_record_id()),
+        "the recipient's identity record is in the clear"
     );
-    let other = s.object("article-9", 1, b"an ordinary object of this Space");
-    let _ = other;
-    let same_audience = published_bytes(
-        &report(
-            &s,
-            &moderation,
-            TargetRef {
-                uri: "at://did:plc:someone/post/2",
-                cid: "bafy",
-                revision: 1,
-            },
-            b"a second, unrelated body",
-        )
-        .0,
-    )
-    .unwrap();
-    let second = String::from_utf8_lossy(&same_audience).to_string();
-    assert!(
-        second.contains(moderation.audience_id()) && haystack.contains(moderation.audience_id()),
-        "two objects of one audience carry the same stable audience id — this is Q40's linkability"
+    // ⓘ The positive control: the wraps really are in these bytes.
+    for wrap in &wraps {
+        assert!(haystack.contains(&wrap.delivery_tag));
+    }
+}
+
+/// ⛔⛔ **Two objects of one audience share no value in the clear** — which is the correlation Q40 was
+/// raised about, and the whole of the ruling.
+#[test]
+fn two_objects_of_one_audience_carry_no_common_identifier() {
+    let (s, moderation) = evidence_stage();
+    fn target(uri: &str) -> TargetRef<'_> {
+        TargetRef {
+            uri,
+            cid: "bafy",
+            revision: 1,
+        }
+    }
+    let (one, _) = report(&s, &moderation, target("at://x/1"), b"first");
+    let (two, _) = report(&s, &moderation, target("at://x/2"), b"second");
+
+    assert_ne!(one.envelope().envelope_id, two.envelope().envelope_id);
+    // ⇒ and the routing bytes — everything a relay is authenticated against — differ in the locator
+    //   and agree in nothing else that names this audience.
+    let a = routing_aad(&one.envelope().routing()).unwrap();
+    let b = routing_aad(&two.envelope().routing()).unwrap();
+    assert_ne!(a, b);
+    for named in [moderation.audience_id(), FOUNDER, BOB] {
+        for bytes in [&a, &b] {
+            assert!(!bytes.windows(named.len()).any(|w| w == named.as_bytes()));
+        }
+    }
+
+    // ⛔⛔ And the wraps: one device, two objects, two labels with nothing in common. A relay that
+    //    could match them would have the audience's device set, which is the audience.
+    let s = stage();
+    let bob = s.admitted(BOB, &s.bob_devices);
+    let (o1, k1) = s.object("article-1", 1, b"one");
+    let (o2, k2) = s.object("article-2", 1, b"two");
+    let w1 = wrap_for_recipient(&bob, &o1, &k1).unwrap();
+    let w2 = wrap_for_recipient(&bob, &o2, &k2).unwrap();
+    for a in &w1 {
+        for b in &w2 {
+            assert_ne!(a.delivery_tag, b.delivery_tag);
+        }
+    }
+    // ⓘ The control: within one object the labels are stable, which is what makes delivery auditable
+    //   for somebody who has opened it.
+    assert_eq!(
+        wrap_for_recipient(&bob, &o1, &k1)
+            .unwrap()
+            .iter()
+            .map(|w| w.delivery_tag.clone())
+            .collect::<Vec<_>>(),
+        w1.iter()
+            .map(|w| w.delivery_tag.clone())
+            .collect::<Vec<_>>()
+    );
+}
+
+/// ⛔⛔ **A reader holding the published bytes and no key can say nothing about the audience** — not
+/// *this is mine*, and not *this is not mine* either. Both answers moved behind the key with the
+/// fields they are made of.
+#[test]
+fn a_reader_decides_nothing_until_it_has_opened_the_private_header() {
+    let s = stage();
+    let (object, key) = s.object("article-1", 1, b"body");
+    let elsewhere = audience_at(
+        &s.founder,
+        &s.authority,
+        &s.space,
+        2,
+        &Predicate::Claim {
+            kind: "subscriber".into(),
+            issuer: FOUNDER.into(),
+            scope: Scope::new(s.space.clone(), Vec::<String>::new()),
+        },
+    );
+    let other_generation = generation_at(
+        &s.founder,
+        &s.authority,
+        &s.space,
+        &elsewhere,
+        "subscriber",
+        5,
+    );
+
+    // Without the key there is no `SealedObject` at all, so there is nothing to ask.
+    let (_, stranger_key) = s.object("article-2", 1, b"body");
+    assert_eq!(
+        open_envelope(object.envelope(), &stranger_key)
+            .expect_err("a stranger's key opens nothing"),
+        RecipientRefusal::Envelope(EnvelopeRefusal::NotOpenable)
+    );
+
+    // ⇒ with it, all three answers are reachable and each is its own sentence.
+    let opened = open_envelope(object.envelope(), &key).expect("the holder of the key");
+    assert_eq!(
+        envelope_standing(&opened, &s.generation),
+        EnvelopeStanding::Current
+    );
+    assert_eq!(
+        envelope_standing(&opened, &other_generation),
+        EnvelopeStanding::NotThisAudience
+    );
+    let later = generation_at(
+        &s.founder,
+        &s.authority,
+        &s.space,
+        &s.audience,
+        MEMBERSHIP,
+        6,
+    );
+    assert_eq!(
+        envelope_standing(&opened, &later),
+        EnvelopeStanding::Superseded { by_generation: 6 }
     );
 }
 
@@ -1210,7 +1577,7 @@ fn a_consumer_can_walk_the_whole_honest_path() {
 
     // 2. The authority signs an audience, and the reader **resolves** which revision is in force.
     let predicate = Predicate::Claim {
-        kind: "membership".into(),
+        kind: MEMBERSHIP.into(),
         issuer: FOUNDER.into(),
         scope: Scope::new(space.clone(), Vec::<String>::new()),
     };
@@ -1219,8 +1586,9 @@ fn a_consumer_can_walk_the_whole_honest_path() {
     let current = current_audience_policy(&authority, &signers, &[signed], &[], None).unwrap();
     let audience = EffectiveAudience::from(&current);
 
-    // 3. The generation comes from a **signed** head over the audience's own membership family, never
-    //    from a number and never from another of the issuer's collections.
+    // 3. The generation comes from a **signed** head over the audience's own membership family, of the
+    //    claim kind that audience's own policy admits on — never a number, and never another of the
+    //    issuer's collections.
     let head = head_of(
         &founder,
         &founder.line,
@@ -1231,7 +1599,8 @@ fn a_consumer_can_walk_the_whole_honest_path() {
         &["member-a".to_string()],
     );
     let bound = VerifiedCollectionHead::of(&authority, &head).unwrap();
-    let generation = audience_generation(&audience, &membership_family(&space), &bound).unwrap();
+    let generation =
+        audience_generation(&audience, &membership_family(&space, MEMBERSHIP), &bound).unwrap();
     assert_eq!(generation.generation(), 5);
     assert_eq!(generation.audience_id(), audience.identity());
 
@@ -1240,7 +1609,7 @@ fn a_consumer_can_walk_the_whole_honest_path() {
     let claim = claim_of(
         founder.keypair(),
         &founder.signer(),
-        "membership",
+        MEMBERSHIP,
         FOUNDER,
         BOB,
         &scope,
@@ -1283,25 +1652,28 @@ fn a_consumer_can_walk_the_whole_honest_path() {
     .unwrap();
     let wraps = wrap_for_recipient(&recipient, &object, &key).unwrap();
     assert_eq!(
-        distribution(&recipient, &wraps).unwrap(),
+        distribution(&recipient, &object, &wraps).unwrap(),
         Distribution::Complete {
             delivered: recipient.key_ids()
         }
     );
-    assert_eq!(
-        envelope_standing(&object, &generation),
-        EnvelopeStanding::Current
-    );
 
-    // 7. ⇒ and Bob's own device takes the key out and reads the body.
+    // 7. ⇒ Bob's own device takes the key out of the published bytes, opens the private header,
+    //    decides where the object stands, and only then reads the body.
+    let published = object.envelope().clone();
     let mine = &recipient.key_ids()[0];
     let opener = pairs
         .iter()
-        .find(|p| content_key_for_device(&object, &wraps, p, &recipient, mine).is_ok())
+        .find(|p| content_key_for_device(&published, &wraps, p, &devices, mine).is_ok())
         .expect("one of bob's devices is the addressed one");
-    let recovered = content_key_for_device(&object, &wraps, opener, &recipient, mine).unwrap();
+    let recovered = content_key_for_device(&published, &wraps, opener, &devices, mine).unwrap();
+    let opened = open_envelope(&published, &recovered).unwrap();
     assert_eq!(
-        open_object(&object, &recovered).unwrap(),
+        envelope_standing(&opened, &generation),
+        EnvelopeStanding::Current
+    );
+    assert_eq!(
+        open_object(&opened, &recovered).unwrap(),
         b"the private body"
     );
 }

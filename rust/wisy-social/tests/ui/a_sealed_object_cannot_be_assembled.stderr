@@ -1,9 +1,9 @@
-error[E0451]: fields `header` and `payload` of struct `SealedObject` are private
-  --> tests/ui/a_sealed_object_cannot_be_assembled.rs:18:13
+error[E0451]: fields `envelope` and `header` of struct `SealedObject` are private
+  --> tests/ui/a_sealed_object_cannot_be_assembled.rs:19:13
    |
-17 |         SealedObject {
+18 |         SealedObject {
    |         ------------ in this type
-18 |             header: header.clone(),
+19 |             envelope: envelope.clone(),
+   |             ^^^^^^^^ private field
+20 |             header: header.clone(),
    |             ^^^^^^ private field
-19 |             payload: payload.clone(),
-   |             ^^^^^^^ private field
