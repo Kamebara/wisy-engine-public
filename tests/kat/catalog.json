@@ -413,5 +413,35 @@
     "feeds": "transcript",
     "introducedIn": 5,
     "bytesHex": "18000000776973797c76357c73706163652d666f756e6465722d6964"
+  },
+  {
+    "name": "authz-claim",
+    "feeds": "transcript",
+    "introducedIn": 6,
+    "bytesHex": "13000000776973797c76357c617574687a2d636c61696d"
+  },
+  {
+    "name": "authz-claim-id",
+    "feeds": "transcript",
+    "introducedIn": 6,
+    "bytesHex": "16000000776973797c76357c617574687a2d636c61696d2d6964"
+  },
+  {
+    "name": "authz-grant",
+    "feeds": "transcript",
+    "introducedIn": 6,
+    "bytesHex": "13000000776973797c76357c617574687a2d6772616e74"
+  },
+  {
+    "name": "authz-grant-id",
+    "feeds": "transcript",
+    "introducedIn": 6,
+    "bytesHex": "16000000776973797c76357c617574687a2d6772616e742d6964"
+  },
+  {
+    "name": "authz-revoke",
+    "feeds": "transcript",
+    "introducedIn": 6,
+    "bytesHex": "14000000776973797c76357c617574687a2d7265766f6b65"
   }
 ]

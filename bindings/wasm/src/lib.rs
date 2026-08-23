@@ -40,6 +40,13 @@ use wisy_engine::{
 ///
 /// ⚠ The message stays exactly what it was: the engine's fixed, secret-free sentence. It is for a
 /// person, and nothing is asked to parse it.
+///
+/// ⛔⛔ **`Debug`, and its absence silently killed this crate's entire test module.** This type
+/// replaced `JsError`, which had it; 205 `.unwrap()` sites need it, and `cargo test --workspace`
+/// never compiles a `wasm32` test target — so the suite reported *0 passed* and looked green for a
+/// whole release. ⚠⚠ **A harness ages silently**, and a runner that cannot build is indistinguishable
+/// from a runner with nothing to do unless somebody looks at the number.
+#[derive(Debug)]
 pub struct Refusal(JsValue);
 
 impl From<Refusal> for JsValue {
@@ -1811,6 +1818,9 @@ mod tests {
             previous_epoch_id: previous.map(|p| p.epoch_id.clone()),
             previous_member_set_hash: previous.map(|p| p.member_set_hash.clone()),
             previous_branch_id: previous.map(|p| engine::branch_id(p).unwrap()),
+            // ⚠ The predecessor's own version, never this build's ceiling — the floor that stops an
+            // emptied exclusion list minting a downgrade every reader refuses.
+            previous_protocol_version: previous.map(|p| p.protocol_version),
             created_at: NOW as u64,
             // ⓘ `open`, because these tests are about the marshalling path and not the door — a
             // newcomer under the `invite` default owes an exhibit that has nothing to do with the ABI.

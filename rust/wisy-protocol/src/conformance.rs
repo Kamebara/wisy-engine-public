@@ -113,7 +113,17 @@ mod tests {
         for e in &c {
             assert!(!e.name.is_empty());
             assert!(!e.bytes_hex.is_empty(), "{} rendered nothing", e.name);
-            assert_eq!(e.introduced_in, 5, "{} is not a protocol-5 shape", e.name);
+            // ⛔⛔ **This was `== 5`, and it was the same fault one layer out.** An equality here
+            // means the day a row is added at any later version is the day this test fails for a
+            // reason that has nothing to do with the row being wrong — the identical shape as a
+            // reader that accepts only *today's* protocol version and loses the archive at every
+            // bump (Q32.4). ⇒ a **set**, and a row introduced at a version this build does not
+            // implement is the thing actually worth refusing.
+            assert!(
+                crate::SUPPORTED_EPOCH_VERSIONS.contains(&e.introduced_in),
+                "{} declares a version this build does not implement",
+                e.name
+            );
         }
         for spec in LABELS {
             assert!(

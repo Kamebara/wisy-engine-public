@@ -921,6 +921,64 @@ pub const LABELS: &[Label] = &[
         introduced_in: 5,
         retired_in: None,
     },
+    // ⚡⚡ **The five rows below keep the `wisy|v5|` namespace token although they were introduced at
+    // 6, and that is the Q32.4 finding applied rather than contradicted.** A domain head separates a
+    // **purpose** from every other purpose; it is not a version stamp. Two spellings of the namespace
+    // would say the opposite — that the token tracks the protocol — and the next reader would have to
+    // decide which of the two an unfamiliar head belongs to. ⇒ the version fact lives in
+    // `introduced_in`, which is the field defined to carry it.
+    Label {
+        name: "authz-claim",
+        head: "wisy|v5|authz-claim",
+        feeds: Feeds::Transcript,
+        purpose: "a signed statement by one party about another, inside a scope and a window — the \
+                  product-neutral shape a Role, a Label and an Entitlement are all made of \
+                  (crate::authz::Claim)",
+        inputs: &[],
+        introduced_in: 6,
+        retired_in: None,
+    },
+    Label {
+        name: "authz-claim-id",
+        head: "wisy|v5|authz-claim-id",
+        feeds: Feeds::Transcript,
+        purpose: "derivation of a claim's own name from its signed transcript — what a supersession \
+                  and a withdrawal name (crate::authz::claim_id)",
+        inputs: &[],
+        introduced_in: 6,
+        retired_in: None,
+    },
+    Label {
+        name: "authz-grant",
+        head: "wisy|v5|authz-grant",
+        feeds: Feeds::Transcript,
+        purpose: "a scoped permission and the delegation link above it — separate from authz-claim \
+                  because *you may* and *this is so of you* must not be replayable as each other \
+                  (crate::authz::Grant)",
+        inputs: &[],
+        introduced_in: 6,
+        retired_in: None,
+    },
+    Label {
+        name: "authz-grant-id",
+        head: "wisy|v5|authz-grant-id",
+        feeds: Feeds::Transcript,
+        purpose: "derivation of a grant's own name — what the delegation beneath it names as its \
+                  parent (crate::authz::grant_id)",
+        inputs: &[],
+        introduced_in: 6,
+        retired_in: None,
+    },
+    Label {
+        name: "authz-revoke",
+        head: "wisy|v5|authz-revoke",
+        feeds: Feeds::Transcript,
+        purpose: "withdrawal of one previously signed claim or grant by its derived id — one head for \
+                  both families, because it is one act (crate::authz::Revocation)",
+        inputs: &[],
+        introduced_in: 6,
+        retired_in: None,
+    },
 ];
 
 /// Look a row up by [`Label::name`]. Panics if the name is not registered, or is registered for the
@@ -1572,6 +1630,39 @@ pub fn space_founder_accept_domain() -> &'static str {
 /// Head of the derivation of a founder transition's own name.
 pub fn space_founder_id_domain() -> &'static str {
     domain("space-founder-id")
+}
+
+/// Head of the transcript a generic signed claim covers ([`crate::authz::Claim`]).
+pub fn authz_claim_domain() -> &'static str {
+    domain("authz-claim")
+}
+
+/// Head of the derivation of a claim's own name.
+pub fn authz_claim_id_domain() -> &'static str {
+    domain("authz-claim-id")
+}
+
+/// Head of the transcript a scoped capability grant covers ([`crate::authz::Grant`]).
+///
+/// ⚡⚡ **A separate head from [`authz_claim_domain`], and the reason is the same one that gives a vote
+/// and a withdrawal two heads.** A claim says *this is so of you*; a grant says *you may*. One head for
+/// both would let a statement somebody signed about a person be spent as a permission for them.
+pub fn authz_grant_domain() -> &'static str {
+    domain("authz-grant")
+}
+
+/// Head of the derivation of a grant's own name — what a delegation names as its parent.
+pub fn authz_grant_id_domain() -> &'static str {
+    domain("authz-grant-id")
+}
+
+/// Head of the transcript a withdrawal covers ([`crate::authz::Revocation`]).
+///
+/// ⓘ **One head for withdrawing either family**, because it is one act. A revocation names its target
+/// by derived id and never says what kind of thing that is, so two heads would be one rule written
+/// twice — and the divergence would arrive the first time only one of them was amended.
+pub fn authz_revocation_domain() -> &'static str {
+    domain("authz-revoke")
 }
 
 #[cfg(test)]

@@ -713,6 +713,14 @@ const TRANSCRIPT_HEADS: Record<string, string> = {
   'space-founder': 'wisy|v5|space-founder',
   'space-founder-accept': 'wisy|v5|space-founder-accept',
   'space-founder-id': 'wisy|v5|space-founder-id',
+  // ⚡⚡ Introduced at protocol 6 and still spelled `v5`, because that token is the NAMESPACE and not a
+  // version stamp — the Q32.4 finding applied rather than contradicted. A domain separates a purpose;
+  // the version fact lives in `introducedIn`, which is checked below.
+  'authz-claim': 'wisy|v5|authz-claim',
+  'authz-claim-id': 'wisy|v5|authz-claim-id',
+  'authz-grant': 'wisy|v5|authz-grant',
+  'authz-grant-id': 'wisy|v5|authz-grant-id',
+  'authz-revoke': 'wisy|v5|authz-revoke',
 };
 
 const catalog = JSON.parse(readFileSync(join(here, 'catalog.json'), 'utf8')) as {
