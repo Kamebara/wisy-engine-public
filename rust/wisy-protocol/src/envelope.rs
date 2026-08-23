@@ -59,14 +59,25 @@
 //! | representation | a detached manifest read as an inline body |
 //! | author, and the exact target | another author's statement, or the same statement about another thing |
 //!
-//! ## ⚠⚠ What is still in the clear, stated rather than implied
+//! ## ⚠⚠ What is still in the clear — and ⛔⛔ what this module is **not** entitled to say
 //!
-//! The published bytes are the routing transcript, two nonces and two ciphertexts, plus one wrap per
-//! addressed device. ⇒ what an observer still learns is **the shape of the traffic**: that an envelope
-//! exists, roughly how long its body is, and how many devices were addressed. A relay counting wraps
-//! learns the **size** of an audience without learning a member of it, and padding is the only answer
-//! to that — it is not built here, and pretending otherwise would be the broad claim this layer just
-//! finished withdrawing.
+//! This module's public fields are the routing transcript, two nonces and two ciphertexts, plus one
+//! wrap per addressed device. ⇒ what an observer learns from **these bytes** is the shape of the
+//! traffic: that an envelope exists, roughly how long its body is, and how many devices were
+//! addressed. A relay counting wraps learns the **size** of an audience without learning a member.
+//!
+//! ⛔⛔ **The broad sentence — *a relay sees only a version, a suite and a random locator* — is
+//! withdrawn, and it was wrong the moment it was written.** [`published_bytes`] is this **engine
+//! envelope's** own fields and nothing else. Whatever carries it has its own outside: on AT Protocol
+//! that is a repository DID, a collection, an rkey and a record envelope, and every one of those is
+//! visible to a server that never touches this transcript. ⇒ what a filing rule exposes is [[Q34]]'s to
+//! decide and this module's to stay quiet about.
+//!
+//! | | |
+//! |---|---|
+//! | this module can state | the engine envelope's public fields, in full, and that none of the private coordinates is among them |
+//! | this module cannot state | end-to-end traffic privacy — that is the engine envelope **plus** the record schema and filing rule, and the second half does not exist yet |
+//! | separately open | padding, and the wrap count. Both are owner decisions and neither is built. |
 //!
 //! ## ⛔⛔ An unknown version stops before anything is judged under the old rule
 //!
@@ -94,14 +105,15 @@
 use crate::device::DeviceKeyPair;
 use crate::framing::{transcript, Reader};
 use crate::info::{
-    social_audience_domain, social_delivery_domain, social_envelope_domain, social_routing_domain,
-    social_wrap_info, SocialWrapCtx,
+    social_audience_domain, social_delivery_domain, social_envelope_domain,
+    social_generation_domain, social_routing_domain, social_wrap_info, SocialWrapCtx,
 };
 use crate::wrap::hybrid_wrapping_key;
 use wisy_crypto::aead::{self, KEY_LEN, NONCE_LEN};
 use wisy_crypto::ecdh::EcdhKeyPair;
 use wisy_crypto::encoding::b64;
 use wisy_crypto::hash::sha256;
+use wisy_crypto::kdf;
 use wisy_crypto::mlkem;
 use wisy_crypto::random;
 use zeroize::Zeroizing;
@@ -136,6 +148,14 @@ pub const MAX_RESOURCE_DEPTH: usize = 8;
 /// collide across a busy Space — two envelopes sharing a locator is exactly the correlation the draw
 /// exists to prevent.
 pub const ENVELOPE_ID_LEN: usize = 32;
+
+/// How many claim families one audience generation may be made of.
+///
+/// ⓘ A bound because the marks arrive off a wire, and a length a decoder trusts is a length an
+/// attacker chooses. The number is deliberately generous — a policy expression is already bounded by
+/// [`crate::authz::MAX_PREDICATE_NODES`], and this only has to be larger than any expression that
+/// bound admits.
+pub const MAX_GENERATION_MARKS: usize = 64;
 
 /// Which cipher composition sealed an envelope.
 ///
@@ -350,8 +370,19 @@ pub struct EnvelopeBinding<'a> {
     pub audience_id: &'a str,
     /// The revision of the innermost policy in that audience.
     pub policy_revision: u64,
-    /// The audience generation this content key belongs to.
-    pub generation: u64,
+    /// The audience generation this content key belongs to — see [`generation_commitment`].
+    ///
+    /// ⛔⛔ **A commitment and not a counter.** It was the revision of one membership head, which is
+    /// only the whole answer for an audience whose admission reads exactly one claim family. Anything
+    /// real reads several, and a number taken from one of them is a re-key that ignores the rest.
+    pub generation: &'a str,
+    /// The revision of each family that commitment is over, in the same canonical order.
+    ///
+    /// ⚡ Carried **beside** the commitment because the commitment answers *which generation* and
+    /// these answer *which came first*. A reader recomputes the commitment from its own families and
+    /// these marks: if it reproduces the header's, the marks are the ones the sealer committed to and
+    /// a component-wise comparison is honest. See [`crate::envelope`]'s header.
+    pub generation_marks: &'a [u64],
     /// Whether the plaintext is the body or a reference to one.
     pub representation: PayloadRepresentation,
     /// Who sealed it.
@@ -429,6 +460,10 @@ pub fn private_header_bytes(b: &EnvelopeBinding) -> Result<Vec<u8>, EnvelopeRefu
     check_text("author", b.author)?;
     check_text("objectId", b.object_id)?;
     check_text("audienceId", b.audience_id)?;
+    check_text("generation", b.generation)?;
+    if b.generation_marks.len() > MAX_GENERATION_MARKS {
+        return Err(EnvelopeRefusal::Malformed("generationMarks"));
+    }
     if b.resource.is_empty() || b.resource.len() > MAX_RESOURCE_DEPTH {
         return Err(EnvelopeRefusal::Malformed("resource"));
     }
@@ -450,7 +485,8 @@ pub fn private_header_bytes(b: &EnvelopeBinding) -> Result<Vec<u8>, EnvelopeRefu
         .u64(b.revision)
         .text(b.audience_id)
         .u64(b.policy_revision)
-        .u64(b.generation)
+        .text(b.generation)
+        .u64s(b.generation_marks)
         .u64(b.representation.tag())
         .text(b.author);
     // ⓘ The optional is a tag byte and then two fields plus a number, so *absent* and *present with
@@ -478,7 +514,8 @@ pub struct OpenedHeader {
     revision: u64,
     audience_id: String,
     policy_revision: u64,
-    generation: u64,
+    generation: String,
+    generation_marks: Vec<u64>,
     representation: PayloadRepresentation,
     author: String,
     target: Option<(String, String, u64)>,
@@ -518,9 +555,17 @@ impl OpenedHeader {
     pub fn policy_revision(&self) -> u64 {
         self.policy_revision
     }
-    /// The audience generation this ciphertext belongs to.
-    pub fn generation(&self) -> u64 {
-        self.generation
+    /// The audience generation this ciphertext belongs to — see [`generation_commitment`].
+    pub fn generation(&self) -> &str {
+        &self.generation
+    }
+    /// The per-family revisions that generation commits to, in canonical order.
+    ///
+    /// ⚠ Meaningless on their own: they are only the marks of *this header's* claim, and a reader
+    /// that has not reproduced the commitment from them has not established that they are the marks
+    /// the sealer committed to.
+    pub fn generation_marks(&self) -> &[u64] {
+        &self.generation_marks
     }
     /// Whether the plaintext is the body or a reference to one.
     pub fn representation(&self) -> PayloadRepresentation {
@@ -556,7 +601,8 @@ impl OpenedHeader {
             revision: self.revision,
             audience_id: &self.audience_id,
             policy_revision: self.policy_revision,
-            generation: self.generation,
+            generation: &self.generation,
+            generation_marks: &self.generation_marks,
             representation: self.representation,
             author: &self.author,
             target: self.target.as_ref().map(|(uri, cid, revision)| TargetRef {
@@ -595,7 +641,8 @@ pub fn decode_private_header(bytes: &[u8]) -> Result<OpenedHeader, EnvelopeRefus
     let revision = r.u64().map_err(malformed)?;
     let audience_id = r.text().map_err(malformed)?;
     let policy_revision = r.u64().map_err(malformed)?;
-    let generation = r.u64().map_err(malformed)?;
+    let generation = r.text().map_err(malformed)?;
+    let generation_marks = r.u64s().map_err(malformed)?;
     let representation = PayloadRepresentation::from_tag(r.u64().map_err(malformed)?)?;
     let author = r.text().map_err(malformed)?;
     let target = if r.flag().map_err(malformed)? {
@@ -620,6 +667,7 @@ pub fn decode_private_header(bytes: &[u8]) -> Result<OpenedHeader, EnvelopeRefus
         audience_id,
         policy_revision,
         generation,
+        generation_marks,
         representation,
         author,
         target,
@@ -645,6 +693,80 @@ pub fn audience_identity(policy_ids: &[String]) -> String {
             .texts(policy_ids)
             .into_bytes(),
     ))
+}
+
+/// One claim family an audience's admission reads, at the revision a reader proved it at.
+///
+/// ⓘ Borrowed and public, like [`EnvelopeBinding`]: it is the *shape* of a coordinate and proves
+/// nothing. What makes a generation authoritative is that `wisy-social` builds these out of verified
+/// heads and verified families, and that it derives the **set** from the audience's own signed policy
+/// rather than accepting a list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GenerationLeaf<'a> {
+    /// The claim kind this family holds.
+    pub kind: &'a str,
+    /// The collection it is filed in.
+    pub collection: &'a [String],
+    /// The revision of the verified head over that collection.
+    pub revision: u64,
+}
+
+/// The derived name of one audience generation: a commitment over the audience's identity, its policy
+/// revision, and **every** claim family its admission reads.
+///
+/// ## ⛔⛔ Why a commitment and not the revision of one head
+///
+/// The first cut made a generation the revision of a single membership head. That is the whole answer
+/// only for an audience whose expression reads exactly one claim family, and the product this engine
+/// is being built for reads several at once — membership **and** supporter, a role, a label. Any one of
+/// them moving changes who the next key may reach, so a number taken from one of them is a re-key that
+/// silently ignores the others: a supporter whose entitlement lapsed keeps receiving keys because the
+/// membership head never moved.
+///
+/// ⇒ every family is inside the value, so **a change anywhere in the set changes the name of the
+/// generation**, and there is no branch that decides which family counts.
+///
+/// ## ⚡ Canonical here rather than in the caller
+///
+/// The leaves are sorted on `(kind, collection)` inside this function. Two readers that fetched the
+/// same heads in different orders must commit to the same value, and *the caller sorts first* is a rule
+/// somebody eventually does not follow. ⓘ Duplicate coordinates are **not** collapsed: two families of
+/// one kind over one collection at two revisions is a contest, and this layer holds no authority to
+/// resolve it — `wisy-social` refuses before it gets here.
+pub fn generation_commitment(
+    audience_id: &str,
+    policy_revision: u64,
+    leaves: &[GenerationLeaf],
+) -> String {
+    let mut ordered: Vec<&GenerationLeaf> = leaves.iter().collect();
+    ordered.sort_by(|a, b| {
+        a.kind
+            .cmp(b.kind)
+            .then_with(|| a.collection.cmp(b.collection))
+    });
+    let mut w = transcript(social_generation_domain())
+        .text(audience_id)
+        .u64(policy_revision)
+        .u64(ordered.len() as u64);
+    for leaf in ordered {
+        w = w.text(leaf.kind).texts(leaf.collection).u64(leaf.revision);
+    }
+    b64(&sha256(&w.into_bytes()))
+}
+
+/// The per-family revisions of the same leaves, in the same canonical order.
+///
+/// ⚡ One function beside the other so the order the marks are written in and the order the commitment
+/// is taken in cannot drift apart — they are the same sort, in the same module, and a reader comparing
+/// marks is comparing the things the commitment covered.
+pub fn generation_marks(leaves: &[GenerationLeaf]) -> Vec<u64> {
+    let mut ordered: Vec<&GenerationLeaf> = leaves.iter().collect();
+    ordered.sort_by(|a, b| {
+        a.kind
+            .cmp(b.kind)
+            .then_with(|| a.collection.cmp(b.collection))
+    });
+    ordered.iter().map(|l| l.revision).collect()
 }
 
 /// One object's content key.
@@ -687,11 +809,15 @@ pub struct SealedPayload {
     pub ciphertext: Vec<u8>,
 }
 
-/// One whole sealed envelope, **as a relay holds it**.
+/// One whole sealed envelope, as it is carried.
 ///
-/// ⛔⛔ **This is the complete list of what leaves in the clear.** A version, a suite tag, a drawn
-/// locator, two nonces and two ciphertexts. No issuer, no place, no object, no audience, no author and
-/// no target — every one of those is inside `header`.
+/// ⛔⛔ **This is the complete list of the *engine envelope's* public fields**, and it is deliberately
+/// not a claim about what a server sees. A version, a suite tag, a drawn locator, two nonces and two
+/// ciphertexts. No issuer, no place, no object, no audience, no author and no target — every one of
+/// those is inside `header`.
+///
+/// ⚠⚠ **Whatever files this has its own outside.** A record carrying it names a repository, a
+/// collection and a key, and those are visible without any of this. See the module header.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SealedEnvelope {
     /// Format version.
@@ -833,29 +959,55 @@ pub fn open_body(
 
 /// The label one wrap is filed under, for one envelope and one device key.
 ///
-/// ⚡⚡ **Computable by whoever has opened the envelope, and by nobody else.** It is a commitment over
-/// the private header's own bytes and the key id, so a relay holding the published bytes and every
-/// device key in the network — all of which are public — can compute nothing.
+/// ## ⛔⛔ Keyed, because the first cut was a verifier for guesses
+///
+/// It was `SHA-256(envelopeId ‖ privateHeaderBytes ‖ keyId)`, and it read as private because the
+/// header is sealed. It was not. A hash is a **test**, and two of its three inputs are published
+/// outright — the locator beside the ciphertext, and the device key id in its owner's identity record.
+/// The third is exactly the thing an observer wants to confirm:
+///
+/// > ⇒ a relay proposes a header — a policy chain it can see, a resource path, an object and a
+/// > revision, a reporter, a target — recomputes the tag against every published device key, and a
+/// > single hit confirms **the whole coordinate set at once**. The same dictionary oracle
+/// > `social-payload` was retired for, moved one layer down and pointed at the metadata rather than
+/// > the body.
+///
+/// ⇒ the transcript is now an **HKDF info under the content key**. Computing a tag costs the key;
+/// checking a guess costs the key; and the header's bytes are no longer an input at all, because with
+/// a key in the schedule they bought nothing the key does not already give.
+///
+/// ⚡ **Who can still use it, which is the point of keeping it.** A sealer holds the key and can label
+/// what it wrote; a member who has opened the envelope holds the key and can audit *which of my
+/// devices were actually delivered to* in one pass. Neither could do that by trial-unwrapping — a
+/// sealer does not hold the recipients' private keys, so without a label `distribution()` could not
+/// answer at all.
 ///
 /// ⛔⛔ **A label, never a binding.** It is not in the wrap's key schedule, exactly as the key id was
-/// not: editing it does not move a wrap anywhere, it only makes the wrap fail to open under the name it
-/// now claims. ⓘ Which is why a device that has not opened anything yet does not need it — see
+/// not: editing it does not move a wrap anywhere, it only makes the wrap unfindable under the name it
+/// now claims. ⓘ Which is why a device that has opened nothing does not need it — see
 /// [`unwrap_content_key`].
-pub fn delivery_tag(header: &OpenedHeader, envelope_id: &str, key_id: &str) -> String {
-    b64(&sha256(
+pub fn delivery_tag(key: &ContentKey, envelope_id: &str, key_id: &str) -> String {
+    b64(&kdf::hkdf_sha256(
+        key.bytes(),
+        social_delivery_domain().as_bytes(),
         &transcript(social_delivery_domain())
             .text(envelope_id)
-            .field(header.bytes())
             .text(key_id)
             .into_bytes(),
+        32,
     ))
 }
 
-/// The exact bytes a relay may hold for one envelope and its wraps.
+/// The **engine envelope's** public fields, for one envelope and its wraps.
 ///
 /// ⛔⛔ **Rendered from the same fields the cipher reads, so this is the published set rather than a
 /// second description of it.** A test scans what this returns for every private coordinate — the
 /// audience identity, the generation, the resource path, the author, the target — and for the body.
+///
+/// ⚠⚠ **Not *what a server sees*.** This function knows nothing about the record that will carry these
+/// bytes, and that record has a DID, a collection and a key of its own. A test over this output proves
+/// a property of the envelope; end-to-end traffic privacy needs [[Q34]]'s schema and filing rule and is
+/// **unproved**.
 pub fn published_bytes(sealed: &SealedEnvelope, wraps: &[WrappedContentKey]) -> Vec<u8> {
     let mut w = transcript(social_routing_domain())
         .u64(sealed.v as u64)
@@ -1043,7 +1195,8 @@ mod tests {
             revision: 3,
             audience_id: "audience-1",
             policy_revision: 2,
-            generation: 7,
+            generation: "generation-1",
+            generation_marks: &[7, 11],
             representation: PayloadRepresentation::Inline,
             author: ISSUER,
             target: None,
@@ -1070,7 +1223,8 @@ mod tests {
         let sealed = seal_envelope(&key, &b, b"a private body").unwrap();
         let header = open_private_header(&key, &sealed).unwrap();
         assert_eq!(header.audience_id(), "audience-1");
-        assert_eq!(header.generation(), 7);
+        assert_eq!(header.generation(), "generation-1");
+        assert_eq!(header.generation_marks(), &[7, 11]);
         assert_eq!(header.resource(), r.as_slice());
         assert_eq!(
             open_body(&key, &sealed, &header).unwrap(),
@@ -1211,7 +1365,11 @@ mod tests {
                 ..binding(&r)
             },
             EnvelopeBinding {
-                generation: 8,
+                generation: "generation-2",
+                ..binding(&r)
+            },
+            EnvelopeBinding {
+                generation_marks: &[7, 12],
                 ..binding(&r)
             },
             EnvelopeBinding {
@@ -1314,7 +1472,11 @@ mod tests {
                 ..binding(&r)
             }),
             private_header_bytes(&EnvelopeBinding {
-                generation: 8,
+                generation: "generation-2",
+                ..binding(&r)
+            }),
+            private_header_bytes(&EnvelopeBinding {
+                generation_marks: &[7, 12],
                 ..binding(&r)
             }),
             private_header_bytes(&EnvelopeBinding {
@@ -1390,28 +1552,135 @@ mod tests {
         );
     }
 
-    /// ⚡⚡ **A delivery tag is computable by an opener and by nobody holding only the public bytes.**
+    /// ⛔⛔ **A delivery tag cannot be computed or checked without the content key — the whole
+    /// published set plus a *correct* guess at the private header is not enough.**
+    ///
+    /// ⚡ This is the attack the unkeyed version lost to, stated as the test: give an adversary every
+    /// public value there is — the drawn locator, every device key id — and hand it the private header
+    /// **exactly right**, which is more than a relay could ever have. It still cannot produce the tag.
+    /// ⓘ Under the old `SHA-256(envelopeId ‖ headerBytes ‖ keyId)` this test could not have been
+    /// written: the guess *was* the computation.
     #[test]
-    fn a_delivery_tag_needs_the_private_header() {
+    fn a_delivery_tag_cannot_be_computed_or_confirmed_from_a_guess() {
         let r = resource();
         let key = ContentKey::draw().unwrap();
         let one = seal_envelope(&key, &binding(&r), b"body").unwrap();
         let two = seal_envelope(&key, &binding(&r), b"body").unwrap();
-        let h1 = open_private_header(&key, &one).unwrap();
-        let h2 = open_private_header(&key, &two).unwrap();
+        let t1 = delivery_tag(&key, &one.envelope_id, "key-1");
 
-        // Same device, same audience, same place — and the two labels have nothing to do with
-        // one another, so a relay cannot follow a device across the objects it receives.
-        let t1 = delivery_tag(&h1, &one.envelope_id, "key-1");
-        assert_ne!(t1, delivery_tag(&h2, &two.envelope_id, "key-1"));
-        // ⓘ The control: it is a function, so the same inputs really do reproduce it.
-        assert_eq!(t1, delivery_tag(&h1, &one.envelope_id, "key-1"));
-        assert_ne!(t1, delivery_tag(&h1, &one.envelope_id, "key-2"));
-        // ⇒ and it is nowhere in the bytes the header decoded from, so holding those is not enough
-        //   either: a relay would need the whole header, which is the whole of the object.
+        // ⓘ The control: it is a function of the key, so the same inputs reproduce it.
+        assert_eq!(t1, delivery_tag(&key, &one.envelope_id, "key-1"));
+        // Same key, same audience, same place, another envelope — and the labels have nothing to do
+        // with one another, so a relay cannot follow a device across the objects it receives.
+        assert_ne!(t1, delivery_tag(&key, &two.envelope_id, "key-1"));
+        assert_ne!(t1, delivery_tag(&key, &one.envelope_id, "key-2"));
+        // ⛔⛔ **A different content key is a different tag**, which is what makes the key the thing
+        //     being tested for rather than the coordinates.
+        let other = ContentKey::draw().unwrap();
+        assert_ne!(t1, delivery_tag(&other, &one.envelope_id, "key-1"));
+
+        // ⛔⛔ The adversary's whole position: the locator, the key ids, and the private header
+        //     **correct**. Every unkeyed function of that material — the old transcript included —
+        //     and none of them is the tag.
+        let header = open_private_header(&key, &one).unwrap();
+        for guess in [
+            b64(&sha256(
+                &transcript(social_delivery_domain())
+                    .text(&one.envelope_id)
+                    .field(header.bytes())
+                    .text("key-1")
+                    .into_bytes(),
+            )),
+            b64(&sha256(
+                &transcript(social_delivery_domain())
+                    .text(&one.envelope_id)
+                    .text("key-1")
+                    .into_bytes(),
+            )),
+            b64(&sha256(header.bytes())),
+        ] {
+            assert_ne!(t1, guess, "a tag computable without the key");
+        }
+        // ⇒ and it is nowhere in the published bytes of the envelope it labels either.
         assert!(!published_bytes(&one, &[])
             .windows(t1.len())
             .any(|w| w == t1.as_bytes()));
+    }
+
+    /// ⛔ Rewriting a wrap's label does not move it: the label is not in the key schedule, so the wrap
+    /// still opens for the device it was made for and is simply filed under a name nobody looks up.
+    #[test]
+    fn a_rewritten_delivery_tag_does_not_move_a_wrap() {
+        let (device, _) = DeviceKeyPair::generate().unwrap();
+        let (other, _) = DeviceKeyPair::generate().unwrap();
+        let r = resource();
+        let key = ContentKey::draw().unwrap();
+        let sealed = seal_envelope(&key, &binding(&r), b"body").unwrap();
+        let (id, digest) = (sealed.envelope_id.clone(), sealed.digest());
+        let mut wrapped = wrap_content_key(
+            &key,
+            &device.ecdh_public(),
+            &device.mlkem_public(),
+            &wrap_binding(&id, &digest, "key-1"),
+            &delivery_tag(&key, &id, "key-1"),
+        )
+        .unwrap();
+        wrapped.delivery_tag = delivery_tag(&key, &id, "key-2");
+        assert!(
+            unwrap_content_key(&device, &wrapped, &wrap_binding(&id, &digest, "key-1")).is_ok()
+        );
+        assert_eq!(
+            unwrap_content_key(&other, &wrapped, &wrap_binding(&id, &digest, "key-1"))
+                .expect_err("another device"),
+            EnvelopeRefusal::NotOpenable
+        );
+        assert_eq!(
+            unwrap_content_key(&device, &wrapped, &wrap_binding(&id, &digest, "key-2"))
+                .expect_err("the name it now claims"),
+            EnvelopeRefusal::NotOpenable
+        );
+    }
+
+    /// ⚡⚡ **A generation is a commitment over every family, so a change in any of them renames it —
+    /// and the order the families were handed in never does.**
+    #[test]
+    fn a_generation_commitment_covers_every_family_and_no_ordering() {
+        let members = vec!["space:abc".to_string(), "members".to_string()];
+        let supporters = vec!["space:abc".to_string(), "supporters".to_string()];
+        fn leaf<'a>(kind: &'a str, collection: &'a [String], revision: u64) -> GenerationLeaf<'a> {
+            GenerationLeaf {
+                kind,
+                collection,
+                revision,
+            }
+        }
+        let base = [
+            leaf("membership", &members, 4),
+            leaf("supporter", &supporters, 9),
+        ];
+        let name = generation_commitment("audience-1", 2, &base);
+
+        // ⓘ The control: the same set names the same generation.
+        assert_eq!(name, generation_commitment("audience-1", 2, &base));
+        // ⛔⛔ Order is the caller's accident, never a different answer.
+        let swapped = [base[1], base[0]];
+        assert_eq!(name, generation_commitment("audience-1", 2, &swapped));
+        assert_eq!(generation_marks(&base), generation_marks(&swapped));
+
+        // ⛔⛔ Every coordinate of every family moves it, and so does the policy it belongs to.
+        for moved in [
+            generation_commitment("audience-1", 2, &[leaf("membership", &members, 5), base[1]]),
+            generation_commitment(
+                "audience-1",
+                2,
+                &[base[0], leaf("supporter", &supporters, 10)],
+            ),
+            generation_commitment("audience-1", 2, &[base[0]]),
+            generation_commitment("audience-1", 3, &base),
+            generation_commitment("audience-2", 2, &base),
+        ] {
+            assert_ne!(name, moved);
+        }
     }
 
     /// ⚡⚡ **One seal takes exactly four draws — counted, not sampled.**

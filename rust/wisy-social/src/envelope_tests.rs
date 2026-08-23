@@ -25,7 +25,7 @@
 //!
 //! ## ⛔⛔ Why this file is **in the crate** and not in `tests/`
 //!
-//! It was an integration test until [`crate::audience_generation`] began requiring a
+//! It was an integration test until [`crate::audience_snapshot`] began requiring a
 //! [`crate::ClaimFamily`], whose only producer is crate-internal until [[Q34]] names a record layout.
 //! ⇒ no consumer can derive a generation, so no consumer can seal — which is the point of that change,
 //! and it means the suite has to sit on this side of the boundary to exercise the mechanism at all.
@@ -45,11 +45,11 @@ use wisy_protocol::envelope::{
 };
 
 use crate::{
-    audience_generation, content_key_for_device, current_audience_policy, distribution,
+    audience_snapshot, content_key_for_device, current_audience_policy, distribution,
     envelope_standing, open_envelope, open_object, published_bytes, recipient_standing,
     seal_evidence, seal_object, verified_devices, wrap_for_recipient, AdmittedRecipient,
-    AudienceGeneration, AudienceQuestion, ClaimFamily, Distribution, EffectiveAudience,
-    EnvelopeStanding, Evidence, EvidenceRef, ObjectRef, Primitive, RecipientRefusal,
+    AudienceQuestion, AudienceSnapshot, ClaimFamily, Distribution, EffectiveAudience,
+    EnvelopeStanding, Evidence, EvidenceRef, FamilyHead, ObjectRef, Primitive, RecipientRefusal,
     RecipientStanding, SealedObject, VerifiedAuthority, VerifiedCollectionHead, VerifiedDevices,
 };
 
@@ -60,9 +60,11 @@ use fixtures::{claim_of, head_of, person, policy_at, Person, FOUNDER, T0};
 const BOB: &str = "did:plc:bob";
 const CAROL: &str = "did:plc:carol";
 /// The claim kind the stage's audience admits on. ⚡ The membership family's kind must be **this**,
-/// because a generation follows the head the audience's own policy reads — see
-/// [`crate::audience_generation`].
+/// because a generation follows the heads the audience's own policy reads — see
+/// [`crate::audience_snapshot`].
 const MEMBERSHIP: &str = "membership";
+/// The second family the multi-family stage reads — the shape the settled product is built on.
+const SUPPORTER: &str = "supporter";
 
 /// One Space, one audience, two members with real devices — assembled only through public producers.
 struct Stage {
@@ -71,26 +73,45 @@ struct Stage {
     authority: VerifiedAuthority,
     space: Vec<String>,
     audience: EffectiveAudience,
-    generation: AudienceGeneration,
+    generation: AudienceSnapshot,
     bob_pairs: Vec<DeviceKeyPair>,
     bob_devices: VerifiedDevices,
     carol_pairs: Vec<DeviceKeyPair>,
     carol_devices: VerifiedDevices,
 }
 
-/// The membership collection whose head revision **is** the audience generation.
-fn members(space: &[String]) -> Vec<String> {
+/// A collection of this Space, by name.
+fn under(space: &[String], leaf: &str) -> Vec<String> {
     let mut c = space.to_vec();
-    c.push("members".to_string());
+    c.push(leaf.to_string());
     c
+}
+
+/// The membership collection whose head revision is one mark of the audience generation.
+fn members(space: &[String]) -> Vec<String> {
+    under(space, "members")
 }
 
 /// The family that files this audience's membership.
 ///
-/// ⛔ Crate-internal, because [`ClaimFamily::declared`] is — see [`crate::audience_generation`] for
+/// ⛔ Crate-internal, because [`ClaimFamily::declared`] is — see [`crate::audience_snapshot`] for
 /// why that is the honest state of [[Q34]] rather than a gap in this fixture.
 fn membership_family(space: &[String], kind: &str) -> ClaimFamily {
     ClaimFamily::declared(members(space), kind, CoverageDomain::WholeCollection)
+}
+
+/// A family filed in a named collection of this Space.
+fn family_in(space: &[String], leaf: &str, kind: &str) -> ClaimFamily {
+    ClaimFamily::declared(under(space, leaf), kind, CoverageDomain::WholeCollection)
+}
+
+/// A leaf naming one claim kind, over the whole Space.
+fn leaf_of(space: &[String], kind: &str) -> Predicate {
+    Predicate::Claim {
+        kind: kind.into(),
+        issuer: FOUNDER.into(),
+        scope: Scope::new(space.to_vec(), Vec::<String>::new()),
+    }
 }
 
 fn audience_at(
@@ -137,10 +158,17 @@ fn generation_at(
     audience: &EffectiveAudience,
     kind: &str,
     revision: u64,
-) -> AudienceGeneration {
+) -> AudienceSnapshot {
     let bound = head_at(founder, authority, &members(space), revision);
-    audience_generation(audience, &membership_family(space, kind), &bound)
-        .expect("this audience's own membership head")
+    let family = membership_family(space, kind);
+    audience_snapshot(
+        audience,
+        &[FamilyHead {
+            family: &family,
+            head: &bound,
+        }],
+    )
+    .expect("this audience's own membership head")
 }
 
 fn stage() -> Stage {
@@ -201,7 +229,7 @@ impl Stage {
         &self,
         who: &str,
         devices: &VerifiedDevices,
-        generation: &AudienceGeneration,
+        generation: &AudienceSnapshot,
     ) -> RecipientStanding {
         let evidence = self.membership(who);
         recipient_standing(
@@ -463,7 +491,9 @@ fn a_re_keyed_audience_leaves_the_old_key_behind() {
     );
     assert_eq!(
         envelope_standing(&before, &regenerated),
-        EnvelopeStanding::Superseded { by_generation: 6 }
+        EnvelopeStanding::Superseded {
+            by_generation: regenerated.generation().to_string()
+        }
     );
     // ⚠⚠ And the honest half of the same sentence: the **old** ciphertext still opens under the old
     //   key. Forward secrecy is a property of what the next generation is wrapped to, never of what an
@@ -478,8 +508,8 @@ fn a_re_keyed_audience_leaves_the_old_key_behind() {
 // ---------------------------------------------------------------------------
 
 /// ⛔⛔ **Old answer: it was accepted, and its revision became the generation.** Measured on `620e700`:
-/// [`audience_generation`] checked only that the head's collection was **inside** what the audience
-/// governs, which every collection of the Space is.
+/// the producer checked only that the head's collection was **inside** what the audience governs,
+/// which every collection of the Space is.
 ///
 /// ⇒ an attacker who is merely the issuer — or anybody serving the issuer's own records — could choose
 /// *which* signed head answered *how many times has this audience been re-keyed*. Picking a stale
@@ -501,17 +531,16 @@ fn a_generation_cannot_be_taken_from_an_unrelated_governed_collection() {
 
     // A perfectly genuine head, signed by the founder, over a collection the authority governs.
     let unrelated = head_at(&s.founder, &s.authority, &articles, 9);
+    let membership = membership_family(&s.space, MEMBERSHIP);
+    let one = |family: &ClaimFamily, head: &VerifiedCollectionHead| {
+        audience_snapshot(&s.audience, &[FamilyHead { family, head }])
+    };
     assert_eq!(
-        audience_generation(
-            &s.audience,
-            &membership_family(&s.space, MEMBERSHIP),
-            &unrelated
-        )
-        .expect_err("an articles head is not a membership head"),
+        one(&membership, &unrelated).expect_err("an articles head is not a membership head"),
         AuthzRefusal::ScopeNotNarrowed
     );
 
-    // ⛔ And the family cannot be bent to fit it either: a family of another kind is not the kind this
+    // ⛔ And the family cannot be bent to fit it either: a family of another kind is not a kind this
     //   audience's own policy admits on, however well its collection lines up.
     let wrong_kind = ClaimFamily::declared(
         articles.clone(),
@@ -519,10 +548,10 @@ fn a_generation_cannot_be_taken_from_an_unrelated_governed_collection() {
         CoverageDomain::WholeCollection,
     );
     assert_eq!(
-        audience_generation(&s.audience, &wrong_kind, &unrelated)
+        one(&wrong_kind, &unrelated)
             .expect_err("a classification family does not file this audience's membership"),
         AuthzRefusal::MissingEvidence(
-            "a family of the claim kind this audience's own policy admits on"
+            "a family of a claim kind this audience's own policy admits on"
         )
     );
 
@@ -532,10 +561,9 @@ fn a_generation_cannot_be_taken_from_an_unrelated_governed_collection() {
     let honest = head_at(&s.founder, &s.authority, &members(&s.space), 5);
     let engine_token = membership_family(&s.space, Primitive::Audience.claim_kind());
     assert_eq!(
-        audience_generation(&s.audience, &engine_token, &honest)
-            .expect_err("the engine's own token is not this Space's claim kind"),
+        one(&engine_token, &honest).expect_err("the engine's own token is not this Space's kind"),
         AuthzRefusal::MissingEvidence(
-            "a family of the claim kind this audience's own policy admits on"
+            "a family of a claim kind this audience's own policy admits on"
         )
     );
 
@@ -547,69 +575,407 @@ fn a_generation_cannot_be_taken_from_an_unrelated_governed_collection() {
         CoverageDomain::Within(Scope::new(s.space.clone(), Vec::<String>::new())),
     );
     assert_eq!(
-        audience_generation(&s.audience, &slice, &honest)
-            .expect_err("a partial survey is not a generation"),
+        one(&slice, &honest).expect_err("a partial survey is not a generation"),
         AuthzRefusal::ScopeNotNarrowed
     );
 
     // ⓘ The positive control: the audience's own membership family, over its own head, resolves.
-    assert_eq!(
-        audience_generation(
-            &s.audience,
-            &membership_family(&s.space, MEMBERSHIP),
-            &honest
+    let good = one(&membership, &honest).expect("the audience's own membership head");
+    assert_eq!(good.marks(), vec![5]);
+    assert_eq!(good.family_count(), 1);
+}
+
+/// ⛔⛔ **Every family the audience's own expression reads must be covered, and a caller cannot
+/// choose which one to leave out.**
+///
+/// ⚡⚡ This is the seam the read-back of `8f2da8e` found. The producer took **one** family and
+/// refused an audience that read two kinds as `AmbiguousAuthority` — a safe refusal, and the settled
+/// product is built entirely out of audiences like that: membership **and** supporter, a role, a
+/// label. So *safe* meant *unbuildable*, and every real audience was outside the mechanism.
+///
+/// ⛔ The failure the multi-family model actually prevents is below: a supporter head that moves while
+/// membership stands still **must** rename the generation, or a lapsed supporter keeps receiving keys.
+#[test]
+fn every_family_the_policy_reads_is_in_the_generation() {
+    let s = stage();
+    let both = audience_at(
+        &s.founder,
+        &s.authority,
+        &s.space,
+        6,
+        &Predicate::AllOf(vec![
+            leaf_of(&s.space, MEMBERSHIP),
+            leaf_of(&s.space, SUPPORTER),
+        ]),
+    );
+    let membership = membership_family(&s.space, MEMBERSHIP);
+    let supporters = family_in(&s.space, "supporters", SUPPORTER);
+    let m5 = head_at(&s.founder, &s.authority, &members(&s.space), 5);
+    let m6 = head_at(&s.founder, &s.authority, &members(&s.space), 6);
+    let sup = |r| head_at(&s.founder, &s.authority, &under(&s.space, "supporters"), r);
+    let (s3, s4) = (sup(3), sup(4));
+
+    let snap = |m: &VerifiedCollectionHead, p: &VerifiedCollectionHead| {
+        audience_snapshot(
+            &both,
+            &[
+                FamilyHead {
+                    family: &membership,
+                    head: m,
+                },
+                FamilyHead {
+                    family: &supporters,
+                    head: p,
+                },
+            ],
         )
-        .expect("the audience's own membership head")
-        .generation(),
-        5
+    };
+    let base = snap(&m5, &s3).expect("both heads offered");
+    assert_eq!(base.family_count(), 2);
+
+    // ⛔⛔ **The whole point.** Membership is untouched and the supporter head moved — and the
+    //     generation is a different generation, so the next object draws a new key.
+    assert_ne!(base.generation(), snap(&m5, &s4).unwrap().generation());
+    // ⇒ and the other way round, which the one-family model did get right.
+    assert_ne!(base.generation(), snap(&m6, &s3).unwrap().generation());
+    // ⓘ The control: the same two heads name the same generation, whichever order they arrive in.
+    assert_eq!(
+        base.generation(),
+        audience_snapshot(
+            &both,
+            &[
+                FamilyHead {
+                    family: &supporters,
+                    head: &s3
+                },
+                FamilyHead {
+                    family: &membership,
+                    head: &m5
+                },
+            ]
+        )
+        .unwrap()
+        .generation()
+    );
+
+    // ⛔⛔ **Leaving one out is refused**, in both directions — a caller cannot pick the family whose
+    //     movement it would rather not follow.
+    for offered in [
+        vec![FamilyHead {
+            family: &membership,
+            head: &m5,
+        }],
+        vec![FamilyHead {
+            family: &supporters,
+            head: &s3,
+        }],
+        vec![],
+    ] {
+        assert_eq!(
+            audience_snapshot(&both, &offered).expect_err("one family is not the set"),
+            AuthzRefusal::MissingEvidence(
+                "a verified head for every claim family this audience's policy admits on"
+            )
+        );
+    }
+
+    // ⛔ And an unrelated family cannot be padded in beside the real ones.
+    let stranger = family_in(&s.space, "articles", "classification");
+    let art = head_at(&s.founder, &s.authority, &under(&s.space, "articles"), 2);
+    assert_eq!(
+        audience_snapshot(
+            &both,
+            &[
+                FamilyHead {
+                    family: &membership,
+                    head: &m5
+                },
+                FamilyHead {
+                    family: &supporters,
+                    head: &s3
+                },
+                FamilyHead {
+                    family: &stranger,
+                    head: &art
+                },
+            ]
+        )
+        .expect_err("this audience's policy does not read a classification family"),
+        AuthzRefusal::MissingEvidence(
+            "a family of a claim kind this audience's own policy admits on"
+        )
     );
 }
 
-/// ⛔⛔ **An audience that admits on no records at all has no generation to follow**, and an audience
-/// that reads two different kinds has no single membership family. Neither gets a guess.
+/// ⛔⛔ **An `AnyOf` binds every branch too**, because a change in *any* of them can change who is
+/// admitted — and a role or a label is a family exactly like a membership.
 #[test]
-fn an_audience_with_no_single_claim_family_gets_no_generation() {
+fn an_any_of_audience_follows_every_branch_it_could_admit_through() {
     let s = stage();
-    let honest = head_at(&s.founder, &s.authority, &members(&s.space), 5);
+    let either = audience_at(
+        &s.founder,
+        &s.authority,
+        &s.space,
+        7,
+        &Predicate::AnyOf(vec![
+            leaf_of(&s.space, MEMBERSHIP),
+            Predicate::AllOf(vec![leaf_of(&s.space, "role"), leaf_of(&s.space, "label")]),
+        ]),
+    );
+    let membership = membership_family(&s.space, MEMBERSHIP);
+    let roles = family_in(&s.space, "roles", "role");
+    let labels = family_in(&s.space, "labels", "label");
+    let m = head_at(&s.founder, &s.authority, &members(&s.space), 5);
+    let r = head_at(&s.founder, &s.authority, &under(&s.space, "roles"), 2);
+    let l = |rev| head_at(&s.founder, &s.authority, &under(&s.space, "labels"), rev);
+
+    let snap = |labels_head: &VerifiedCollectionHead| {
+        audience_snapshot(
+            &either,
+            &[
+                FamilyHead {
+                    family: &membership,
+                    head: &m,
+                },
+                FamilyHead {
+                    family: &roles,
+                    head: &r,
+                },
+                FamilyHead {
+                    family: &labels,
+                    head: labels_head,
+                },
+            ],
+        )
+    };
+    let l2 = l(2);
+    let base = snap(&l2).expect("all three branches covered");
+    assert_eq!(base.family_count(), 3);
+    // ⛔⛔ Membership untouched, the role untouched — and a label moved. It is a new generation.
+    let l3 = l(3);
+    assert_ne!(base.generation(), snap(&l3).unwrap().generation());
+}
+
+/// ⛔⛔ **Two heads for one family are a contest, and listing order settles nothing.**
+#[test]
+fn two_rival_heads_for_one_family_pick_no_winner() {
+    let s = stage();
+    let membership = membership_family(&s.space, MEMBERSHIP);
+    let five = head_at(&s.founder, &s.authority, &members(&s.space), 5);
+    let six = head_at(&s.founder, &s.authority, &members(&s.space), 6);
+    let pair = |a, b| {
+        audience_snapshot(
+            &s.audience,
+            &[
+                FamilyHead {
+                    family: &membership,
+                    head: a,
+                },
+                FamilyHead {
+                    family: &membership,
+                    head: b,
+                },
+            ],
+        )
+    };
+    for (a, b) in [(&five, &six), (&six, &five)] {
+        assert_eq!(
+            pair(a, b).expect_err("nothing here picks between two heads"),
+            AuthzRefusal::AmbiguousAuthority
+        );
+    }
+    // ⓘ The control: the same head offered twice is one record served twice, and is ordinary.
+    assert!(pair(&five, &five).is_ok());
+}
+
+/// ⛔⛔ **`Account` re-keys on its policy and never on a collection, and `Anyone` has no recipient set
+/// at all.** Neither gets a family invented for it.
+#[test]
+fn a_named_account_needs_no_family_and_anyone_has_no_recipient_set() {
+    let s = stage();
+    // ⛔⛔ An audience anybody satisfies is not a recipient set, and enumerating everybody is not
+    //     available. It is said outright rather than answered with an empty list.
     let anyone = audience_at(&s.founder, &s.authority, &s.space, 3, &Predicate::Anyone);
     assert_eq!(
-        audience_generation(&anyone, &membership_family(&s.space, MEMBERSHIP), &honest)
-            .expect_err("nothing is filed, so nothing re-keys"),
-        AuthzRefusal::MissingEvidence("an audience whose admission reads a claim family")
+        audience_snapshot(&anyone, &[]).expect_err("there is nobody in particular to seal to"),
+        AuthzRefusal::PublicAudience
+    );
+    // ⇒ and it does not matter what is offered beside it.
+    let membership = membership_family(&s.space, MEMBERSHIP);
+    let head = head_at(&s.founder, &s.authority, &members(&s.space), 5);
+    assert_eq!(
+        audience_snapshot(
+            &anyone,
+            &[FamilyHead {
+                family: &membership,
+                head: &head
+            }]
+        )
+        .expect_err("a family does not narrow an audience that admits anybody"),
+        AuthzRefusal::PublicAudience
+    );
+    // ⛔ An `Anyone` inside an `AnyOf` still admits anybody — the branch is what makes it public.
+    let any_branch = audience_at(
+        &s.founder,
+        &s.authority,
+        &s.space,
+        8,
+        &Predicate::AnyOf(vec![leaf_of(&s.space, MEMBERSHIP), Predicate::Anyone]),
+    );
+    assert_eq!(
+        audience_snapshot(
+            &any_branch,
+            &[FamilyHead {
+                family: &membership,
+                head: &head
+            }]
+        )
+        .expect_err("one open branch opens the whole audience"),
+        AuthzRefusal::PublicAudience
     );
 
-    let leaf = |kind: &str| Predicate::Claim {
-        kind: kind.into(),
-        issuer: FOUNDER.into(),
-        scope: Scope::new(s.space.clone(), Vec::<String>::new()),
-    };
-    let two_kinds = audience_at(
+    // ⚡⚡ `Account` is a **policy-bound** generation: no collection is invented for it, and it is not
+    //    refused either. Its recipient set is written in the policy, so it moves when the policy does.
+    let named = audience_at(
         &s.founder,
         &s.authority,
         &s.space,
         4,
-        &Predicate::AnyOf(vec![leaf(MEMBERSHIP), leaf("subscriber")]),
+        &Predicate::Account(BOB.into()),
     );
-    assert_eq!(
-        audience_generation(
-            &two_kinds,
-            &membership_family(&s.space, MEMBERSHIP),
-            &honest
-        )
-        .expect_err("nothing here picks which half of a Space's policy governs its keys"),
-        AuthzRefusal::AmbiguousAuthority
-    );
-
-    // ⓘ The control: two leaves of **one** kind are one family, and that resolves.
-    let one_kind = audience_at(
+    let bound = audience_snapshot(&named, &[]).expect("a named account needs no family");
+    assert_eq!(bound.family_count(), 0);
+    assert!(bound.marks().is_empty());
+    assert!(!bound.generation().is_empty());
+    // ⇒ and the same account at a later policy revision is a different generation.
+    let later = audience_at(
         &s.founder,
         &s.authority,
         &s.space,
         5,
-        &Predicate::AllOf(vec![leaf(MEMBERSHIP), leaf(MEMBERSHIP)]),
+        &Predicate::Account(BOB.into()),
     );
-    assert!(
-        audience_generation(&one_kind, &membership_family(&s.space, MEMBERSHIP), &honest).is_ok()
+    assert_ne!(
+        bound.generation(),
+        audience_snapshot(&later, &[]).unwrap().generation()
+    );
+    // ⛔ And a family cannot be pushed into it to change the answer.
+    assert_eq!(
+        audience_snapshot(
+            &named,
+            &[FamilyHead {
+                family: &membership,
+                head: &head
+            }]
+        )
+        .expect_err("this audience's policy reads no claim family"),
+        AuthzRefusal::MissingEvidence(
+            "a family of a claim kind this audience's own policy admits on"
+        )
+    );
+
+    // ⓘ The control: `AllOf([Anyone, membership])` is just `membership`, so the vacuous conjunct
+    //   neither opens the audience nor asks for a family of its own.
+    let vacuous = audience_at(
+        &s.founder,
+        &s.authority,
+        &s.space,
+        9,
+        &Predicate::AllOf(vec![Predicate::Anyone, leaf_of(&s.space, MEMBERSHIP)]),
+    );
+    assert!(audience_snapshot(
+        &vacuous,
+        &[FamilyHead {
+            family: &membership,
+            head: &head
+        }]
+    )
+    .is_ok());
+}
+
+/// ⛔⛔ **A generation that cannot be ordered is said to be unorderable, never called superseded.**
+///
+/// ⚡ With one membership head *different* meant *older*. With several it does not: two snapshots can
+/// each be ahead on a different family, and a reader whose own heads are behind is looking at an
+/// envelope from the future. Guessing either way would be this layer inventing an order the evidence
+/// does not carry.
+#[test]
+fn two_generations_that_cannot_be_ordered_are_not_called_superseded() {
+    let s = stage();
+    let both = audience_at(
+        &s.founder,
+        &s.authority,
+        &s.space,
+        6,
+        &Predicate::AllOf(vec![
+            leaf_of(&s.space, MEMBERSHIP),
+            leaf_of(&s.space, SUPPORTER),
+        ]),
+    );
+    let membership = membership_family(&s.space, MEMBERSHIP);
+    let supporters = family_in(&s.space, "supporters", SUPPORTER);
+    let mh = |r| head_at(&s.founder, &s.authority, &members(&s.space), r);
+    let sh = |r| head_at(&s.founder, &s.authority, &under(&s.space, "supporters"), r);
+    let snap = |m: &VerifiedCollectionHead, p: &VerifiedCollectionHead| {
+        audience_snapshot(
+            &both,
+            &[
+                FamilyHead {
+                    family: &membership,
+                    head: m,
+                },
+                FamilyHead {
+                    family: &supporters,
+                    head: p,
+                },
+            ],
+        )
+        .expect("both heads")
+    };
+    let (m5, m6, s3, s4) = (mh(5), mh(6), sh(3), sh(4));
+    let sealed_under = snap(&m5, &s4);
+    let (object, _) = seal_object(
+        &s.authority,
+        &sealed_under,
+        &s.founder.signer(),
+        &ObjectRef {
+            resource: &s.space,
+            object_id: "article-1",
+            revision: 1,
+            representation: PayloadRepresentation::Inline,
+        },
+        b"body",
+    )
+    .expect("the authority sealing in its own Space");
+
+    // ⓘ The control, both halves: the same generation is current, and one behind on **every** family
+    //   is genuinely superseded.
+    assert_eq!(
+        envelope_standing(&object, &sealed_under),
+        EnvelopeStanding::Current
+    );
+    let ahead = snap(&m6, &sh(5));
+    assert_eq!(
+        envelope_standing(&object, &ahead),
+        EnvelopeStanding::Superseded {
+            by_generation: ahead.generation().to_string()
+        }
+    );
+    // ⛔⛔ Ahead on membership, behind on supporters. Neither is the other's past.
+    let crossed = snap(&m6, &s3);
+    assert_eq!(
+        envelope_standing(&object, &crossed),
+        EnvelopeStanding::Unordered {
+            current: crossed.generation().to_string()
+        }
+    );
+    // ⛔ And a reader that is simply behind says the same thing rather than accusing the envelope.
+    let behind = snap(&m5, &s3);
+    assert_eq!(
+        envelope_standing(&object, &behind),
+        EnvelopeStanding::Unordered {
+            current: behind.generation().to_string()
+        }
     );
 }
 
@@ -644,7 +1010,7 @@ fn a_channel_epoch_wrap_cannot_be_replayed_as_a_content_key_wrap() {
     // The attacker relabels the epoch wrap as a content-key wrap for this very device and envelope.
     let digest = object.envelope().digest();
     let disguised = WrappedContentKey {
-        delivery_tag: delivery_tag(object.header(), &object.envelope().envelope_id, key_id),
+        delivery_tag: delivery_tag(&content_key, &object.envelope().envelope_id, key_id),
         ephemeral_public: epoch_wrap.ephemeral_public,
         iv: epoch_wrap.iv,
         encrypted_key: epoch_wrap.encrypted_key,
@@ -838,13 +1204,21 @@ fn two_conflicting_wraps_for_one_device_are_a_contest_in_both_orders() {
     // A second wrap of a *different* key to the same devices: two statements about which key they are
     // meant to hold.
     let (_, rival_key) = s.object("article-1", 1, b"body");
-    let rival = wrap_for_recipient(&bob, &object, &rival_key).unwrap();
+    let mut rival = wrap_for_recipient(&bob, &object, &rival_key).unwrap();
+    // ⚡ **And the attacker files them under this object's own labels**, which since the tag became
+    //   keyed is the only way a rival reaches an auditing reader at all. ⓘ That is not a weakening: a
+    //   wrap under another key's label is a *different object's* wrap, and calling it a contest here
+    //   would be this function answering about something it was not asked about. What a rival must do
+    //   to be seen is exactly what it must do to be believed, and it is caught.
+    for (i, w) in rival.iter_mut().enumerate() {
+        w.delivery_tag = honest[i].delivery_tag.clone();
+    }
 
     let pair = |a: &WrappedContentKey, b: &WrappedContentKey| vec![a.clone(), b.clone()];
     for (i, j) in [(0usize, 0usize), (1, 1)] {
         for order in [pair(&honest[i], &rival[j]), pair(&rival[j], &honest[i])] {
             assert_eq!(
-                distribution(&bob, &object, &order).expect_err("nothing picks between two"),
+                distribution(&bob, &object, &key, &order).expect_err("nothing picks between two"),
                 RecipientRefusal::Question(AuthzRefusal::AmbiguousAuthority)
             );
         }
@@ -876,7 +1250,7 @@ fn two_conflicting_wraps_for_one_device_are_a_contest_in_both_orders() {
     // ⚡ A repository serving one record twice is ordinary and must not brick anything.
     let twice = pair(&honest[0], &honest[0]);
     assert!(matches!(
-        distribution(&bob, &object, &twice),
+        distribution(&bob, &object, &key, &twice),
         Ok(Distribution::Partial { .. })
     ));
 }
@@ -895,7 +1269,7 @@ fn a_missing_wrap_is_never_a_refusal() {
     let (object, key) = s.object("article-1", 1, b"body");
     let all = wrap_for_recipient(&bob, &object, &key).unwrap();
 
-    match distribution(&bob, &object, &all[..1]).unwrap() {
+    match distribution(&bob, &object, &key, &all[..1]).unwrap() {
         Distribution::Partial {
             delivered,
             awaiting,
@@ -915,7 +1289,7 @@ fn a_missing_wrap_is_never_a_refusal() {
         content_key_for_device(object.envelope(), &all[..1], p, &s.bob_devices, id).is_ok()
     })));
     assert_eq!(
-        distribution(&bob, &object, &all).unwrap(),
+        distribution(&bob, &object, &key, &all).unwrap(),
         Distribution::Complete {
             delivered: bob.key_ids()
         }
@@ -1047,7 +1421,11 @@ fn every_coordinate_an_authority_sets_reaches_the_sealed_header() {
             ..object.header().binding()
         },
         EnvelopeBinding {
-            generation: 99,
+            generation: "generation-other",
+            ..object.header().binding()
+        },
+        EnvelopeBinding {
+            generation_marks: &[99],
             ..object.header().binding()
         },
         EnvelopeBinding {
@@ -1182,7 +1560,7 @@ fn every_object_draws_its_own_key() {
 
 const MODERATION: &str = "moderation";
 
-fn evidence_stage() -> (Stage, AudienceGeneration) {
+fn evidence_stage() -> (Stage, AudienceSnapshot) {
     let s = stage();
     // A **separate** audience: attested under a different claim kind entirely.
     let moderators = audience_at(
@@ -1215,7 +1593,7 @@ fn evidence_stage() -> (Stage, AudienceGeneration) {
 
 fn report(
     s: &Stage,
-    generation: &AudienceGeneration,
+    generation: &AudienceSnapshot,
     target: TargetRef<'_>,
     body: &[u8],
 ) -> (SealedObject, ContentKey) {
@@ -1368,13 +1746,18 @@ fn managing_a_space_does_not_open_its_moderation_evidence() {
 // Q40 — what a relay learns without opening anything
 // ---------------------------------------------------------------------------
 
-/// ⛔⛔ **What a relay may see, asserted rather than described.**
+/// ⛔⛔ **What the engine envelope's public fields carry, asserted rather than described.**
 ///
 /// ⚡⚡ This test **was** the record of two things left in the clear — the reporter and the exact
 /// target — and of a stable `audience_id` on every object of one audience. The owner ruled Q40
 /// privacy-first on 2026-08-23, so the same three sentences are now asserted the other way round.
+///
+/// ⚠⚠ **And it measures [`published_bytes`], which is not *what a server sees*.** The record that
+/// carries these bytes names a repository, a collection and a key of its own; that surface waits on
+/// [[Q34]]'s schema and filing rule, and no test here may be read as proving end-to-end traffic
+/// privacy. ⓘ The name of this test says *the engine envelope* for that reason.
 #[test]
-fn the_published_bytes_carry_nothing_but_a_version_a_suite_and_a_drawn_locator() {
+fn the_engine_envelopes_public_fields_carry_only_a_version_a_suite_and_a_drawn_locator() {
     let (s, moderation) = evidence_stage();
     let (sealed, key) = report(
         &s,
@@ -1443,6 +1826,88 @@ fn the_published_wraps_name_no_device_and_no_account() {
     for wrap in &wraps {
         assert!(haystack.contains(&wrap.delivery_tag));
     }
+}
+
+/// ⛔⛔ **A delivery audit costs the content key, and a correct guess at everything else is not
+/// enough.**
+///
+/// ⚡⚡ The seam this closes: the label was `SHA-256(locator ‖ privateHeaderBytes ‖ keyId)`, and two of
+/// those three are published. A relay that could **propose** the header could recompute the tag and
+/// read *yes* off a match — a verifier for exactly the coordinates the header was sealed to hide.
+/// ⇒ what the test asserts is that the honest reader still works and the guesser still does not.
+#[test]
+fn a_delivery_audit_needs_the_key_and_a_correct_guess_is_not_one() {
+    let s = stage();
+    let bob = s.admitted(BOB, &s.bob_devices);
+    let (object, key) = s.object("article-1", 1, b"body");
+    let wraps = wrap_for_recipient(&bob, &object, &key).unwrap();
+
+    // ⓘ The sealer's own audit — the case that could not be answered any other way, because a sealer
+    //   holds no recipient's private key and so could never find these wraps by trying them.
+    assert_eq!(
+        distribution(&bob, &object, &key, &wraps).unwrap(),
+        Distribution::Complete {
+            delivered: bob.key_ids()
+        }
+    );
+
+    // ⚡ And a **reader** that has actually opened the envelope: it unwraps by trying, and the key it
+    //   comes out with answers the same question.
+    // ⓘ Which of bob's pairs answers to which key id is not this test's subject — a device knows its
+    //   own, and here that is found by trying, which is exactly what a real device does now.
+    let recovered = s
+        .bob_pairs
+        .iter()
+        .flat_map(|p| bob.key_ids().into_iter().map(move |id| (p, id)))
+        .find_map(|(p, id)| {
+            content_key_for_device(object.envelope(), &wraps, p, &s.bob_devices, &id).ok()
+        })
+        .expect("bob's own device finds its wrap");
+    let opened = open_envelope(object.envelope(), &recovered).expect("and opens the envelope");
+    assert_eq!(open_object(&opened, &recovered).unwrap(), b"body");
+    assert_eq!(
+        distribution(&bob, &opened, &recovered, &wraps).unwrap(),
+        Distribution::Complete {
+            delivered: bob.key_ids()
+        }
+    );
+
+    // ⛔⛔ The adversary's position, and it is deliberately **stronger** than a relay's: the published
+    //    bytes, every device key id, and the private header **exactly right**. Every unkeyed function
+    //    of that material — the old transcript first — and none of them is a published tag.
+    let header = opened.header();
+    let published: Vec<&str> = wraps.iter().map(|w| w.delivery_tag.as_str()).collect();
+    for id in s.bob_devices.live_key_ids_at(T0) {
+        for guess in [
+            wisy_crypto::encoding::b64(&wisy_crypto::hash::sha256(
+                &[
+                    object.envelope().envelope_id.as_bytes(),
+                    header.bytes(),
+                    id.as_bytes(),
+                ]
+                .concat(),
+            )),
+            wisy_crypto::encoding::b64(&wisy_crypto::hash::sha256(header.bytes())),
+            wisy_crypto::encoding::b64(&wisy_crypto::hash::sha256(id.as_bytes())),
+        ] {
+            assert!(
+                !published.contains(&guess.as_str()),
+                "a delivery tag reachable without the content key"
+            );
+        }
+    }
+    // ⛔ And a different content key names different labels, which is what makes the key the thing a
+    //   match is evidence of.
+    let (_, other_key) = s.object("article-1", 1, b"body");
+    for id in bob.key_ids() {
+        assert!(!published
+            .contains(&delivery_tag(&other_key, &object.envelope().envelope_id, &id).as_str()));
+    }
+    // ⛔⛔ ⇒ so an audit under the wrong key sees nothing delivered rather than everything.
+    assert!(matches!(
+        distribution(&bob, &object, &other_key, &wraps).unwrap(),
+        Distribution::Partial { delivered, .. } if delivered.is_empty()
+    ));
 }
 
 /// ⛔⛔ **Two objects of one audience share no value in the clear** — which is the correlation Q40 was
@@ -1554,7 +2019,9 @@ fn a_reader_decides_nothing_until_it_has_opened_the_private_header() {
     );
     assert_eq!(
         envelope_standing(&opened, &later),
-        EnvelopeStanding::Superseded { by_generation: 6 }
+        EnvelopeStanding::Superseded {
+            by_generation: later.generation().to_string()
+        }
     );
 }
 
@@ -1599,9 +2066,16 @@ fn a_consumer_can_walk_the_whole_honest_path() {
         &["member-a".to_string()],
     );
     let bound = VerifiedCollectionHead::of(&authority, &head).unwrap();
-    let generation =
-        audience_generation(&audience, &membership_family(&space, MEMBERSHIP), &bound).unwrap();
-    assert_eq!(generation.generation(), 5);
+    let family = membership_family(&space, MEMBERSHIP);
+    let generation = audience_snapshot(
+        &audience,
+        &[FamilyHead {
+            family: &family,
+            head: &bound,
+        }],
+    )
+    .unwrap();
+    assert_eq!(generation.marks(), vec![5]);
     assert_eq!(generation.audience_id(), audience.identity());
 
     // 4. Bob is attested a member and publishes two device keys.
@@ -1652,7 +2126,7 @@ fn a_consumer_can_walk_the_whole_honest_path() {
     .unwrap();
     let wraps = wrap_for_recipient(&recipient, &object, &key).unwrap();
     assert_eq!(
-        distribution(&recipient, &object, &wraps).unwrap(),
+        distribution(&recipient, &object, &key, &wraps).unwrap(),
         Distribution::Complete {
             delivered: recipient.key_ids()
         }

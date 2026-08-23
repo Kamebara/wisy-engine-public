@@ -736,10 +736,16 @@ const TRANSCRIPT_HEADS: Record<string, string> = {
   // ⚡⚡ Q40: three fields in the clear and nothing else. A fifth implementation that put a coordinate
   // here would be publishing what this whole layer exists to seal.
   'social-routing': 'wisy|v5|social-routing',
-  // ⚡ The per-envelope, per-device delivery label, taken over the private header's own bytes.
+  // ⛔⛔ The per-envelope, per-device delivery label, **keyed under the content key**. It was an
+  // unkeyed hash of the locator, the private header and the device key id — two published inputs and
+  // one guess, which makes a hash a *test*: propose a header, recompute, and a hit confirms every
+  // coordinate at once. A fifth implementation that hashed instead of deriving would reopen it.
   'social-delivery': 'wisy|v5|social-delivery',
   'social-payload': 'wisy|v5|social-payload',
   'social-audience': 'wisy|v5|social-audience',
+  // ⚡⚡ The name of one audience generation. Not a counter: an audience reading several claim
+  // families re-keys when *any* of them moves, so the generation commits to all of them at once.
+  'social-generation': 'wisy|v5|social-generation',
 };
 
 const catalog = JSON.parse(readFileSync(join(here, 'catalog.json'), 'utf8')) as {

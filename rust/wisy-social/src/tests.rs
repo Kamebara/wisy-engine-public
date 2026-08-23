@@ -415,7 +415,7 @@ fn no_public_constructor_reaches_a_claim_family() {
         include_str!("head.rs"),
         include_str!("policy.rs"),
         include_str!("verdict.rs"),
-        // ⚡ Added when `audience_generation` started requiring a family. That producer is now
+        // ⚡ Added when `audience_snapshot` started requiring a family. That producer is now
         //   unreachable outside this crate for the same reason `verified_coverage` is, and a
         //   convenience constructor appearing here would quietly undo both at once.
         include_str!("object.rs"),

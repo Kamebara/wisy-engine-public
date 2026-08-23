@@ -7,7 +7,7 @@
 //! the pair on as one record.
 //!
 //! ⇒ its producers are `seal_object`, `seal_evidence` — a proved authority, a derived
-//! `AudienceGeneration` and a current signer, drawing the content key themselves — and
+//! `AudienceSnapshot` and a current signer, drawing the content key themselves — and
 //! `open_envelope`, which needs the key. There is no fourth way in.
 
 use wisy_protocol::envelope::{OpenedHeader, SealedEnvelope};

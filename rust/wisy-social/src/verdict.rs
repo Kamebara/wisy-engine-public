@@ -135,7 +135,7 @@ impl EffectiveAudience {
     /// The expression admission is actually decided by.
     ///
     /// ⚡ Exposed so a re-keying rule can be derived from **what this audience reads** rather than
-    /// from a constant beside it — see [`crate::audience_generation`].
+    /// from a constant beside it — see [`crate::audience_snapshot`].
     pub fn expression(&self) -> &Predicate {
         &self.policy
     }

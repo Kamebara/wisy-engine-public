@@ -18,22 +18,29 @@
 //! ⓘ Same shape as [`crate::VerifiedCoverage`] and [`crate::VerifiedAuthority`] one layer over, and
 //! for the same reason: *a type called verified that any caller could mint removes nothing*.
 //!
-//! ## ⚡⚡ The generation is derived, and that is what makes re-keying honest
+//! ## ⚡⚡ The generation is derived from **every** family, and that is what makes re-keying honest
 //!
 //! An audience can change in two ways and both have to move the key. The **policy** can change — a new
 //! revision, a new expression, a different chain — and the **membership** can change without the policy
-//! moving at all. ⇒ [`AudienceGeneration`] takes both from signed material and neither from a caller:
-//! the audience's identity is a commitment over the derived names of its whole policy chain, and the
-//! generation is the monotonic revision of a **signed collection head** over the audience's own
-//! membership collection.
+//! moving at all. ⇒ [`AudienceSnapshot`] takes both from signed material and neither from a caller.
 //!
-//! ⛔⛔ There is no constructor that takes a number. A caller that could type a generation could seal
-//! an object under a stale one, wrap it to the members it preferred, and present it as current.
+//! ⛔⛔ **And *membership* is the wrong word for it, which is what the first cut got wrong.** A
+//! generation was one membership head's revision. The settled product's audiences read several
+//! families at once — membership, supporter, a paid entitlement, a role, a label, combined with
+//! `AllOf` and `AnyOf` — and any one of them moving changes who the next key may reach. A number taken
+//! from one head is a re-key that ignores the others: a lapsed supporter keeps receiving keys because
+//! nobody touched the membership collection.
 //!
-//! ⛔⛔ **And *which* head is the membership head is not the caller's either.** [`audience_generation`]
-//! takes a [`crate::ClaimFamily`], whose only producer is crate-internal until [[Q34]] names a record
+//! ⇒ the generation is a **commitment over every family the audience's own signed expression reads**,
+//! and the required set is derived from that expression rather than passed in, so a caller cannot leave
+//! one out.
+//!
+//! ⛔⛔ There is no constructor that takes a value. A caller that could type a generation could seal an
+//! object under a stale one, wrap it to the members it preferred, and present it as current. ⛔⛔ And
+//! *which* collection is a family is not the caller's either: [`audience_snapshot`] takes
+//! [`crate::ClaimFamily`] values, whose only producer is crate-internal until [[Q34]] names a record
 //! layout — so this producer is **unreachable outside this crate today**, deliberately, exactly as
-//! [`crate::verified_coverage`] is. See that function for what the alternative would have allowed.
+//! [`crate::verified_coverage`] is.
 //!
 //! ## ⛔⛔ What a re-key does and does not do
 //!
@@ -134,19 +141,38 @@ impl From<EnvelopeRefusal> for RecipientRefusal {
 // the audience generation
 // ---------------------------------------------------------------------------
 
-/// Which audience, at which re-keying, a content key belongs to.
+/// Which audience, at which re-keying, a content key belongs to — **every** family its admission
+/// reads, at the revision each was proved at.
 ///
-/// ⛔⛔ **Private fields, one producer, and no field of it is a number a caller chose.** See
-/// [`audience_generation`].
+/// ⛔⛔ **Private fields, one producer, and no field of it is a value a caller chose.** See
+/// [`audience_snapshot`].
+///
+/// ## ⚡⚡ Why a snapshot and not a number
+///
+/// The first cut was one membership head's revision. That is the whole answer only where admission
+/// reads exactly one claim family, and the settled product reads several: membership, supporter, a
+/// paid entitlement, a role, a label — combined with `AllOf` and `AnyOf`. Any one of them moving
+/// changes who the next key may reach. ⇒ a generation taken from one head is a re-key that ignores the
+/// others, and *ignores* means a lapsed supporter keeps receiving keys because the membership head
+/// never moved.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AudienceGeneration {
+pub struct AudienceSnapshot {
     audience_id: String,
     policy_revision: u64,
-    generation: u64,
     resource: Vec<String>,
+    leaves: Vec<SnapshotLeaf>,
+    commitment: String,
 }
 
-impl AudienceGeneration {
+/// One family of a snapshot, in canonical order.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct SnapshotLeaf {
+    kind: String,
+    collection: Vec<String>,
+    revision: u64,
+}
+
+impl AudienceSnapshot {
     /// The resolved audience's derived identity.
     pub fn audience_id(&self) -> &str {
         &self.audience_id
@@ -155,53 +181,144 @@ impl AudienceGeneration {
     pub fn policy_revision(&self) -> u64 {
         self.policy_revision
     }
-    /// The membership head revision this key belongs to.
-    pub fn generation(&self) -> u64 {
-        self.generation
+    /// The derived name of this generation — a commitment over every family it is made of.
+    pub fn generation(&self) -> &str {
+        &self.commitment
+    }
+    /// The per-family head revisions, in the same canonical order the commitment took them in.
+    pub fn marks(&self) -> Vec<u64> {
+        self.leaves.iter().map(|l| l.revision).collect()
     }
     /// What the audience governs.
     pub fn resource(&self) -> &[String] {
         &self.resource
     }
+    /// How many families decide this audience's recipient set.
+    ///
+    /// ⓘ `0` is a real and honest answer: an audience admitting a named account re-keys when its
+    /// **policy** changes and never otherwise, so it has no family to follow. See
+    /// [`audience_snapshot`].
+    pub fn family_count(&self) -> usize {
+        self.leaves.len()
+    }
+
+    fn borrowed(&self) -> Vec<wisy_protocol::envelope::GenerationLeaf<'_>> {
+        self.leaves
+            .iter()
+            .map(|l| wisy_protocol::envelope::GenerationLeaf {
+                kind: &l.kind,
+                collection: &l.collection,
+                revision: l.revision,
+            })
+            .collect()
+    }
+
+    /// What this audience's generation **would** be named if its families stood at `marks`.
+    ///
+    /// ⚡⚡ **This is what makes an ordering honest rather than assumed.** A reader holds the families
+    /// (it resolved them) and an envelope holds only a commitment and its marks. Recomputing here and
+    /// comparing against the header's commitment establishes that the marks really are the ones the
+    /// sealer committed to and that they belong to *these* families — and only then does comparing
+    /// them component-wise mean anything.
+    fn name_for(&self, marks: &[u64]) -> Option<String> {
+        if marks.len() != self.leaves.len() {
+            return None;
+        }
+        let leaves: Vec<SnapshotLeaf> = self
+            .leaves
+            .iter()
+            .zip(marks)
+            .map(|(l, r)| SnapshotLeaf {
+                revision: *r,
+                ..l.clone()
+            })
+            .collect();
+        let borrowed: Vec<_> = leaves
+            .iter()
+            .map(|l| wisy_protocol::envelope::GenerationLeaf {
+                kind: &l.kind,
+                collection: &l.collection,
+                revision: l.revision,
+            })
+            .collect();
+        Some(wisy_protocol::envelope::generation_commitment(
+            &self.audience_id,
+            self.policy_revision,
+            &borrowed,
+        ))
+    }
 }
 
-/// The one claim kind an audience's admission is decided by.
+/// One claim family and the verified head over it, as a caller offers it to [`audience_snapshot`].
+pub struct FamilyHead<'a> {
+    /// Which collection holds which claim kind — see [`ClaimFamily`].
+    pub family: &'a ClaimFamily,
+    /// The signed head over that collection.
+    pub head: &'a VerifiedCollectionHead,
+}
+
+/// Every claim kind an audience's admission reads, in sorted order — the set a snapshot must cover.
 ///
-/// ⛔⛔ **An audience that reads two different kinds has no single membership family**, and picking
-/// one of them would be this crate deciding which half of a Space's own policy governs its keys. ⇒
-/// [`AuthzRefusal::AmbiguousAuthority`], which is the same sentence every other contest in this crate
-/// gets. ⓘ `Anyone` and `Account` decide admission with no records at all, so there is nothing for a
-/// generation to follow and the honest answer is that this audience does not re-key.
-fn audience_claim_kind(p: &Predicate) -> Result<&str, AuthzRefusal> {
+/// ## ⛔⛔ The caller does not get to choose which branch counts
+///
+/// `AllOf` **and** `AnyOf` contribute every branch, and the difference between them is deliberately
+/// not read here. A change in *any* branch of an `AnyOf` can change the recipient set — somebody who
+/// qualified through the supporter branch stops qualifying, somebody new qualifies through it — so a
+/// generation that followed only the branch a caller nominated would be a re-key that misses whichever
+/// branch actually moved.
+///
+/// ⓘ `Account` contributes nothing and is not an error: that leaf's recipient set is written in the
+/// policy, so it moves when the **policy revision** moves and never otherwise. ⓘ `Anyone` under an
+/// `AllOf` is a vacuous conjunct and is skipped; anywhere it can actually admit, it is
+/// [`AuthzRefusal::PublicAudience`].
+fn admission_kinds(
+    p: &Predicate,
+    out: &mut Vec<String>,
+    leaves: &mut usize,
+) -> Result<(), AuthzRefusal> {
     match p {
-        Predicate::Claim { kind, .. } => Ok(kind),
-        Predicate::AllOf(branches) | Predicate::AnyOf(branches) => {
-            let mut seen: Option<&str> = None;
-            for branch in branches {
-                let kind = audience_claim_kind(branch)?;
-                match seen {
-                    None => seen = Some(kind),
-                    Some(first) if first != kind => return Err(AuthzRefusal::AmbiguousAuthority),
-                    Some(_) => {}
-                }
-            }
-            seen.ok_or(AuthzRefusal::MissingEvidence(
-                "an audience whose admission reads a claim family",
-            ))
+        // ⛔⛔ Not an error to be worked around and not an empty set: an audience anybody satisfies has
+        // no recipient set to seal to, and the only honest thing to do with one is say so. Enumerating
+        // "everybody" is not available and would not be a recipient list if it were.
+        Predicate::Anyone => Err(AuthzRefusal::PublicAudience),
+        Predicate::Account(_) => {
+            *leaves += 1;
+            Ok(())
         }
-        Predicate::Anyone | Predicate::Account(_) => Err(AuthzRefusal::MissingEvidence(
-            "an audience whose admission reads a claim family",
-        )),
+        Predicate::Claim { kind, .. } => {
+            *leaves += 1;
+            if !out.iter().any(|k| k == kind) {
+                out.push(kind.clone());
+            }
+            Ok(())
+        }
+        Predicate::AnyOf(branches) => {
+            for b in branches {
+                admission_kinds(b, out, leaves)?;
+            }
+            Ok(())
+        }
+        Predicate::AllOf(branches) => {
+            for b in branches {
+                // ⓘ `AllOf([Anyone, X])` is `X`. Skipping the conjunct here is the derivation, not a
+                // special case — it admits nobody extra, so it decides nothing about the recipients.
+                if matches!(b, Predicate::Anyone) {
+                    continue;
+                }
+                admission_kinds(b, out, leaves)?;
+            }
+            Ok(())
+        }
     }
 }
 
 /// Derive the current generation of one resolved audience — the **only** producer of
-/// [`AudienceGeneration`].
+/// [`AudienceSnapshot`].
 ///
-/// `family` says which collection files this audience's membership, and `membership` is the signed
-/// head over **that** collection. Its revision **is** the generation: a member added or removed moves
-/// the head, and a head that moves means the next object draws a new key and is wrapped to a new set
-/// of devices.
+/// The audience's own signed expression says which claim families decide its recipient set; `evidence`
+/// supplies a verified head for each. The commitment over all of them **is** the generation: anything
+/// added, removed or re-issued in any of those collections moves a head, and a head that moves means
+/// the next object draws a new key and is wrapped to a new set of devices.
 ///
 /// ## ⛔⛔ Why a [`ClaimFamily`] and not just a head, and what it costs today
 ///
@@ -209,62 +326,110 @@ fn audience_claim_kind(p: &Predicate) -> Result<&str, AuthzRefusal> {
 /// **inside** what the audience governs. That is not a proof that the head is a membership head — it is
 /// a proof that it belongs to the same authority. ⇒ **any** governed collection of the Space could be
 /// presented as the audience's generation: an articles head, an attachments head, a collection nobody
-/// files anything into. The revision that re-keys an audience would then be a number the caller
-/// selected by choosing which of the issuer's own heads to hand in — signed, and about something else.
+/// files anything into.
 ///
 /// A family is a statement about a **record layout**, which is exactly what [[Q34]] has not ruled on,
 /// so [`ClaimFamily::declared`] is crate-internal and there is no public route to one. ⇒ **this
 /// producer is unreachable outside this crate today**, and that is the honest state rather than an
-/// oversight: the mechanism is verified and exercised, and it is not authoritative until a real record
-/// family can be verified. Same ruling, same shape, as [`crate::verified_coverage`].
+/// oversight: the mechanism is verified and exercised, and it is not authoritative until concrete
+/// record-family adapters and their wire schemas exist. Same ruling, same shape, as
+/// [`crate::verified_coverage`].
 ///
-/// ⛔ Three checks, and each closes a different substitution:
+/// ## ⛔ What each refusal closes
 ///
 /// | | |
 /// |---|---|
-/// | the family's kind is the kind **this audience's own signed policy admits on** | else the head that moves is not the head membership moves, and a removed member is never re-keyed away from |
-/// | its domain is the whole collection | else a slice of the membership decides the generation |
-/// | the head is over the family's **own** collection, and that collection is inside what the audience governs | else somebody else's head, or somebody else's Space |
+/// | a kind the audience reads with no family offered | [`AuthzRefusal::MissingEvidence`] — ⛔⛔ **the caller cannot skip one**, which is the whole reason the required set is derived rather than passed |
+/// | a family the audience's policy does not read | the same sentence, from the other side: it decides nothing here and may not pad the commitment |
+/// | two families of one kind at different collections or revisions | [`AuthzRefusal::AmbiguousAuthority`] — ⛔⛔ a contest, **and listing order decides nothing** |
+/// | a family whose domain is not the whole collection | [`AuthzRefusal::ScopeNotNarrowed`] — else a slice of the membership decides the generation |
+/// | a head that is not over the family's own collection, or a collection outside what the audience governs | the same — somebody else's head, or somebody else's Space |
+/// | an expression anybody satisfies | [`AuthzRefusal::PublicAudience`] — there is no recipient set, and none can be invented |
 ///
 /// ⚠⚠ **The honest residual, and it is the one [`crate::HeadObservation`] already names.** A head
 /// cannot see its own successor, so a reader on a first sight cannot know it is looking at the newest
-/// generation. This function takes a [`VerifiedCollectionHead`] and says nothing about freshness — the
-/// caller decides what to do with a `FirstSight`, and the reason it can decide is that the resolver
-/// told it.
-pub fn audience_generation(
+/// generation. This function takes verified heads and says nothing about freshness — the caller decides
+/// what to do with a `FirstSight`, and the reason it can decide is that the resolver told it.
+pub fn audience_snapshot(
     audience: &crate::EffectiveAudience,
-    family: &ClaimFamily,
-    membership: &VerifiedCollectionHead,
-) -> Result<AudienceGeneration, AuthzRefusal> {
-    // ⛔⛔ **The kind comes from the audience's own signed expression, and it used to be a constant.**
-    // The first draft compared it against `Primitive::Audience.claim_kind()` — a token this crate
-    // chose, unrelated to what the policy reads. So a Space whose audience admits on a `membership`
-    // claim could have its generation moved by a collection of `audience`-kind claims: the two sets
-    // are different, and **adding or removing a member would then not move the head at all**. A
-    // re-key that does not follow the membership is a removed member keeping their key, which is the
-    // whole property the generation exists for.
-    if family.kind() != audience_claim_kind(audience.expression())? {
+    evidence: &[FamilyHead<'_>],
+) -> Result<AudienceSnapshot, AuthzRefusal> {
+    // ⛔⛔ **The kinds come from the audience's own signed expression, and one of them used to be a
+    // constant.** An earlier cut compared a single family against `Primitive::Audience.claim_kind()` —
+    // a token this crate chose, unrelated to what the policy reads — so adding or removing a member
+    // would not have moved the head at all.
+    let mut kinds: Vec<String> = Vec::new();
+    let mut leaf_count = 0usize;
+    admission_kinds(audience.expression(), &mut kinds, &mut leaf_count)?;
+    if leaf_count == 0 {
         return Err(AuthzRefusal::MissingEvidence(
-            "a family of the claim kind this audience's own policy admits on",
+            "an audience whose admission reads at least one account or claim family",
         ));
     }
-    if !matches!(family.domain(), CoverageDomain::WholeCollection) {
-        return Err(AuthzRefusal::ScopeNotNarrowed);
+    // ⛔ Evidence this audience's policy does not read decides nothing and may not enter the
+    // commitment. The same sentence as a missing one, because it is the same mistake seen from the
+    // other end: the offered set has to be exactly the read set.
+    for e in evidence {
+        if !kinds.iter().any(|k| k == e.family.kind()) {
+            return Err(AuthzRefusal::MissingEvidence(
+                "a family of a claim kind this audience's own policy admits on",
+            ));
+        }
     }
-    // ⛔⛔ Equality against the family, containment against the audience. A head merely *inside* the
-    // family's collection is a narrower collection wearing the family's name.
-    if membership.collection() != family.collection() {
-        return Err(AuthzRefusal::ScopeNotNarrowed);
+
+    let mut leaves: Vec<SnapshotLeaf> = Vec::with_capacity(kinds.len());
+    for kind in &kinds {
+        let mut offered = evidence.iter().filter(|e| e.family.kind() == kind);
+        let Some(first) = offered.next() else {
+            return Err(AuthzRefusal::MissingEvidence(
+                "a verified head for every claim family this audience's policy admits on",
+            ));
+        };
+        // ⛔⛔ Every rival, not the next one — the fault `88382f7` measured in the policy resolver.
+        // ⓘ A byte-identical duplicate is one record served twice and is ordinary; two that disagree
+        //   about the collection or the revision are two statements about who may read, and nothing
+        //   here picks between them.
+        if offered.any(|rival| {
+            rival.family.collection() != first.family.collection()
+                || rival.head.revision() != first.head.revision()
+                || rival.family.domain() != first.family.domain()
+        }) {
+            return Err(AuthzRefusal::AmbiguousAuthority);
+        }
+        if !matches!(first.family.domain(), CoverageDomain::WholeCollection) {
+            return Err(AuthzRefusal::ScopeNotNarrowed);
+        }
+        // ⛔⛔ Equality against the family, containment against the audience. A head merely *inside*
+        // the family's collection is a narrower collection wearing the family's name.
+        if first.head.collection() != first.family.collection() {
+            return Err(AuthzRefusal::ScopeNotNarrowed);
+        }
+        if !contains(audience.resource(), first.family.collection()) {
+            return Err(AuthzRefusal::ScopeNotNarrowed);
+        }
+        leaves.push(SnapshotLeaf {
+            kind: kind.clone(),
+            collection: first.family.collection().to_vec(),
+            revision: first.head.revision(),
+        });
     }
-    if !contains(audience.resource(), family.collection()) {
-        return Err(AuthzRefusal::ScopeNotNarrowed);
-    }
-    Ok(AudienceGeneration {
+    // ⚡ Canonical before anything reads it, so two callers that fetched the same heads in different
+    // orders hold the same snapshot and not merely the same information.
+    leaves.sort();
+
+    let mut snapshot = AudienceSnapshot {
         audience_id: audience.identity(),
         policy_revision: audience.revision(),
-        generation: membership.revision(),
         resource: audience.resource().to_vec(),
-    })
+        leaves,
+        commitment: String::new(),
+    };
+    snapshot.commitment = wisy_protocol::envelope::generation_commitment(
+        &snapshot.audience_id,
+        snapshot.policy_revision,
+        &snapshot.borrowed(),
+    );
+    Ok(snapshot)
 }
 
 // ---------------------------------------------------------------------------
@@ -339,7 +504,7 @@ pub fn verified_devices(
 pub struct AdmittedRecipient {
     did: String,
     identity_record_id: String,
-    audience: AudienceGeneration,
+    audience: AudienceSnapshot,
     live: Vec<DeviceKeyPackage>,
 }
 
@@ -353,7 +518,7 @@ impl AdmittedRecipient {
         &self.identity_record_id
     }
     /// Which audience, at which generation.
-    pub fn audience(&self) -> &AudienceGeneration {
+    pub fn audience(&self) -> &AudienceSnapshot {
         &self.audience
     }
     /// Every device key a wrap must be addressed to, sorted.
@@ -405,7 +570,7 @@ pub enum RecipientStanding {
 /// | the devices are that same account's | ⓘ already true by construction, and asserted |
 pub fn recipient_standing(
     q: &AudienceQuestion,
-    generation: &AudienceGeneration,
+    generation: &AudienceSnapshot,
     devices: &VerifiedDevices,
     now_ms: u64,
 ) -> RecipientStanding {
@@ -479,12 +644,18 @@ pub fn recipient_standing(
 /// for guesses in the hands of anybody who can read the published bytes. See
 /// [`wisy_protocol::envelope`]'s module header.
 ///
-/// ## ⚠⚠ The residual, stated rather than implied
+/// ## ⚠⚠ The residuals, stated rather than implied
 ///
-/// What is left in the clear is the **shape of the traffic**: that an envelope exists, roughly how
-/// long its body is, and how many devices were addressed. ⇒ a relay counting wraps learns the *size*
-/// of an audience without learning a member of it. Padding is the only answer to that and is not built
-/// here.
+/// What is left in the clear **of this envelope** is the shape of the traffic: that it exists, roughly
+/// how long its body is, and how many devices were addressed. ⇒ a relay counting wraps learns the
+/// *size* of an audience without learning a member of it. Padding is the only answer to that and is not
+/// built here.
+///
+/// ⛔⛔ **And the left-hand column above is this envelope's, not the network's.** [`published_bytes`]
+/// knows nothing about the record that will carry it, which on AT Protocol names a repository DID, a
+/// collection and an rkey. ⇒ *a relay sees only a version, a suite and a random locator* is **not a
+/// sentence this layer may say** — the full metadata surface waits on [[Q34]]'s schema and filing rule,
+/// and end-to-end traffic privacy is unproved until both exist.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SealedObject {
     envelope: SealedEnvelope,
@@ -535,7 +706,7 @@ pub struct EvidenceRef<'a> {
 #[allow(clippy::too_many_arguments)]
 fn seal(
     authority: &VerifiedAuthority,
-    audience: &AudienceGeneration,
+    audience: &AudienceSnapshot,
     author: &VerifiedSigner,
     purpose: EnvelopePurpose,
     resource: &[String],
@@ -564,6 +735,7 @@ fn seal(
     let audience_id = audience.audience_id().to_string();
     let issuer = authority.did().to_string();
     let author_did = author.did().to_string();
+    let marks = audience.marks();
     let binding = EnvelopeBinding {
         v: ENVELOPE_VERSION,
         suite: EnvelopeSuite::AesGcmHybridV1,
@@ -575,6 +747,7 @@ fn seal(
         audience_id: &audience_id,
         policy_revision: audience.policy_revision(),
         generation: audience.generation(),
+        generation_marks: &marks,
         representation,
         author: &author_did,
         target,
@@ -594,7 +767,7 @@ fn seal(
 /// Seal an object's own content for an audience.
 pub fn seal_object(
     authority: &VerifiedAuthority,
-    audience: &AudienceGeneration,
+    audience: &AudienceSnapshot,
     author: &VerifiedSigner,
     object: &ObjectRef,
     plaintext: &[u8],
@@ -619,14 +792,14 @@ pub fn seal_object(
 /// it.** Whoever governs the resource still cannot open this unless
 /// [`recipient_standing`] admits them under the audience whose generation was used — there is no branch
 /// anywhere in this module that lets an issuer, a founder or an authority read past a verdict. ⓘ That
-/// is why this function takes an [`AudienceGeneration`] like every other and has no privileged path.
+/// is why this function takes an [`AudienceSnapshot`] like every other and has no privileged path.
 ///
 /// ⚡ One primitive, not a second cipher: the only difference from [`seal_object`] is
 /// [`EnvelopePurpose::Evidence`] in the authenticated metadata and a bound target. That tag is what
 /// stops an evidence ciphertext being presented as an ordinary object of the same place.
 pub fn seal_evidence(
     authority: &VerifiedAuthority,
-    audience: &AudienceGeneration,
+    audience: &AudienceSnapshot,
     reporter: &VerifiedSigner,
     evidence: &EvidenceRef,
     plaintext: &[u8],
@@ -719,11 +892,11 @@ pub fn wrap_for_recipient(
     key: &ContentKey,
 ) -> Result<Vec<WrappedContentKey>, RecipientRefusal> {
     if sealed.header.audience_id() != recipient.audience.audience_id
-        || sealed.header.generation() != recipient.audience.generation
+        || sealed.header.generation() != recipient.audience.commitment
         || sealed.header.policy_revision() != recipient.audience.policy_revision
     {
         return Err(AuthzRefusal::Superseded {
-            by: recipient.audience.generation.to_string(),
+            by: recipient.audience.commitment.clone(),
         }
         .into());
     }
@@ -741,11 +914,7 @@ pub fn wrap_for_recipient(
                 &recipient.identity_record_id,
                 &package.key_id,
             ),
-            &delivery_tag(
-                &sealed.header,
-                &sealed.envelope.envelope_id,
-                &package.key_id,
-            ),
+            &delivery_tag(key, &sealed.envelope.envelope_id, &package.key_id),
         )?);
     }
     Ok(out)
@@ -833,16 +1002,23 @@ pub enum Distribution {
 
 /// What one recipient has actually been given, from the wraps a reader holds.
 ///
-/// ⚡⚡ **Answerable by somebody who has opened the envelope, and by nobody else.** The wraps carry a
-/// [`delivery_tag`] taken over the private header's own bytes, so a caller that can compute the tags
-/// can audit delivery in one pass — and a relay holding the published bytes and every published device
-/// key can compute nothing. ⇒ this takes the whole [`SealedObject`], not a bag of wraps.
+/// ⛔⛔ **It takes the content key, and that is the fix rather than an inconvenience.** The tag used to
+/// be an unkeyed hash of the locator, the private header's bytes and the device key id — so anybody
+/// who could *guess* the header could confirm the guess by recomputing it, which made the label a
+/// verifier for the coordinates it was supposed to be hiding. It is derived from the content key now,
+/// so computing one costs what reading the object costs.
+///
+/// ⚡ Who can still ask: a sealer, which is the case that matters, because a sealer holds no
+/// recipient's private key and therefore could never have found its own wraps by trial. And a member
+/// that has opened the envelope, auditing *which of my devices were actually delivered to* in one pass
+/// instead of *n* hybrid unwraps.
 ///
 /// ⛔ A conflicting pair of wraps for one device is [`AuthzRefusal::AmbiguousAuthority`], in both
 /// listing orders.
 pub fn distribution(
     recipient: &AdmittedRecipient,
     sealed: &SealedObject,
+    key: &ContentKey,
     wraps: &[WrappedContentKey],
 ) -> Result<Distribution, RecipientRefusal> {
     let wanted = recipient.key_ids();
@@ -851,7 +1027,7 @@ pub fn distribution(
     }
     let mut delivered: Vec<String> = Vec::new();
     for key_id in &wanted {
-        let tag = delivery_tag(&sealed.header, &sealed.envelope.envelope_id, key_id);
+        let tag = delivery_tag(key, &sealed.envelope.envelope_id, key_id);
         let mut addressed = wraps.iter().filter(|w| w.delivery_tag == tag);
         let Some(first) = addressed.next() else {
             continue;
@@ -887,14 +1063,26 @@ pub fn distribution(
 pub enum EnvelopeStanding {
     /// Sealed under the generation in force.
     Current,
-    /// Sealed under an earlier generation of the same audience.
+    /// Sealed under an earlier generation of the same audience — **proved earlier**, not assumed.
     ///
     /// ⚠ **Still readable by whoever holds its key**, and that is not a defect: forward secrecy is a
     /// property of what the *next* generation is wrapped to, never of what an older ciphertext stops
     /// being.
     Superseded {
         /// The generation in force now.
-        by_generation: u64,
+        by_generation: String,
+    },
+    /// Sealed under a generation of this audience that this reader **cannot place** before or after
+    /// the one it holds.
+    ///
+    /// ⛔⛔ **The honest residual of a many-family generation, and it is not a failure.** With one
+    /// membership head there was a total order and *different* meant *older*. With several, two
+    /// snapshots can each be ahead on a different family, and a reader whose own heads are behind sees
+    /// an envelope from the future. Neither is *superseded*, and calling either one would be this
+    /// function inventing an order the evidence does not carry.
+    Unordered {
+        /// The generation this reader holds.
+        current: String,
     },
     /// Sealed for a different audience entirely.
     NotThisAudience,
@@ -902,12 +1090,27 @@ pub enum EnvelopeStanding {
 
 /// Compare an **opened** envelope with the audience generation a reader has established.
 ///
-/// ## ⛔⛔ Three answers, and reaching any of them costs a key
+/// ## ⛔⛔ Four answers, and reaching any of them costs a key
 ///
 /// Every field this decision is made of — the audience identity and the generation — is inside the
 /// private header since Q40, so a reader that has not unwrapped cannot say *not for me* any more than
 /// it can say *for me*. ⇒ this takes a [`SealedObject`], which only [`open_envelope`] and the sealers
 /// produce.
+///
+/// ## ⚡⚡ How an order survives a generation that is a commitment
+///
+/// A commitment has no order, and the marks beside it are the sealer's own claim. ⇒ the reader
+/// **recomputes** the commitment its own families would have at those marks; if that reproduces the
+/// header's, the marks are the ones the sealer committed to and they belong to these families. Only
+/// then is a component-wise comparison a fact rather than a hope:
+///
+/// | | |
+/// |---|---|
+/// | a different policy revision, lower | [`EnvelopeStanding::Superseded`] — the policy revision is monotonic and both sides carry it |
+/// | a different policy revision, higher | [`EnvelopeStanding::Unordered`] — this reader is the stale one |
+/// | same revision, same commitment | [`EnvelopeStanding::Current`] |
+/// | same revision, every mark at or below and one below | [`EnvelopeStanding::Superseded`] |
+/// | anything else — marks that do not reproduce the commitment, a different family count, or two snapshots each ahead on a different family | [`EnvelopeStanding::Unordered`] |
 ///
 /// ⓘ There is no *unsupported* variant. An envelope written to a rule this build does not implement is
 /// refused by [`open_envelope`] as [`EnvelopeRefusal::UnsupportedVersion`], from the public bytes and
@@ -916,23 +1119,58 @@ pub enum EnvelopeStanding {
 ///
 /// ⓘ *Corrupt* and *forged* are deliberately not variants either: this function holds no key, so it
 /// cannot tell them from a wrong key. They are [`EnvelopeRefusal::NotOpenable`].
-pub fn envelope_standing(sealed: &SealedObject, current: &AudienceGeneration) -> EnvelopeStanding {
+pub fn envelope_standing(sealed: &SealedObject, current: &AudienceSnapshot) -> EnvelopeStanding {
+    let unordered = || EnvelopeStanding::Unordered {
+        current: current.commitment.clone(),
+    };
+    let superseded = || EnvelopeStanding::Superseded {
+        by_generation: current.commitment.clone(),
+    };
     if sealed.header.audience_id() != current.audience_id {
         return EnvelopeStanding::NotThisAudience;
     }
-    if sealed.header.generation() < current.generation {
-        return EnvelopeStanding::Superseded {
-            by_generation: current.generation,
-        };
+    // ⚡ The policy revision is a counter one authority owns, so it *is* totally ordered — and a
+    // different revision means a different expression, which means a different family set, which is
+    // why the marks below are only compared within one revision.
+    match sealed
+        .header
+        .policy_revision()
+        .cmp(&current.policy_revision)
+    {
+        core::cmp::Ordering::Less => return superseded(),
+        core::cmp::Ordering::Greater => return unordered(),
+        core::cmp::Ordering::Equal => {}
     }
-    EnvelopeStanding::Current
+    if sealed.header.generation() == current.commitment {
+        return EnvelopeStanding::Current;
+    }
+    let marks = sealed.header.generation_marks();
+    // ⛔⛔ **The marks are not believed until they reproduce the name.** Without this a sealer could
+    // write a commitment of one generation beside the marks of another and be read as superseded — or
+    // as current — on numbers nothing committed to.
+    match current.name_for(marks) {
+        Some(name) if name == sealed.header.generation() => {}
+        _ => return unordered(),
+    }
+    let mine = current.marks();
+    if marks.iter().zip(&mine).all(|(a, b)| a <= b) {
+        superseded()
+    } else {
+        unordered()
+    }
 }
 
-/// The exact bytes a relay may hold for one sealed object and its wraps.
+/// The **engine envelope's** public fields for one sealed object and its wraps.
 ///
-/// ⛔⛔ **The complete published set, rendered from the very fields the cipher reads.** A test scans
-/// what this returns for the body, the audience identity, the generation, the resource path, the
-/// author, the reporter, the target and every device key id — and finds none of them.
+/// ⛔⛔ **Rendered from the very fields the cipher reads, so this is the set rather than a second
+/// description of it.** A test scans what this returns for the body, the audience identity, the
+/// generation, the resource path, the author, the reporter, the target and every device key id — and
+/// finds none of them.
+///
+/// ⚠⚠ **And that is a property of the envelope, not of the network.** The record that will carry these
+/// bytes names a repository, a collection and a key, all visible to a server that never reads this
+/// transcript. What a filing rule exposes is [[Q34]]'s to decide; **end-to-end traffic privacy is
+/// unproved**, and padding and the visible wrap count are separate, open owner decisions.
 pub fn published_bytes(sealed: &SealedObject, wraps: &[WrappedContentKey]) -> Vec<u8> {
     wisy_protocol::envelope::published_bytes(&sealed.envelope, wraps)
 }

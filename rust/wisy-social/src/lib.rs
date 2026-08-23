@@ -46,7 +46,7 @@
 
 // ⓘ So the shared integration fixtures — which speak of this crate by its published name — compile
 // unchanged when a **crate-internal** test module includes them. See [`envelope_tests`], which had to
-// move in-crate the day [`audience_generation`] started requiring a [`ClaimFamily`] nobody outside can
+// move in-crate the day [`audience_snapshot`] started requiring a [`ClaimFamily`] nobody outside can
 // build.
 extern crate self as wisy_social;
 
@@ -79,10 +79,11 @@ pub use head::{
 pub use kinds::{Primitive, ScopedName};
 pub use mutation::{mutation_plan, MutationPlan, Write};
 pub use object::{
-    audience_generation, content_key_for_device, distribution, envelope_standing, open_envelope,
+    audience_snapshot, content_key_for_device, distribution, envelope_standing, open_envelope,
     open_object, published_bytes, recipient_standing, seal_evidence, seal_object, verified_devices,
-    wrap_for_recipient, AdmittedRecipient, AudienceGeneration, Distribution, EnvelopeStanding,
-    EvidenceRef, ObjectRef, RecipientRefusal, RecipientStanding, SealedObject, VerifiedDevices,
+    wrap_for_recipient, AdmittedRecipient, AudienceSnapshot, Distribution, EnvelopeStanding,
+    EvidenceRef, FamilyHead, ObjectRef, RecipientRefusal, RecipientStanding, SealedObject,
+    VerifiedDevices,
 };
 pub use policy::{
     current_audience_policy, CurrentAudiencePolicy, HistoricallyVerifiedPolicy, PolicyRevisionFloor,

@@ -66,6 +66,16 @@ impl Writer {
             .iter()
             .fold(self.u64(items.len() as u64), |w, s| w.text(s.as_ref()))
     }
+    /// A list of numbers: its **length first**, then each element.
+    ///
+    /// ⚡ The count is here for [`Self::texts`]' reason and it matters more, not less: a `u64` is
+    /// fixed-width, so without a count `[1]` followed by `u64(2)` and `[1, 2]` followed by nothing are
+    /// byte-identical.
+    pub(crate) fn u64s(self, items: &[u64]) -> Self {
+        items
+            .iter()
+            .fold(self.u64(items.len() as u64), |w, n| w.u64(*n))
+    }
     pub(crate) fn opt_field(self, b: Option<&[u8]>) -> Self {
         match b {
             Some(v) => self.flag(true).field(v),
@@ -169,6 +179,17 @@ impl<'a> Reader<'a> {
         let mut out = Vec::new();
         for _ in 0..n {
             out.push(self.text()?);
+        }
+        Ok(out)
+    }
+    /// A counted list of numbers, as [`Writer::u64s`] wrote it.
+    ///
+    /// ⚠⚠ **The count is not trusted with an allocation**, for [`Self::texts`]' reason.
+    pub(crate) fn u64s(&mut self) -> Result<Vec<u64>> {
+        let n = self.u64()?;
+        let mut out = Vec::new();
+        for _ in 0..n {
+            out.push(self.u64()?);
         }
         Ok(out)
     }

@@ -518,6 +518,12 @@
     "bytesHex": "17000000776973797c76357c736f6369616c2d61756469656e6365"
   },
   {
+    "name": "social-generation",
+    "feeds": "transcript",
+    "introducedIn": 6,
+    "bytesHex": "19000000776973797c76357c736f6369616c2d67656e65726174696f6e"
+  },
+  {
     "name": "social-wrap",
     "feeds": "hkdf",
     "introducedIn": 6,

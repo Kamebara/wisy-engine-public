@@ -118,10 +118,24 @@ impl VerifiedCoverage {
 ///
 /// | field | where it comes from today |
 /// |---|---|
-/// | `kind` | ⚡ **derived**, from the audience's own signed policy expression — see [`crate::audience_generation`]. It was a constant this crate picked, which was the bypass that round closed. |
+/// | `kind` | ⚡ **derived**, from the audience's own signed policy expression — see [`crate::audience_snapshot`]. It was a constant this crate picked, which was the bypass that round closed. |
 /// | `domain` | ⚡ **derived**: a generation is over the whole collection or it is a number about part of one, so [`CoverageDomain::WholeCollection`] is the only value that reaches a generation at all. |
 /// | `collection` | ⛔⛔ **the caller's, and there is nothing signed to compare it against.** This is Q34, and it is now the *only* field of this type that is. |
 /// | the head over it | ⚡ already a proved [`crate::VerifiedCollectionHead`]. |
+///
+/// ## ⛔⛔ Q34.4 — one collection path was never going to be enough, 2026-08-24
+///
+/// The survey above narrowed the gap to *name one collection*, and reading `8f2da8e` back showed that
+/// was measured against a producer that could only ever hold **one** family. The settled product's
+/// audiences read several at once — membership, supporter, a paid entitlement, a role, a label,
+/// combined with `AllOf` and `AnyOf` — and that producer answered every one of them with a safe
+/// refusal. Safe, and unbuildable.
+///
+/// ⇒ [`crate::audience_snapshot`] takes a family **per leaf** now, derives the required set from the
+/// audience's own signed expression, and commits to all of them. ⛔⛔ **What that changes about Q34 is
+/// the size of the answer, not its state:** it is no longer *one collection path*, it is *a concrete
+/// record-family adapter and a wire schema per semantic family the product needs*. Nothing here became
+/// publicly reachable, and nothing should be reported as though it had.
 ///
 /// ⛔⛔ **And a Space has no membership record to point that collection at.** Its signed records are a
 /// genesis, a profile and a policy ([`wisy_protocol::space`]) — and a policy says *which keys speak for

@@ -1102,14 +1102,21 @@ pub const LABELS: &[Label] = &[
         name: "social-delivery",
         head: "wisy|v5|social-delivery",
         feeds: Feeds::Transcript,
-        // ⚡⚡ **Taken over the private header's own bytes**, so it is computable by anybody who has
-        // opened the envelope and by nobody else. A tag over public material would have been the
-        // stable per-device label this whole layer exists to remove: device key ids are published,
-        // so a relay could have recomputed it for every candidate and rebuilt the audience.
-        purpose: "the per-envelope, per-device delivery label a wrap is filed under — a commitment \
-                  over the envelope's private header and the addressed device key id, so a reader \
-                  that has opened the envelope can audit delivery and a relay holding only the \
-                  published bytes can compute nothing (crate::envelope::delivery_tag)",
+        // ⛔⛔ **Keyed under the content key, and the unkeyed first cut was an oracle.** It was a
+        // plain SHA-256 over the envelope's drawn locator, the private header's bytes and the device
+        // key id. Two of those three are published and the third is a **guess**: a relay that can
+        // propose the coordinates — a policy chain, a resource, an object and revision, a reporter
+        // and a target — recomputes the tag and compares. A hit confirms the whole header. ⇒ the same
+        // dictionary oracle `social-payload` was retired for, one layer down and against the
+        // metadata instead of the body.
+        //
+        // ⚡ So the transcript is an **HKDF info** under the content key rather than a hash input:
+        // whoever holds the key can compute it, and nobody else can test a guess against it.
+        purpose: "the per-envelope, per-device delivery label a wrap is filed under — derived from \
+                  the content key through HKDF over the envelope's drawn locator and the addressed \
+                  device key id, so a sealer or a reader that holds the key can audit delivery and \
+                  nobody holding only published material can compute or confirm one \
+                  (crate::envelope::delivery_tag)",
         inputs: &[],
         introduced_in: 6,
         retired_in: None,
@@ -1145,6 +1152,26 @@ pub const LABELS: &[Label] = &[
                   of every policy in the inheritance chain, so a ciphertext is bound to the audience \
                   that decided it and not merely to a revision number \
                   (crate::envelope::audience_identity)",
+        inputs: &[],
+        introduced_in: 6,
+        retired_in: None,
+    },
+    Label {
+        name: "social-generation",
+        head: "wisy|v5|social-generation",
+        feeds: Feeds::Transcript,
+        // ⛔⛔ **A commitment because there is no single number to be had.** The first cut made a
+        // generation the revision of *one* membership head, which is only true of an audience whose
+        // admission reads exactly one claim family. A real audience reads several — membership and
+        // supporter, a role, a label — and a change in **any** of them changes who the next key may
+        // reach. A number taken from one of them is a re-key that does not follow the others.
+        //
+        // ⚡ Ordered by the leaf coordinates and never by the order evidence was handed in, so two
+        // readers holding the same heads in different orders commit to the same value.
+        purpose: "the identity of one audience generation: a commitment over the audience's own \
+                  derived identity, its policy revision, and every claim family its admission reads \
+                  — each family's kind, its collection and the revision of the verified head over \
+                  it, in canonical order (crate::envelope::generation_commitment)",
         inputs: &[],
         introduced_in: 6,
         retired_in: None,
@@ -1933,12 +1960,24 @@ pub fn social_routing_domain() -> &'static str {
 
 /// Head of the per-envelope, per-device delivery label ([`crate::envelope::delivery_tag`]).
 ///
-/// ⚡⚡ **Taken over the private header's own bytes**, so only somebody who has opened the envelope
-/// can compute it. ⛔ A tag over public material — the envelope id and the device key id, both in the
-/// clear — would have been recomputable by a relay for every published device key, which is the
-/// stable per-device label this layer exists to remove.
+/// ⛔⛔ **Keyed under the content key, and the unkeyed version was a verifier for guesses.** Hashing
+/// the locator, the private header's bytes and the device key id looks private because the header is
+/// sealed — but a hash is a **test**, not a secret: a relay proposes a header, recomputes, and a hit
+/// confirms every coordinate at once. Two of the three inputs were published outright. ⇒ this is an
+/// HKDF **info** under the content key, so computing it costs the key and a guess cannot be checked.
 pub fn social_delivery_domain() -> &'static str {
     domain("social-delivery")
+}
+
+/// Head of the commitment that names one audience generation
+/// ([`crate::envelope::generation_commitment`]).
+///
+/// ⛔⛔ **A commitment rather than a counter, because more than one family decides a recipient set.**
+/// An audience admitting on membership **and** supporter re-keys when either moves; a generation taken
+/// from one head is a re-key that ignores the other. ⇒ every family the policy reads is inside this
+/// value, in canonical order, so a change anywhere in the set changes the name of the generation.
+pub fn social_generation_domain() -> &'static str {
+    domain("social-generation")
 }
 
 // ⛔⛔ `social-payload` has **no accessor**, and that is the retirement rather than a tidy-up. The row

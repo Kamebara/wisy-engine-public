@@ -257,6 +257,17 @@ pub enum AuthzRefusal {
     MissingEvidence(&'static str),
     /// A predicate deeper than [`MAX_PREDICATE_DEPTH`] or wider than [`MAX_PREDICATE_NODES`].
     PredicateTooLarge,
+    /// The expression admits anybody, so there is no recipient set for the question being asked.
+    ///
+    /// ⛔⛔ **Its own sentence, and both alternatives are lies.** Reading it as
+    /// [`AuthzRefusal::MissingEvidence`] says *fetch more* about something no amount of fetching
+    /// changes — the policy is complete and it says *everyone*. Answering with an empty set says
+    /// *nobody*, which is the opposite of what it says. ⇒ a public audience is a fact about the
+    /// policy, and the only honest thing a key-distribution question can do with one is decline to
+    /// invent an enumeration of everybody.
+    ///
+    /// ⓘ Not reached by admission itself, which answers [`Outcome::Admitted`] and is right to.
+    PublicAudience,
     /// The account rotated its key and no verified checkpoint carries this collection forward.
     ///
     /// ⛔⛔ **Its own sentence, and the alternatives are both wrong.** Reading it as
@@ -335,6 +346,9 @@ impl AuthzRefusal {
             }
             AuthzRefusal::PredicateTooLarge => {
                 "this policy expression is larger than this build evaluates"
+            }
+            AuthzRefusal::PublicAudience => {
+                "this audience admits anybody, so it has no recipient set to answer about"
             }
             AuthzRefusal::RecoveryRequired => {
                 "this account changed its key and nothing carries this collection forward, so it \

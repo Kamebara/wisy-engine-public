@@ -7,10 +7,11 @@
 //!
 //! ⇒ `AdmittedRecipient` comes out of `recipient_standing`, which computes the verdict itself;
 //! `VerifiedDevices` comes out of `verified_devices`, which checks the list against a proved current
-//! signer; `AudienceGeneration` comes out of `audience_generation`, which reads a signed head. None of
-//! the three has a public constructor, and none of their fields is reachable.
+//! signer; `AudienceSnapshot` comes out of `audience_snapshot`, which reads a verified head for every
+//! claim family the audience's own policy admits on. None of the three has a public constructor, and
+//! none of their fields is reachable.
 
-use wisy_social::{AdmittedRecipient, AudienceGeneration, VerifiedDevices};
+use wisy_social::{AdmittedRecipient, AudienceSnapshot, VerifiedDevices};
 
 fn main() {
     // ⛔ The token that authorises a wrap.
@@ -24,12 +25,14 @@ fn main() {
         identity_record_id: "whatever".to_string(),
         packages: Vec::new(),
     };
-    // ⛔⛔ And the generation, which is the one a caller would most like to choose: typing a lower
-    //    number is sealing an object under an audience that has already been re-keyed.
-    let _ = AudienceGeneration {
+    // ⛔⛔ And the generation, which is the one a caller would most like to choose: naming a stale
+    //    commitment, or leaving one family's mark behind, is sealing an object under an audience that
+    //    has already been re-keyed.
+    let _ = AudienceSnapshot {
         audience_id: "whatever".to_string(),
         policy_revision: 1,
-        generation: 1,
         resource: Vec::new(),
+        leaves: Vec::new(),
+        commitment: "whatever".to_string(),
     };
 }
