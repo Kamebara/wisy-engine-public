@@ -125,25 +125,38 @@ pub fn check_policy_signature(
     verify(issuer_public, &policy_signing_transcript(s), signature)
 }
 
-/// A policy whose signature verified and whose window is open — the **only** way to obtain one.
+/// A policy whose signature verified under one key and whose window is open.
+///
+/// ⛔⛔ **Renamed from `VerifiedPolicy`, and the rename is the fix.** [`Self::issuer`] is a string the
+/// record chose; the key was the caller's argument; nothing compared them. Mallory wrote the founder's
+/// DID into `issuer`, signed with her own key, and got a `VerifiedPolicy` whose `issuer()` was the
+/// founder — which the audience binding then accepted, because it compared DID **strings**. The Space's
+/// audience became `Anyone`. Measured green on `60bea37`; `tests/bypasses.rs`.
 ///
 /// ⛔ It carries the resource and the revision it was signed over, so a consumer cannot present it
-/// about anything else. ⓘ It is deliberately *not* yet an authorisation: whether this issuer governs
-/// that resource is a meaning, and it is settled a layer up.
+/// about anything else — and it carries the key, so a consumer **can** compare the right thing.
+/// ⓘ It is deliberately not an authorisation and not a current policy: whether this issuer governs that
+/// resource, and whether this revision is the one in force, are both settled a layer up.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct VerifiedPolicy {
+pub struct SignatureCheckedPolicy {
     issuer: String,
     resource: Vec<String>,
     revision: u64,
     policy: Predicate,
+    signer_key: [u8; 32],
     not_before: u64,
     not_after: u64,
 }
 
-impl VerifiedPolicy {
-    /// Who signed it.
+impl SignatureCheckedPolicy {
+    /// Who the record **says** signed it. ⚠ Compare [`Self::signer_key`], never this, when the question
+    /// is authority.
     pub fn issuer(&self) -> &str {
         &self.issuer
+    }
+    /// The key the signature actually verified under.
+    pub fn signer_key(&self) -> &[u8; 32] {
+        &self.signer_key
     }
     /// What it governs.
     pub fn resource(&self) -> &[String] {
@@ -167,22 +180,22 @@ impl VerifiedPolicy {
     }
 }
 
-/// Read a policy statement, prove it, and say whether it is in force.
-pub fn verify_policy_artefact(
+/// Read a policy statement, check its signature under one key, and say whether its window is open.
+pub fn check_policy_artefact(
     s: &PolicyStatement,
     signature: &[u8; 64],
-    issuer_public: &[u8; 32],
+    signer_key: &[u8; 32],
     now_ms: u64,
-) -> Result<VerifiedPolicy, AuthzRefusal> {
+) -> Result<SignatureCheckedPolicy, AuthzRefusal> {
     check_policy(s)?;
-    check_policy_signature(issuer_public, s, signature)
-        .map_err(|_| AuthzRefusal::SignatureInvalid)?;
+    check_policy_signature(signer_key, s, signature).map_err(|_| AuthzRefusal::SignatureInvalid)?;
     super::check_live(s.not_before, s.not_after, now_ms)?;
-    Ok(VerifiedPolicy {
+    Ok(SignatureCheckedPolicy {
         issuer: s.issuer.to_string(),
         resource: s.resource.to_vec(),
         revision: s.revision,
         policy: s.policy.clone(),
+        signer_key: *signer_key,
         not_before: s.not_before,
         not_after: s.not_after,
     })

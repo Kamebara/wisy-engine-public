@@ -1,35 +1,29 @@
-//! None of the four verified artefacts can be written out as a literal.
+//! None of the verified artefacts can be written out as a literal.
 //!
 //! ⛔⛔ Each of these was a public-field struct in the first cut, so *verified* meant *somebody typed
 //! it*. A policy naming the issuer whose word counts was satisfiable by writing that issuer's name
 //! into a struct.
+//!
+//! ⓘ The types moved between crates this round — the ones bound to an account now live in
+//! `wisy-social` — and the fields are private on both sides of the move.
 
-use wisy_protocol::authz::{EvidenceClaim, Scope, VerifiedClaim, VerifiedGrant, VerifiedRevocation};
+#![allow(unreachable_code)]
+
+use wisy_protocol::authz::{EvidenceClaim, Scope};
+use wisy_social::{VerifiedClaim, VerifiedGrant, VerifiedRevocation};
 
 fn main() {
     let _ = VerifiedClaim {
-        id: "made-up".into(),
-        kind: "membership".into(),
-        issuer: "did:plc:the-one-that-counts".into(),
-        subject: "did:plc:me".into(),
-        scope: Scope::new(vec!["space"], Vec::<String>::new()),
-        not_before: 0,
-        not_after: u64::MAX,
+        checked: unimplemented!(),
+        issuer_record_id: "made-up".into(),
     };
 
     let _ = VerifiedGrant {
-        subject: "did:plc:me".into(),
-        scope: Scope::new(vec!["space"], vec!["publish"]),
-        not_before: 0,
-        not_after: u64::MAX,
-        id: "made-up".into(),
-        remaining_depth: 9,
+        checked: unimplemented!(),
     };
 
     let _ = VerifiedRevocation {
-        issuer: "did:plc:somebody-else".into(),
-        target: "their-claim".into(),
-        revoked_at: 0,
+        checked: unimplemented!(),
     };
 
     let _ = EvidenceClaim {

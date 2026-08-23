@@ -77,8 +77,8 @@ pub struct EvidenceClaim {
     scope: Scope,
 }
 
-impl From<&super::VerifiedClaim> for EvidenceClaim {
-    fn from(c: &super::VerifiedClaim) -> Self {
+impl From<&super::SignatureCheckedClaim> for EvidenceClaim {
+    fn from(c: &super::SignatureCheckedClaim) -> Self {
         EvidenceClaim {
             kind: c.kind().to_string(),
             issuer: c.issuer().to_string(),
@@ -142,8 +142,14 @@ impl Evidence {
         }
     }
 
-    /// Add a claim this reader **verified**.
-    pub fn with(mut self, claim: &super::VerifiedClaim) -> Self {
+    /// Add a claim whose signature this reader checked.
+    ///
+    /// ⛔⛔ **Signature-checked is not issuer-proved, and this is a mechanism surface.** The `issuer`
+    /// that lands in the evidence is the string on the record; whether the key that signed it belongs
+    /// to that DID is established by identity verification, which this crate does not do. ⇒ the
+    /// authoritative path is `wisy_social::Evidence`, whose `with` takes a claim already bound to a
+    /// proved signer, and which is the only kind of evidence a product verdict accepts.
+    pub fn with(mut self, claim: &super::SignatureCheckedClaim) -> Self {
         self.claims.push(EvidenceClaim::from(claim));
         self
     }

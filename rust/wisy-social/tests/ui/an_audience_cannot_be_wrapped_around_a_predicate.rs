@@ -4,19 +4,14 @@
 //! wrapper types could be written out — the caller would simply wrap and carry on.
 
 use wisy_protocol::authz::Predicate;
-use wisy_social::{EffectiveAudience, VerifiedAudiencePolicy};
+use wisy_social::EffectiveAudience;
 
 fn main() {
     let anyone = Predicate::Anyone;
     let resource = vec!["space".to_string(), "alpha".to_string()];
 
     let _ = EffectiveAudience {
-        resource: resource.clone(),
-        policy: anyone.clone(),
-    };
-    let _ = VerifiedAudiencePolicy {
         resource,
-        revision: 0,
         policy: anyone,
     };
 }

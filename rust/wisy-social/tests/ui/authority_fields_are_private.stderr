@@ -1,25 +1,7 @@
 error[E0451]: field `proof` of struct `VerifiedAuthority` is private
-  --> tests/ui/authority_fields_are_private.rs:12:9
+  --> tests/ui/authority_fields_are_private.rs:13:9
    |
-11 |     let _ = VerifiedAuthority {
+12 |     let _ = VerifiedAuthority {
    |             ----------------- in this type
-12 |         proof: VerifiedSpaceAuthority {
+13 |         proof: unimplemented!(),
    |         ^^^^^ private field
-
-error[E0451]: fields `space_id`, `founder_did`, `founder_signing_public`, `scope_path`, `standing` and `chain` of struct `VerifiedSpaceAuthority` are private
-  --> tests/ui/authority_fields_are_private.rs:13:13
-   |
-12 |         proof: VerifiedSpaceAuthority {
-   |                ---------------------- in this type
-13 |             space_id: "made-up".into(),
-   |             ^^^^^^^^ private field
-14 |             founder_did: "did:plc:me".into(),
-   |             ^^^^^^^^^^^ private field
-15 |             founder_signing_public: [0u8; 32],
-   |             ^^^^^^^^^^^^^^^^^^^^^^ private field
-16 |             scope_path: vec!["space".into(), "made-up".into()],
-   |             ^^^^^^^^^^ private field
-17 |             standing: wisy_protocol::founding::SpaceFounderStanding::Current,
-   |             ^^^^^^^^ private field
-18 |             chain: Vec::new(),
-   |             ^^^^^ private field

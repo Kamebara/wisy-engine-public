@@ -110,29 +110,26 @@ pub(super) fn bond_holds(t: &EngineSpaceFounderTransition) -> Result<()> {
 ///
 /// ⓘ Where the records came from stays the reader's fact, exactly as on every other identity path —
 /// this proves the line is real, not that it was fetched from the right server.
+/// ⛔ **One walk, and it is [`super::signer::verified_signers`].** A second copy of *verify each record
+/// against the one before it* here is exactly the divergence this file's header warns about, and the
+/// signer walk adds the sequence-monotonicity check this one never had.
 fn founder_line(
     founder_did: &str,
     identity: &[EngineIdentityRecord],
 ) -> Option<Vec<founding::FounderIdentityStep>> {
-    let first = identity.first()?;
-    if first.rotation.is_some() {
+    let signers = super::signer::verified_signers(identity).ok()?;
+    if signers.first()?.did() != founder_did {
         return None;
     }
-    let mut line = Vec::with_capacity(identity.len());
-    for (at, record) in identity.iter().enumerate() {
-        if record.did != founder_did {
-            return None;
-        }
-        let fp = match at {
-            0 => verify_identity_record(record).ok()?,
-            _ => verify_identity_successor(&identity[at - 1], record).ok()?,
-        };
-        line.push(founding::FounderIdentityStep {
-            identity_fp: fp.identity,
-            signing_public: to_array::<32>(&record.signing_public, "an identity key").ok()?,
-        });
-    }
-    Some(line)
+    Some(
+        signers
+            .iter()
+            .map(|s| founding::FounderIdentityStep {
+                identity_fp: s.identity_fp().to_string(),
+                signing_public: *s.signing_public(),
+            })
+            .collect(),
+    )
 }
 
 /// The succession in force, and what this reader may place against it.
@@ -145,7 +142,7 @@ fn founder_line(
 /// two placement bounds a lagging Space needs. ⓘ A second copy of the walk in this file is exactly the
 /// divergence the module header warns about.
 pub(super) struct Authority {
-    verified: founding::VerifiedSpaceAuthority,
+    verified: founding::SpaceAuthorityCandidate,
     floor: Option<EngineSpaceAuthorityFloor>,
 }
 
@@ -194,17 +191,17 @@ impl Authority {
         };
 
         let verified =
-            founding::verify_space_authority(genesis, &held, lineage, floor_key.as_ref())
+            founding::space_authority_candidate(genesis, &held, lineage, floor_key.as_ref())
                 .map_err(space_refused)?;
 
         Ok(Self { verified, floor })
     }
 
-    /// What this engine proved, as the one thing a consumer outside it may hold.
+    /// What the Space's own records settle to, before anything is decided about the account.
     ///
-    /// ⇒ the only way anything downstream obtains a Space authority, and it cannot be assembled by
-    /// hand — see [`founding::VerifiedSpaceAuthority`].
-    pub fn verified(&self) -> &founding::VerifiedSpaceAuthority {
+    /// ⚠⚠ **A candidate, not an authority**, and it is `pub(super)` because that distinction is only
+    /// safe while nothing outside can present one. [`engine_space_authority`] is what a consumer gets.
+    pub(super) fn candidate(&self) -> &founding::SpaceAuthorityCandidate {
         &self.verified
     }
 
@@ -305,6 +302,60 @@ impl Authority {
                 .unwrap_or_default(),
             ),
         }
+    }
+}
+
+/// Who the Engine **proved** currently speaks for a Space.
+///
+/// ⛔⛔ **One producer, [`engine_space_authority`], and it is the whole walk.** The type this replaces
+/// lived in `wisy-protocol` and its constructor took a `FounderLineage` whose steps a caller writes —
+/// so a caller holding a retired founder key minted a successor, signed both halves of a transition,
+/// typed the lineage that makes it settle, and was accepted as the current authority with no identity
+/// record ever read. ⓘ It could not be fixed in that crate: verifying an identity record is this
+/// crate's, and a `pub(crate)` seal there shuts this crate out exactly as it shuts out a stranger.
+///
+/// ⚡ So the token moved to where the missing fact lives, and it carries that fact:
+/// [`Self::founder_signer`] is the founder's own proved current key, walked from verified identity
+/// records, and the Space's settled founding key is compared against it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EngineSpaceAuthority {
+    candidate: founding::SpaceAuthorityCandidate,
+    founder: VerifiedSigner,
+}
+
+impl EngineSpaceAuthority {
+    /// ⛔ `pub(super)`, so [`super::spaces::engine_space_authority`] is the only thing that can call it
+    /// and the *one producer* rule is a fact about the module graph rather than a convention.
+    pub(super) fn new(
+        candidate: founding::SpaceAuthorityCandidate,
+        founder: VerifiedSigner,
+    ) -> Self {
+        EngineSpaceAuthority { candidate, founder }
+    }
+
+    /// The id derived from the genesis signature.
+    pub fn space_id(&self) -> &str {
+        self.candidate.space_id()
+    }
+    /// The account that speaks for it — **proved**, not read off the genesis.
+    pub fn did(&self) -> &str {
+        self.founder.did()
+    }
+    /// Its proved current signing key.
+    pub fn signing_public(&self) -> &[u8; 32] {
+        self.founder.signing_public()
+    }
+    /// The scope it governs: `["space", <space_id>]`.
+    pub fn scope_path(&self) -> &[String] {
+        self.candidate.scope_path()
+    }
+    /// The founder's proved signer, for a consumer that has to bind a signature to this account.
+    pub fn founder_signer(&self) -> &VerifiedSigner {
+        &self.founder
+    }
+    /// Whether this authority covers `resource` — containment over segments, one way only.
+    pub fn governs(&self, resource: &[String]) -> bool {
+        self.candidate.governs(resource)
     }
 }
 

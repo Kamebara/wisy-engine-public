@@ -134,27 +134,47 @@ pub fn check_claim_signature(
     verify(issuer_public, &claim_signing_transcript(c), signature)
 }
 
-/// A claim that has been read, checked, verified, and found to be in force.
+/// A claim that has been read, checked against **one key**, and found to be in force at an instant.
 ///
-/// ⛔⛔ **Private fields and no constructor but [`verify_claim_artefact`].** The shape before this one
-/// let a caller build the evidence structure by hand out of three strings, which meant the type that
-/// [`super::evaluate`] trusts was a type any caller could invent — a policy naming an issuer whose
-/// word counts was satisfiable by writing that issuer's name into a struct literal.
+/// ⛔⛔ **Not authorisation evidence, and the name is the whole of the change.** The type this replaces
+/// was called `VerifiedClaim` and carried [`Claim::issuer`] — a *string* — as though the check had
+/// established it. It had not: the key was the caller's argument and the DID was the record's own
+/// field, with nothing anywhere comparing them. A claim naming the founder as its issuer, signed by
+/// anybody at all, produced a `VerifiedClaim` whose `issuer()` was the founder, which is exactly what a
+/// `Predicate::Claim { issuer: FOUNDER, … }` is looking for. Measured, not reasoned about:
+/// `tests/bypasses.rs`.
 ///
-/// ⓘ Everything on it is read-only for the same reason: a field that can be changed after the check
+/// ⇒ what this type says is *the holder of [`Self::signer_key`] wrote these bytes*. Who that key
+/// belongs to is a different fact, established by identity verification, and the artefact only becomes
+/// evidence once the two are put together — `wisy_social::verified_claim`.
+///
+/// ⓘ Everything on it is read-only for the older reason: a field that can be changed after the check
 /// is a field the check did not cover.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct VerifiedClaim {
+pub struct SignatureCheckedClaim {
     id: String,
     kind: String,
     issuer: String,
     subject: String,
     scope: Scope,
+    signer_key: [u8; 32],
+    supersedes: Option<String>,
     not_before: u64,
     not_after: u64,
 }
 
-impl VerifiedClaim {
+impl SignatureCheckedClaim {
+    /// The key the signature actually verified under.
+    ///
+    /// ⚠⚠ **This, not [`Self::issuer`], is what was proved.** A consumer that compares the DID and not
+    /// this has compared two strings a record chose.
+    pub fn signer_key(&self) -> &[u8; 32] {
+        &self.signer_key
+    }
+    /// The prior claim by the same issuer this one says it replaces, if any.
+    pub fn supersedes(&self) -> Option<&str> {
+        self.supersedes.as_deref()
+    }
     /// Its derived name.
     pub fn id(&self) -> &str {
         &self.id
@@ -185,50 +205,65 @@ impl VerifiedClaim {
     }
 }
 
-/// Read a claim, prove it, and say whether it is in force — the **only** way to obtain a
-/// [`VerifiedClaim`].
+/// Read a claim and check its signature under one key — the **only** way to obtain a
+/// [`SignatureCheckedClaim`].
 ///
-/// `issuer_public` is a key the caller has already established may sign for [`Claim::issuer`] — see
-/// [`crate::delegation::may_act`]. `revocations` and `superseded_by` are what the reader has itself
-/// verified, never what a record claimed about itself.
+/// ⛔⛔ **Withdrawal and supersession are deliberately not here any more.** Both are questions about
+/// *another party's authority*, and answering them needed a raw `&[VerifiedRevocation]` and a bare
+/// `Option<&str>` the caller chose. A withdrawal that has not itself been bound to a proved signer
+/// cannot end anything, so it is evaluated one layer up where the signer evidence exists —
+/// `wisy_social::verified_claim`, which takes both as verified artefacts.
 ///
 /// ⚠ **The order is the message, and every step of it is a different sentence:**
 ///
 /// 1. version — *I do not implement this rule* is not an accusation;
 /// 2. shape — *I could not read this* is a fact about the document;
-/// 3. signature — *this is not from who it says* is a fact about its author;
-/// 4. withdrawal, then supersession, then the window.
-///
-/// ⓘ Revocation before expiry deliberately: a person shown *expired* about a claim that was withdrawn
-/// learns the softer of two true things, and the harder one is the one that matters.
-pub fn verify_claim_artefact(
+/// 3. signature — *these bytes were not written by this key* is a fact about the writer;
+/// 4. the window.
+pub fn check_claim_artefact(
     c: &Claim,
     signature: &[u8; 64],
-    issuer_public: &[u8; 32],
+    signer_key: &[u8; 32],
     now_ms: u64,
-    revocations: &[super::VerifiedRevocation],
-    superseded_by: Option<&str>,
-) -> Result<VerifiedClaim, AuthzRefusal> {
+) -> Result<SignatureCheckedClaim, AuthzRefusal> {
     check_claim(c)?;
-    check_claim_signature(issuer_public, c, signature)
-        .map_err(|_| AuthzRefusal::SignatureInvalid)?;
+    check_claim_signature(signer_key, c, signature).map_err(|_| AuthzRefusal::SignatureInvalid)?;
     let id = claim_id(c);
-    if revocations
-        .iter()
-        .any(|r| r.authorises(&id, c.issuer, now_ms))
-    {
-        return Err(AuthzRefusal::Revoked);
-    }
-    if let Some(by) = superseded_by {
-        return Err(AuthzRefusal::Superseded { by: by.to_string() });
-    }
     super::check_live(c.not_before, c.not_after, now_ms)?;
-    Ok(VerifiedClaim {
+    Ok(SignatureCheckedClaim {
         id,
         kind: c.kind.to_string(),
         issuer: c.issuer.to_string(),
         subject: c.subject.to_string(),
         scope: c.scope.clone(),
+        signer_key: *signer_key,
+        supersedes: c.supersedes.map(str::to_string),
+        not_before: c.not_before,
+        not_after: c.not_after,
+    })
+}
+
+/// Check a claim's signature and shape **without** judging its window.
+///
+/// ⚡ For a statement being read as *history*: whether somebody wrote something, at a time when their
+/// key was the one in force, is a different question from whether the statement is in force now, and
+/// a reader answering the first must not have to pretend to the second. ⓘ Its result is the same
+/// non-authoritative type, and it reaches nothing that decides anything.
+pub fn check_claim_signature_only(
+    c: &Claim,
+    signature: &[u8; 64],
+    signer_key: &[u8; 32],
+) -> Result<SignatureCheckedClaim, AuthzRefusal> {
+    check_claim(c)?;
+    check_claim_signature(signer_key, c, signature).map_err(|_| AuthzRefusal::SignatureInvalid)?;
+    Ok(SignatureCheckedClaim {
+        id: claim_id(c),
+        kind: c.kind.to_string(),
+        issuer: c.issuer.to_string(),
+        subject: c.subject.to_string(),
+        scope: c.scope.clone(),
+        signer_key: *signer_key,
+        supersedes: c.supersedes.map(str::to_string),
         not_before: c.not_before,
         not_after: c.not_after,
     })

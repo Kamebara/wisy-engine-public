@@ -20,33 +20,38 @@ fn space_scope() -> Scope {
     Scope::new(vec!["space:alpha"], vec!["publish", "read"])
 }
 
-/// A root authority for the tests.
+/// The key and scope a chain is rooted at.
 ///
-/// ⛔⛔ **This is inside the crate, and that is the point of the seal.** [`RootAuthority`] has a
-/// supertrait nobody outside `wisy-protocol` can name, so a test here can stand in for the Engine's
-/// walk and a downstream crate cannot. ⓘ The one real implementor is
-/// [`crate::founding::VerifiedSpaceAuthority`].
-struct TestAuthority {
+/// ⛔⛔ **A plain pair, and the `RootAuthority` trait that used to be here is gone.** It was sealed so
+/// that only a proved walk could implement it — which made the *root* unforgeable and left every link
+/// below it bound to nothing, and which `wisy-engine` could not implement either, since a `pub(crate)`
+/// seal in this crate shuts that crate out exactly as it shuts out a stranger. ⇒ this layer walks
+/// signatures and narrowing over a raw key, says so in its name, and the authority question is asked
+/// once by `wisy_social::verified_grant`.
+struct Root {
     signing_public: [u8; 32],
     scope_path: Vec<String>,
 }
 
-impl crate::authz::private::Sealed for TestAuthority {}
-
-impl RootAuthority for TestAuthority {
+impl Root {
     fn signing_public(&self) -> &[u8; 32] {
         &self.signing_public
     }
-    fn scope_path(&self) -> &[String] {
-        &self.scope_path
-    }
 }
 
-fn authority(signing_public: [u8; 32], path: &[&str]) -> TestAuthority {
-    TestAuthority {
+fn authority(signing_public: [u8; 32], path: &[&str]) -> Root {
+    Root {
         signing_public,
         scope_path: path.iter().map(|s| s.to_string()).collect(),
     }
+}
+
+fn walk(
+    chain: &[ChainLink],
+    root: &Root,
+    now_ms: u64,
+) -> Result<SignatureCheckedGrant, AuthzRefusal> {
+    check_delegation_chain(chain, &root.signing_public, &root.scope_path, now_ms)
 }
 
 fn claim<'a>(kind: &'a str, issuer: &'a str, subject: &'a str, scope: &'a Scope) -> Claim<'a> {
@@ -230,18 +235,18 @@ fn a_bad_signature_is_its_own_refusal_and_not_a_parse_error() {
     let sig = sign_claim(&issuer, &c);
 
     assert_eq!(
-        verify_claim_artefact(&c, &sig, &stranger.public_bytes(), T0, &[], None).unwrap_err(),
+        check_claim_artefact(&c, &sig, &stranger.public_bytes(), T0).unwrap_err(),
         AuthzRefusal::SignatureInvalid
     );
     // ⚡ The control: under the right key the same bytes verify, so the refusal is about the key.
-    assert!(verify_claim_artefact(&c, &sig, &issuer.public_bytes(), T0, &[], None).is_ok());
+    assert!(check_claim_artefact(&c, &sig, &issuer.public_bytes(), T0).is_ok());
 
     // ⓘ And a version this build cannot read never reaches the signature at all — the shape refusal
     // comes first and stays a statement about the document.
     let mut future = c;
     future.v = 9;
     assert_eq!(
-        verify_claim_artefact(&future, &sig, &issuer.public_bytes(), T0, &[], None).unwrap_err(),
+        check_claim_artefact(&future, &sig, &issuer.public_bytes(), T0).unwrap_err(),
         AuthzRefusal::UnsupportedVersion(9)
     );
 }
@@ -262,116 +267,14 @@ fn a_claim_and_a_grant_can_never_stand_in_for_each_other() {
     assert!(check_claim_signature(&signer.public_bytes(), &c, &grant_sig).is_err());
 }
 
-/// A verified withdrawal of `target`, signed by `issuer_did`'s key.
-fn withdrawal(issuer_did: &str, target: &str, at: u64) -> VerifiedRevocation {
-    let signer = key(40);
-    let r = Revocation {
-        v: AUTHZ_VERSION,
-        issuer: leak(issuer_did),
-        target: leak(target),
-        revoked_at: at,
-        authority_version: None,
-    };
-    let sig = sign_revocation(&signer, &r);
-    verify_revocation_artefact(&r, &sig, &signer.public_bytes()).unwrap()
-}
-
-#[test]
-fn a_withdrawn_claim_is_withdrawn_and_not_merely_expired() {
-    // ⚠⚠ The order of the two answers is the message. A person told *expired* about a claim that was
-    // taken back has been given the softer of two true things.
-    let issuer = key(1);
-    let scope = space_scope();
-    let c = claim("role", "did:plc:i", "did:plc:s", &scope);
-    let sig = sign_claim(&issuer, &c);
-    let pk = issuer.public_bytes();
-    let id = claim_id(&c);
-    let taken_back = [withdrawal("did:plc:i", &id, T0)];
-
-    assert!(verify_claim_artefact(&c, &sig, &pk, T0, &[], None).is_ok());
-    assert_eq!(
-        verify_claim_artefact(&c, &sig, &pk, T0, &taken_back, None).unwrap_err(),
-        AuthzRefusal::Revoked
-    );
-    // ⛔ Withdrawn wins over expired, at an instant where both are true.
-    assert_eq!(
-        verify_claim_artefact(&c, &sig, &pk, T0 + 2 * HOUR, &taken_back, None).unwrap_err(),
-        AuthzRefusal::Revoked
-    );
-    // ⚡ The positive control for the line above: without the withdrawal, that instant is expiry.
-    assert_eq!(
-        verify_claim_artefact(&c, &sig, &pk, T0 + 2 * HOUR, &[], None).unwrap_err(),
-        AuthzRefusal::Expired {
-            not_after: T0 + HOUR
-        }
-    );
-}
-
-#[test]
-fn a_withdrawal_only_bites_on_the_target_it_names() {
-    // ⛔⛔ **The free function this replaces never looked at the target at all.** It compared the
-    // issuer and the instant, and left matching the ids to a caller — so a caller that forgot
-    // withdrew every claim that issuer had ever made, at once.
-    let issuer = key(1);
-    let scope = space_scope();
-    let c = claim("role", "did:plc:i", "did:plc:s", &scope);
-    let sig = sign_claim(&issuer, &c);
-    let pk = issuer.public_bytes();
-    let id = claim_id(&c);
-
-    // ⚡ The control: the withdrawal that names this claim does bite.
-    assert_eq!(
-        verify_claim_artefact(&c, &sig, &pk, T0, &[withdrawal("did:plc:i", &id, T0)], None)
-            .unwrap_err(),
-        AuthzRefusal::Revoked
-    );
-    // ⇒ one naming something else does not.
-    assert!(verify_claim_artefact(
-        &c,
-        &sig,
-        &pk,
-        T0,
-        &[withdrawal("did:plc:i", "another-claim", T0)],
-        None
-    )
-    .is_ok());
-    // ⚠⚠ Nor does a stranger's, however well signed — otherwise anybody could make somebody else's
-    // record unreadable by publishing rubbish about it.
-    assert!(verify_claim_artefact(
-        &c,
-        &sig,
-        &pk,
-        T0,
-        &[withdrawal("did:plc:nobody", &id, T0)],
-        None
-    )
-    .is_ok());
-    // ⓘ And it has not happened until it has happened.
-    assert!(verify_claim_artefact(
-        &c,
-        &sig,
-        &pk,
-        T0,
-        &[withdrawal("did:plc:i", &id, T0 + 1)],
-        None
-    )
-    .is_ok());
-}
-
-#[test]
-fn a_replaced_claim_says_what_replaced_it() {
-    let issuer = key(1);
-    let scope = space_scope();
-    let c = claim("role", "did:plc:i", "did:plc:s", &scope);
-    let sig = sign_claim(&issuer, &c);
-    assert_eq!(
-        verify_claim_artefact(&c, &sig, &issuer.public_bytes(), T0, &[], Some("newer-id"))
-            .unwrap_err(),
-        AuthzRefusal::Superseded {
-            by: "newer-id".into()
-        }
-    );
-}
+// ⛔⛔ **Three tests moved out of this file rather than being deleted**, and where they went is the
+// point. `a_withdrawn_claim_is_withdrawn_and_not_merely_expired`,
+// `a_withdrawal_only_bites_on_the_target_it_names` and `a_replaced_claim_says_what_replaced_it` were
+// asserted here over a `&[VerifiedRevocation]` and an `Option<&str>` this layer took from its caller —
+// which is to say, over statements about *another party's authority* that nothing here could check.
+// They now live in `wisy-social/src/tests.rs`, over artefacts bound to a proved signer, and they assert
+// the same three things plus the one this layer could never ask: whether the withdrawal is really that
+// issuer's.
 
 #[test]
 fn a_window_is_half_open_at_both_ends() {
@@ -384,13 +287,13 @@ fn a_window_is_half_open_at_both_ends() {
     let pk = issuer.public_bytes();
 
     assert_eq!(
-        verify_claim_artefact(&c, &sig, &pk, T0 - 1, &[], None).unwrap_err(),
+        check_claim_artefact(&c, &sig, &pk, T0 - 1).unwrap_err(),
         AuthzRefusal::NotYetValid { not_before: T0 }
     );
-    assert!(verify_claim_artefact(&c, &sig, &pk, T0, &[], None).is_ok());
-    assert!(verify_claim_artefact(&c, &sig, &pk, T0 + HOUR - 1, &[], None).is_ok());
+    assert!(check_claim_artefact(&c, &sig, &pk, T0).is_ok());
+    assert!(check_claim_artefact(&c, &sig, &pk, T0 + HOUR - 1).is_ok());
     assert_eq!(
-        verify_claim_artefact(&c, &sig, &pk, T0 + HOUR, &[], None).unwrap_err(),
+        check_claim_artefact(&c, &sig, &pk, T0 + HOUR).unwrap_err(),
         AuthzRefusal::Expired {
             not_after: T0 + HOUR
         }
@@ -492,7 +395,7 @@ fn links(chain: &Chain) -> Vec<ChainLink<'_>> {
 
 /// Root → delegate → sub-delegate, each narrowing. ⓘ Leaked scopes so the borrows are `'static` and
 /// the test bodies stay about the rule rather than about lifetimes.
-fn built_chain() -> (Chain, TestAuthority) {
+fn built_chain() -> (Chain, Root) {
     let root_key = key(10);
     let mid_key = key(11);
 
@@ -526,7 +429,7 @@ fn built_chain() -> (Chain, TestAuthority) {
 #[test]
 fn a_chain_that_narrows_all_the_way_down_proves_the_narrowest_link() {
     let (chain, root) = built_chain();
-    let verified = verify_delegation_chain(&links(&chain), &[&root], T0).unwrap();
+    let verified = walk(&links(&chain), &root, T0).unwrap();
 
     assert_eq!(verified.subject(), "did:plc:leaf");
     // ⚡⚡ **The narrowest scope, never the root's.** Answering with the root would report what the
@@ -547,19 +450,19 @@ fn an_authority_over_one_resource_cannot_root_a_chain_over_another() {
     let (chain, root) = built_chain();
     let elsewhere = authority(*root.signing_public(), &["space:beta"]);
     assert_eq!(
-        verify_delegation_chain(&links(&chain), &[&elsewhere], T0),
+        walk(&links(&chain), &elsewhere, T0),
         Err(AuthzRefusal::ScopeNotNarrowed)
     );
     // ⓘ And an authority *inside* the root's resource cannot root it either — containment is one way.
     let deeper = authority(*root.signing_public(), &["space:alpha", "section:x"]);
     assert_eq!(
-        verify_delegation_chain(&links(&chain), &[&deeper], T0),
+        walk(&links(&chain), &deeper, T0),
         Err(AuthzRefusal::ScopeNotNarrowed)
     );
     // ⚡ The control: the authority over exactly the root's resource works, and so does one above it.
-    assert!(verify_delegation_chain(&links(&chain), &[&root], T0).is_ok());
+    assert!(walk(&links(&chain), &root, T0).is_ok());
     let above = authority(*root.signing_public(), &[]);
-    assert!(verify_delegation_chain(&links(&chain), &[&above], T0).is_ok());
+    assert!(walk(&links(&chain), &above, T0).is_ok());
 }
 
 #[test]
@@ -579,7 +482,7 @@ fn a_delegate_cannot_pass_on_more_than_they_hold() {
     let mid_key = key(11);
     chain.grants[1].1 = sign_grant(&mid_key, &chain.grants[1].0);
     assert_eq!(
-        verify_delegation_chain(&links(&chain), &[&root], T0),
+        walk(&links(&chain), &root, T0),
         Err(AuthzRefusal::ActionNotHeld("delete".into()))
     );
 
@@ -592,7 +495,7 @@ fn a_delegate_cannot_pass_on_more_than_they_hold() {
     )));
     chain.grants[1].0.scope = same_as_parent;
     chain.grants[1].1 = sign_grant(&mid_key, &chain.grants[1].0);
-    assert!(verify_delegation_chain(&links(&chain), &[&root], T0).is_ok());
+    assert!(walk(&links(&chain), &root, T0).is_ok());
 }
 
 #[test]
@@ -603,7 +506,7 @@ fn a_delegate_cannot_step_outside_the_resource_they_were_given() {
     chain.grants[1].0.scope = elsewhere;
     chain.grants[1].1 = sign_grant(&key(11), &chain.grants[1].0);
     assert_eq!(
-        verify_delegation_chain(&links(&chain), &[&root], T0),
+        walk(&links(&chain), &root, T0),
         Err(AuthzRefusal::ScopeNotNarrowed)
     );
 }
@@ -614,7 +517,7 @@ fn a_delegate_cannot_outlive_the_grant_they_hold() {
     chain.grants[1].0.not_after = T0 + 2 * HOUR;
     chain.grants[1].1 = sign_grant(&key(11), &chain.grants[1].0);
     assert_eq!(
-        verify_delegation_chain(&links(&chain), &[&root], T0),
+        walk(&links(&chain), &root, T0),
         Err(AuthzRefusal::WindowNotNarrowed)
     );
 }
@@ -627,7 +530,7 @@ fn a_delegation_spends_a_hop_and_cannot_refill_it() {
     chain.grants[1].0.max_depth = 2;
     chain.grants[1].1 = sign_grant(&key(11), &chain.grants[1].0);
     assert_eq!(
-        verify_delegation_chain(&links(&chain), &[&root], T0),
+        walk(&links(&chain), &root, T0),
         Err(AuthzRefusal::DelegationTooDeep)
     );
 }
@@ -642,7 +545,7 @@ fn a_signed_grant_naming_the_right_parent_still_cannot_splice_itself_in() {
     chain.grants[1].1 = sign_grant(&stranger, &chain.grants[1].0);
     chain.grants[1].2 = stranger.public_bytes();
     assert_eq!(
-        verify_delegation_chain(&links(&chain), &[&root], T0),
+        walk(&links(&chain), &root, T0),
         Err(AuthzRefusal::IssuerIsNotTheParentSubject)
     );
 }
@@ -652,7 +555,7 @@ fn a_forged_root_key_is_refused_however_well_signed_the_chain_is() {
     let (chain, _) = built_chain();
     let impostor = authority(key(99).public_bytes(), &["space:alpha"]);
     assert_eq!(
-        verify_delegation_chain(&links(&chain), &[&impostor], T0),
+        walk(&links(&chain), &impostor, T0),
         Err(AuthzRefusal::IssuerIsNotTheParentSubject)
     );
 }
@@ -663,24 +566,32 @@ fn a_link_whose_signature_does_not_verify_is_named_a_forgery_and_not_a_parse_err
     // ⓘ The bytes stay a perfectly readable grant; only the signature stops matching.
     chain.grants[1].1 = sign_grant(&key(77), &chain.grants[1].0);
     assert_eq!(
-        verify_delegation_chain(&links(&chain), &[&root], T0),
+        walk(&links(&chain), &root, T0),
         Err(AuthzRefusal::SignatureInvalid)
     );
 }
 
 #[test]
-fn two_possible_authorities_are_reported_and_never_ranked() {
+fn a_rival_key_is_a_different_question_and_not_a_weaker_answer() {
     // ⛔⛔ The rule taken from `b70d30a`, where the identity resolver ranked rivals **before**
-    // verifying them and a forged low key won permanently. Nothing here picks.
+    // verifying them and a forged low key won permanently.
+    //
+    // ⓘ This used to be `two_possible_authorities_are_reported_and_never_ranked`, over a
+    // `&[&dyn RootAuthority]` this layer counted. It cannot be asked here any more: a chain is walked
+    // against **one** root key, so *which of two candidates decides* is a question at the layer that
+    // has candidates. It is asked there — `wisy-social`'s `two_policies_at_one_revision_are_contested`
+    // and `an_authority_over_one_resource_cannot_root_a_chain_over_another`.
+    //
+    // ⇒ what stays here is the mechanism half: a rival key does not verify this chain, and the failure
+    // is named as the structural fact it is rather than as a contest.
     let (chain, root) = built_chain();
     let other = authority(key(98).public_bytes(), &["space:alpha"]);
     assert_eq!(
-        verify_delegation_chain(&links(&chain), &[&root, &other], T0),
-        Err(AuthzRefusal::AmbiguousAuthority)
+        walk(&links(&chain), &other, T0),
+        Err(AuthzRefusal::IssuerIsNotTheParentSubject)
     );
-    // ⚡ The control: with one authority the same chain verifies, so the refusal is about the
-    // ambiguity and not about the chain.
-    assert!(verify_delegation_chain(&links(&chain), &[&root], T0).is_ok());
+    // ⚡ The control: under the right root the same chain verifies, so the refusal is about the key.
+    assert!(walk(&links(&chain), &root, T0).is_ok());
 }
 
 #[test]
@@ -710,9 +621,9 @@ fn a_chain_that_returns_to_itself_is_refused_in_one_pass() {
     // ⓘ The depth rule bites first here, which is itself the point: the chain never gets far enough
     // to need a cycle detector.
     assert_eq!(
-        verify_delegation_chain(
+        walk(
             &links(&chain),
-            &[&authority(root_key.public_bytes(), &["space:alpha"])],
+            &authority(root_key.public_bytes(), &["space:alpha"]),
             T0
         ),
         Err(AuthzRefusal::DelegationTooDeep)
@@ -731,9 +642,9 @@ fn a_chain_longer_than_this_build_walks_is_refused_before_a_signature_is_checked
     }
     let chain = Chain { grants };
     assert_eq!(
-        verify_delegation_chain(
+        walk(
             &links(&chain),
-            &[&authority(root_key.public_bytes(), &["space:alpha"])],
+            &authority(root_key.public_bytes(), &["space:alpha"]),
             T0
         ),
         Err(AuthzRefusal::DelegationTooDeep)
@@ -741,24 +652,22 @@ fn a_chain_longer_than_this_build_walks_is_refused_before_a_signature_is_checked
 }
 
 #[test]
-fn a_chain_with_no_links_and_an_authority_with_no_keys_are_different_absences() {
-    let (chain, root) = built_chain();
+fn a_chain_with_no_links_is_an_absence_and_says_which() {
+    // ⓘ The second half of this test — *an authority with no keys* — is gone with the slice it was
+    // about. A root is now one key, so *no root at all* is not a value this function can be handed.
+    let (_, root) = built_chain();
     assert_eq!(
-        verify_delegation_chain(&[], &[&root], T0),
+        walk(&[], &root, T0),
         Err(AuthzRefusal::MissingEvidence("delegation chain"))
-    );
-    assert_eq!(
-        verify_delegation_chain(&links(&chain), &[], T0),
-        Err(AuthzRefusal::MissingEvidence("root authority"))
     );
 }
 
 #[test]
 fn a_chain_expires_with_its_narrowest_link() {
     let (chain, root) = built_chain();
-    assert!(verify_delegation_chain(&links(&chain), &[&root], T0 + HOUR - 1).is_ok());
+    assert!(walk(&links(&chain), &root, T0 + HOUR - 1).is_ok());
     assert_eq!(
-        verify_delegation_chain(&links(&chain), &[&root], T0 + HOUR),
+        walk(&links(&chain), &root, T0 + HOUR),
         Err(AuthzRefusal::Expired {
             not_after: T0 + HOUR
         })
@@ -767,18 +676,9 @@ fn a_chain_expires_with_its_narrowest_link() {
 
 // ── revocation ──────────────────────────────────────────────────────────────────────────────────
 
-#[test]
-fn only_the_party_who_signed_something_can_take_it_back() {
-    let r = withdrawal("did:plc:issuer", "target-id", T0);
-    assert!(r.authorises("target-id", "did:plc:issuer", T0));
-    // ⚠⚠ A stranger's withdrawal is not a weaker withdrawal, it is not one — otherwise anybody could
-    // make somebody else's record unreadable by publishing rubbish about it.
-    assert!(!r.authorises("target-id", "did:plc:somebody-else", T0));
-    // ⓘ And it has not happened until it has happened.
-    assert!(!r.authorises("target-id", "did:plc:issuer", T0 - 1));
-    // ⛔ And it reaches only what it names.
-    assert!(!r.authorises("another-id", "did:plc:issuer", T0));
-}
+// ⓘ `only_the_party_who_signed_something_can_take_it_back` moved to `wisy-social` with `authorises`
+// itself. A withdrawal that reaches something is an act of authority, and this layer cannot tell whose
+// key signed it — which is exactly why the method left.
 
 #[test]
 fn an_unsigned_withdrawal_cannot_be_built_at_all() {
@@ -796,11 +696,11 @@ fn an_unsigned_withdrawal_cannot_be_built_at_all() {
     };
     let sig = sign_revocation(&signer, &r);
     assert_eq!(
-        verify_revocation_artefact(&r, &sig, &stranger.public_bytes()).unwrap_err(),
+        check_revocation_artefact(&r, &sig, &stranger.public_bytes()).unwrap_err(),
         AuthzRefusal::SignatureInvalid
     );
     // ⚡ The control.
-    assert!(verify_revocation_artefact(&r, &sig, &signer.public_bytes()).is_ok());
+    assert!(check_revocation_artefact(&r, &sig, &signer.public_bytes()).is_ok());
 }
 
 #[test]
@@ -899,17 +799,17 @@ fn a_policy_nobody_signed_cannot_become_a_verified_policy() {
     let sig = sign_policy(&signer, &s);
 
     assert_eq!(
-        verify_policy_artefact(&s, &sig, &stranger.public_bytes(), T0).unwrap_err(),
+        check_policy_artefact(&s, &sig, &stranger.public_bytes(), T0).unwrap_err(),
         AuthzRefusal::SignatureInvalid
     );
-    let verified = verify_policy_artefact(&s, &sig, &signer.public_bytes(), T0).unwrap();
+    let verified = check_policy_artefact(&s, &sig, &signer.public_bytes(), T0).unwrap();
     assert_eq!(verified.issuer(), "did:plc:authority");
     assert_eq!(verified.resource(), &resource[..]);
     assert_eq!(verified.revision(), 1);
 
     // ⓘ And it stops being in force when its own window closes.
     assert_eq!(
-        verify_policy_artefact(&s, &sig, &signer.public_bytes(), T0 + HOUR).unwrap_err(),
+        check_policy_artefact(&s, &sig, &signer.public_bytes(), T0 + HOUR).unwrap_err(),
         AuthzRefusal::Expired {
             not_after: T0 + HOUR
         }
@@ -919,15 +819,15 @@ fn a_policy_nobody_signed_cannot_become_a_verified_policy() {
 // ── predicates ──────────────────────────────────────────────────────────────────────────────────
 
 /// A claim that was actually signed and verified, which is now the only kind evidence accepts.
-fn held(kind: &str, issuer: &str, scope: Scope) -> VerifiedClaim {
+fn held(kind: &str, issuer: &str, scope: Scope) -> SignatureCheckedClaim {
     let signer = key(30);
     let scope: &'static Scope = Box::leak(Box::new(scope));
     let c = claim(leak(kind), leak(issuer), "did:plc:subject", scope);
     let sig = sign_claim(&signer, &c);
-    verify_claim_artefact(&c, &sig, &signer.public_bytes(), T0, &[], None).unwrap()
+    check_claim_artefact(&c, &sig, &signer.public_bytes(), T0).unwrap()
 }
 
-fn evidence(claims: Vec<VerifiedClaim>, surveyed: Vec<&str>) -> Evidence {
+fn evidence(claims: Vec<SignatureCheckedClaim>, surveyed: Vec<&str>) -> Evidence {
     let mut e = Evidence::about("did:plc:subject");
     for c in &claims {
         e = e.with(c);

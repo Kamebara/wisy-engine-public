@@ -127,23 +127,44 @@ pub struct ChainLink<'a> {
     pub issuer_public: &'a [u8; 32],
 }
 
-/// What a chain proved, when it proved anything.
+/// Which DID a link **says** issued it, and which key its signature actually verified under.
 ///
-/// ⛔⛔ **Private fields, and no constructor but [`verify_delegation_chain`].** They were public in the
-/// first cut, which made the type a struct literal away from being forged: a caller could name any
-/// subject holding any scope for any window and hand it to whatever consumed it. A name is not a
-/// boundary.
+/// ⚡ The pair is carried out of the walk rather than checked inside it, because binding a key to a DID
+/// needs identity records this crate does not read. ⇒ the layer that holds those compares the two.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct VerifiedGrant {
+pub struct LinkIssuer {
+    /// The DID on the record.
+    pub did: String,
+    /// The key the signature verified under.
+    pub signing_public: [u8; 32],
+}
+
+/// What a chain's signatures and narrowing prove — and **not** who issued it.
+///
+/// ⛔⛔ **Renamed from `VerifiedGrant`, because only the root's key was ever bound to anybody.** The
+/// walk compared the root link's key against the authority's and every link below it against nothing:
+/// `Grant::issuer` was a string and `ChainLink::issuer_public` was the caller's argument. So a chain
+/// the founder had delegated to Bob was extended by writing `issuer: "did:plc:bob"` on a second link
+/// and signing it yourself — `tests/bypasses.rs`, green before this round.
+///
+/// ⇒ [`Self::issuers`] carries every link's claimed DID beside the key that actually signed it, and
+/// `wisy_social::verified_grant` is where each pair meets a proved signer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignatureCheckedGrant {
     subject: String,
     scope: Scope,
     not_before: u64,
     not_after: u64,
     id: String,
     remaining_depth: u8,
+    issuers: Vec<LinkIssuer>,
 }
 
-impl VerifiedGrant {
+impl SignatureCheckedGrant {
+    /// Every link's claimed issuer and the key its signature verified under, root first.
+    pub fn issuers(&self) -> &[LinkIssuer] {
+        &self.issuers
+    }
     /// Who ends up holding it.
     pub fn subject(&self) -> &str {
         &self.subject
@@ -170,41 +191,35 @@ impl VerifiedGrant {
     }
 }
 
-/// Walk a delegation chain, root first, and say what it proves at `now_ms`.
+/// Walk a delegation chain, root first, and say what its **signatures and narrowing** prove.
 ///
-/// `root_authority` is a [`super::RootAuthority`] — something the caller **proved**, not a key it
-/// chose. ⛔⛔ **It used to be a bare `&[&[u8; 32]]`, and that was the seam**: *the authority for this
-/// resource* was whatever 32 bytes the caller passed, so the whole chain hung off an unverified value
-/// with a confident name.
+/// ⛔⛔ **Not authorisation, and the name says so.** `root_key` is a raw key, exactly as it looks: this
+/// function has no way to know whose it is, and the sealed `RootAuthority` trait that used to stand
+/// here was solving the wrong half of the problem. It made the *root* unforgeable and left every link
+/// below it bound to nothing, which is the hole `tests/bypasses.rs` measured. ⇒ the authority question
+/// is asked once, by `wisy_social::verified_grant`, over a chain this has already walked.
 ///
-/// ⛔ If two authorities could answer, this returns [`AuthzRefusal::AmbiguousAuthority`] rather than
-/// choosing, because **ranking rivals is how the identity resolver was broken** (`b70d30a`) and the
-/// rule taken from it is that a verifier counts and reports.
-///
-/// ⚠⚠ **The root's scope is checked against the authority's, and that is what makes an authority
-/// resource-bound.** A proved authority over one resource presented against another is not a weaker
-/// proof, it is a proof about something else — refused as [`AuthzRefusal::ScopeNotNarrowed`].
+/// ⚠⚠ **The root's scope is checked against `root_scope`, and that is what keeps a chain
+/// resource-bound.** A root grant over one resource presented under an authority for another is not a
+/// weaker proof, it is a proof about something else — refused as [`AuthzRefusal::ScopeNotNarrowed`].
 ///
 /// ⚡⚡ **Every link is checked in one forward pass and nothing is revisited.** The cycle case is a
 /// repeated id, which a pass over a bounded chain sees for free — there is no graph here to traverse
 /// and therefore no traversal to get wrong.
-pub fn verify_delegation_chain(
+pub fn check_delegation_chain(
     chain: &[ChainLink],
-    root_authority: &[&dyn super::RootAuthority],
+    root_key: &[u8; 32],
+    root_scope: &[String],
     now_ms: u64,
-) -> Result<VerifiedGrant, AuthzRefusal> {
+) -> Result<SignatureCheckedGrant, AuthzRefusal> {
     if chain.is_empty() {
         return Err(AuthzRefusal::MissingEvidence("delegation chain"));
     }
     if chain.len() > MAX_DELEGATION_DEPTH {
         return Err(AuthzRefusal::DelegationTooDeep);
     }
-    match root_authority.len() {
-        0 => return Err(AuthzRefusal::MissingEvidence("root authority")),
-        1 => {}
-        _ => return Err(AuthzRefusal::AmbiguousAuthority),
-    }
 
+    let mut issuers: Vec<LinkIssuer> = Vec::with_capacity(chain.len());
     let mut seen: Vec<String> = Vec::with_capacity(chain.len());
     let mut previous: Option<(String, &Grant)> = None;
 
@@ -222,16 +237,13 @@ pub fn verify_delegation_chain(
                 }
                 // ⛔ The root's issuer is the only party in the chain nobody above vouches for, so
                 // this is the one link judged against a fact from outside it.
-                if link.issuer_public != root_authority[0].signing_public() {
+                if link.issuer_public != root_key {
                     return Err(AuthzRefusal::IssuerIsNotTheParentSubject);
                 }
-                // ⚠⚠ And the resource has to be one that authority actually holds. Without this a
-                // proved authority is a *universal* one: whoever speaks for any Space could root a
-                // chain over any other, and every signature in it would verify.
-                let held = Scope::new(
-                    root_authority[0].scope_path().to_vec(),
-                    g.scope.actions.clone(),
-                );
+                // ⚠⚠ And the resource has to be one that root actually holds. Without this a proved
+                // authority is a *universal* one: whoever speaks for any Space could root a chain over
+                // any other, and every signature in it would verify.
+                let held = Scope::new(root_scope.to_vec(), g.scope.actions.clone());
                 if let Some(refusal) = g.scope.narrowing_refusal(&held) {
                     return Err(refusal);
                 }
@@ -271,6 +283,10 @@ pub fn verify_delegation_chain(
             return Err(AuthzRefusal::ChainRepeatsAGrant(id));
         }
         seen.push(id.clone());
+        issuers.push(LinkIssuer {
+            did: g.issuer.to_string(),
+            signing_public: *link.issuer_public,
+        });
         // ⓘ `index` is carried only to keep the bound honest against a chain that grew between the
         // length check and here, which it cannot — the assertion is free and says so.
         debug_assert!(index < MAX_DELEGATION_DEPTH);
@@ -278,21 +294,22 @@ pub fn verify_delegation_chain(
     }
 
     let (id, last) = previous.expect("the chain was checked non-empty");
-    Ok(VerifiedGrant {
+    Ok(SignatureCheckedGrant {
         subject: last.subject.to_string(),
         scope: last.scope.clone(),
         not_before: last.not_before,
         not_after: last.not_after,
         id,
         remaining_depth: last.max_depth,
+        issuers,
     })
 }
 
-impl VerifiedGrant {
+impl SignatureCheckedGrant {
     /// Whether this proves the holder may take `action` on `resource`.
     ///
     /// ⚠ The question is asked of the **narrowest** grant in the chain, which is what
-    /// [`verify_delegation_chain`] returns. Asking it of the root would answer about what the
+    /// [`check_delegation_chain`] returns. Asking it of the root would answer about what the
     /// authority holds rather than about what this person was given.
     pub fn permits(&self, resource: &[String], action: &str) -> bool {
         self.scope.path.len() <= resource.len()

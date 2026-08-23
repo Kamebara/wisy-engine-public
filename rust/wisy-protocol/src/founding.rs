@@ -549,32 +549,30 @@ pub fn space_founder_line(
     keys
 }
 
-/// A Space authority that was **walked**, as something a consumer receives and cannot mint.
+/// What the walk over a Space's own records concludes — a **candidate**, and never an authority.
 ///
-/// ## ⛔⛔ Why this type exists, stated plainly
+/// ## ⛔⛔ The name this type used to have, and why it was false
 ///
-/// The layer above used to take `VerifiedAuthority::from_engine_verified(did, key, scope)` — a public
-/// constructor whose precondition lived in its name. Any caller could type a DID and 32 bytes and pass
-/// the result off as the Engine's answer, and everything downstream of it was exact about a value
-/// nobody had checked. **A name is not a boundary.** ⓘ The comment on that constructor said as much
-/// and it was still the whole of the defence.
+/// It was `VerifiedSpaceAuthority`, and `wisy-social` accepted one as its root. The previous round had
+/// already closed the obvious hole — private fields, one constructor, and that constructor is this
+/// walk. The hole it left open was **the walk's inputs**: [`FounderLineage::Resolved`] takes a slice of
+/// [`FounderIdentityStep`], whose fields any caller writes. So somebody holding a **retired** founder
+/// key minted a successor of their own, signed both halves of a transition with keys they held, typed
+/// the two-step lineage that makes the chain settle — and the result said `current`, named the
+/// attacker's key as the founder's, and was accepted as the authority. The Engine's identity-record
+/// verification was never invoked, because nothing required it. Measured green on `60bea37`;
+/// `wisy-social/tests/bypasses.rs`.
 ///
-/// ⇒ the fields are private, there is one constructor, and that constructor is the walk:
-/// [`verify_space_authority`] verifies the genesis signature, derives the `space_id` from it, settles
-/// the succession against the founder's proved identity line through [`space_founder_chain`], honours
-/// the reader's authority floor, and derives the founder key from the chain. Nothing on the way in is
-/// carried through unchecked.
+/// ⇒ the fix is not another check in here. This crate **cannot** verify an identity record — that code
+/// is in `wisy-engine` — so the honest thing is for its answer to stop being an authority. What this
+/// type says is: *given a lineage somebody else established, here is what these Space records settle
+/// to.* Useful, checkable, and not a licence.
 ///
-/// ## ⚠⚠ The honest residual, named rather than hidden
-///
-/// Two inputs are still the caller's: the **identity lineage** and the **held transitions**. Both are
-/// verified — the lineage record by record, each transition against the handover its own records prove
-/// — but that verification is `wisy-engine`'s, because identity-record verification lives there. ⇒
-/// this constructor is only as strong as the lineage it is handed, and that is the same split every
-/// other rule in this workspace keeps between *establishing* a fact and *acting* on one. What it
-/// removes is the ability to skip the walk entirely.
+/// ⚡ The authoritative token is `wisy_engine::EngineSpaceAuthority`, whose one producer walks the
+/// identity records first and then this. ⓘ Two producers of one token — a full path and an asserted one
+/// — would be the same defect with a longer name, so there is exactly one of each.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct VerifiedSpaceAuthority {
+pub struct SpaceAuthorityCandidate {
     space_id: String,
     founder_did: String,
     founder_signing_public: [u8; 32],
@@ -590,7 +588,7 @@ pub struct VerifiedSpaceAuthority {
 /// everything, which reads exactly like a permissions bug.
 pub const SPACE_SCOPE_SEGMENT: &str = "space";
 
-impl VerifiedSpaceAuthority {
+impl SpaceAuthorityCandidate {
     /// The id derived from the genesis signature — **not** a value anybody supplied.
     pub fn space_id(&self) -> &str {
         &self.space_id
@@ -628,19 +626,8 @@ impl VerifiedSpaceAuthority {
     }
 }
 
-impl crate::authz::private::Sealed for VerifiedSpaceAuthority {}
-
-impl crate::authz::RootAuthority for VerifiedSpaceAuthority {
-    fn signing_public(&self) -> &[u8; 32] {
-        &self.founder_signing_public
-    }
-    fn scope_path(&self) -> &[String] {
-        &self.scope_path
-    }
-}
-
-/// Walk a Space's authority and return what was proved — the **only** constructor of
-/// [`VerifiedSpaceAuthority`].
+/// Walk a Space's own records and return what they settle to — the **only** constructor of
+/// [`SpaceAuthorityCandidate`].
 ///
 /// `held` are the transitions this reader holds whose carried records prove the handover they name;
 /// `lineage` is the founder DID's own verified identity line; `proved_floor_key` is the founding key
@@ -651,12 +638,12 @@ impl crate::authz::RootAuthority for VerifiedSpaceAuthority {
 /// the reader falls back to the key that transition *retired* — the attack is to withhold and it needs
 /// no forgery. ⇒ a chain that has not reached the key this reader already proved is not a shorter
 /// chain, it is an incomplete one.
-pub fn verify_space_authority(
+pub fn space_authority_candidate(
     genesis: &crate::space::SpaceGenesis,
     held: &[SpaceFounderTransition],
     lineage: FounderLineage<'_>,
     proved_floor_key: Option<&[u8; 32]>,
-) -> Result<VerifiedSpaceAuthority> {
+) -> Result<SpaceAuthorityCandidate> {
     // ⛔ Derived from the signature, never taken from a caller: an id somebody could supply is an id
     // that names whichever Space suits the answer. [[D64]]'s first clause, one more time.
     let space_id = crate::space::verify_space_genesis(genesis)?;
@@ -675,7 +662,7 @@ pub fn verify_space_authority(
         _ => settled.standing,
     };
 
-    Ok(VerifiedSpaceAuthority {
+    Ok(SpaceAuthorityCandidate {
         scope_path: vec![SPACE_SCOPE_SEGMENT.to_string(), space_id.clone()],
         space_id,
         founder_did: genesis.founder_did.clone(),

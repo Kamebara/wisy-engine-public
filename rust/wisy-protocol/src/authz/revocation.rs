@@ -85,26 +85,29 @@ pub fn check_revocation_signature(
     verify(issuer_public, &revocation_signing_transcript(r), signature)
 }
 
-/// A withdrawal whose signature has been verified under a key that may sign for its issuer.
+/// A withdrawal whose signature verified under one key.
 ///
-/// ⛔⛔ **This type exists because the free function it replaces could answer `true` about bytes
-/// nobody had checked.** `revocation_authorises(&Revocation, issuer, now)` took a *raw* record and
-/// compared two strings; anything that could construct a `Revocation` literal — which is any caller,
-/// the fields are public — could therefore make a claim or a grant unusable. A withdrawal is an act of
-/// authority and has to be proved like one.
+/// ⛔⛔ **It cannot withdraw anything, and that is the change.** The type before it was called
+/// `VerifiedRevocation` and carried an `authorises(target_id, target_issuer, now)` that compared
+/// [`Revocation::issuer`] — a string off the record — against the target claim's issuer string. Since
+/// nothing bound that string to the key the signature was checked under, a withdrawal naming the
+/// founder as its issuer and signed by anybody ended any claim the founder had ever made. Measured on
+/// `60bea37`, in `tests/bypasses.rs`.
 ///
-/// ⚠⚠ **It also names its target, and the version before this did not.** The old function never looked
-/// at [`Revocation::target`] at all: the caller was expected to have matched the ids, and a caller that
-/// forgot revoked every claim by that issuer at once.
+/// ⇒ `authorises` moved to `wisy_social::VerifiedRevocation`, which is built from this **plus** the
+/// proved signer of the DID it names. ⓘ The one thing kept from the previous round is that the target
+/// is compared at all: the function two rounds back never read [`Revocation::target`], so a caller who
+/// forgot to match ids withdrew every claim by that issuer at once.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct VerifiedRevocation {
+pub struct SignatureCheckedRevocation {
     issuer: String,
     target: String,
+    signer_key: [u8; 32],
     revoked_at: u64,
 }
 
-impl VerifiedRevocation {
-    /// Who withdrew it.
+impl SignatureCheckedRevocation {
+    /// Who the record **says** withdrew it. ⚠ A claim about its author, not a proof of one.
     pub fn issuer(&self) -> &str {
         &self.issuer
     }
@@ -112,34 +115,30 @@ impl VerifiedRevocation {
     pub fn target(&self) -> &str {
         &self.target
     }
+    /// The key the signature actually verified under.
+    pub fn signer_key(&self) -> &[u8; 32] {
+        &self.signer_key
+    }
     /// When the withdrawal takes effect.
     pub fn revoked_at(&self) -> u64 {
         self.revoked_at
     }
-
-    /// Whether this withdrawal bites on `target_id`, issued by `target_issuer`, at `now_ms`.
-    ///
-    /// ⚠⚠ **A stranger's revocation is not a weaker revocation, it is not one at all.** Returning
-    /// `false` rather than a refusal is deliberate: a record withdrawing somebody else's statement is
-    /// noise a reader ignores, and raising it as an error would let anyone make a target *unreadable*
-    /// by publishing rubbish about it.
-    pub fn authorises(&self, target_id: &str, target_issuer: &str, now_ms: u64) -> bool {
-        self.target == target_id && self.issuer == target_issuer && now_ms >= self.revoked_at
-    }
 }
 
-/// Read a revocation and prove it — the **only** way to obtain a [`VerifiedRevocation`].
-pub fn verify_revocation_artefact(
+/// Read a revocation and check its signature — the **only** way to obtain a
+/// [`SignatureCheckedRevocation`].
+pub fn check_revocation_artefact(
     r: &Revocation,
     signature: &[u8; 64],
-    issuer_public: &[u8; 32],
-) -> Result<VerifiedRevocation, AuthzRefusal> {
+    signer_key: &[u8; 32],
+) -> Result<SignatureCheckedRevocation, AuthzRefusal> {
     check_revocation(r)?;
-    check_revocation_signature(issuer_public, r, signature)
+    check_revocation_signature(signer_key, r, signature)
         .map_err(|_| AuthzRefusal::SignatureInvalid)?;
-    Ok(VerifiedRevocation {
+    Ok(SignatureCheckedRevocation {
         issuer: r.issuer.to_string(),
         target: r.target.to_string(),
+        signer_key: *signer_key,
         revoked_at: r.revoked_at,
     })
 }

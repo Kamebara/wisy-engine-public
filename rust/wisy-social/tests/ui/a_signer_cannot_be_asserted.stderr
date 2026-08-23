@@ -1,0 +1,17 @@
+error[E0451]: fields `did`, `signing_public`, `identity_record_id`, `identity_fp`, `identity_seq` and `retired_at_seq` of struct `VerifiedSigner` are private
+  --> tests/ui/a_signer_cannot_be_asserted.rs:13:9
+   |
+12 |     let _ = VerifiedSigner {
+   |             -------------- in this type
+13 |         did: "did:plc:whoever-i-say".into(),
+   |         ^^^ private field
+14 |         signing_public: [0u8; 32],
+   |         ^^^^^^^^^^^^^^ private field
+15 |         identity_record_id: "made-up".into(),
+   |         ^^^^^^^^^^^^^^^^^^ private field
+16 |         identity_fp: "made-up".into(),
+   |         ^^^^^^^^^^^ private field
+17 |         identity_seq: 1,
+   |         ^^^^^^^^^^^^ private field
+18 |         retired_at_seq: None,
+   |         ^^^^^^^^^^^^^^ private field

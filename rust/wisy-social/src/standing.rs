@@ -48,7 +48,7 @@
 //! somebody can be any subset of them at once. ⓘ [`crate::tests`] asserts the absence, because an
 //! absence is the one property a reader cannot see by looking at what is there.
 
-use wisy_protocol::authz::VerifiedClaim;
+use crate::artefact::VerifiedClaim;
 
 /// Which of the four relationships a standing is.
 ///

@@ -1901,6 +1901,7 @@ version = "0.1.0"
 dependencies = [
  "trybuild",
  "wisy-crypto",
+ "wisy-engine",
  "wisy-protocol",
 ]
 

@@ -8,70 +8,87 @@
 
 use crate::*;
 use wisy_crypto::sign::Ed25519KeyPair;
+use wisy_engine::types::{EngineDeviceList, EngineIdentityRecord};
+use wisy_engine::{current_signer, engine_space_authority, Engine, VerifiedSigner};
 use wisy_protocol::authz::{
-    evaluate, sign_claim, sign_policy, verify_claim_artefact, verify_policy_artefact, AuthzRefusal,
-    Claim, CoverageObservation, Evidence, Outcome, PolicyStatement, Predicate, Scope,
-    VerifiedClaim, AUTHZ_VERSION, MAX_TEXT_LEN,
+    check_policy_artefact, sign_claim, sign_policy, sign_revocation, AuthzRefusal, Claim,
+    CoverageObservation, PolicyStatement, Predicate, Revocation, Scope, SignatureCheckedPolicy,
+    AUTHZ_VERSION, MAX_TEXT_LEN,
 };
-use wisy_protocol::founding::{verify_space_authority, FounderLineage, VerifiedSpaceAuthority};
-use wisy_protocol::space::{
-    sign_space_genesis, SpaceGenesis, SPACE_GENESIS_VERSION, SPACE_NONCE_LEN,
-};
+use wisy_protocol::identity::Identity;
 
 const T0: u64 = 1_721_800_000_000;
 const HOUR: u64 = 3_600_000;
 const FOUNDER: &str = "did:plc:founder";
+const READER: &str = "did:plc:reader";
+const AT: &str = "2026-08-23T00:00:00.000Z";
 
-fn key(seed: u8) -> Ed25519KeyPair {
-    Ed25519KeyPair::from_seed(&[seed; 32])
-}
-
-/// A real Space, founded by `signer`, walked by the Engine's own authority function.
+/// One account: an engine, its published identity line, and the key it signs with.
 ///
-/// ⛔⛔ **There is no shortcut here and that is the change.** The fixture used to be
-/// `VerifiedAuthority::from_engine_verified("did:plc:founder", [7u8; 32], vec!["space:alpha"])` —
-/// three values typed into a call. Building one now means signing a genesis, because that is what the
-/// only constructor takes.
-fn founded(seed: u8, did: &str) -> (VerifiedSpaceAuthority, Ed25519KeyPair) {
-    let signer = key(seed);
-    let nonce = [seed; SPACE_NONCE_LEN];
-    let signature = sign_space_genesis(&signer, SPACE_GENESIS_VERSION, did, "2026-08-23", &nonce);
-    let genesis = SpaceGenesis {
-        version: SPACE_GENESIS_VERSION,
-        founder_did: did.to_string(),
-        created_at: "2026-08-23".to_string(),
-        nonce,
-        founder_signing_public: signer.public_bytes(),
-        signature,
-    };
-    // ⓘ No transitions and a resolved-but-empty-move line: the founder never handed the Space on, so
-    // the standing is `current` and the identity line is never consulted.
-    let proof = verify_space_authority(
-        &genesis,
-        &[],
-        FounderLineage::Resolved(&[wisy_protocol::founding::FounderIdentityStep {
-            identity_fp: "fp-1".to_string(),
-            signing_public: signer.public_bytes(),
-        }]),
-        None,
-    )
-    .expect("a freshly founded space walks");
-    (proof, signer)
+/// ⛔⛔ **There is no shortcut here and that is the change, twice over.** The first fixture was
+/// `VerifiedAuthority::from_engine_verified(did, key, scope)` — three values typed into a call. The
+/// second signed a real genesis and then handed the walk a `FounderLineage` it typed, which is the
+/// bypass `tests/bypasses.rs` measured. This one publishes an identity record and lets the Engine read
+/// it, because that is what the only producer takes.
+struct Person {
+    did: String,
+    engine: Engine,
+    identity: Identity,
+    line: Vec<EngineIdentityRecord>,
 }
 
-fn authority() -> (VerifiedAuthority, Ed25519KeyPair, Vec<String>) {
-    let (proof, signer) = founded(7, FOUNDER);
-    let space = proof.scope_path().to_vec();
-    (VerifiedAuthority::of(&proof).unwrap(), signer, space)
+fn person(seed: u8, did: &str) -> Person {
+    let bytes = [seed; 32];
+    let engine = Engine::from_identity_seed(did, &bytes).expect("a 32-byte seed");
+    let record = engine
+        .sign_identity_record(
+            AT,
+            None,
+            EngineDeviceList {
+                identity_seq: 1,
+                keys: Vec::new(),
+                key_version: None,
+            },
+        )
+        .expect("this engine holds the account");
+    Person {
+        did: did.to_string(),
+        identity: Identity::from_seed(&bytes).expect("a 32-byte seed"),
+        engine,
+        line: vec![record],
+    }
 }
 
-/// A signed audience policy over `resource`, issued by `did` and signed by `signer`.
+impl Person {
+    fn keypair(&self) -> &Ed25519KeyPair {
+        self.identity.signing()
+    }
+    fn signer(&self) -> VerifiedSigner {
+        current_signer(&self.line).expect("a published line resolves")
+    }
+    fn founds(&self) -> VerifiedAuthority {
+        let genesis = self.engine.found_space(AT).expect("this engine can found");
+        VerifiedAuthority::of(
+            &engine_space_authority(&genesis, &[], &self.line, None)
+                .expect("a freshly founded space walks"),
+        )
+    }
+}
+
+fn authority() -> (VerifiedAuthority, Person, Vec<String>) {
+    let founder = person(7, FOUNDER);
+    let a = founder.founds();
+    let space = a.scope_path().to_vec();
+    (a, founder, space)
+}
+
+/// A policy over `resource`, issued by `did` and signed by `signer` — checked, not yet bound.
 fn policy_of(
     signer: &Ed25519KeyPair,
     did: &str,
     resource: &[String],
     predicate: &Predicate,
-) -> wisy_protocol::authz::VerifiedPolicy {
+) -> SignatureCheckedPolicy {
     let s = PolicyStatement {
         v: AUTHZ_VERSION,
         issuer: did,
@@ -83,19 +100,34 @@ fn policy_of(
         authority_version: None,
     };
     let sig = sign_policy(signer, &s);
-    verify_policy_artefact(&s, &sig, &signer.public_bytes(), T0).unwrap()
+    check_policy_artefact(&s, &sig, &signer.public_bytes(), T0).unwrap()
 }
 
-/// A verified claim about `did:plc:reader`, issued by `issuer` and signed for real.
-fn claim_held(kind: &str, issuer: &str, scope: Scope) -> VerifiedClaim {
-    let signer = key(30);
-    let scope: &'static Scope = Box::leak(Box::new(scope));
+/// The audience in force, from one signed policy — the resolver's own one-candidate case.
+fn bind(
+    a: &VerifiedAuthority,
+    p: &SignatureCheckedPolicy,
+) -> Result<CurrentAudiencePolicy, AuthzRefusal> {
+    current_audience_policy(a, std::slice::from_ref(p), None, T0)
+}
+
+/// A claim about [`READER`], issued and signed by `who`, proved against their own signer.
+fn claim_held(who: &Person, kind: &str, scope: Scope) -> VerifiedClaim {
+    claim_about(who, kind, READER, scope).expect("an account's own claim verifies")
+}
+
+fn claim_about(
+    who: &Person,
+    kind: &str,
+    subject: &str,
+    scope: Scope,
+) -> Result<VerifiedClaim, AuthzRefusal> {
     let c = Claim {
         v: AUTHZ_VERSION,
-        kind: Box::leak(kind.to_string().into_boxed_str()),
-        issuer: Box::leak(issuer.to_string().into_boxed_str()),
-        subject: "did:plc:reader",
-        scope,
+        kind,
+        issuer: &who.did,
+        subject,
+        scope: &scope,
         value: None,
         issued_at: T0,
         not_before: T0,
@@ -103,14 +135,16 @@ fn claim_held(kind: &str, issuer: &str, scope: Scope) -> VerifiedClaim {
         supersedes: None,
         authority_version: None,
     };
-    let sig = sign_claim(&signer, &c);
-    verify_claim_artefact(&c, &sig, &signer.public_bytes(), T0, &[], None).unwrap()
+    let sig = sign_claim(who.keypair(), &c);
+    verified_claim(&c, &sig, &who.signer(), T0, &[], None)
 }
 
 fn evidence(claims: Vec<VerifiedClaim>, surveyed: Vec<&str>) -> Evidence {
-    let mut e = Evidence::about("did:plc:reader");
+    let mut e = Evidence::about(READER);
     for c in &claims {
-        e = e.with(c);
+        e = e
+            .with(c)
+            .expect("the fixture's claims are about the reader");
     }
     for kind in surveyed {
         e = e.covering(CoverageObservation::observed(kind));
@@ -237,8 +271,13 @@ fn no_role_or_label_vocabulary_is_shipped_here() {
 // ── standing ────────────────────────────────────────────────────────────────────────────────────
 
 fn observed(kind: StandingKind, claim_kind: &str, scope: Vec<&str>) -> ObservedStanding {
+    let founder = person(7, FOUNDER);
     ObservedStanding::from_verified_claim(
-        &claim_held(claim_kind, FOUNDER, Scope::new(scope, Vec::<String>::new())),
+        &claim_held(
+            &founder,
+            claim_kind,
+            Scope::new(scope, Vec::<String>::new()),
+        ),
         kind,
     )
 }
@@ -249,9 +288,10 @@ fn a_standing_cannot_be_written_out_of_nothing() {
     // relationship*; a caller could therefore write a supporter into existence with a struct literal.
     // ⓘ The compile-time half of this is `tests/ui/standing_has_no_raw_constructor.rs`; what is
     // asserted here is that the one constructor really does carry the claim's own facts through.
+    let founder = person(7, FOUNDER);
     let claim = claim_held(
+        &founder,
         "some-token",
-        FOUNDER,
         Scope::new(vec!["space:alpha"], Vec::<String>::new()),
     );
     let s = ObservedStanding::from_verified_claim(&claim, StandingKind::Support);
@@ -452,11 +492,15 @@ fn a_governed_name_is_bounded() {
 
 #[test]
 fn an_authority_exists_only_where_a_space_was_actually_walked() {
-    // ⛔⛔ **The seam this closes, and it was the whole of the defence before.** There is no
-    // constructor taking a DID and a key; the one that exists takes a proof whose own constructor is
-    // the Engine's walk over a signed genesis.
+    // ⛔⛔ **The seam this closes, and it has now been closed twice.** There is no constructor taking a
+    // DID and a key, and there is no constructor taking a *protocol* walk either — the one that exists
+    // takes `wisy_engine::EngineSpaceAuthority`, whose single producer reads identity records.
     let source = code_only(include_str!("authority.rs"), "//");
     assert!(!source.contains("from_engine_verified"));
+    assert!(
+        !source.contains("space_authority_candidate"),
+        "the protocol candidate must not reach this crate",
+    );
     assert_eq!(source.matches("pub fn of(").count(), 1);
     for forbidden in [
         "pub did:",
@@ -477,61 +521,23 @@ fn an_authority_exists_only_where_a_space_was_actually_walked() {
 }
 
 #[test]
-fn a_forged_founding_key_never_produces_an_authority() {
-    // ⚡ A genesis signed by one key and presented as another's is refused by the walk, so nothing
-    // downstream ever sees it.
-    let signer = key(7);
-    let impostor = key(8);
-    let nonce = [7u8; SPACE_NONCE_LEN];
-    let signature = sign_space_genesis(
-        &signer,
-        SPACE_GENESIS_VERSION,
-        FOUNDER,
-        "2026-08-23",
-        &nonce,
-    );
-    let forged = SpaceGenesis {
-        version: SPACE_GENESIS_VERSION,
-        founder_did: FOUNDER.to_string(),
-        created_at: "2026-08-23".to_string(),
-        nonce,
-        // ⛔ The lie: somebody else's key over a signature that is not theirs.
-        founder_signing_public: impostor.public_bytes(),
-        signature,
-    };
-    assert!(verify_space_authority(&forged, &[], FounderLineage::Unresolved, None).is_err());
-}
+fn only_the_founders_own_identity_line_produces_an_authority() {
+    // ⛔⛔ **Bypass C, as a rule.** The walk used to settle against a lineage the caller typed, so
+    // anybody could name the key a Space ends on. The Engine now derives the founder's current key from
+    // records it verified, and the Space's settled key has to *be* that one.
+    let founder = person(7, FOUNDER);
+    let stranger = person(8, "did:plc:stranger");
+    let genesis = founder.engine.found_space(AT).unwrap();
 
-#[test]
-fn an_authority_whose_line_was_not_read_is_refused_rather_than_downgraded() {
-    // ⚠⚠ D68.5: a Space still *reads* when its founder's server is dark, and *who governs it now* does
-    // not. A verifier that answered from an unknown standing would turn an outage into a decision
-    // about a person.
-    let signer = key(9);
-    let nonce = [9u8; SPACE_NONCE_LEN];
-    let signature = sign_space_genesis(
-        &signer,
-        SPACE_GENESIS_VERSION,
-        FOUNDER,
-        "2026-08-23",
-        &nonce,
+    // ⚡ The control first, so the refusals below are about the records and not about the genesis.
+    assert!(engine_space_authority(&genesis, &[], &founder.line, None).is_ok());
+    // ⛔ Somebody else's line is not this founder's.
+    assert!(engine_space_authority(&genesis, &[], &stranger.line, None).is_err());
+    // ⚠⚠ D68.5: with no line at all the Space still *reads*; who governs it **now** has no answer, and
+    //    is refused rather than downgraded — an outage must not become a decision about a person.
+    assert!(
+        engine_space_authority(&genesis, &[], &Vec::<EngineIdentityRecord>::new(), None).is_err()
     );
-    let genesis = SpaceGenesis {
-        version: SPACE_GENESIS_VERSION,
-        founder_did: FOUNDER.to_string(),
-        created_at: "2026-08-23".to_string(),
-        nonce,
-        founder_signing_public: signer.public_bytes(),
-        signature,
-    };
-    let unread = verify_space_authority(&genesis, &[], FounderLineage::Unresolved, None).unwrap();
-    assert!(matches!(
-        VerifiedAuthority::of(&unread),
-        Err(AuthzRefusal::MissingEvidence(_))
-    ));
-    // ⚡ The control: with the line resolved, the same Space produces an authority.
-    let (proof, _) = founded(9, FOUNDER);
-    assert!(VerifiedAuthority::of(&proof).is_ok());
 }
 
 #[test]
@@ -545,6 +551,210 @@ fn an_authority_reaches_downward_and_never_up() {
     assert!(!a.governs(&["space".into(), format!("{id}extra")]));
 }
 
+// ── artefacts: the signer binding ───────────────────────────────────────────────────────────────
+
+/// A withdrawal of `target`, signed by `who` and bound to their own proved signer.
+fn withdrawal(who: &Person, target: &str, at: u64) -> Result<VerifiedRevocation, AuthzRefusal> {
+    let r = Revocation {
+        v: AUTHZ_VERSION,
+        issuer: &who.did,
+        target,
+        revoked_at: at,
+        authority_version: None,
+    };
+    let sig = sign_revocation(who.keypair(), &r);
+    verified_revocation(&r, &sig, &who.signer(), T0)
+}
+
+#[test]
+fn a_withdrawn_claim_is_withdrawn_and_not_merely_expired() {
+    // ⓘ Moved here from `wisy-protocol`, where it was asserted over a `&[VerifiedRevocation]` that
+    // layer could not check. ⚠⚠ The order of the two answers is still the message: a person told
+    // *expired* about a claim that was taken back has been given the softer of two true things.
+    let founder = person(7, FOUNDER);
+    let scope = Scope::new(vec!["space:alpha"], Vec::<String>::new());
+    let held = claim_held(&founder, "role", scope.clone());
+    let taken_back = [withdrawal(&founder, held.id(), T0).unwrap()];
+
+    let again = |now: u64, revocations: &[VerifiedRevocation]| {
+        let c = Claim {
+            v: AUTHZ_VERSION,
+            kind: "role",
+            issuer: &founder.did,
+            subject: READER,
+            scope: &scope,
+            value: None,
+            issued_at: T0,
+            not_before: T0,
+            not_after: T0 + HOUR,
+            supersedes: None,
+            authority_version: None,
+        };
+        let sig = sign_claim(founder.keypair(), &c);
+        verified_claim(&c, &sig, &founder.signer(), now, revocations, None)
+    };
+
+    assert!(again(T0, &[]).is_ok());
+    assert_eq!(again(T0, &taken_back).unwrap_err(), AuthzRefusal::Revoked);
+    // ⛔ Withdrawn wins over expired, at an instant where both are true.
+    assert_eq!(
+        again(T0 + 2 * HOUR, &taken_back).unwrap_err(),
+        AuthzRefusal::Revoked
+    );
+    // ⚡ The positive control: without the withdrawal, that instant is expiry.
+    assert_eq!(
+        again(T0 + 2 * HOUR, &[]).unwrap_err(),
+        AuthzRefusal::Expired {
+            not_after: T0 + HOUR
+        }
+    );
+}
+
+#[test]
+fn a_withdrawal_only_bites_on_the_target_it_names_and_only_from_its_own_issuer() {
+    let founder = person(7, FOUNDER);
+    let stranger = person(8, "did:plc:stranger");
+    let held = claim_held(
+        &founder,
+        "role",
+        Scope::new(vec!["space:alpha"], Vec::<String>::new()),
+    );
+    let mine = withdrawal(&founder, held.id(), T0).unwrap();
+
+    // ⚡ The control: the withdrawal that names this claim does bite.
+    assert!(mine.authorises(held.id(), FOUNDER, T0));
+    // ⛔ One naming something else does not.
+    assert!(!mine.authorises("another-claim", FOUNDER, T0));
+    // ⚠⚠ Nor a stranger's, however well signed — otherwise anybody could make somebody else's record
+    //    unreadable by publishing rubbish about it. ⓘ And this is the case the previous round could
+    //    not even ask: the stranger's withdrawal is *genuinely theirs*, and still reaches nothing.
+    let theirs = withdrawal(&stranger, held.id(), T0).unwrap();
+    assert!(!theirs.authorises(held.id(), FOUNDER, T0));
+    // ⓘ And it has not happened until it has happened.
+    assert!(!mine.authorises(held.id(), FOUNDER, T0 - 1));
+}
+
+#[test]
+fn a_replaced_claim_needs_a_replacement_somebody_actually_signed() {
+    // ⛔⛔ **The old signature took `superseded_by: Option<&str>`** — a bare id, so *this was replaced*
+    // was a sentence any caller could say about anybody's claim. It now takes a verified claim, by the
+    // same issuer, naming this one.
+    let founder = person(7, FOUNDER);
+    let stranger = person(8, "did:plc:stranger");
+    let scope = Scope::new(vec!["space:alpha"], Vec::<String>::new());
+    let old = claim_held(&founder, "role", scope.clone());
+
+    let replacement = |who: &Person, supersedes: Option<&str>| {
+        let c = Claim {
+            v: AUTHZ_VERSION,
+            kind: "role",
+            issuer: &who.did,
+            subject: READER,
+            scope: &scope,
+            value: None,
+            issued_at: T0 + 1,
+            not_before: T0,
+            not_after: T0 + HOUR,
+            supersedes,
+            authority_version: None,
+        };
+        let sig = sign_claim(who.keypair(), &c);
+        verified_claim(&c, &sig, &who.signer(), T0, &[], None).unwrap()
+    };
+
+    let newer = replacement(&founder, Some(old.id()));
+    let again = |by: Option<&VerifiedClaim>| {
+        let c = Claim {
+            v: AUTHZ_VERSION,
+            kind: "role",
+            issuer: &founder.did,
+            subject: READER,
+            scope: &scope,
+            value: None,
+            issued_at: T0,
+            not_before: T0,
+            not_after: T0 + HOUR,
+            supersedes: None,
+            authority_version: None,
+        };
+        let sig = sign_claim(founder.keypair(), &c);
+        verified_claim(&c, &sig, &founder.signer(), T0, &[], by)
+    };
+    assert_eq!(
+        again(Some(&newer)).unwrap_err(),
+        AuthzRefusal::Superseded {
+            by: newer.id().to_string()
+        }
+    );
+    // ⛔ A stranger's claim naming this one replaces nothing.
+    assert!(again(Some(&replacement(&stranger, Some(old.id())))).is_ok());
+    // ⛔ Nor does the issuer's own later claim that does not name it.
+    assert!(again(Some(&replacement(&founder, None))).is_ok());
+}
+
+#[test]
+fn a_retired_key_cannot_make_a_new_statement_and_its_old_ones_still_read() {
+    // ⚡⚡ **Two different sentences, and folding them loses either an account's history or its
+    // security.** A key the account has rotated away from signed real things while it was in force.
+    let mut founder = person(7, FOUNDER);
+    let scope = Scope::new(vec!["space:alpha"], Vec::<String>::new());
+
+    // The account rotates: a successor identity, attested by the one being retired.
+    let successor = person(77, FOUNDER);
+    let fp = successor.engine.fingerprints().identity;
+    let rotation = founder
+        .engine
+        .attest_successor(&fp, AT)
+        .expect("the live key attests");
+    let rotated = successor
+        .engine
+        .sign_rotated_identity_record(
+            AT,
+            None,
+            AT,
+            rotation,
+            EngineDeviceList {
+                identity_seq: 2,
+                keys: Vec::new(),
+                key_version: None,
+            },
+        )
+        .expect("the successor signs its own record");
+    founder.line.push(rotated);
+
+    let old_signer = wisy_engine::signer_at_seq(&founder.line, 1).unwrap();
+    assert!(!old_signer.is_current());
+
+    let c = Claim {
+        v: AUTHZ_VERSION,
+        kind: "role",
+        issuer: FOUNDER,
+        subject: READER,
+        scope: &scope,
+        value: None,
+        issued_at: T0,
+        not_before: T0,
+        not_after: T0 + HOUR,
+        supersedes: None,
+        authority_version: None,
+    };
+    let sig = sign_claim(founder.keypair(), &c);
+
+    // ⛔ A new statement under the retired key is refused, and named for what it is.
+    assert_eq!(
+        verified_claim(&c, &sig, &old_signer, T0, &[], None).unwrap_err(),
+        AuthzRefusal::SignerRetired
+    );
+    // ⇒ and the same bytes still read as history, at the position that signed them.
+    let past = historically_signed(&c, &sig, &old_signer).unwrap();
+    assert_eq!(past.issuer(), FOUNDER);
+    assert_eq!(past.at_seq(), 1);
+    // ⚠ History is still not a licence: there is no route from one of these into evidence.
+    assert!(
+        !code_only(include_str!("artefact.rs"), "//").contains("impl From<&HistoricalStatement>")
+    );
+}
+
 // ── the verdict ─────────────────────────────────────────────────────────────────────────────────
 
 #[test]
@@ -553,31 +763,32 @@ fn a_policy_from_the_wrong_authority_is_never_this_objects_policy() {
     // whatever the calling code passed. Now it takes a signature, and a signature by the wrong party
     // is refused before any evidence is touched.
     let (a, _, _) = authority();
-    let (stranger_proof, stranger_key) = founded(21, "did:plc:stranger");
-    let stranger_authority = VerifiedAuthority::of(&stranger_proof).unwrap();
+    let stranger = person(21, "did:plc:stranger");
+    let stranger_authority = stranger.founds();
 
     // ⚠ A policy the stranger signed over *their own* Space is valid — and is not this authority's.
     let theirs = policy_of(
-        &stranger_key,
+        stranger.keypair(),
         "did:plc:stranger",
         stranger_authority.scope_path(),
         &Predicate::Anyone,
     );
     assert_eq!(
-        VerifiedAudiencePolicy::of(&a, &theirs).unwrap_err(),
+        HistoricallyVerifiedPolicy::of(&a, &theirs).unwrap_err(),
         AuthzRefusal::WrongIssuer
     );
     // ⚡ The control: bound to the authority that did sign it, the same policy is accepted.
-    assert!(VerifiedAudiencePolicy::of(&stranger_authority, &theirs).is_ok());
+    assert!(HistoricallyVerifiedPolicy::of(&stranger_authority, &theirs).is_ok());
 }
 
 #[test]
 fn an_authority_cannot_write_policy_for_a_resource_it_does_not_govern() {
-    let (a, signer, _) = authority();
+    let (a, founder, _) = authority();
+    let signer = founder.keypair();
     let elsewhere = vec!["space".to_string(), "some-other-space".to_string()];
-    let stray = policy_of(&signer, FOUNDER, &elsewhere, &Predicate::Anyone);
+    let stray = policy_of(signer, FOUNDER, &elsewhere, &Predicate::Anyone);
     assert_eq!(
-        VerifiedAudiencePolicy::of(&a, &stray).unwrap_err(),
+        HistoricallyVerifiedPolicy::of(&a, &stray).unwrap_err(),
         AuthzRefusal::ScopeNotNarrowed
     );
 }
@@ -586,11 +797,12 @@ fn an_authority_cannot_write_policy_for_a_resource_it_does_not_govern() {
 fn a_policy_signed_for_one_branch_does_not_answer_about_another() {
     // ⚠⚠ A second, separate check from the issuer one, and dropping it is silent: a policy signed for
     // one section would otherwise decide a sibling section it never mentioned.
-    let (a, signer, space) = authority();
+    let (a, founder, space) = authority();
+    let signer = founder.keypair();
     let mut section = space.clone();
     section.push("section:x".to_string());
-    let for_section = policy_of(&signer, FOUNDER, &section, &Predicate::Anyone);
-    let bound = VerifiedAudiencePolicy::of(&a, &for_section).unwrap();
+    let for_section = policy_of(signer, FOUNDER, &section, &Predicate::Anyone);
+    let bound = bind(&a, &for_section).unwrap();
     let effective = EffectiveAudience::from(&bound);
     let ev = evidence(vec![], vec![]);
 
@@ -629,14 +841,14 @@ fn a_policy_signed_for_one_branch_does_not_answer_about_another() {
 
 #[test]
 fn an_unsurveyed_kind_leaves_the_door_undecided_rather_than_shut() {
-    let (a, signer, space) = authority();
+    let (a, founder, space) = authority();
+    let signer = founder.keypair();
     let predicate = Predicate::Claim {
         kind: Primitive::Entitlement.claim_kind().into(),
         issuer: FOUNDER.into(),
         scope: Scope::new(space.clone(), Vec::<String>::new()),
     };
-    let bound =
-        VerifiedAudiencePolicy::of(&a, &policy_of(&signer, FOUNDER, &space, &predicate)).unwrap();
+    let bound = bind(&a, &policy_of(signer, FOUNDER, &space, &predicate)).unwrap();
     let effective = EffectiveAudience::from(&bound);
     let ask = |ev: &Evidence| {
         audience_verdict(&AudienceQuestion {
@@ -650,15 +862,18 @@ fn an_unsurveyed_kind_leaves_the_door_undecided_rather_than_shut() {
         ask(&evidence(vec![], vec![])),
         Verdict::Undecided(_)
     ));
-    assert_eq!(
+    // ⛔⛔ **And a surveyed-but-empty view is *still* undecided, which used to be `NotAdmitted`.** The
+    //    survey is the reader's own word and nothing signs one ([[Q36]]), so promoting it to a
+    //    definitive no would let an index that answered `[]` become a statement about a person.
+    assert!(matches!(
         ask(&evidence(vec![], vec!["entitlement"])),
-        Verdict::NotAdmitted
-    );
+        Verdict::Undecided(_)
+    ));
     assert_eq!(
         ask(&evidence(
             vec![claim_held(
+                &founder,
                 "entitlement",
-                FOUNDER,
                 Scope::new(space.clone(), Vec::<String>::new())
             )],
             vec!["entitlement"]
@@ -671,23 +886,24 @@ fn an_unsurveyed_kind_leaves_the_door_undecided_rather_than_shut() {
 fn a_child_audience_cannot_broaden_its_parent_whatever_it_says() {
     // ⚡⚡ The rule as a shape rather than as a check. The child below tries to admit everybody; the
     // parent admits one account; the effective audience admits that one account and nobody else.
-    let (a, signer, space) = authority();
+    let (a, founder, space) = authority();
+    let signer = founder.keypair();
     let mut section = space.clone();
     section.push("section:x".to_string());
 
-    let parent = VerifiedAudiencePolicy::of(
+    let parent = bind(
         &a,
         &policy_of(
-            &signer,
+            signer,
             FOUNDER,
             &space,
             &Predicate::Account("did:plc:someone-else".into()),
         ),
     )
     .unwrap();
-    let child = VerifiedAudiencePolicy::of(
+    let child = bind(
         &a,
-        &policy_of(&signer, FOUNDER, &section, &Predicate::Anyone),
+        &policy_of(signer, FOUNDER, &section, &Predicate::Anyone),
     )
     .unwrap();
     let effective = inherit(&EffectiveAudience::from(&parent), &child).unwrap();
@@ -710,7 +926,10 @@ fn a_child_audience_cannot_broaden_its_parent_whatever_it_says() {
         }),
         Verdict::Admitted
     );
-    assert_eq!(ask(&evidence(vec![], vec![])), Verdict::NotAdmitted);
+    assert!(matches!(
+        ask(&evidence(vec![], vec![])),
+        Verdict::Undecided(_)
+    ));
 
     // ⚡ The control, so the test above is not passing on an expression that refuses everybody: for
     // the account the parent does admit, the effective audience admits.
@@ -729,18 +948,15 @@ fn a_child_audience_cannot_broaden_its_parent_whatever_it_says() {
 #[test]
 fn a_child_outside_its_parent_is_not_inheritance_at_all() {
     // ⛔ Two unrelated policies multiplied together would produce an audience neither authority wrote.
-    let (a, signer, space) = authority();
+    let (a, founder, space) = authority();
+    let signer = founder.keypair();
     let mut one = space.clone();
     one.push("section:x".to_string());
     let mut other = space.clone();
     other.push("section:y".to_string());
 
-    let parent =
-        VerifiedAudiencePolicy::of(&a, &policy_of(&signer, FOUNDER, &one, &Predicate::Anyone))
-            .unwrap();
-    let child =
-        VerifiedAudiencePolicy::of(&a, &policy_of(&signer, FOUNDER, &other, &Predicate::Anyone))
-            .unwrap();
+    let parent = bind(&a, &policy_of(signer, FOUNDER, &one, &Predicate::Anyone)).unwrap();
+    let child = bind(&a, &policy_of(signer, FOUNDER, &other, &Predicate::Anyone)).unwrap();
     assert_eq!(
         inherit(&EffectiveAudience::from(&parent), &child).unwrap_err(),
         AuthzRefusal::ScopeNotNarrowed
@@ -749,16 +965,17 @@ fn a_child_outside_its_parent_is_not_inheritance_at_all() {
 
 #[test]
 fn inheritance_can_be_nested_and_still_only_narrows() {
-    let (a, signer, space) = authority();
+    let (a, founder, space) = authority();
+    let signer = founder.keypair();
     let mut section = space.clone();
     section.push("section:x".to_string());
     let mut topic = section.clone();
     topic.push("topic:t".to_string());
 
-    let bind = |resource: &[String], p: &Predicate| {
-        VerifiedAudiencePolicy::of(&a, &policy_of(&signer, FOUNDER, resource, p)).unwrap()
+    let head = |resource: &[String], p: &Predicate| {
+        bind(&a, &policy_of(signer, FOUNDER, resource, p)).unwrap()
     };
-    let space_policy = bind(
+    let space_policy = head(
         &space,
         &Predicate::Claim {
             kind: "membership".into(),
@@ -766,8 +983,8 @@ fn inheritance_can_be_nested_and_still_only_narrows() {
             scope: Scope::new(space.clone(), Vec::<String>::new()),
         },
     );
-    let section_policy = bind(&section, &Predicate::Anyone);
-    let topic_policy = bind(&topic, &Predicate::Anyone);
+    let section_policy = head(&section, &Predicate::Anyone);
+    let topic_policy = head(&topic, &Predicate::Anyone);
 
     // ⓘ Nesting accumulates: each call takes the already-narrowed audience as its parent, so every
     // level above stays in the conjunction rather than being dropped.
@@ -777,21 +994,21 @@ fn inheritance_can_be_nested_and_still_only_narrows() {
     let ev_no = evidence(vec![], vec!["membership"]);
     let ev_yes = evidence(
         vec![claim_held(
+            &founder,
             "membership",
-            FOUNDER,
             Scope::new(space.clone(), Vec::<String>::new()),
         )],
         vec!["membership"],
     );
-    assert_eq!(
+    assert!(matches!(
         audience_verdict(&AudienceQuestion {
             audience: &two,
             resource: &section,
             evidence: &ev_no,
             now_ms: T0,
         }),
-        Verdict::NotAdmitted
-    );
+        Verdict::Undecided(_)
+    ));
     assert_eq!(
         audience_verdict(&AudienceQuestion {
             audience: &two,
@@ -805,15 +1022,15 @@ fn inheritance_can_be_nested_and_still_only_narrows() {
     // rule** — which is only true because the parent of the second call is the accumulated audience
     // and not the section's own policy. A version that narrowed one step at a time would answer
     // `Admitted` here, and the Space's membership requirement would have been dropped two levels down.
-    assert_eq!(
+    assert!(matches!(
         audience_verdict(&AudienceQuestion {
             audience: &three,
             resource: &topic,
             evidence: &ev_no,
             now_ms: T0,
         }),
-        Verdict::NotAdmitted
-    );
+        Verdict::Undecided(_)
+    ));
     // ⚡ The control: the member is admitted all the way down.
     assert_eq!(
         audience_verdict(&AudienceQuestion {
@@ -825,7 +1042,7 @@ fn inheritance_can_be_nested_and_still_only_narrows() {
         Verdict::Admitted
     );
     // ⚠ And the nesting stays inside the Engine's bounds rather than growing without one.
-    assert_eq!(evaluate(&Predicate::Anyone, &ev_no), Outcome::Satisfied);
+    assert_eq!(topic_policy.resource(), topic.as_slice());
 }
 
 // ── the compile-fail suite ──────────────────────────────────────────────────────────────────────

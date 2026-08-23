@@ -574,17 +574,36 @@ pub fn space_founder_key(
 /// ⛔ **Refuses under anything but `current`**, for [`space_founder_key`]'s reason and it is the same
 /// reason: naming who governs something now is a claim about the account's key right now, and there is
 /// no honest version of that sentence without the account's own proved identity line.
-pub fn space_authority_proof(
+pub fn engine_space_authority(
     genesis: &EngineSpaceGenesis,
     held: &[EngineSpaceFounderTransition],
     identity: &[EngineIdentityRecord],
     floor: Option<&EngineSpaceAuthorityFloor>,
-) -> Result<founding::VerifiedSpaceAuthority> {
+) -> Result<EngineSpaceAuthority> {
     let g = to_genesis(genesis)?;
     let space_id = space::verify_space_genesis(&g).map_err(space_refused)?;
     let authority = Authority::read(&space_id, &g, held, identity, floor)?;
     authority.current()?;
-    Ok(authority.verified().clone())
+
+    // ⛔⛔ **The identity line is walked here, not taken from the caller.** This is the check whose
+    // absence let a typed lineage produce an authority: the founder's current key is derived from
+    // records this engine verified, and the Space's settled founding key has to *be* that key.
+    let founder = super::signer::current_signer(identity)?;
+    if founder.did() != g.founder_did {
+        return Err(EngineError::Invalid(
+            "these identity records are not the account this space names as its founder",
+        ));
+    }
+    if founder.signing_public() != authority.candidate().founder_signing_public() {
+        return Err(EngineError::Invalid(
+            "this space's settled founding key is not the key its founder currently signs with",
+        ));
+    }
+
+    Ok(EngineSpaceAuthority::new(
+        authority.candidate().clone(),
+        founder,
+    ))
 }
 
 /// The succession in force, oldest first — what a host publishes against, and what it shows a person.

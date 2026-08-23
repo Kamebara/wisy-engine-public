@@ -59,47 +59,34 @@ mod scope;
 mod tests;
 
 pub use claim::{
-    check_claim, check_claim_signature, claim_id, claim_signing_transcript, sign_claim,
-    verify_claim_artefact, Claim, VerifiedClaim,
+    check_claim, check_claim_artefact, check_claim_signature, check_claim_signature_only, claim_id,
+    claim_signing_transcript, sign_claim, Claim, SignatureCheckedClaim,
 };
 pub use grant::{
-    check_grant, check_grant_signature, grant_id, grant_signing_transcript, sign_grant,
-    verify_delegation_chain, ChainLink, Grant, VerifiedGrant,
+    check_delegation_chain, check_grant, check_grant_signature, grant_id, grant_signing_transcript,
+    sign_grant, ChainLink, Grant, LinkIssuer, SignatureCheckedGrant,
 };
 pub use policy::{
-    check_policy_signature, policy_signing_transcript, sign_policy, verify_policy_artefact,
-    PolicyStatement, VerifiedPolicy,
+    check_policy_artefact, check_policy_signature, policy_signing_transcript, sign_policy,
+    PolicyStatement, SignatureCheckedPolicy,
 };
 pub use predicate::{evaluate, CoverageObservation, Evidence, EvidenceClaim, Outcome, Predicate};
 pub use revocation::{
-    check_revocation, check_revocation_signature, revocation_signing_transcript, sign_revocation,
-    verify_revocation_artefact, Revocation, VerifiedRevocation,
+    check_revocation, check_revocation_artefact, check_revocation_signature,
+    revocation_signing_transcript, sign_revocation, Revocation, SignatureCheckedRevocation,
 };
 pub use scope::Scope;
 
-/// Something a caller has **proved** is the authority for a scope, rather than asserted.
-///
-/// ⛔⛔ **Sealed, and that is the whole of what this trait is for.** [`verify_delegation_chain`] used
-/// to take a bare `&[u8; 32]`, which meant *the root authority* was whatever key the caller passed —
-/// a type called verified that any caller could mint. There is no way to close that with a name or a
-/// comment: the only thing that closes it is making the type unconstructible outside the verification
-/// that earns it.
-///
-/// ⇒ the only implementor in this workspace is
-/// [`crate::founding::VerifiedSpaceAuthority`], which exists only as the return value of a walk over a
-/// signed genesis, its signed succession and a proved identity line. ⓘ A downstream crate cannot add
-/// an implementor, because the supertrait is not nameable outside this one.
-pub trait RootAuthority: private::Sealed {
-    /// The key this authority signs with.
-    fn signing_public(&self) -> &[u8; 32];
-    /// The scope it is the authority for.
-    fn scope_path(&self) -> &[String];
-}
-
-pub(crate) mod private {
-    /// The seal. ⓘ Nameable only inside this crate, so [`super::RootAuthority`] is too.
-    pub trait Sealed {}
-}
+// ⛔⛔ `RootAuthority: private::Sealed` stood here and is **gone**, and its removal is a correction
+// rather than a loosening. It made the *root* of a delegation chain unforgeable and left every link
+// below it bound to nothing at all — `ChainLink::issuer_public` was still a caller's argument and
+// `Grant::issuer` still a caller's string. So a chain the founder delegated to Bob was extended by
+// writing Bob's DID on a second link and signing it yourself, and the seal had no opinion.
+//
+// ⚡ The seal was also unimplementable by `wisy-engine`, which is where identity records are actually
+// verified: `pub(crate)` in this crate shuts that crate out exactly as it shuts out a stranger. ⇒ the
+// authority question moved to where both facts exist — `wisy_social::verified_grant`, over a chain
+// this crate walks and does not vouch for.
 
 /// The only authorisation-primitive format this build reads.
 ///
@@ -176,11 +163,29 @@ pub enum AuthzRefusal {
     /// the second accuses somebody because its own version is out of date — the exact failure Q32.4
     /// measured against a published artefact.
     SignatureInvalid,
-    /// A signed statement was presented under an authority that did not issue it.
+    /// The key that signed this is not the key the named issuer signs with.
     ///
-    /// ⚠ Distinct from [`AuthzRefusal::SignatureInvalid`]: the signature is intact and the author is
-    /// who they say they are — they are simply not the party whose word decides this question.
+    /// ⛔⛔ **Three sentences, and this is the third.** *I could not read this* is
+    /// [`AuthzRefusal::Malformed`]; *these bytes were not written by the key I checked them against* is
+    /// [`AuthzRefusal::SignatureInvalid`]; this one is **the signature is perfectly good and belongs to
+    /// somebody else**. Every one of the four bypasses this refusal now closes looked like a valid
+    /// record right up to the point where a DID string was compared instead of a key.
     WrongIssuer,
+    /// A statement about one party was offered as evidence about another.
+    ///
+    /// ⛔⛔ **Found while writing the positive control for this round, not by an audit.**
+    /// [`EvidenceClaim`] carries a kind, an issuer and a scope, and *not* the subject — so
+    /// `Evidence::about(reader).with(claim_about_somebody_else)` satisfied a policy that names the
+    /// issuer whose word counts, and the reader was admitted on a stranger's membership. ⓘ The
+    /// evaluator was right not to know: an evidence set is about one subject by construction, and the
+    /// place to enforce that is where a claim is put into one.
+    WrongSubject,
+    /// The key that signed this was one its account had already retired at the instant asked about.
+    ///
+    /// ⚡ Not [`AuthzRefusal::Expired`], which is about the record's own window. A retired key's past
+    /// signatures stay readable as history; what it cannot do is make a **new** statement, and a reader
+    /// that folded the two would either accept a rotated-away key or lose an account's whole history.
+    SignerRetired,
     /// An instant this protocol cannot carry — see [`crate::instant::MAX_INSTANT`].
     UnrepresentableInstant,
     /// The window closes before it opens.
@@ -259,7 +264,13 @@ impl AuthzRefusal {
                 "this record's signature does not verify under the key it was checked against"
             }
             AuthzRefusal::WrongIssuer => {
-                "this record was signed by somebody whose word does not decide this question"
+                "this record's signature is not from the account it names as its author"
+            }
+            AuthzRefusal::WrongSubject => {
+                "this record is about somebody other than the person being asked about"
+            }
+            AuthzRefusal::SignerRetired => {
+                "this record was signed by a key its account had already retired"
             }
             AuthzRefusal::UnrepresentableInstant => {
                 "this record names an instant this protocol cannot carry"

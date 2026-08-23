@@ -1,69 +1,67 @@
 //! The Space authority, as something this crate **receives** and cannot mint.
 //!
-//! ## ⛔⛔ The seam this module used to be
+//! ## ⛔⛔ The seam this module used to be, twice over
 //!
 //! The first cut had `VerifiedAuthority::from_engine_verified(did, key, scope)` — public, with the
-//! precondition written in the name and in a `⚠⚠` above it. That is not a boundary. Any caller could
-//! type a DID and thirty-two bytes and hand back the result as the Engine's answer, and every exact
-//! check downstream of it was exact about a value nobody had verified. ⓘ The doc comment on it even
-//! said *that does not make a caller honest — nothing can*, which was true and was also the whole of
-//! the defence.
+//! precondition written in the name. Any caller could type a DID and thirty-two bytes and hand back
+//! the result as the Engine's answer.
 //!
-//! ⇒ the only way in now is [`VerifiedAuthority::of`], which takes a
-//! [`VerifiedSpaceAuthority`] — a type with private fields whose one constructor is the Engine's walk
-//! over a signed genesis, its signed succession and the founder's proved identity line. There is no
-//! `new`, no `From<(String, [u8; 32])>`, and no field a caller can reach.
+//! The second cut fixed that by taking `wisy_protocol::founding::VerifiedSpaceAuthority`, whose one
+//! constructor is a walk over a signed genesis and a signed succession. It was **still** mintable, one
+//! argument along: that walk takes a `FounderLineage::Resolved(&[FounderIdentityStep { … }])`, and a
+//! `FounderIdentityStep` is a struct with public fields. So somebody holding a **retired** founder key
+//! minted a successor of their own, signed both halves of a transition, typed the two-step lineage
+//! that makes the chain settle, and was accepted here as the current authority — with the Engine's
+//! identity-record verification never invoked at all. Measured green on `60bea37`;
+//! `tests/bypasses.rs`.
+//!
+//! ⚡ It could not be closed in `wisy-protocol`: verifying an identity record is `wisy-engine`'s, and a
+//! `pub(crate)` seal in the protocol crate shuts the engine out exactly as it shuts out a stranger. ⇒
+//! the authoritative token moved to `wisy-engine`, this crate took the dependency, and the protocol
+//! walk's answer became a **candidate** that reaches nothing here.
 //!
 //! ## ⚠⚠ And it must be `current`, not merely readable
 //!
 //! A Space whose founder line could not be read still *reads* — that is D68.5, and it is why the whole
 //! Space surface survives its founder's server going dark. But *who governs this now* is a claim about
-//! an account's key at this instant, and there is no honest version of it without the line. ⇒ an
-//! authority whose standing is `incomplete` or `unknown` is refused here rather than downgraded: a
-//! verifier that answered *not admitted* from it would turn an outage into a statement about a person.
+//! an account's key at this instant, and there is no honest version of it without the line. ⓘ That
+//! refusal now lives in the Engine's producer, which is where the records are.
 
-use wisy_protocol::authz::AuthzRefusal;
-use wisy_protocol::founding::{SpaceFounderStanding, VerifiedSpaceAuthority};
+use wisy_engine::EngineSpaceAuthority;
 
 /// Who the Engine **proved** currently speaks for a scope.
 ///
-/// ⓘ A thin, deliberate wrapper: it adds the *current-standing* rule, which is a product decision, and
-/// carries nothing the Engine did not already establish.
+/// ⓘ A thin, deliberate wrapper. It carries nothing the Engine did not establish, and exists so that
+/// this crate's meanings are expressed over a type whose only origin is that walk.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedAuthority {
-    proof: VerifiedSpaceAuthority,
+    proof: EngineSpaceAuthority,
 }
 
 impl VerifiedAuthority {
-    /// Take an authority the Engine walked, if it is the one in force.
+    /// Take an authority the Engine walked.
     ///
-    /// ⛔ Refuses [`SpaceFounderStanding::Incomplete`] and [`SpaceFounderStanding::Unknown`] — see the
-    /// module header.
-    pub fn of(proof: &VerifiedSpaceAuthority) -> Result<Self, AuthzRefusal> {
-        match proof.standing() {
-            SpaceFounderStanding::Current => Ok(VerifiedAuthority {
-                proof: proof.clone(),
-            }),
-            // ⓘ `MissingEvidence` rather than a refusal about the subject, because that is what it is:
-            // the fact needed to answer was not established, and the caller's move is to fetch the
-            // founder's identity line, not to tell somebody they are not welcome.
-            SpaceFounderStanding::Incomplete => Err(AuthzRefusal::MissingEvidence(
-                "the space has not followed the account that founded it",
-            )),
-            SpaceFounderStanding::Unknown => Err(AuthzRefusal::MissingEvidence(
-                "the founder identity line behind this space was not read",
-            )),
+    /// ⛔ There is no fallible half left here: [`wisy_engine::engine_space_authority`] already refuses
+    /// anything but a `current` standing, and refuses a Space whose settled founding key is not the key
+    /// its founder's verified identity line ends on. A second opinion about the same records would be
+    /// two rules that have to agree.
+    pub fn of(proof: &EngineSpaceAuthority) -> Self {
+        VerifiedAuthority {
+            proof: proof.clone(),
         }
     }
 
     /// The DID that speaks for this scope.
     pub fn did(&self) -> &str {
-        self.proof.founder_did()
+        self.proof.did()
     }
 
     /// Its proved signing key.
+    ///
+    /// ⚠⚠ **This is what a policy's signer is compared against**, and comparing the DID instead is the
+    /// whole of bypass A.
     pub fn signing_public(&self) -> &[u8; 32] {
-        self.proof.founder_signing_public()
+        self.proof.signing_public()
     }
 
     /// The scope this authority covers.
@@ -71,8 +69,8 @@ impl VerifiedAuthority {
         self.proof.scope_path()
     }
 
-    /// The Engine's proof, for a caller that needs to root a delegation chain on it.
-    pub fn proof(&self) -> &VerifiedSpaceAuthority {
+    /// The Engine's proof, for a caller that needs the founder's signer or the Space id.
+    pub fn proof(&self) -> &EngineSpaceAuthority {
         &self.proof
     }
 

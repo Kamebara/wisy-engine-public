@@ -7,8 +7,8 @@
 //! file would never be reached and the test would silently prove half of what it claims. The wrapping
 //! half is `an_audience_cannot_be_wrapped_around_a_predicate.rs`.
 
-use wisy_protocol::authz::{Evidence, Predicate};
-use wisy_social::{audience_verdict, AudienceQuestion};
+use wisy_protocol::authz::Predicate;
+use wisy_social::{audience_verdict, AudienceQuestion, Evidence};
 
 fn main() {
     let anyone = Predicate::Anyone;

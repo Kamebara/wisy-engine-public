@@ -44,16 +44,23 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+mod artefact;
 mod authority;
 mod kinds;
+mod policy;
 mod standing;
 #[cfg(test)]
 mod tests;
 mod verdict;
 
+pub use artefact::{
+    historically_signed, verified_claim, verified_grant, verified_revocation, Evidence,
+    HistoricalStatement, VerifiedClaim, VerifiedGrant, VerifiedRevocation,
+};
 pub use authority::VerifiedAuthority;
 pub use kinds::{Primitive, ScopedName};
-pub use standing::{ObservedStanding, StandingKind};
-pub use verdict::{
-    audience_verdict, inherit, AudienceQuestion, EffectiveAudience, Verdict, VerifiedAudiencePolicy,
+pub use policy::{
+    current_audience_policy, CurrentAudiencePolicy, HistoricallyVerifiedPolicy, PolicyRevisionFloor,
 };
+pub use standing::{ObservedStanding, StandingKind};
+pub use verdict::{audience_verdict, inherit, AudienceQuestion, EffectiveAudience, Verdict};

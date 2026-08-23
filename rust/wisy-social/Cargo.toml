@@ -15,6 +15,13 @@ repository.workspace = true
 # rather than remembered.
 wisy-protocol = { path = "../wisy-protocol" }
 
+# ⛔⛔ **Added deliberately, and it is the arrow the second round of this work turned.** Binding a
+# signature to an account means verifying identity records, and that code lives in `wisy-engine` — so
+# either this crate depends on it, or the authoritative token has two producers: a full Engine path and
+# a caller-asserted protocol one. The second is the bypass `tests/bypasses.rs` measured. ⇒ this way
+# round. `wisy-engine` still knows nothing of this crate, and `tests.rs` asserts it.
+wisy-engine = { path = "../wisy-engine" }
+
 # ⓘ No `wisy-crypto`, deliberately. This crate holds no key, signs nothing and opens nothing — every
 # signature it depends on was checked before anything reached it. Taking the dependency would make
 # that a convention instead of a fact the manifest states.

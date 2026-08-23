@@ -1,61 +1,37 @@
-error[E0451]: fields `id`, `kind`, `issuer`, `subject`, `scope`, `not_before` and `not_after` of struct `VerifiedClaim` are private
-  --> tests/ui/verified_artefacts_cannot_be_built_by_hand.rs:11:9
+error[E0451]: fields `checked` and `issuer_record_id` of struct `VerifiedClaim` are private
+  --> tests/ui/verified_artefacts_cannot_be_built_by_hand.rs:17:9
    |
-10 |     let _ = VerifiedClaim {
+16 |     let _ = VerifiedClaim {
    |             ------------- in this type
-11 |         id: "made-up".into(),
-   |         ^^ private field
-12 |         kind: "membership".into(),
-   |         ^^^^ private field
-13 |         issuer: "did:plc:the-one-that-counts".into(),
-   |         ^^^^^^ private field
-14 |         subject: "did:plc:me".into(),
+17 |         checked: unimplemented!(),
    |         ^^^^^^^ private field
-15 |         scope: Scope::new(vec!["space"], Vec::<String>::new()),
-   |         ^^^^^ private field
-16 |         not_before: 0,
-   |         ^^^^^^^^^^ private field
-17 |         not_after: u64::MAX,
-   |         ^^^^^^^^^ private field
+18 |         issuer_record_id: "made-up".into(),
+   |         ^^^^^^^^^^^^^^^^ private field
 
-error[E0451]: fields `subject`, `scope`, `not_before`, `not_after`, `id` and `remaining_depth` of struct `VerifiedGrant` are private
-  --> tests/ui/verified_artefacts_cannot_be_built_by_hand.rs:21:9
+error[E0451]: field `checked` of struct `VerifiedGrant` is private
+  --> tests/ui/verified_artefacts_cannot_be_built_by_hand.rs:22:9
    |
-20 |     let _ = VerifiedGrant {
+21 |     let _ = VerifiedGrant {
    |             ------------- in this type
-21 |         subject: "did:plc:me".into(),
+22 |         checked: unimplemented!(),
    |         ^^^^^^^ private field
-22 |         scope: Scope::new(vec!["space"], vec!["publish"]),
-   |         ^^^^^ private field
-23 |         not_before: 0,
-   |         ^^^^^^^^^^ private field
-24 |         not_after: u64::MAX,
-   |         ^^^^^^^^^ private field
-25 |         id: "made-up".into(),
-   |         ^^ private field
-26 |         remaining_depth: 9,
-   |         ^^^^^^^^^^^^^^^ private field
 
-error[E0451]: fields `issuer`, `target` and `revoked_at` of struct `VerifiedRevocation` are private
-  --> tests/ui/verified_artefacts_cannot_be_built_by_hand.rs:30:9
+error[E0451]: field `checked` of struct `VerifiedRevocation` is private
+  --> tests/ui/verified_artefacts_cannot_be_built_by_hand.rs:26:9
    |
-29 |     let _ = VerifiedRevocation {
+25 |     let _ = VerifiedRevocation {
    |             ------------------ in this type
-30 |         issuer: "did:plc:somebody-else".into(),
-   |         ^^^^^^ private field
-31 |         target: "their-claim".into(),
-   |         ^^^^^^ private field
-32 |         revoked_at: 0,
-   |         ^^^^^^^^^^ private field
+26 |         checked: unimplemented!(),
+   |         ^^^^^^^ private field
 
 error[E0451]: fields `kind`, `issuer` and `scope` of struct `EvidenceClaim` are private
-  --> tests/ui/verified_artefacts_cannot_be_built_by_hand.rs:36:9
+  --> tests/ui/verified_artefacts_cannot_be_built_by_hand.rs:30:9
    |
-35 |     let _ = EvidenceClaim {
+29 |     let _ = EvidenceClaim {
    |             ------------- in this type
-36 |         kind: "membership".into(),
+30 |         kind: "membership".into(),
    |         ^^^^ private field
-37 |         issuer: "did:plc:the-one-that-counts".into(),
+31 |         issuer: "did:plc:the-one-that-counts".into(),
    |         ^^^^^^ private field
-38 |         scope: Scope::new(vec!["space"], Vec::<String>::new()),
+32 |         scope: Scope::new(vec!["space"], Vec::<String>::new()),
    |         ^^^^^ private field
