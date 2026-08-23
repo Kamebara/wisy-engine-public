@@ -33,6 +33,39 @@
 //! permanently because the code chose before it verified. Every candidate here is bound to the proved
 //! authority *before* any comparison, and a tie is reported rather than resolved.
 //!
+//! ## ⛔⛔ A bag of records is not all one thing, and the first cut treated it as two
+//!
+//! Two faults, both measured on `88382f7` in `tests/resolver.rs`:
+//!
+//! - **The rival scan read a pair, not a set.** It took the first top-revision candidate as the head
+//!   and compared it with exactly one other. Given `A, A, B` — a duplicate in front of a genuine
+//!   rival — it returned `A` and never looked at `B`, so **whichever contestant a repository listed
+//!   first won**. Reversing the order returned `AmbiguousAuthority`. An answer that depends on
+//!   listing order is the ranking-before-verifying shape one level along.
+//! - **One unbindable record ended the question.** Every candidate went through `collect::<Result<_,
+//!   _>>()?`, so a stranger who published a policy with the authority's DID written on it made the
+//!   authority's own policy unresolvable — **a denial of service by writing somebody else's name
+//!   down.**
+//!
+//! ⇒ [`VerifiedRevocation::authorises`](crate::VerifiedRevocation::authorises) already settled this
+//! second question one layer over, and in the same words: *a stranger's withdrawal is not a weaker
+//! withdrawal, it is not one at all*, ignored rather than raised, because raising it would let anybody
+//! make a target unreadable by publishing rubbish. The same sentence decides here.
+//!
+//! ## ⚡⚡ Ignoring and refusing are two different sentences, and only the account's line separates them
+//!
+//! *Not this authority's* and *this authority's, under a key it has since retired* look identical from
+//! a signature alone, and they must not be treated alike:
+//!
+//! | the signing key | | |
+//! |---|---|---|
+//! | never in this account's line | **ignored** | a key that was never theirs says nothing in their name — and a stranger cannot provoke it into an error |
+//! | in the line, at a retired position | [`AuthzRefusal::SignerRetired`] | ⛔⛔ **dropping it silently is a downgrade**: revision 2 under the old key and revision 1 under the new one would hand the Space its own superseded policy back |
+//! | the current one | a candidate | |
+//!
+//! ⚠ Which is why this takes the authority's proved identity line and not merely its current key.
+//! ⓘ A stranger can never cause the middle row: only the account itself ever held those keys.
+//!
 //! ## ⚠⚠ The honest residual, named rather than hidden
 //!
 //! [`PolicyRevisionFloor`] is what this reader has itself established, carried forward — the same
@@ -43,6 +76,7 @@
 //! [[Q36]]). ⇒ trust-on-first-observation, exactly as everywhere else in this workspace, said out loud
 //! rather than papered over.
 
+use wisy_engine::VerifiedSigner;
 use wisy_protocol::authz::{AuthzRefusal, Predicate, SignatureCheckedPolicy};
 
 use crate::authority::VerifiedAuthority;
@@ -159,19 +193,47 @@ impl CurrentAudiencePolicy {
 /// Resolve the policy in force from what a reader holds — the **only** producer of
 /// [`CurrentAudiencePolicy`].
 ///
-/// See this module's header for the four outcomes and the residual.
+/// `signers` is the authority account's proved identity line, as [`wisy_engine::verified_signers`]
+/// returns it. See this module's header for every outcome and for why the line is needed rather than
+/// just the current key.
 pub fn current_audience_policy(
     authority: &VerifiedAuthority,
+    signers: &[VerifiedSigner],
     held: &[SignatureCheckedPolicy],
     floor: Option<&PolicyRevisionFloor>,
-    _now_ms: u64,
 ) -> Result<CurrentAudiencePolicy, AuthzRefusal> {
+    // ⛔ The line has to be *this* authority's, and has to reach the key the Engine proved. Without
+    // this a caller could hand in a thinner line and turn the account's own records into noise.
+    if !signers.iter().any(|s| {
+        s.did() == authority.did()
+            && s.signing_public() == authority.signing_public()
+            && s.is_current()
+    }) {
+        return Err(AuthzRefusal::MissingEvidence(
+            "this authority's own proved identity line",
+        ));
+    }
+
     // ⛔ Bound before compared, every one of them. Choosing a head among candidates that had not yet
     // been proved to be this authority's is the shape that broke the identity resolver.
-    let bound: Vec<HistoricallyVerifiedPolicy> = held
-        .iter()
-        .map(|p| HistoricallyVerifiedPolicy::of(authority, p))
-        .collect::<Result<_, _>>()?;
+    let mut bound: Vec<HistoricallyVerifiedPolicy> = Vec::new();
+    for p in held {
+        if p.issuer() != authority.did() {
+            continue; // somebody else's statement about their own resource
+        }
+        match signers
+            .iter()
+            .find(|s| s.did() == authority.did() && s.signing_public() == p.signer_key())
+        {
+            // ⚠⚠ A key this account has never held. Ignored, not raised: see the header — raising it
+            // hands a stranger the power to make a Space unreadable.
+            None => continue,
+            // ⛔⛔ A key this account really held and has since retired. Undecidable here, and
+            // silently dropping it is a downgrade, so it stops.
+            Some(s) if !s.is_current() => return Err(AuthzRefusal::SignerRetired),
+            Some(_) => bound.push(HistoricallyVerifiedPolicy::of(authority, p)?),
+        }
+    }
 
     let first = bound.first().ok_or(AuthzRefusal::MissingEvidence(
         "any policy at all for this resource",
@@ -187,16 +249,21 @@ pub fn current_audience_policy(
         }
     }
 
+    // ⛔⛔ **Every top-revision candidate, not the first two.** The version this replaces compared the
+    // head with one rival and returned, so a duplicate standing in front of a genuine contestant hid
+    // it and the repository's listing order decided the Space's audience.
     let top = bound.iter().map(|p| p.revision).max().expect("non-empty");
-    let mut rivals = bound.iter().filter(|p| p.revision == top);
-    let head = rivals.next().expect("non-empty");
-    if let Some(other) = rivals.next() {
-        // ⚡ Byte-identical restatements of one policy are not a contest — a repository serving the
-        // same record twice is an ordinary thing and must not brick a Space.
-        if other.policy != head.policy {
-            return Err(AuthzRefusal::AmbiguousAuthority);
+    let mut head: Option<&HistoricallyVerifiedPolicy> = None;
+    for p in bound.iter().filter(|p| p.revision == top) {
+        match head {
+            None => head = Some(p),
+            // ⚡ Restatements of one policy are not a contest, however many arrive — a repository
+            // serving the same record twice is an ordinary thing and must not brick a Space.
+            Some(h) if h.policy != p.policy => return Err(AuthzRefusal::AmbiguousAuthority),
+            Some(_) => {}
         }
     }
+    let head = head.expect("non-empty");
 
     if let Some(f) = floor {
         if top < f.revision {

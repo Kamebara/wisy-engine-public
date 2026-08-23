@@ -104,11 +104,16 @@ fn policy_of(
 }
 
 /// The audience in force, from one signed policy — the resolver's own one-candidate case.
+///
+/// ⓘ Every authority in this module is `person(7, FOUNDER)`, whose derivation is deterministic, so
+/// re-deriving its line here is the same account and not a lookalike. A test that rotates a key
+/// resolves for itself rather than through this helper.
 fn bind(
     a: &VerifiedAuthority,
     p: &SignatureCheckedPolicy,
 ) -> Result<CurrentAudiencePolicy, AuthzRefusal> {
-    current_audience_policy(a, std::slice::from_ref(p), None, T0)
+    let signers = wisy_engine::verified_signers(&person(7, FOUNDER).line).expect("a line resolves");
+    current_audience_policy(a, &signers, std::slice::from_ref(p), None)
 }
 
 /// A claim about [`READER`], issued and signed by `who`, proved against their own signer.

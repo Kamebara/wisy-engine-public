@@ -38,7 +38,9 @@ fn a_consumer_can_walk_the_whole_honest_path() {
         scope: Scope::new(space.clone(), Vec::<String>::new()),
     };
     let signed = policy_at(founder.keypair(), FOUNDER, &space, 1, &predicate);
-    let head = current_audience_policy(&authority, &[signed], None, T0).unwrap();
+    let signers =
+        wisy_engine::verified_signers(&founder.line).expect("the founder's line resolves");
+    let head = current_audience_policy(&authority, &signers, &[signed], None).unwrap();
     let audience = EffectiveAudience::from(&head);
 
     // 3. The founder attests one member, and the claim is bound to the founder's proved signer.

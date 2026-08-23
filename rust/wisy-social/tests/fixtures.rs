@@ -81,6 +81,68 @@ impl Person {
     }
 }
 
+/// Rotate an account onto a fresh signing key, the way the Engine really does it: the live key
+/// attests the successor's identity fingerprint, and the successor signs its own record at the next
+/// position of the line.
+///
+/// ⇒ returns the successor, whose `line` is the account's **whole** line. ⓘ The DID does not change —
+/// it is one account throughout, which is the entire difficulty.
+pub fn rotate(person: &Person, byte: u8) -> Person {
+    let successor = self::person(byte, &person.did);
+    let fp = successor.engine.fingerprints().identity;
+    let rotation = person
+        .engine
+        .attest_successor(&fp, AT)
+        .expect("the live key attests its successor");
+    let rotated = successor
+        .engine
+        .sign_rotated_identity_record(
+            AT,
+            None,
+            AT,
+            rotation,
+            EngineDeviceList {
+                identity_seq: 2,
+                keys: Vec::new(),
+                key_version: None,
+            },
+        )
+        .expect("the successor signs its own record");
+    let mut line = person.line.clone();
+    line.push(rotated);
+    Person { line, ..successor }
+}
+
+/// Hand a Space's founding authority from `from` to `to`, dual-signed the way [[D68.4]] requires.
+///
+/// ⓘ An identity rotation alone does **not** move a Space's authority — the Engine says so in as many
+/// words. This is the record that does.
+pub fn hands_over(
+    from: &Person,
+    to: &Person,
+    space_id: &str,
+) -> Vec<wisy_engine::types::EngineSpaceFounderTransition> {
+    let draft = wisy_engine::types::EngineSpaceFounderTransitionDraft {
+        space_id: space_id.to_string(),
+        prev: None,
+        at_policy: None,
+        at_profile: None,
+        from_profile_seq: 1,
+        rotated_at: AT.to_string(),
+        previous: from.line[0].clone(),
+        next: to.line[1].clone(),
+    };
+    let half = from
+        .engine
+        .sign_space_founder_transition(&draft)
+        .expect("the retiring key signs the position");
+    let whole = to
+        .engine
+        .accept_space_founder_transition(&half)
+        .expect("the successor accepts the whole of it");
+    vec![whole]
+}
+
 /// A policy over `resource`, issued by `did` and signed by `signer` — checked, not yet bound.
 pub fn policy_at(
     signer: &Ed25519KeyPair,
