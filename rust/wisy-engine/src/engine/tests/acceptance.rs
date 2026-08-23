@@ -11,7 +11,10 @@ fn full_provision_unwrap_and_message_roundtrip() {
     assert_eq!(bundle.signing_public_key, alice.signing_public());
     assert_eq!(bundle.device_wraps.len(), 2);
     assert!(bundle.not_wrapped.is_empty());
-    assert_eq!(bundle.protocol_version, PROTOCOL_VERSION);
+    // ⚡ **5, not this build's newest.** An ordinary channel excludes nobody, so it needs nothing
+    // protocol 5 cannot carry — and staying there is what keeps it readable by every client already
+    // shipped. A bump here would mean the version is being stamped on rather than derived.
+    assert_eq!(bundle.protocol_version, 5);
     verify_epoch_bundle(&bundle).unwrap();
 
     // Bob accepts the epoch, which is the only thing that can have opened it — and his engine now
@@ -362,6 +365,7 @@ fn provision_rival(
             previous_epoch_id: Some(previous.epoch_id.clone()),
             previous_member_set_hash: Some(previous.member_set_hash.clone()),
             previous_branch_id: Some(previous_branch_id.into()),
+            previous_protocol_version: Some(previous.protocol_version),
             created_at: NOW,
             policy: open_policy(),
             members,

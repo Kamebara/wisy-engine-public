@@ -46,7 +46,10 @@ fn only_the_sender_a_message_names_can_have_sealed_it() {
         signature: message::sign_message(
             mallory,
             &SealedMessage {
-                protocol_version: PROTOCOL_VERSION,
+                // ⚠ The epoch's own version, not this build's newest — a forgery signed under a
+                // transcript this branch never uses would be refused for the wrong reason, and the
+                // test would pass while proving nothing about attribution.
+                protocol_version: bundle.protocol_version,
                 branch_tag: &branch_tag,
                 sender_did: "did:plc:alice",
                 sender_key_id: &dev,
@@ -222,7 +225,7 @@ fn the_head_signing_key_cannot_stand_in_for_a_branchs_historical_one() {
     // Collapse the two — look the verify key up by *person* rather than by key id — and a device
     // Alice minted today verifies a message claiming a key id from a month ago, which is exactly
     // the substitution a signature is supposed to make impossible.
-    let (mut alice, mut bob, _bundle, _members, _readings, dev) = talking_with_records();
+    let (mut alice, mut bob, bundle, _members, _readings, dev) = talking_with_records();
     let real = alice.seal_message(&chan(), &dev, b"hello").unwrap();
 
     // Alice's *newer* device, established for her but named by no branch of this epoch.
@@ -243,7 +246,7 @@ fn the_head_signing_key_cannot_stand_in_for_a_branchs_historical_one() {
             .device_keys
             .get(&newer.key.key_id)
             .expect("just minted"),
-        &signed_view(&moved, PROTOCOL_VERSION),
+        &signed_view(&moved, bundle.protocol_version),
     )
     .to_vec();
     assert_eq!(
@@ -511,10 +514,10 @@ fn a_message_is_checked_under_the_version_its_branch_was_written_at() {
     // *reads* at.** They agree today and will not after the next break — at which point every
     // message of every earlier epoch, including the ones a History Vault restore exists to give
     // back, would fail to verify. ⇒ the number travels with the branch, where it was signed.
-    let (mut alice, mut bob, _bundle, _members, _readings, dev) = talking_with_records();
-    // Both parties pin this branch at a version that is not the compile-time one. Nothing else
-    // changes: the same root, the same record, the same device.
-    let older = PROTOCOL_VERSION - 1;
+    let (mut alice, mut bob, bundle, _members, _readings, dev) = talking_with_records();
+    // Both parties pin this branch at a version that is not the one it was minted under. Nothing
+    // else changes: the same root, the same record, the same device.
+    let older = bundle.protocol_version - 1;
     for e in [&mut alice, &mut bob] {
         let slot = e.slot_of(&chan(), "chan_epoch_1").expect("one such record");
         e.epoch_keys
@@ -536,7 +539,7 @@ fn a_message_is_checked_under_the_version_its_branch_was_written_at() {
     .is_ok());
     assert!(message::verify_message(
         &key,
-        &signed_view(&msg, PROTOCOL_VERSION),
+        &signed_view(&msg, bundle.protocol_version),
         &to_array::<64>(&msg.signature, "sig").unwrap()
     )
     .is_err());

@@ -231,6 +231,7 @@ fn try_provision_under(
         previous_epoch_id: previous.map(|p| p.epoch_id.clone()),
         previous_member_set_hash: previous.map(|p| p.member_set_hash.clone()),
         previous_branch_id: previous.map(|p| branch_id_of(p).unwrap()),
+        previous_protocol_version: previous.map(|p| p.protocol_version),
         created_at: NOW,
         policy,
         members,
@@ -250,9 +251,12 @@ fn provision_under(
 }
 
 /// The open door, plus the excluded set as this epoch signs it (Q32/D3.1).
+///
+/// ⓘ No version is stated, because none is chosen: a non-empty list *is* what makes the epoch
+/// protocol 6 ([`wisy_protocol::protocol_version_for`]), and a test that had to name the version
+/// alongside the list could name the wrong one.
 fn refusing(dids: &[&str]) -> EnginePolicy {
     EnginePolicy {
-        rules_version: wisy_protocol::policy::RULES_VERSION_EXCLUSION,
         excluded: dids.iter().map(|s| (*s).to_string()).collect(),
         ..open_policy()
     }
@@ -277,6 +281,7 @@ fn provision_naming(
             previous_epoch_id: previous.map(|p| p.epoch_id.clone()),
             previous_member_set_hash: previous.map(|p| p.member_set_hash.clone()),
             previous_branch_id,
+            previous_protocol_version: previous.map(|p| p.protocol_version),
             created_at: NOW,
             policy: open_policy(),
             members,
@@ -305,6 +310,7 @@ fn provision_admitting(
         previous_epoch_id: previous.map(|p| p.epoch_id.clone()),
         previous_member_set_hash: previous.map(|p| p.member_set_hash.clone()),
         previous_branch_id: previous.map(|p| branch_id_of(p).unwrap()),
+        previous_protocol_version: previous.map(|p| p.protocol_version),
         created_at: NOW,
         policy,
         members,
@@ -415,12 +421,20 @@ fn device_of(bundle: &EngineBundle, did: &str) -> String {
 /// message can only be rewritten by somebody able to sign as the device it names, which is that
 /// device. So every test using this is about a member attacking their own channel; everybody else
 /// is refused before a single derivation runs, and the tests that assert *that* do not use it.
-fn re_signed(sender: &Engine, mut msg: EngineSealedMessage) -> EngineSealedMessage {
+/// ⚠⚠ **Under the epoch's own version, not this build's newest.** A message is signed at the protocol
+/// version of the branch it sits on, and an ordinary channel stays on 5 — so re-signing at
+/// `PROTOCOL_VERSION` would produce bytes the reader never checks against, and every one of these
+/// attack tests would pass by failing for the wrong reason.
+fn re_signed(
+    sender: &Engine,
+    on: &EngineBundle,
+    mut msg: EngineSealedMessage,
+) -> EngineSealedMessage {
     let device = sender
         .device_keys
         .get(&msg.sender_key_id)
         .expect("a device this engine holds");
-    msg.signature = message::sign_message(device, &signed_view(&msg, PROTOCOL_VERSION)).to_vec();
+    msg.signature = message::sign_message(device, &signed_view(&msg, on.protocol_version)).to_vec();
     msg
 }
 

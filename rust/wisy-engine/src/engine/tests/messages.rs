@@ -23,7 +23,7 @@ fn a_hostile_position_is_refused_before_a_single_derivation() {
     // thousand HKDF invocations, repeatedly, and stored chain state alone did not close it: a
     // hostile position arriving FIRST leaves `next = 0` and every later message pays the walk
     // again. ⇒ the bound is checked before the work, and costs one comparison.
-    let (mut alice, mut bob, _bundle, dev) = talking();
+    let (mut alice, mut bob, bundle, dev) = talking();
     assert_eq!(bob.chain_cost(&chan()), (0, 0));
 
     let mut hostile = alice.seal_message(&chan(), &dev, b"unreachable").unwrap();
@@ -31,7 +31,7 @@ fn a_hostile_position_is_refused_before_a_single_derivation() {
     // ⓘ Re-signed, because since Q24 a rewritten position is refused for the signature before the
     // gap is ever consulted — so the bound is now only reachable by the member whose own device is
     // named, which is exactly who it has to hold against.
-    let hostile = re_signed(&alice, hostile);
+    let hostile = re_signed(&alice, &bundle, hostile);
     assert_eq!(
         bob.open_message(&chan(), &hostile).unwrap_err(),
         EngineError::Invalid(
@@ -212,7 +212,7 @@ fn a_forged_ciphertext_cannot_burn_the_position_of_a_real_one() {
     // a message at all — so anything that could put bytes on the wire could spend every position in
     // advance and the real message behind it arrived as *already consumed*. ⓘ It needs no key: the
     // coordinates are public, and rule 0 only asks that the sender NAMED is a member.
-    let (mut alice, mut bob, _bundle, dev) = talking();
+    let (mut alice, mut bob, bundle, dev) = talking();
     let real = alice.seal_message(&chan(), &dev, b"hello").unwrap();
 
     let mut forged = real.clone();
@@ -220,7 +220,7 @@ fn a_forged_ciphertext_cannot_burn_the_position_of_a_real_one() {
     // ⓘ Signed by Alice's own device, because since Q24 that is the only ciphertext that reaches
     // AES-GCM at all. The rule is unchanged and still load-bearing: a device can send bytes that do
     // not open — through a bug, or on purpose — and a position must not be spent on them.
-    let forged = re_signed(&alice, forged);
+    let forged = re_signed(&alice, &bundle, forged);
     assert!(bob.open_message(&chan(), &forged).is_err());
     // ⛔ The work was done and **nothing was kept**: no chain exists, so no position was consumed
     // and no skipped key was retained. ⓘ The derivation count rises because the derivation really
@@ -234,7 +234,7 @@ fn a_forged_ciphertext_cannot_burn_the_position_of_a_real_one() {
     let second = alice.seal_message(&chan(), &dev, b"again").unwrap();
     let mut forged_ahead = second.clone();
     forged_ahead.iv[0] ^= 1;
-    let forged_ahead = re_signed(&alice, forged_ahead);
+    let forged_ahead = re_signed(&alice, &bundle, forged_ahead);
     assert!(bob.open_message(&chan(), &forged_ahead).is_err());
     assert_eq!(bob.open_message(&chan(), &second).unwrap(), b"again");
 }

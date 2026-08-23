@@ -181,28 +181,61 @@ fn allowing_them_again_is_not_an_admission() {
     assert!(!fourth.member_set.iter().any(|m| m.did == "did:plc:carol"));
 }
 
-/// ⛔⛔ **A list under rules that do not sign one is refused, not ignored.** Below
-/// `RULES_VERSION_EXCLUSION` the field is outside the transcript, so whoever hosts the record could
-/// have written it — and quietly dropping it would let a creator believe a kick had happened.
+/// ⛔⛔ **A list at a version that does not sign one is refused, not ignored — and the signature
+/// cannot catch it.** Under protocol 5 `excluded` is outside the transcript, so a record carrying one
+/// **verifies perfectly**: whoever hosts it could have written the list, and every byte still checks
+/// out. ⚡ That is the whole reason this refusal exists as its own rule rather than as a consequence
+/// of the signature, and quietly dropping the field would let a creator believe a kick had happened.
 #[test]
-fn an_unsigned_exclusion_is_refused_rather_than_ignored() {
+fn an_unsigned_exclusion_verifies_and_is_still_refused() {
     let mut c = a_chain_admitting_carol();
-    let unsigned = EnginePolicy {
-        rules_version: wisy_protocol::policy::RULES_VERSION_EXCLUSION - 1,
-        excluded: vec!["did:plc:carol".to_string()],
-        ..open_policy()
-    };
+    // An honest protocol-5 rotation that drops Carol — no exclusion, so nothing is signed about her.
+    let mut smuggled = provision_at(&mut c.alice, 3, Some(&c.second), vec![c.am.clone()]);
+    assert_eq!(smuggled.protocol_version, 5);
+    // …and the denial written in afterwards, by anybody at all.
+    smuggled.policy.excluded = vec!["did:plc:carol".to_string()];
+
+    // ⚡ The signature still checks out. This is not a forgery a verifier can see.
+    verify_epoch_bundle(&smuggled).expect("protocol 5 does not cover this field");
+
+    let mut reader = engine("did:plc:reader", 7);
+    accept(&mut reader, &c.first, c.readings.clone()).unwrap();
+    accept(&mut reader, &c.second, c.readings.clone()).unwrap();
     assert_eq!(
-        try_provision_under(
-            &mut c.alice,
-            3,
-            Some(&c.second),
-            vec![c.am.clone()],
-            unsigned
+        accept(&mut reader, &smuggled, c.readings).expect_err("a denial nobody signed"),
+        EngineError::Invalid(
+            "it names an excluded list under a protocol version that does not sign one"
         )
-        .expect_err("the list would not be covered by the signature"),
-        EngineError::Invalid("it names an excluded list under rules that do not sign one")
     );
+}
+
+/// ⚡⚡ **The version is derived from the policy, never chosen** — so an ordinary channel stays on
+/// protocol 5 and stays readable by every client already shipped, and the height that first refuses
+/// somebody is the height that crosses to 6.
+#[test]
+fn only_the_epoch_that_refuses_somebody_crosses_to_the_new_version() {
+    let mut c = a_chain_admitting_carol();
+    assert_eq!(c.first.protocol_version, 5);
+    assert_eq!(c.second.protocol_version, 5);
+
+    let kick = provision_under(
+        &mut c.alice,
+        3,
+        Some(&c.second),
+        vec![c.am.clone()],
+        refusing(&["did:plc:carol"]),
+    );
+    assert_eq!(kick.protocol_version, 6);
+
+    // ⚠ And it does not fall back when the list empties: the floor is the predecessor's version.
+    let lifted = provision_under(
+        &mut c.alice,
+        4,
+        Some(&kick),
+        vec![c.am.clone()],
+        open_policy(),
+    );
+    assert_eq!(lifted.protocol_version, 6);
 }
 
 /// ⛔ **And the same for a list written in any order but the canonical one.** Two orderings of one set
@@ -216,7 +249,6 @@ fn an_unsorted_or_repeated_list_is_refused() {
         vec!["did:plc:abe".to_string(), "did:plc:abe".to_string()],
     ] {
         let policy = EnginePolicy {
-            rules_version: wisy_protocol::policy::RULES_VERSION_EXCLUSION,
             excluded: written,
             ..open_policy()
         };
@@ -230,11 +262,15 @@ fn an_unsorted_or_repeated_list_is_refused() {
     }
 }
 
-/// ⛔ **A channel may not be talked back down to rules that do not sign the list.** The version floor
-/// on a chain is monotonic, so once a channel is refusing somebody, *forget how to refuse* is not a
-/// move available to anybody, authorised or not.
+/// ⛔ **A channel may not be talked back down to a version that does not sign the list.** Once a
+/// channel is on protocol 6, *forget how to refuse* is not a move available to anybody, authorised or
+/// not — because the older transcript cannot express what the newer one signed.
+///
+/// ⚠⚠ **The downgrade is a perfectly valid record, which is what makes the rule necessary.** A minter
+/// that simply omits the predecessor's version derives protocol 5 from an empty list and signs it
+/// honestly; nothing about the bytes is wrong. Only the chain knows it is a step backwards.
 #[test]
-fn the_rules_version_cannot_be_walked_back_after_an_exclusion() {
+fn the_protocol_version_cannot_be_walked_back_after_an_exclusion() {
     let mut c = a_chain_admitting_carol();
     let third = provision_under(
         &mut c.alice,
@@ -243,17 +279,29 @@ fn the_rules_version_cannot_be_walked_back_after_an_exclusion() {
         vec![c.am.clone()],
         refusing(&["did:plc:carol"]),
     );
-    let downgraded = provision_under(
-        &mut c.alice,
-        4,
-        Some(&third),
-        vec![c.am.clone()],
-        EnginePolicy {
-            rules_version: wisy_protocol::policy::RULES_VERSION_EXCLUSION - 1,
-            excluded: Vec::new(),
-            ..open_policy()
-        },
-    );
+    assert_eq!(third.protocol_version, 6);
+
+    // ⓘ Minted straight through `provision_epoch` so the predecessor's version can be withheld —
+    // which is exactly what an attacker, or a careless client, would do.
+    let downgraded = c
+        .alice
+        .provision_epoch(EngineProvisionParams {
+            channel: chan(),
+            epoch_id: "chan_epoch_4".into(),
+            epoch_number: 4,
+            previous_epoch_id: Some(third.epoch_id.clone()),
+            previous_member_set_hash: Some(third.member_set_hash.clone()),
+            previous_branch_id: Some(branch_id_of(&third).unwrap()),
+            previous_protocol_version: None,
+            created_at: NOW,
+            policy: open_policy(),
+            members: vec![c.am.clone()],
+            admissions: vec![],
+            renewals: vec![],
+        })
+        .expect("nothing about these bytes is wrong");
+    assert_eq!(downgraded.protocol_version, 5);
+    verify_epoch_bundle(&downgraded).expect("it is honestly signed under protocol 5");
 
     let mut reader = engine("did:plc:reader", 7);
     for bundle in [&c.first, &c.second, &third] {
@@ -262,7 +310,9 @@ fn the_rules_version_cannot_be_walked_back_after_an_exclusion() {
     assert_eq!(
         accept(&mut reader, &downgraded, c.readings)
             .expect_err("a downgrade of checks this verifier has"),
-        EngineError::Invalid("it moves the channel's rules backwards")
+        EngineError::Invalid(
+            "it moves the channel to an older protocol version than the one it follows"
+        )
     );
 }
 
@@ -326,13 +376,55 @@ fn a_record_that_keeps_somebody_it_refuses_is_refused_by_the_reader() {
     // the signature, and is refused for that first. ⓘ What this pins is the *ordering*: a forger who
     // re-signs is caught by the coherence rule, and one who does not is caught by the signature.
     let mut tampered = provision_at(&mut c.alice, 3, Some(&c.second), vec![c.am.clone(), c.cm]);
-    tampered.policy.rules_version = wisy_protocol::policy::RULES_VERSION_EXCLUSION;
+    tampered.protocol_version = 6;
     tampered.policy.excluded = vec!["did:plc:carol".to_string()];
+
+    // ⚡ Relabelling it as protocol 6 does not smuggle it through: at 6 the list **is** inside the
+    // transcript, so the bytes the minter signed and the bytes this record now claims differ.
+    assert!(verify_epoch_bundle(&tampered).is_err());
 
     let mut reader = engine("did:plc:reader", 7);
     accept(&mut reader, &c.first, c.readings.clone()).unwrap();
     accept(&mut reader, &c.second, c.readings.clone()).unwrap();
     assert!(accept(&mut reader, &tampered, c.readings).is_err());
+}
+
+/// ⛔⛔ **A version this build has never been told is `UnsupportedVersion`, before the signature.**
+///
+/// ⚠⚠ **Measured against the real thing, not asserted.** The published `0.14.0-rc.6` reported a valid
+/// protocol-6 record as **`bad signature`** — an accusation about its author, made because of a gap in
+/// the reader — which is what forced this whole correction. `tests/cross-version` runs that comparison
+/// against the artefact on the registry; this pins our own half of it.
+#[test]
+fn a_version_this_build_does_not_implement_is_unsupported_and_not_a_forgery() {
+    let c = a_chain_admitting_carol();
+    let mut future = c.second.clone();
+    future.protocol_version = 7;
+    assert_eq!(
+        verify_epoch_bundle(&future).expect_err("this build has never been told protocol 7"),
+        EngineError::UnsupportedVersion(7)
+    );
+}
+
+/// ⚡⚡ **Both live versions are read and replayed.** A reader that only accepted today's version
+/// would lose the archive at every bump, since history is never rewritten.
+#[test]
+fn a_reader_replays_a_protocol_5_archive_and_the_protocol_6_height_above_it() {
+    let mut c = a_chain_admitting_carol();
+    let kick = provision_under(
+        &mut c.alice,
+        3,
+        Some(&c.second),
+        vec![c.am.clone()],
+        refusing(&["did:plc:carol"]),
+    );
+    assert_eq!((c.first.protocol_version, kick.protocol_version), (5, 6));
+
+    let mut fresh = engine("did:plc:fresh", 9);
+    for bundle in [&c.first, &c.second, &kick] {
+        accept(&mut fresh, bundle, c.readings.clone()).expect("both versions are readable");
+    }
+    assert_eq!(fresh.channel_head(&chan()).unwrap().epoch_number, 3);
 }
 
 /// An empty exclusion is the protocol exactly as it behaved before any of this — the whole ordinary

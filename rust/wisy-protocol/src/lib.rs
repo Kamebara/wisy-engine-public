@@ -45,11 +45,50 @@ pub mod transition;
 pub mod wire;
 pub mod wrap;
 
-/// Current protocol version.
+/// The protocol version this build **mints at when the policy needs it** — see
+/// [`protocol_version_for`], which is what actually decides an epoch's version.
 ///
-/// ⚠⚠ **No dual read, and no shim.** 4 is refused exactly the way 3 already was: a live chain read
-/// under two sets of rules is two answers to one question, and the whole value of a clean break is
-/// that there is only one. ⓘ The one thing that survives a later version is an **archive entry** — it
-/// is in no chain, one account opens it, it yields one root and is compared with nothing — so the
-/// argument that makes the break clean does not reach it, and its decoder may never be dropped (D38.4).
-pub const PROTOCOL_VERSION: u16 = 5;
+/// ⚠⚠ **This is a ceiling, not a stamp.** Writing it onto every epoch is how a channel that excludes
+/// nobody stopped being readable by every shipped client for no reason at all: the shape only changes
+/// when the policy carries something the older shape cannot express, so the version is *derived* from
+/// the policy rather than applied to it.
+pub const PROTOCOL_VERSION: u16 = 6;
+
+/// The version at which an epoch's signed policy transcript carries its **excluded set** (Q32/D3.1).
+///
+/// ⛔⛔ **This had to be a protocol version and `rulesVersion` was the wrong axis for it.** The two
+/// answer different questions — *which admission arithmetic applies* against *which bytes a signature
+/// covers* — and a `rulesVersion` bump left [`PROTOCOL_VERSION`] at 5, so a released verifier read the
+/// outer boundary as one it supports, could not reproduce the transcript, and reported a perfectly
+/// valid record as **`bad signature`**. Measured, not predicted: see `tests/cross-version`. A reader
+/// that has not been told a rule must say *I have not been told this rule*; saying *forged* is a lie
+/// about the author, and it is the failure mode a version boundary exists to prevent.
+pub const PROTOCOL_VERSION_EXCLUSION: u16 = 6;
+
+/// Every epoch version this build can verify and replay. **A version is added here and never removed
+/// while any chain still carries it** — history is not rewritten, so dropping one strands it.
+///
+/// ⓘ A list rather than a range for [`archive::READABLE_ARCHIVE_VERSIONS`]'s reason: *this build reads
+/// these* is a published fact about the decoder, and a future shape that genuinely cannot be read is
+/// simply never added. ⚠ 3 and 4 are **not** here and never will be: they sign different bytes, this
+/// build cannot reproduce them, and pretending otherwise turns *cannot check* into *checked*.
+pub const SUPPORTED_EPOCH_VERSIONS: &[u16] = &[5, 6];
+
+/// The lowest version that can carry this policy — the whole of how an epoch's version is chosen.
+///
+/// ⚡⚡ **Derived, so there is no flag to set wrong and no channel paying for a feature it does not
+/// use.** A channel that never excludes anybody stays on 5 and stays readable by every client already
+/// in the world; the height that first states a refusal is the height that crosses, because that is
+/// the first record whose meaning the old shape cannot hold.
+///
+/// ⚠ A minter must take the **maximum of this and its predecessor's** version, never this alone:
+/// emptying an exclusion list would otherwise walk a channel back to 5, and a version that can go
+/// backwards is a channel being talked out of checks its readers have
+/// ([`transition::Refusal::ProtocolVersionWentBackwards`]).
+pub fn protocol_version_for(policy: &policy::Policy) -> u16 {
+    if policy.excluded.is_empty() {
+        5
+    } else {
+        PROTOCOL_VERSION_EXCLUSION
+    }
+}

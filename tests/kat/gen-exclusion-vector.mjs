@@ -1,4 +1,8 @@
-// One-off generator for the rulesVersion-3 epoch-bundle vector in `protocol5.json`.
+// One-off generator for the **protocol-6** epoch-bundle vector in `protocol5.json`.
+//
+// ⛔ It generated a `rulesVersion`-3 vector once, and that was the wrong axis: the excluded set is
+// signed, so it is the protocol version that gates it. The tail below is unchanged — only what
+// switches it on moved.
 //
 // ⚠⚠ It writes its own framing from the spec, exactly as `reference.mts` does, and imports nothing
 // from the engine — so the pin it produces is a **second author's** bytes, which is the only kind of
@@ -35,7 +39,7 @@ const u64 = (n) => {
 const optText = (s) => (s === null ? new Uint8Array([0]) : concat(new Uint8Array([1]), text(s)));
 
 const header = {
-  protocolVersion: 5,
+  protocolVersion: 6,
   channelId: 'chan',
   epochId: 'chan_epoch_3',
   epochNumber: 3,
@@ -47,7 +51,7 @@ const header = {
   previousBranchId: '++MU9pn22+N4lvhlmKJhvtjZKPiBk/mhqEphjY/6/+Q=',
   epochKeyCommitment: 'iFNR3KV58XXr7OD2fYTiJY74psOPS6erwP+VPiF60OQ=',
   policy: {
-    rulesVersion: 3,
+    rulesVersion: 2,
     join: 'open',
     gate: null,
     mayMint: 'any-member',
@@ -60,8 +64,9 @@ const header = {
   admissionsDigest: '47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=',
 };
 
-// The two version-gated tails: at 3, the rotating-gate block is written even with no gate (five
-// absent optionals and a zero window), and the excluded set follows it as a count then its elements.
+// The two version-gated tails, and they are gated by **different versions**: at `rulesVersion` 2 the
+// rotating-gate block is written even with no gate (five absent optionals and a zero window), and at
+// `protocolVersion` 6 the excluded set follows it as a count then its elements.
 const tail = concat(
   optText(null),
   optText(null),
@@ -111,7 +116,7 @@ const pub = createPublicKey(key).export({ format: 'der', type: 'spki' }).subarra
 console.log(
   JSON.stringify(
     {
-      note: 'a height-3 bundle at rulesVersion 3, refusing two DIDs its member set does not contain',
+      note: 'a height-3 bundle at protocol 6, refusing two DIDs its member set does not contain',
       minterSeedHex,
       minterPublicHex: toHex(new Uint8Array(pub)),
       header,

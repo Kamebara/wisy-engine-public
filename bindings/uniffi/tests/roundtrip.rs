@@ -48,6 +48,7 @@ fn provision_json(engine: &Engine) -> String {
         previous_epoch_id: None,
         previous_member_set_hash: None,
         previous_branch_id: None,
+        previous_protocol_version: None,
         created_at: NOW,
         policy: serde_json::from_str(&wisy_uniffi::default_policy().unwrap()).unwrap(),
         members: vec![EngineMember {

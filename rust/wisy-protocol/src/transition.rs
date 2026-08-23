@@ -58,6 +58,14 @@ use wisy_crypto::sign;
 /// The parts of a signed epoch bundle the acceptance rule reads. Everything here is already covered
 /// by the bundle signature, so a caller must verify the bundle before asking these questions of it.
 pub struct EpochView<'a> {
+    /// The protocol version this epoch's own header declares — **which bytes its signature covers**.
+    ///
+    /// ⚡⚡ **A checked field, not a label.** It decides whether [`Policy::excluded`] is inside the
+    /// transcript at all, so a record claiming 5 while carrying an exclusion is claiming a list nobody
+    /// signed. ⚠ And it may not go backwards along a chain
+    /// ([`Refusal::ProtocolVersionWentBackwards`]), for exactly `rulesVersion`'s reason: a channel
+    /// walked back to an older shape is a channel talked out of checks its readers have.
+    pub protocol_version: u16,
     /// Channel identifier.
     pub channel_id: &'a str,
     /// This epoch's identifier.
@@ -426,12 +434,34 @@ pub enum Refusal {
     /// ⚠ Refused rather than sorted. A signed field with two orderings is two transcripts and two
     /// branch ids, and a reader that tidied it would be deciding what the minter signed.
     ExclusionNotCanonical,
-    /// The epoch names an excluded list below [`crate::policy::RULES_VERSION_EXCLUSION`], where the
-    /// field is outside the signing transcript.
+    /// The epoch names an excluded list below [`crate::PROTOCOL_VERSION_EXCLUSION`], where the field
+    /// is outside the signing transcript.
     ///
     /// ⛔ An unsigned denial is one whoever hosts the record could have written. Refused rather than
     /// ignored, because ignoring it would let a creator believe a kick had taken effect.
     ExclusionPredatesItsVersion,
+    /// A successor declares an older protocol version than the epoch it follows.
+    ///
+    /// ⚠⚠ **The forward crossing is lawful and this is its other half.** A channel may move from 5 to
+    /// 6 at the height that first refuses somebody; it may never move back, because the older shape
+    /// cannot express the list the newer one signed — so a downgrade is either a rule being dropped
+    /// silently or a record being replayed into a chain that had moved past it.
+    ProtocolVersionWentBackwards {
+        /// The predecessor's version.
+        previous: u16,
+        /// The version the successor declares.
+        claimed: u16,
+    },
+    /// The epoch declares a protocol version this build does not implement.
+    ///
+    /// ⛔⛔ **The one refusal that must arrive *before* the signature is checked.** A verifier that has
+    /// not been told a shape cannot reproduce the bytes, so falling through would report a valid record
+    /// as a forgery — an accusation about the author, made because of a gap in the reader. See
+    /// [`crate::SUPPORTED_EPOCH_VERSIONS`].
+    ProtocolVersionUnsupported {
+        /// The version the record declares.
+        claimed: u16,
+    },
 }
 
 impl Refusal {
@@ -530,7 +560,13 @@ impl Refusal {
                 "its excluded list is not written in ascending order without repeats"
             }
             Refusal::ExclusionPredatesItsVersion => {
-                "it names an excluded list under rules that do not sign one"
+                "it names an excluded list under a protocol version that does not sign one"
+            }
+            Refusal::ProtocolVersionWentBackwards { .. } => {
+                "it moves the channel to an older protocol version than the one it follows"
+            }
+            Refusal::ProtocolVersionUnsupported { .. } => {
+                "it is written in a protocol version this build does not implement"
             }
             Refusal::AdmissionModeMismatch(_) => {
                 "an admission proof is for a different kind of door"
@@ -755,7 +791,15 @@ impl core::fmt::Display for Refusal {
             ),
             Refusal::ExclusionPredatesItsVersion => write!(
                 f,
-                "it names an excluded list at a rulesVersion that leaves the list unsigned"
+                "it names an excluded list at a protocol version that leaves the list unsigned"
+            ),
+            Refusal::ProtocolVersionWentBackwards { previous, claimed } => write!(
+                f,
+                "it declares protocol {claimed} after protocol {previous}, and a chain does not go back"
+            ),
+            Refusal::ProtocolVersionUnsupported { claimed } => write!(
+                f,
+                "it is written in protocol {claimed}, which this build does not implement"
             ),
         }
     }
@@ -865,6 +909,18 @@ pub fn verify_epoch_transition(
         return Err(Refusal::RulesVersionWentBackwards {
             previous: policy.rules_version,
             claimed: next.policy.rules_version,
+        });
+    }
+
+    // ⚡⚡ **The same rule on the other axis, and it is a separate one.** `rulesVersion` says which
+    // admission arithmetic runs; the protocol version says which bytes a signature covers. A channel
+    // crosses 5 → 6 at the height that first refuses somebody — lawful, and the only way the feature
+    // ever becomes available to an existing channel — and never crosses back, because the older
+    // transcript cannot express the list the newer one signed.
+    if next.protocol_version < previous.protocol_version {
+        return Err(Refusal::ProtocolVersionWentBackwards {
+            previous: previous.protocol_version,
+            claimed: next.protocol_version,
         });
     }
 
@@ -1014,6 +1070,7 @@ pub fn verify_epoch_transition(
     // itself was settled above, by `mayChangePolicy` on the predecessor, like every other field.
     exclusion::policy_and_membership_agree(
         next.policy,
+        next.protocol_version,
         &after.keys().cloned().collect::<Vec<_>>(),
     )?;
 
@@ -1548,6 +1605,7 @@ pub fn verify_epoch_genesis(first: &EpochView, creator_did: &str) -> Result<(), 
     // nobody should be able to start a chain from.
     exclusion::policy_and_membership_agree(
         first.policy,
+        first.protocol_version,
         &members.keys().cloned().collect::<Vec<_>>(),
     )?;
     Ok(())
@@ -1631,6 +1689,10 @@ mod tests {
         policy: &'a Policy,
     ) -> EpochView<'a> {
         EpochView {
+            // ⓘ Protocol 5, which is what a channel that excludes nobody stays on — so every test in
+            // this module that is not about the version runs on the shape that was always there. A
+            // test that means protocol 6 says so, and only the exclusion tests do.
+            protocol_version: 5,
             channel_id: "chan",
             epoch_id: match number {
                 1 => "chan_epoch_1",

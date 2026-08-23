@@ -253,19 +253,23 @@ const epochBundleTranscript = (h: HeaderFields): Uint8Array =>
     optText(h.policy.gate ? h.policy.gate.kind : null),
     optText(h.policy.gate ? h.policy.gate.verifyKey : null),
     text(h.policy.mayMint), text(h.policy.mayAdmit), text(h.policy.mayChangePolicy),
-    policyTail(h.policy),
+    policyTail(h.policy, h.protocolVersion),
     text(h.deviceWrapsDigest), text(h.deviceClaimsDigest), text(h.admissionsDigest),
   );
 
 // ⚡⚡ The two VERSION-GATED tails, and they are the whole compatibility story of this transcript.
-// Each was added by a `rulesVersion` that also names the arithmetic it belongs to, so a channel below
-// that version emits exactly the bytes it always emitted and every signature already published still
-// verifies. ⇒ the version is read first and decides the shape; it is not a flag beside the fields.
+// ⛔⛔ **They are gated by DIFFERENT versions, and that is the point rather than an inconsistency.**
 //
-//   >= 2  the rotating gate's two envelopes and its derived window (D32.1j)
-//   >= 3  the excluded set, written as a COUNT then its elements, so a list cannot be extended by
-//         whoever hosts the record (Q32/D3.1)
-function policyTail(p: PolicyFields): Uint8Array {
+//   rulesVersion    >= 2  the rotating gate's two envelopes and its derived window (D32.1j)
+//   protocolVersion >= 6  the excluded set, written as a COUNT then its elements, so a list cannot
+//                         be extended by whoever hosts the record (Q32/D3.1)
+//
+// The second was gated on `rulesVersion` 3 for exactly one commit, and it was wrong: a change to
+// **which bytes a signature covers** has to be visible at the version an outside verifier reads
+// *before* it tries to reproduce them. It was not, so the published 0.14.0-rc.6 read the outer
+// version as one it supports and reported a valid record as `bad signature` — see
+// `tests/cross-version`. ⇒ a transcript change is a protocol version, always.
+function policyTail(p: PolicyFields, protocolVersion: number): Uint8Array {
   if (p.rulesVersion < 2) return new Uint8Array();
   const s = p.gate?.secrets ?? null;
   const gate = concat(
@@ -276,7 +280,7 @@ function policyTail(p: PolicyFields): Uint8Array {
     optText(s ? s.code.ciphertext : null),
     u64(s ? s.notAfter : 0),
   );
-  if (p.rulesVersion < 3) return gate;
+  if (protocolVersion < 6) return gate;
   const excluded = p.excluded ?? [];
   return concat(gate, u64(excluded.length), ...excluded.map(text));
 }

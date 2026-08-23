@@ -67,7 +67,7 @@ use wisy_protocol::wire::{
     self, DeviceBundleHeader, DeviceListEntry, DeviceWrapDigestEntry, EpochRef, EpochRefEnvelope,
     IdentityHeader, RotationHeader,
 };
-use wisy_protocol::PROTOCOL_VERSION;
+use wisy_protocol::SUPPORTED_EPOCH_VERSIONS;
 
 use crate::error::{EngineError, Result};
 use crate::types::{

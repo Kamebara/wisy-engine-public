@@ -37,7 +37,7 @@ use crate::info::{
     epoch_ref_key_info, fork_vote_domain, fork_withdrawal_domain, identity_domain,
     identity_record_id_domain, identity_rotation_domain,
 };
-use crate::policy::{Policy, RULES_VERSION_EXCLUSION, RULES_VERSION_ROTATING_GATE};
+use crate::policy::{Policy, RULES_VERSION_ROTATING_GATE};
 use crate::transition::Admission;
 use wisy_crypto::aead::{self, NONCE_LEN};
 use wisy_crypto::error::{CryptoError, Result};
@@ -225,7 +225,13 @@ pub struct DeviceBundleHeader<'a> {
     pub authority_version: Option<u16>,
 }
 
-/// The canonical bytes a protocol-5 epoch-bundle signature covers.
+/// The canonical bytes an epoch-bundle signature covers, under protocol 5 or 6.
+///
+/// ⚠⚠ **The domain head still reads `v5`, and it must.** A domain separates a *purpose* from every
+/// other purpose — it is not a version stamp — and the protocol version is written as the first field
+/// after it, injectively, so 5 and 6 already cannot collide. Bumping the head to `v6` would change the
+/// bytes under **every protocol-5 signature ever published**, which is the exact harm this whole
+/// correction is about. ⓘ The two shapes differ only in [`policy_transcript`]'s tail.
 ///
 /// ⓘ The policy is written **inline** rather than as a digest. The two digests above exist because
 /// their lists are large and variable; a policy is six small fixed fields, so a digest would add an
@@ -243,7 +249,7 @@ pub fn device_bundle_signing_transcript(h: &DeviceBundleHeader) -> Vec<u8> {
         .opt_text(h.previous_member_set_hash)
         .opt_text(h.previous_branch_id)
         .text(h.epoch_key_commitment);
-    let w = policy_transcript(w, h.policy)
+    let w = policy_transcript(w, h.policy, h.protocol_version)
         .text(h.device_wraps_digest)
         .text(h.device_claims_digest)
         .text(h.admissions_digest);
@@ -269,7 +275,7 @@ pub fn device_bundle_signing_transcript(h: &DeviceBundleHeader) -> Vec<u8> {
 /// transcript. ⓘ Not a downgrade surface: a policy cannot lower its own `rulesVersion`
 /// ([`crate::transition::Refusal::RulesVersionWentBackwards`]), so the shorter shape is reachable only
 /// by a channel that has always been on it.
-fn policy_transcript(w: Writer, p: &Policy) -> Writer {
+fn policy_transcript(w: Writer, p: &Policy, protocol_version: u16) -> Writer {
     let w = w
         .u64(p.rules_version as u64)
         .text(p.join.as_wire())
@@ -289,13 +295,15 @@ fn policy_transcript(w: Writer, p: &Policy) -> Writer {
         .opt_text(s.map(|s| s.code.iv.as_str()))
         .opt_text(s.map(|s| s.code.ciphertext.as_str()))
         .u64(s.map_or(0, |s| s.not_after));
-    // ⚡⚡ **The excluded set, and only from [`RULES_VERSION_EXCLUSION`]** (Q32/D3.1) — the same
-    // compatibility story as the three fields above, for the same reason: this list is what a
-    // signature has to cover for the denial to be durable, so appending it unconditionally would
-    // change the bytes under every signature already published. ⓘ Written as a **count then its
+    // ⚡⚡ **The excluded set, and only from [`crate::PROTOCOL_VERSION_EXCLUSION`]** (Q32/D3.1). This
+    // list is what a signature has to cover for a denial to be durable, so appending it changes the
+    // bytes under every signature — which is why the gate is the **protocol** version and not the
+    // rules version above it. ⛔ It was `rulesVersion` for one commit, and that left the outer version
+    // reading 5 while the transcript had moved: the published verifier then reported a valid record as
+    // `bad signature` instead of as a version it does not implement. ⓘ Written as a **count then its
     // elements**, because a list that ended where the transcript ended could be extended by whoever
     // hosts the record.
-    if p.rules_version < RULES_VERSION_EXCLUSION {
+    if protocol_version < crate::PROTOCOL_VERSION_EXCLUSION {
         return w;
     }
     w.texts(&p.excluded)

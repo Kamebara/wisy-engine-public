@@ -505,6 +505,7 @@ fn an_identity_this_engine_anchored_holds_in_every_channel() {
             previous_epoch_id: None,
             previous_member_set_hash: None,
             previous_branch_id: None,
+            previous_protocol_version: None,
             created_at: NOW,
             policy: default_policy(),
             members: vec![mm.clone(), forged, bm],

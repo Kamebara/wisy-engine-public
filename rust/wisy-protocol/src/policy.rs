@@ -63,7 +63,7 @@ pub const RULES_VERSION_FLOOR: u16 = 1;
 
 /// The highest `rulesVersion` this build implements. Above it the channel is asking for arithmetic
 /// this engine does not have **yet**, which is the same answer as not having it any more.
-pub const RULES_VERSION_CEILING: u16 = 3;
+pub const RULES_VERSION_CEILING: u16 = 2;
 
 /// The `rulesVersion` at which an `epoch-code` gate **rotates at every epoch** (D32.1j).
 ///
@@ -78,24 +78,25 @@ pub const RULES_VERSION_CEILING: u16 = 3;
 /// re-found it. See [`crate::transition::Refusal::GatePredatesTheRotation`].
 pub const RULES_VERSION_ROTATING_GATE: u16 = 2;
 
-/// The `rulesVersion` at which a channel's **exclusion set is a field of this policy** (Q32/D3.1).
-///
-/// ⚡⚡ **A registered successor and not a silent widening, for the reason [`RULES_VERSION_ROTATING_GATE`]
-/// was one.** The excluded set is covered by the signature, so writing it unconditionally would change
-/// the bytes under every signature already published. ⇒ the version that names the arithmetic decides
-/// the shape, [`Policy::excluded`] is outside the transcript below this version, and a channel that has
-/// never adopted it emits and verifies exactly the bytes it always did.
-///
-/// ⚠⚠ **A build that does not implement this refuses such a channel as unsupported, not as corrupt** —
-/// [`RULES_VERSION_CEILING`] is what makes *I do not have this arithmetic* an answer rather than an
-/// approximation, and it is why the whole change needs no dual read anywhere.
-///
-/// ⛔⛔ **Why the set had to move here at all.** D3 put it on the creator's channel record and left the
-/// *boundary* — which heights it governs — to the reader, which made **arrival order durable state**:
-/// two honest readers of the same signed records ended on different canonical heads because one
-/// refreshed a record a second before the other. A policy field has no boundary question: a candidate
-/// is judged by the set **it itself publishes**, which every reader reads off the same bytes.
-pub const RULES_VERSION_EXCLUSION: u16 = 3;
+// ⛔⛔ **There was a `RULES_VERSION_EXCLUSION = 3` here, and it was the wrong axis.** The excluded set
+// is *signed*, so adding it changes which bytes a signature covers — and that is
+// [`crate::PROTOCOL_VERSION`]'s question, not this one. Gating it on `rulesVersion` left the outer
+// version at 5, so the published verifier accepted the record as one of its own, could not reproduce
+// the transcript, and called it **`bad signature`** — a valid record reported as a forgery. It is
+// [`crate::PROTOCOL_VERSION_EXCLUSION`] now, and `tests/cross-version` measures the difference against
+// the real published artefact rather than asserting it.
+//
+// ⚡ **The two axes are kept apart by what they decide**, which is the only thing that stops them
+// becoming one question with two answers:
+//
+// | | decides | scope | moved by |
+// |---|---|---|---|
+// | [`crate::PROTOCOL_VERSION`] | **which bytes are signed** | one epoch record | a transcript change |
+// | `rulesVersion` | **which admission arithmetic runs** | the channel, monotonically | a rule change |
+//
+// ⚠ [`RULES_VERSION_ROTATING_GATE`] is the one place they overlap, and it is a historical fact rather
+// than a precedent: it is published, its records exist, and rewriting them is not on the table. From
+// protocol 6 onward a transcript change is a protocol version, always.
 
 /// How long a rotating gate stands: seven days from the instant of the epoch that minted it.
 ///

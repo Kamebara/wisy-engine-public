@@ -19,9 +19,17 @@ use super::*;
 /// `created_by` was entitled to mint this epoch, are decisions a trust layer makes with the previous
 /// epoch's member set — the engine has no opinion on either.
 ///
-/// Refuses any protocol version other than the current one. Versions 3 and 4 exist in pre-release data
-/// and sign different bytes; this build cannot reproduce them, and pretending otherwise would turn
-/// "cannot check" into "checked".
+/// Refuses any protocol version outside [`SUPPORTED_EPOCH_VERSIONS`]. Versions 3 and 4 exist in
+/// pre-release data and sign different bytes; this build cannot reproduce them, and pretending
+/// otherwise would turn "cannot check" into "checked".
+///
+/// ⛔⛔ **A set, not an equality, and that was a real fault rather than a refinement.** An equality
+/// here means the day a new version is minted is the day every record written before it becomes
+/// unreadable to this build — history is not rewritten, so a reader that only accepts *today's*
+/// version is a reader that loses the archive at every bump. ⚡ It is also the first check in this
+/// function, before the signature, so a shape this build has never been told is reported as
+/// [`EngineError::UnsupportedVersion`] and never as a forgery. See `tests/cross-version`, where the
+/// published verifier said `bad signature` about a perfectly valid record.
 ///
 /// ⚡⚡ **The coverage rule runs here as far as it can go offline, and no further.** Steps that need the
 /// network — did the member's cited identity record really list these keys — need what the *reader*
@@ -31,7 +39,7 @@ use super::*;
 /// ⓘ That ordering is deliberate — a client offline on a train refuses a malformed epoch instead of
 /// deferring the whole verdict.
 pub fn verify_epoch_bundle(bundle: &EngineBundle) -> Result<()> {
-    if bundle.protocol_version != PROTOCOL_VERSION {
+    if !SUPPORTED_EPOCH_VERSIONS.contains(&bundle.protocol_version) {
         return Err(EngineError::UnsupportedVersion(bundle.protocol_version));
     }
 
@@ -724,6 +732,9 @@ pub(super) fn view<'a>(
     admissions: &'a [Admission<'a>],
 ) -> EpochView<'a> {
     EpochView {
+        // ⚡ The bundle's own declared version, not this build's. It is what the signature was taken
+        // under, so it is what every version rule downstream has to be measured against.
+        protocol_version: bundle.protocol_version,
         channel_id: &bundle.channel_id,
         epoch_id: &bundle.epoch_id,
         epoch_number: bundle.epoch_number,

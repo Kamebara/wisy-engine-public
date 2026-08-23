@@ -445,6 +445,7 @@ fn provision_when(
             previous_epoch_id: None,
             previous_member_set_hash: None,
             previous_branch_id: None,
+            previous_protocol_version: None,
             created_at: at,
             policy: open_policy(),
             members,

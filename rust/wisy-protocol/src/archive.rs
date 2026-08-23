@@ -85,6 +85,16 @@ pub const VAULT_SEED_LEN: usize = wisy_crypto::hybrid::SEED_LEN;
 /// a future shape that genuinely cannot be read is simply never added.
 pub const READABLE_ARCHIVE_VERSIONS: &[u16] = &[5];
 
+/// The version this build **writes** onto a new archive entry.
+///
+/// ⛔⛔ **Its own constant, because it was [`crate::PROTOCOL_VERSION`] and that was the bug the test
+/// below predicted in so many words.** An archive entry's shape has nothing to do with an epoch
+/// policy transcript, so when the epoch version moved to 6 this stamped 6 onto an entry whose bytes
+/// had not changed at all — and every already-shipped reader, whose list says `[5]`, would have
+/// refused a backup it could read perfectly. ⇒ this number moves when *this* shape moves, and never
+/// because some other version did.
+pub const ARCHIVE_ENTRY_VERSION: u16 = 5;
+
 /// Bytes of an archive reference (128 bits → 22 Base64URL characters, like `channelRef`).
 const REF_LEN: usize = 16;
 
@@ -339,7 +349,7 @@ pub fn archive_epoch(
     };
 
     let header = ArchiveEntryHeader {
-        protocol_version: crate::PROTOCOL_VERSION,
+        protocol_version: ARCHIVE_ENTRY_VERSION,
         wrap: &wrap,
         archived_at,
     };
@@ -352,7 +362,7 @@ pub fn archive_epoch(
             epoch.epoch_number,
         ),
         entry: ArchiveEntry {
-            protocol_version: crate::PROTOCOL_VERSION,
+            protocol_version: ARCHIVE_ENTRY_VERSION,
             wrap,
             archived_at,
             signing_public: identity_signing.public_bytes(),

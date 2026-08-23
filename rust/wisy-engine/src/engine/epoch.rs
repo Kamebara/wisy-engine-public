@@ -96,6 +96,13 @@ impl Engine {
         };
         let policy = to_policy(&params.policy)?;
 
+        // ⚡⚡ **The version is derived from the policy and never chosen** — the lowest one that can
+        // carry these rules, floored at the predecessor's so a chain cannot walk back. ⇒ a channel
+        // that never excludes anybody stays on protocol 5 and stays readable by every client already
+        // shipped, and the height that first states a refusal is the height that crosses.
+        let protocol_version = wisy_protocol::protocol_version_for(&policy)
+            .max(params.previous_protocol_version.unwrap_or(0));
+
         // ⚡⚡ **The minter is held to the rule every reader will apply** (Q32/D3.1). A bundle whose own
         // signed rules refuse a member of its own signed set is one nobody accepts — so it is refused
         // *here*, before a root exists and before anything is published, rather than signed and left
@@ -103,6 +110,7 @@ impl Engine {
         // writes the exclusion and drops the member in the same mint, or it does not mint.
         wisy_protocol::exclusion::policy_and_membership_agree(
             &policy,
+            protocol_version,
             &member_set.iter().map(|m| m.did.clone()).collect::<Vec<_>>(),
         )
         .map_err(refused)?;
@@ -166,7 +174,7 @@ impl Engine {
         let admissions_digest = wire::admissions_digest(&to_admissions(&params.admissions)?);
 
         let header = DeviceBundleHeader {
-            protocol_version: PROTOCOL_VERSION,
+            protocol_version,
             channel_id: &params.channel.channel_id,
             epoch_id: &params.epoch_id,
             epoch_number: params.epoch_number,
@@ -220,7 +228,7 @@ impl Engine {
             // account signed the package naming it ([`wisy_protocol::delegation`]) — nothing is
             // borrowed and nothing is copied.
             signing_public_key: self.acting_public().to_vec(),
-            protocol_version: PROTOCOL_VERSION,
+            protocol_version,
             authority_version: self.declared_authority(),
         })
     }

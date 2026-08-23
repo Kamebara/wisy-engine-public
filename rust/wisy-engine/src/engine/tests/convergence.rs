@@ -293,11 +293,10 @@ fn old_history_crosses_into_the_new_rules_at_a_successor() {
     let cm = member_of(&mut carol, false);
     let readings = vec![reading_of(&alice, &am), reading_of(&carol, &cm)];
 
-    let old = EnginePolicy {
-        rules_version: wisy_protocol::policy::RULES_VERSION_EXCLUSION - 1,
-        excluded: Vec::new(),
-        ..open_policy()
-    };
+    // ⓘ No version is stated anywhere in this test. An empty exclusion derives protocol 5 and a
+    // non-empty one derives 6, so the crossing below is caused by the rule change itself — which is
+    // the only thing that should ever cause it.
+    let old = open_policy();
     let first = provision_under(&mut alice, 1, None, vec![am.clone()], old.clone());
     let second = provision_under(
         &mut carol,
@@ -324,6 +323,16 @@ fn old_history_crosses_into_the_new_rules_at_a_successor() {
     // ⓘ The old bundles are untouched by the field: it is outside their transcript, so their
     // signatures cover what they always covered.
     assert!(first.policy.excluded.is_empty());
+    // ⚡⚡ And the crossing is visible **on the record**, which is the whole repair: a client that
+    // does not implement 6 refuses from height 3 by name, and reads 1 and 2 exactly as before.
+    assert_eq!(
+        (
+            first.protocol_version,
+            second.protocol_version,
+            third.protocol_version
+        ),
+        (5, 5, 6)
+    );
 }
 
 /// **The property Q32 has to satisfy, stated once — and it is live.**

@@ -933,6 +933,19 @@ pub struct EngineProvisionParams {
     /// ⚠⚠ Bound into the epoch-key commitment, which is what closes a contested height: two rivals at
     /// height `N` otherwise commit over identical inputs.
     pub previous_branch_id: Option<String>,
+    /// The predecessor's declared protocol version, or `None` at genesis.
+    ///
+    /// ⚡⚡ **The one input a derived version cannot get from the policy.** An epoch's version is
+    /// [`wisy_protocol::protocol_version_for`] of its own policy — except that a version may never go
+    /// backwards, so the value actually signed is the **maximum** of that and this. ⛔ Without it,
+    /// lifting an exclusion would empty the list, derive protocol 5 from a channel already on 6, and
+    /// mint a record every reader refuses: `ALLOW AGAIN` would produce an unacceptable epoch every
+    /// time.
+    ///
+    /// ⓘ Optional so no existing caller breaks; absent means genesis, and a caller that omits it on a
+    /// protocol-6 channel gets a refusal from its own engine rather than a bad record on the wire.
+    #[serde(default)]
+    pub previous_protocol_version: Option<u16>,
     /// Creation timestamp (milliseconds since the Unix epoch). ⚠ Also the instant device liveness is
     /// judged at, which is why it is signed.
     pub created_at: u64,
