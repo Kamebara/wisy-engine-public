@@ -8,10 +8,10 @@
 //! ⓘ An integration test is compiled as its own crate, so nothing private is reachable here — the same
 //! view a downstream consumer has, rather than the module-internal one `src/tests.rs` has.
 
-use wisy_protocol::authz::{CoverageDomain, Predicate, Scope};
+use wisy_protocol::authz::{Predicate, Scope};
 use wisy_social::{
-    audience_verdict, current_audience_policy, verified_coverage, AudienceQuestion,
-    EffectiveAudience, Evidence, Verdict, VerifiedAuthority,
+    audience_verdict, current_audience_policy, AudienceQuestion, EffectiveAudience, Evidence,
+    Verdict, VerifiedAuthority,
 };
 
 mod fixtures;
@@ -69,44 +69,35 @@ fn a_consumer_can_walk_the_whole_honest_path() {
             now_ms: T0,
         })
     };
-    // 5. The founder signs a head over its membership collection, and the reader recomputes the
-    //    enumeration against it. ⓘ This is the whole of a coverage witness — nothing is published for
-    //    it, and nothing about it is a second authority statement ([[Q34]]).
-    let mut collection = space.clone();
-    collection.push("kind:membership".to_string());
-    let ids = vec![held.id().to_string()];
-    let proved = fixtures::head_of(&founder, &founder.line, 1, &collection, 1, None, &ids);
-    let complete =
-        verified_coverage(&proved, "membership", CoverageDomain::WholeCollection, &ids).unwrap();
-
     assert_eq!(
-        ask(&Evidence::about(READER)
-            .with(&held)
-            .unwrap()
-            .covered(&complete)),
+        ask(&Evidence::about(READER).with(&held).unwrap()),
         Verdict::Admitted
     );
 
-    // ⇒ and the honest negatives, so the `Admitted` above is not an API that says yes to everything.
-    //   ⚡⚡ These two are now **different answers**, which is [[Q36]]'s whole ruling: a reader holding a
-    //   coverage proof and finding nothing has a definitive `NotAdmitted`; a reader holding no proof
-    //   is `Undecided`, and an index that answered `[]` reaches only the second.
-    let empty_head = fixtures::head_of(&founder, &founder.line, 1, &collection, 1, None, &[]);
-    let surveyed_empty = verified_coverage(
-        &empty_head,
-        "membership",
-        CoverageDomain::WholeCollection,
-        &[],
-    )
-    .unwrap();
-    assert_eq!(
-        ask(&Evidence::about(READER).covered(&surveyed_empty)),
-        Verdict::NotAdmitted
-    );
+    // 5. ⇒ and the honest negative, so the `Admitted` above is not an API that says yes to everything.
     assert!(matches!(
         ask(&Evidence::about(READER)),
         Verdict::Undecided(_)
     ));
+
+    // ⛔⛔ **A definitive `NotAdmitted` is out of a consumer's reach here, and asserting that is the
+    //    point of this step rather than an omission.** It needs a `VerifiedCoverage`, which needs a
+    //    `ClaimFamily`, which is a statement about a *record layout* — *this collection holds every
+    //    claim of this kind and nothing else.* [[Q34]] has not named a record, so there is nothing for
+    //    a verifier to check and no public constructor exists.
+    //
+    //    ⚡⚡ The version this replaces handed the family's two fields — the kind and the coverage
+    //    domain — to the **caller**, and three attacks fell out of it (`src/tests.rs`): a trusted
+    //    issuer's head over an unrelated empty collection decided a membership leaf *no*; a reader
+    //    holding a head's committed **ids** and no record bodies earned the same; a survey of one
+    //    section answered about the Space above it. All three are false negatives about a real
+    //    authority, which is an authorisation bypass in the direction people forget to look.
+    //
+    //    ⓘ So the mechanism stays verified and exercised, and the product verdict cannot reach a *no*
+    //    from anything a caller declared. What is missing is the concrete record-family verifier, and
+    //    it is missing because the record it would verify does not exist yet.
+    let unreachable = std::any::type_name::<wisy_social::ClaimFamily>();
+    assert!(unreachable.ends_with("ClaimFamily"));
 
     // ⛔⛔ **And a stranger's claim cannot be put into this reader's evidence at all.** This is the
     //   assertion that found the fifth seam: the evaluator's `EvidenceClaim` carries kind, issuer and

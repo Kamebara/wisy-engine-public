@@ -81,6 +81,14 @@
 //! [`AuthzRefusal::RecoveryRequired`]: **not** an empty resource, and **not** a downgrade to whatever
 //! the old key last said.
 //!
+//! ⛔⛔ **And the carriage has to be continuous, which one hop is not.** An account at position 3 whose
+//! policy collection was carried `1 → 2` and then dropped at `2 → 3` has lost it. The first cut looked
+//! for a single [`crate::CarriedForward`] whose `from_seq` matched and stopped — so a statement two
+//! rotations stale, which the account's own second ceremony declined to hand on, read as its current
+//! word. ⇒ [`crate::carriage`] walks **every** adjacency to the current position: a gap is
+//! [`AuthzRefusal::RecoveryRequired`], and two checkpoints leaving one position disagreeing is
+//! [`AuthzRefusal::AmbiguousAuthority`] rather than whichever a repository listed first.
+//!
 //! ⓘ [`AuthzRefusal::SignerRetired`] is still what a *statement-level* producer answers
 //! ([`crate::verified_claim`]). What changed is the resolver, which is the place that can see a
 //! rotation at all.
@@ -235,15 +243,17 @@ pub fn current_audience_policy(
 ) -> Result<CurrentAudiencePolicy, AuthzRefusal> {
     // ⛔ The line has to be *this* authority's, and has to reach the key the Engine proved. Without
     // this a caller could hand in a thinner line and turn the account's own records into noise.
-    if !signers.iter().any(|s| {
-        s.did() == authority.did()
-            && s.signing_public() == authority.signing_public()
-            && s.is_current()
-    }) {
-        return Err(AuthzRefusal::MissingEvidence(
+    let current_seq = signers
+        .iter()
+        .find(|s| {
+            s.did() == authority.did()
+                && s.signing_public() == authority.signing_public()
+                && s.is_current()
+        })
+        .map(|s| s.identity_seq())
+        .ok_or(AuthzRefusal::MissingEvidence(
             "this authority's own proved identity line",
-        ));
-    }
+        ))?;
 
     // ⛔ Bound before compared, every one of them. Choosing a head among candidates that had not yet
     // been proved to be this authority's is the shape that broke the identity resolver.
@@ -263,24 +273,34 @@ pub fn current_audience_policy(
             // ⇒ A key this account really held and has since retired. [[Q39]]: it still speaks, and
             // only through a rotation the successor signed.
             Some(s) if !s.is_current() => {
-                match carried
-                    .iter()
-                    .find(|c| c.collection() == p.resource() && c.from_seq() == s.identity_seq())
-                {
-                    // ⛔⛔ Carried forward, and this very statement is inside the head that was
-                    // handed on. A backdated statement dies exactly here: its bytes are
+                // ⛔⛔ **Every** adjacency from this position to the current one, not the first hop
+                // that matches. An account at position 3 whose policy collection was carried `1 → 2`
+                // and then dropped at `2 → 3` has lost it, and a resolver that stopped at the first
+                // hop would hand back a statement two rotations stale as the account's current word.
+                match crate::coverage::carriage(
+                    carried,
+                    p.resource(),
+                    s.identity_seq(),
+                    current_seq,
+                ) {
+                    // ⛔⛔ Carried the whole way, and this very statement is inside **every** head that
+                    // was handed on. A backdated statement dies exactly here: its bytes are
                     // indistinguishable from an honest one's, and its **id** is not in a head the
-                    // successor already signed for.
-                    Some(c) if c.holds(p.id()) => {
+                    // successor already signed for. ⓘ Every hop rather than the first, so a policy
+                    // dropped at a later rotation stops being a candidate at that rotation.
+                    Ok(chain) if chain.iter().all(|c| c.holds(p.id())) => {
                         bound.push(HistoricallyVerifiedPolicy::of(authority, s, p)?)
                     }
                     // ⓘ Carried, and this statement was not in it — superseded within the rotation
                     // rather than a gap in the reader's view. Dropped, and the accepted head names
                     // what did survive, so nothing is silently lost.
-                    Some(_) => continue,
-                    // ⛔⛔ No verified rotation reaches this position. **Not** an absence of policy and
+                    Ok(_) => continue,
+                    // ⛔⛔ No unbroken carriage reaches this position. **Not** an absence of policy and
                     // **not** a downgrade to whatever the old key last said.
-                    None => recovery_required = true,
+                    Err(AuthzRefusal::RecoveryRequired) => recovery_required = true,
+                    // ⚠⚠ A contest between two checkpoints. Raised rather than flagged: there is no
+                    // reading of it under which some other policy is the honest answer.
+                    Err(other) => return Err(other),
                 }
             }
             Some(s) => bound.push(HistoricallyVerifiedPolicy::of(authority, s, p)?),

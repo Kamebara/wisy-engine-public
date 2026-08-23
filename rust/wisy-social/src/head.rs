@@ -38,10 +38,11 @@
 //! newest-wins here and no timestamp to lie about — the same rule, and the same direction, as
 //! [`crate::PolicyRevisionFloor`] and the Space authority floor.
 
-use wisy_engine::EngineCollectionHead;
+use wisy_engine::{EngineCollectionHead, VerifiedSigner};
 use wisy_protocol::authz::{AuthzRefusal, HeadRepresentation};
 
 use crate::authority::VerifiedAuthority;
+use crate::coverage::carriage;
 
 /// A head proved to be the authority's own, over a collection the authority governs.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -189,17 +190,41 @@ impl HeadObservation {
 /// Resolve the head in force from what a reader holds — the **only** producer of
 /// [`HeadObservation`].
 ///
-/// `carried` is every rotation this reader has verified, as [`crate::CarriedForward`] proves them.
-/// See this module's header for the first-sight rule, and [`crate::CarriedForward`] for what a retired
-/// key's head is worth.
+/// `signers` is the authority account's proved identity line, as [`wisy_engine::verified_signers`]
+/// returns it; `carried` is every rotation this reader has verified, as [`crate::CarriedForward`]
+/// proves them. See this module's header for the first-sight rule, and [`crate::carriage`] for what a
+/// retired key's head is worth.
+///
+/// ## ⛔⛔ The line is a parameter because *retired* has no meaning without it
+///
+/// A head carries the position that signed it. Whether that position is still the account's, and how
+/// many rotations lie between it and the current one, is a fact about the **account's line** — which
+/// this function cannot infer from a bag of heads. ⇒ it takes the line and refuses if the line is not
+/// this authority's, exactly as [`crate::current_audience_policy`] does.
 pub fn current_collection_head(
     authority: &VerifiedAuthority,
+    signers: &[VerifiedSigner],
     held: &[EngineCollectionHead],
     carried: &[crate::CarriedForward],
     floor: Option<&CollectionHeadFloor>,
 ) -> Result<HeadObservation, AuthzRefusal> {
+    // ⛔ The line has to be *this* authority's and has to reach the key the Engine proved, or a caller
+    // could hand in a thinner line and turn a rotated account's history into a current answer.
+    let current_seq = signers
+        .iter()
+        .find(|s| {
+            s.did() == authority.did()
+                && s.signing_public() == authority.signing_public()
+                && s.is_current()
+        })
+        .map(|s| s.identity_seq())
+        .ok_or(AuthzRefusal::MissingEvidence(
+            "this authority's own proved identity line",
+        ))?;
+
     let mut bound: Vec<VerifiedCollectionHead> = Vec::new();
     let mut recovery_required = false;
+    let mut superseded_by: Option<String> = None;
     for h in held {
         // ⓘ Somebody else's head over their own collection. Ignored rather than raised — the same
         // sentence as the policy resolver's, and for the same reason: raising it would let a stranger
@@ -208,23 +233,32 @@ pub fn current_collection_head(
             continue;
         }
         if !h.signer_is_current() {
-            // ⛔⛔ A retired key's head. It is in force only if a verified rotation carried **this**
-            // head forward by id — anything else is a statement the retired key could have written
-            // after it stopped being the account's key, which is byte-identical to one it wrote
-            // before.
-            match carried
-                .iter()
-                .find(|c| c.collection() == h.collection() && c.from_seq() == h.signer_seq())
-            {
-                Some(c) if c.head_id() == h.id() => {}
-                // ⛔⛔ A rotation this reader can see, which did **not** hand this collection on. Not
-                // an empty collection and not a missing record: the account's authority over it did
-                // not survive the rotation, and only a re-issue or a recovery mends that.
-                Some(_) => continue,
-                None => {
+            // ⛔⛔ A retired key's head. It is in force only if an **unbroken** carriage from the
+            // position that signed it to the position the account signs with now names **this** head
+            // at every hop. One hop is not continuity: a collection carried `1 → 2` and dropped at
+            // `2 → 3` is lost, and answering with it would be reading a two-rotations-old statement as
+            // the account's current word.
+            match carriage(carried, h.collection(), h.signer_seq(), current_seq) {
+                // ⛔⛔ A hop that handed a **different** head on. Named rather than dropped: the
+                // reader is not missing evidence in general, it is missing one specific record, and
+                // saying which is the difference between *fetch this* and *something is wrong*.
+                Ok(chain) => {
+                    if let Some(hop) = chain.iter().find(|c| c.head_id() != h.id()) {
+                        superseded_by.get_or_insert_with(|| hop.head_id().to_string());
+                        continue;
+                    }
+                }
+                // ⛔⛔ A gap or an omission in the carriage. Not an empty collection and not a missing
+                // record: the account's authority over it did not survive a rotation, and only a
+                // re-issue or a recovery mends that.
+                Err(AuthzRefusal::RecoveryRequired) => {
                     recovery_required = true;
                     continue;
                 }
+                // ⚠⚠ A contest between two checkpoints, or a chain that overshoots. Raised rather than
+                // flagged: unlike a gap, there is no reading of it under which some other head is the
+                // honest answer.
+                Err(other) => return Err(other),
             }
         }
         bound.push(VerifiedCollectionHead::of(authority, h)?);
@@ -232,10 +266,16 @@ pub fn current_collection_head(
 
     let first = match bound.first() {
         Some(first) => first,
-        // ⚠⚠ Order matters: *nothing carried it forward* is a different sentence from *I was given
-        // nothing*, and reporting the second when the first is true is how a rotation silently
-        // empties a collection.
+        // ⚠⚠ Order matters, and all three sentences are different: *nothing carried it forward*,
+        // *the rotation carried a head I have not got*, and *I was given nothing at all*. Reporting
+        // the last when either of the first two is true is how a rotation silently empties a
+        // collection.
         None if recovery_required => return Err(AuthzRefusal::RecoveryRequired),
+        None if superseded_by.is_some() => {
+            return Err(AuthzRefusal::Superseded {
+                by: superseded_by.expect("checked"),
+            })
+        }
         None => {
             return Err(AuthzRefusal::MissingEvidence(
                 "any head at all for this collection",

@@ -22,12 +22,27 @@
 //! is simultaneously why a registry can be written atomically and why a definitive negative about
 //! somebody else's records stays impossible. One fact, two consequences.
 //!
-//! ## ⛔ Why this is a type rather than a convention
+//! ## ⛔⛔ What this type proves, and the claim it used to make that was false
 //!
-//! An adapter handed `(record, head)` as two values writes them in two calls the first time one of
-//! them needs a retry. [`MutationPlan`] hands back **one** list, in order, with no accessor that
-//! yields the object write without the head write — so splitting them is a thing an adapter has to
-//! set out to do rather than a thing it does by accident.
+//! The first version of this file said the shape **guaranteed** atomicity, because there is no
+//! accessor yielding the object writes without the head write. That is not a guarantee.
+//! [`MutationPlan::writes`] returns a slice, and a slice can be indexed, filtered, truncated and sent
+//! in two calls. Nothing in Rust stops an adapter posting `&plan.writes()[..1]`.
+//!
+//! ⇒ the honest split, and both halves are needed:
+//!
+//! | | who establishes it |
+//! |---|---|
+//! | the batch is **well formed** — one repository, one collection, no id both written and removed, the head **last** | ⓘ this type, checked in [`mutation_plan`] and unrepresentable otherwise |
+//! | the batch is **submitted atomically** — one `applyWrites`, all of it or none | ⛔ the submission adapter, and **only** the adapter |
+//!
+//! ⚠⚠ **Atomic submission is required, not guaranteed.** There is no submission adapter in this
+//! workspace yet, so nothing here has ever exercised the second row — and writing that a type
+//! guarantees what only a caller can do is the same fault as a comment that claims to be a check.
+//!
+//! ⓘ An opaque batch that could not be subsetted was considered and is not reachable without taking
+//! [`MutationPlan::writes`] away, which is the one thing an adapter genuinely needs. ⇒ the residual is
+//! named here rather than hidden behind a shape that half works.
 //!
 //! ⓘ No NSID, no rkey, no serialisation. The plan names *what changes* and *in which repository*; the
 //! collection's wire names are [[Q34]]'s and are not settled.
@@ -69,9 +84,10 @@ pub enum Write {
 
 /// Every write one mutation needs, in one repository, in order.
 ///
-/// ⛔⛔ **There is no accessor that yields the object writes alone.** [`Self::writes`] is the whole
-/// list or nothing, which is what makes *both or neither* a property of the shape rather than of an
-/// adapter's discipline.
+/// ⚠⚠ **A well-formed batch that an adapter must submit atomically.** There is no accessor yielding
+/// the object writes on their own, which makes splitting them awkward — and awkward is not
+/// impossible. See the module header for the line between what this type proves and what only a
+/// single `applyWrites` call can.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MutationPlan {
     repository: String,
@@ -81,15 +97,20 @@ pub struct MutationPlan {
 impl MutationPlan {
     /// The repository every write in this plan belongs to.
     ///
-    /// ⚠⚠ **Singular, and that is the atomicity guarantee stated as a field.** A plan that spanned two
-    /// accounts would be unrepresentable here, which is exactly right: no commit spans two
-    /// repositories, so a type that could express one would be promising something the transport
-    /// cannot do.
+    /// ⚠⚠ **Singular, and this one really is structural.** A plan spanning two accounts is
+    /// unrepresentable here, which is exactly right: no commit spans two repositories, so a type that
+    /// could express one would be promising something the transport cannot do. ⓘ Note what it is
+    /// *not*: this says the batch belongs to one commit, not that one commit is what it gets.
     pub fn repository(&self) -> &str {
         &self.repository
     }
 
-    /// Every write, in order, to go into **one** commit.
+    /// Every write, in order, **to be submitted as one commit**.
+    ///
+    /// ⛔⛔ **The whole slice or the plan means nothing.** A caller that posts a prefix of this has
+    /// written objects with no head, or a head over objects that are not there — the very split the
+    /// plan exists to describe. Nothing in this signature can stop that; it is stated so an adapter
+    /// author reads it rather than infers it.
     pub fn writes(&self) -> &[Write] {
         &self.writes
     }

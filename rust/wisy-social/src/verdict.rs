@@ -25,6 +25,24 @@
 //! `(issuer, kind, domain)`, bound to a proved signer. ⓘ *I looked and found nothing* and *I could not
 //! look* are finally different sentences, because only the first can be proved.
 //!
+//! ## ⛔⛔ And the unit alone was still not enough — the caller was naming what it had surveyed
+//!
+//! The producer took the `kind` and the [`wisy_protocol::authz::CoverageDomain`] as **arguments**. So
+//! any signed head at all became a complete survey of whatever the caller said it was: an unrelated
+//! empty collection decided a membership leaf *no*, a list of committed ids with no record bodies
+//! earned the same, and a survey of one section answered about the Space above it. Three false
+//! negatives about real authorities.
+//!
+//! ⇒ those two fields belong to a [`crate::ClaimFamily`], which names the collection they are true
+//! of — and a family is a statement about a **record layout**, which is exactly what [[Q34]] has not
+//! ruled on. **There is therefore no public constructor**, no consumer can build a
+//! [`crate::VerifiedCoverage`], and no coverage-derived [`Verdict::NotAdmitted`] can reach a product
+//! today.
+//!
+//! ⓘ What still can: a [`Predicate::Account`] leaf, where the subject was **given** rather than
+//! fetched, so no survey exists to be forged. The variant stays for that, and for the concrete
+//! record-family verifier when there is a record to verify.
+//!
 //! ⚠⚠ **A `NotAdmitted` an outage can produce is worse than none at all**, and that has not changed —
 //! it is what the head, the recomputation and the domain marker are all for. An index that answered
 //! `[]` still reaches [`Verdict::Undecided`], because `[]` is not a commitment anybody signed.
@@ -61,6 +79,9 @@ pub enum Verdict {
     /// ⛔⛔ Reachable only through a [`crate::VerifiedCoverage`], or from a leaf that needs no survey
     /// at all ([`Predicate::Account`], where the subject was given rather than fetched). ⓘ A reader
     /// that simply saw no records reaches [`Verdict::Undecided`] and always will.
+    ///
+    /// ⚠⚠ **And the first of those two routes is closed today**, because a [`crate::VerifiedCoverage`]
+    /// needs a [`crate::ClaimFamily`] and no consumer can build one. See the module header.
     NotAdmitted,
     /// It could not be decided, and why.
     ///

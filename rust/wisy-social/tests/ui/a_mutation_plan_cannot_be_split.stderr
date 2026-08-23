@@ -1,5 +1,9 @@
-error[E0599]: no method named `object_writes` found for struct `MutationPlan` in the current scope
-  --> tests/ui/a_mutation_plan_cannot_be_split.rs:18:18
+error[E0451]: fields `repository` and `writes` of struct `MutationPlan` are private
+  --> tests/ui/a_mutation_plan_cannot_be_split.rs:15:9
    |
-18 |     let _ = plan.object_writes();
-   |                  ^^^^^^^^^^^^^ method not found in `MutationPlan`
+14 |     let _ = MutationPlan {
+   |             ------------ in this type
+15 |         repository: "did:plc:me".into(),
+   |         ^^^^^^^^^^ private field
+16 |         writes: Vec::new(),
+   |         ^^^^^^ private field

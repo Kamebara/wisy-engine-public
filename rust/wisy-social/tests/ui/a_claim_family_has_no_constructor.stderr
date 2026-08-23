@@ -1,0 +1,14 @@
+error[E0624]: associated function `declared` is private
+  --> tests/ui/a_claim_family_has_no_constructor.rs:15:26
+   |
+15 |       let _ = ClaimFamily::declared(
+   |                            ^^^^^^^^ private associated function
+   |
+  ::: src/coverage.rs
+   |
+   | /     pub(crate) fn declared(
+   | |         collection: Vec<String>,
+   | |         kind: impl Into<String>,
+   | |         domain: CoverageDomain,
+   | |     ) -> Self {
+   | |_____________- private associated function defined here

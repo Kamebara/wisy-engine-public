@@ -1,19 +1,18 @@
-//! An object write and its head write are **one list**, and there is no way to take half of it.
+//! A plan is **built**, never declared — and that is the whole of what this file proves.
 //!
-//! ⛔⛔ The design note said a head makes every mutation two things that can half-happen. It is false
-//! in one repository — but only because nothing offers an adapter the object writes on their own. An
-//! adapter handed `(records, head)` as two values writes them in two calls the first time one of them
-//! needs a retry.
+//! ⛔⛔ **The version this replaces asserted a guarantee that does not exist.** It also checked that no
+//! `object_writes()` accessor existed, and the prose around it said the shape therefore made a split
+//! impossible. It does not: `MutationPlan::writes` returns a slice, and a slice can be indexed,
+//! truncated and posted in two calls. Atomic submission is something the adapter does, not something
+//! the type enforces — so the compile-fail suite asserts only the part that really is structural.
 
 use wisy_social::MutationPlan;
 
 fn main() {
-    // ⛔ No constructor, so a plan cannot name a repository it does not write into.
+    // ⛔ No constructor, so a plan cannot name a repository it does not write into, skip the head, or
+    //    put two collections in one commit. That much the type does decide.
     let _ = MutationPlan {
         repository: "did:plc:me".into(),
         writes: Vec::new(),
     };
-    // ⛔ And no accessor yields the object writes without the head write.
-    let plan = Option::<MutationPlan>::None.unwrap();
-    let _ = plan.object_writes();
 }

@@ -10,17 +10,18 @@
 //! | a head shows its own successor exists | ⛔ **no**, and no field can — the answer comes from the reader's set ⇒ [[Q38]]'s automatic TOFU, and an API that says which of the two it is looking at |
 //! | a position field dates its own signature | ⛔ **no** — a retired key's post-rotation signature is byte-identical ⇒ [[Q39]]'s ceremony, signed by the one party that cannot be the retired key |
 //! | a survey of one kind earns a negative | ⛔ **wrong, not merely unearned** — a leaf names `(kind, issuer)` ⇒ [[Q36]]'s unit change, before the variant returned |
-//! | a head means a partial write | ⛔ **false** in one repository ⇒ [`MutationPlan`], one commit or none |
+//! | a head means a partial write | ⛔ **false** in one repository ⇒ a well-formed batch, submitted atomically by an adapter |
+//! | one verified carriage means the statement is current | ⛔ **no** — a collection carried `1 → 2` and dropped at `2 → 3` is lost ⇒ every adjacency, or [`AuthzRefusal::RecoveryRequired`] |
 
 use wisy_engine::verified_signers;
 use wisy_protocol::authz::{
-    check_head_artefact, evaluate, head_id, live_set_commitment, sign_head, sign_policy,
-    AcceptedHead, AuthzRefusal, CollectionHead, CoverageDomain, Evidence, HeadRepresentation,
-    Outcome, PolicyStatement, Predicate, Scope, AUTHZ_VERSION,
+    check_head_artefact, coverage_unit, evaluate, head_id, live_set_commitment, sign_head,
+    sign_policy, AcceptedHead, AuthzRefusal, CollectionHead, CoverageDomain, CoverageUnit,
+    Evidence, HeadRepresentation, Outcome, PolicyStatement, Predicate, Scope, AUTHZ_VERSION,
 };
 use wisy_social::{
-    carried_forward, current_collection_head, mutation_plan, verified_coverage, HeadObservation,
-    VerifiedAuthority, VerifiedCollectionHead, Write,
+    carried_forward, current_collection_head, mutation_plan, HeadObservation, VerifiedAuthority,
+    VerifiedCollectionHead, Write,
 };
 
 mod fixtures;
@@ -63,15 +64,18 @@ fn a_signed_head_cannot_show_that_its_own_successor_exists() {
         &[],
     );
 
+    let line = verified_signers(&founder.line).unwrap();
+
     // ⓘ First sight of revision 1: verified, and **not** established as fresh.
-    let first = current_collection_head(&authority, std::slice::from_ref(&one), &[], None).unwrap();
+    let first =
+        current_collection_head(&authority, &line, std::slice::from_ref(&one), &[], None).unwrap();
     assert!(matches!(first, HeadObservation::FirstSight { .. }));
     assert!(!first.is_established());
     assert_eq!(first.head().revision(), 1);
 
     // ⇒ the *same* record, beside its successor, is history. The answer came from the set.
     let informed =
-        current_collection_head(&authority, &[one.clone(), two.clone()], &[], None).unwrap();
+        current_collection_head(&authority, &line, &[one.clone(), two.clone()], &[], None).unwrap();
     assert_eq!(informed.head().revision(), 2);
     assert_ne!(first.head().revision(), informed.head().revision());
 
@@ -80,12 +84,18 @@ fn a_signed_head_cannot_show_that_its_own_successor_exists() {
     //   first sight has already happened.
     let floor = informed.head().floor();
     assert_eq!(
-        current_collection_head(&authority, std::slice::from_ref(&one), &[], Some(&floor))
-            .unwrap_err(),
+        current_collection_head(
+            &authority,
+            &line,
+            std::slice::from_ref(&one),
+            &[],
+            Some(&floor)
+        )
+        .unwrap_err(),
         AuthzRefusal::Superseded { by: "2".into() }
     );
     // ⓘ The control: at or above the floor, the reader is on established ground.
-    let again = current_collection_head(&authority, &[one, two], &[], Some(&floor)).unwrap();
+    let again = current_collection_head(&authority, &line, &[one, two], &[], Some(&floor)).unwrap();
     assert!(again.is_established());
 }
 
@@ -307,13 +317,18 @@ fn a_head_the_checkpoint_did_not_name_is_refused_rather_than_accepted() {
 #[test]
 fn a_collection_missing_from_the_checkpoint_needs_recovery_and_is_not_empty() {
     let founder = person(3, FOUNDER);
-    let (_, proof) = founder.founds();
-    let authority = VerifiedAuthority::of(&proof);
-    let carried_collection = proof.scope_path().to_vec();
+    let (genesis, first_proof) = founder.founds();
+    let carried_collection = first_proof.scope_path().to_vec();
     let mut forgotten = carried_collection.clone();
     forgotten.push("section:forgotten".to_string());
 
     let successor = fixtures::rotate(&founder, 77);
+    let held = fixtures::hands_over(&founder, &successor, first_proof.space_id());
+    let proof = wisy_engine::engine_space_authority(&genesis, &held, &successor.line, None)
+        .expect("a founder who handed over still governs their Space");
+    let authority = VerifiedAuthority::of(&proof);
+    let line = verified_signers(&successor.line).unwrap();
+
     let kept = fixtures::head_of(
         &founder,
         &successor.line,
@@ -341,14 +356,10 @@ fn a_collection_missing_from_the_checkpoint_needs_recovery_and_is_not_empty() {
 
     // ⇒ and the resolver says the same thing rather than answering *nothing here*.
     let carried = vec![carried_forward(&checkpoint, &kept, &[]).unwrap()];
-    let successor_authority = {
-        let (genesis, first) = (proof.clone(), proof.clone());
-        let _ = (genesis, first);
-        authority.clone()
-    };
     assert_eq!(
         current_collection_head(
-            &successor_authority,
+            &authority,
+            &line,
             std::slice::from_ref(&dropped),
             &carried,
             None
@@ -357,23 +368,264 @@ fn a_collection_missing_from_the_checkpoint_needs_recovery_and_is_not_empty() {
         AuthzRefusal::RecoveryRequired
     );
     // ⚡ The control: the carried collection reads.
-    assert!(current_collection_head(&authority, &[kept], &carried, None).is_ok());
+    assert!(current_collection_head(&authority, &line, &[kept], &carried, None).is_ok());
+}
+
+// ── 2b · one hop is not continuity ──────────────────────────────────────────────────────────────
+
+/// Two rotations of one account, and the Space authority that follows them.
+///
+/// ⇒ returns `(first, second, third, authority, line, space)`. ⓘ Every position is real: each key
+/// attests its successor's identity fingerprint and each successor signs its own identity record at
+/// the next position of one account's line. The Space is founded by the account **as it stands now**,
+/// so the founder question is settled and the only thing under test is the carriage.
+#[allow(clippy::type_complexity)]
+fn rotated_twice() -> (
+    fixtures::Person,
+    fixtures::Person,
+    fixtures::Person,
+    VerifiedAuthority,
+    Vec<wisy_engine::VerifiedSigner>,
+    Vec<String>,
+) {
+    let first = person(3, FOUNDER);
+    let second = fixtures::rotate(&first, 77);
+    let third = fixtures::rotate(&second, 91);
+    let line = verified_signers(&third.line).unwrap();
+    assert_eq!(line.len(), 3);
+    assert!(line[2].is_current());
+
+    let (_, proof) = third.founds();
+    let space = proof.scope_path().to_vec();
+    (
+        first,
+        second,
+        third,
+        VerifiedAuthority::of(&proof),
+        line,
+        space,
+    )
+}
+
+/// **A collection carried `1 → 2` and dropped at `2 → 3` is lost, and one hop used to hide that.**
+///
+/// ⛔⛔ Green on `05859af`. The resolver looked for a single [`carried_forward`] whose `from_seq`
+/// matched the head's signing position, found the `1 → 2` hop, and stopped — so a head signed **two
+/// rotations ago**, which the account's second rotation deliberately did not hand on, was returned as
+/// the collection's current authority. ⇒ every identity adjacency between the signing position and the
+/// current one has to be covered, and a gap is [`AuthzRefusal::RecoveryRequired`].
+#[test]
+fn a_carriage_that_stops_short_of_the_current_key_is_not_continuity() {
+    let (founder, second, third, authority, line, space) = rotated_twice();
+
+    let head = fixtures::head_of(&founder, &third.line, 1, &space, 1, None, &[]);
+    let first_hop = fixtures::checkpoint(
+        &founder,
+        &second,
+        &[AcceptedHead {
+            collection: space.clone(),
+            revision: 1,
+            head_id: head.id().to_string(),
+        }],
+    );
+    let carried = vec![carried_forward(&first_hop, &head, &[]).unwrap()];
+
+    // ⛔⛔ The second rotation carried nothing. The head is one verified hop from the position that
+    //    signed it and two rotations from the key the account uses now.
+    assert_eq!(
+        current_collection_head(
+            &authority,
+            &line,
+            std::slice::from_ref(&head),
+            &carried,
+            None
+        )
+        .unwrap_err(),
+        AuthzRefusal::RecoveryRequired
+    );
+}
+
+/// **The control, and the positive rule: carried at *every* adjacency, and it still reads.**
+#[test]
+fn a_head_carried_at_every_adjacency_survives_two_rotations() {
+    let (founder, second, third, authority, line, space) = rotated_twice();
+
+    let head = fixtures::head_of(&founder, &third.line, 1, &space, 1, None, &[]);
+    let accepted = |revision| {
+        vec![AcceptedHead {
+            collection: space.clone(),
+            revision,
+            head_id: head.id().to_string(),
+        }]
+    };
+    let carried = vec![
+        carried_forward(
+            &fixtures::checkpoint(&founder, &second, &accepted(1)),
+            &head,
+            &[],
+        )
+        .unwrap(),
+        carried_forward(
+            &fixtures::checkpoint(&second, &third, &accepted(1)),
+            &head,
+            &[],
+        )
+        .unwrap(),
+    ];
+
+    let resolved = current_collection_head(
+        &authority,
+        &line,
+        std::slice::from_ref(&head),
+        &carried,
+        None,
+    )
+    .expect("carried at every adjacency");
+    assert_eq!(resolved.head().revision(), 1);
+
+    // ⛔ And with the **middle** hop missing — the case a reader reaches when one checkpoint failed to
+    //   fetch — the answer is recovery-required and never *nothing here* or a stale current.
+    let only_last = vec![carried[1].clone()];
+    assert_eq!(
+        current_collection_head(
+            &authority,
+            &line,
+            std::slice::from_ref(&head),
+            &only_last,
+            None
+        )
+        .unwrap_err(),
+        AuthzRefusal::RecoveryRequired
+    );
+}
+
+/// **Two checkpoints leaving one position with different contents is a contest, not a preference.**
+///
+/// ⛔⛔ The listing-order fault, one layer along from the policy resolver's. Both carriages are
+/// genuinely dual-signed by the same two consecutive positions and they disagree about which head was
+/// handed on — nothing here picks a winner, in either order.
+#[test]
+fn two_carriages_leaving_one_position_are_a_contest_and_not_a_listing_order() {
+    let (founder, second, third, authority, line, space) = rotated_twice();
+
+    let mine = fixtures::head_of(&founder, &third.line, 1, &space, 1, None, &[]);
+    let rival = fixtures::head_of(&founder, &third.line, 1, &space, 2, Some(mine.id()), &[]);
+    let carry = |head: &wisy_engine::EngineCollectionHead, revision| {
+        carried_forward(
+            &fixtures::checkpoint(
+                &founder,
+                &second,
+                &[AcceptedHead {
+                    collection: space.clone(),
+                    revision,
+                    head_id: head.id().to_string(),
+                }],
+            ),
+            head,
+            &[],
+        )
+        .unwrap()
+    };
+    let a = carry(&mine, 1);
+    let b = carry(&rival, 2);
+
+    for carried in [vec![a.clone(), b.clone()], vec![b, a]] {
+        assert_eq!(
+            current_collection_head(
+                &authority,
+                &line,
+                std::slice::from_ref(&mine),
+                &carried,
+                None
+            )
+            .unwrap_err(),
+            AuthzRefusal::AmbiguousAuthority
+        );
+    }
+}
+
+/// **A carriage naming a *different* head answers `Superseded`, and never a generic missing.**
+///
+/// ⛔⛔ Green on `05859af`. The head was dropped on the floor and the resolver fell through to
+/// `MissingEvidence("any head at all for this collection")` — which is wrong twice over: the reader is
+/// not short of heads in general, it is short of **one named record**, and the account's own
+/// checkpoint says which. ⇒ the refusal names it, so a caller knows what to fetch.
+#[test]
+fn a_carriage_that_named_another_head_says_which_one() {
+    let founder = person(3, FOUNDER);
+    let (genesis, first_proof) = founder.founds();
+    let space = first_proof.scope_path().to_vec();
+    let successor = fixtures::rotate(&founder, 77);
+    let held = fixtures::hands_over(&founder, &successor, first_proof.space_id());
+    let proof =
+        wisy_engine::engine_space_authority(&genesis, &held, &successor.line, None).unwrap();
+    let authority = VerifiedAuthority::of(&proof);
+    let line = verified_signers(&successor.line).unwrap();
+
+    let stale = fixtures::head_of(&founder, &successor.line, 1, &space, 1, None, &[]);
+    let real = fixtures::head_of(
+        &founder,
+        &successor.line,
+        1,
+        &space,
+        2,
+        Some(stale.id()),
+        &[],
+    );
+    let checkpoint = fixtures::checkpoint(
+        &founder,
+        &successor,
+        &[AcceptedHead {
+            collection: space.clone(),
+            revision: 2,
+            head_id: real.id().to_string(),
+        }],
+    );
+    let carried = vec![carried_forward(&checkpoint, &real, &[]).unwrap()];
+
+    assert_eq!(
+        current_collection_head(
+            &authority,
+            &line,
+            std::slice::from_ref(&stale),
+            &carried,
+            None
+        )
+        .unwrap_err(),
+        AuthzRefusal::Superseded {
+            by: real.id().to_string()
+        }
+    );
+    // ⚡ The control: holding the head the rotation actually named, the collection reads — so the
+    //   refusal above is about the missing record and not about the rotation.
+    let resolved = current_collection_head(&authority, &line, &[stale, real], &carried, None)
+        .expect("the head the checkpoint handed on");
+    assert_eq!(resolved.head().revision(), 2);
 }
 
 // ── 3 · coverage is per (issuer, kind, domain) ──────────────────────────────────────────────────
 
-/// A coverage proof over a real signed head, owned by whichever account is named.
+/// A coverage unit over a real signed head, owned by whichever account is named.
+///
+/// ⚠⚠ **Mechanism, and deliberately so.** These five tests are about the *evaluator's* keying — that
+/// a unit answers a leaf naming its own `(issuer, kind, domain)` and no other. That is a property of
+/// `wisy_protocol::authz`, so they are asserted against `coverage_unit` and the protocol's `Evidence`.
+///
+/// ⛔⛔ The **authoritative** producer is `wisy_social::verified_coverage`, and it can no longer be
+/// reached from here at all: it needs a `ClaimFamily`, which has no public constructor, because a
+/// family is a statement about a record layout and [[Q34]] has not named one. The laundering attacks
+/// that motivated that boundary live in `src/tests.rs`, inside the crate, where a family exists.
 fn coverage_for(
     who: &fixtures::Person,
     authority: &VerifiedAuthority,
     kind: &str,
     domain: CoverageDomain,
     ids: &[String],
-) -> wisy_social::VerifiedCoverage {
+) -> CoverageUnit {
     let mut collection = authority.scope_path().to_vec();
     collection.push(format!("kind:{kind}"));
     let proved = fixtures::head_of(who, &who.line, 1, &collection, 1, None, ids);
-    verified_coverage(&proved, kind, domain, ids).unwrap()
+    coverage_unit(proved.checked(), kind, domain, ids).unwrap()
 }
 
 /// **A complete survey of one issuer says nothing about another — and the old shape said it anyway.**
@@ -402,7 +654,7 @@ fn one_issuers_complete_survey_is_not_the_audiences_complete_survey() {
         CoverageDomain::WholeCollection,
         &[],
     );
-    let evidence = Evidence::about("did:plc:subject").covered(complete_a.unit().clone());
+    let evidence = Evidence::about("did:plc:subject").covered(complete_a);
 
     // ⛔ The old build answered `NotSatisfied` here, about an issuer nobody had looked at.
     assert!(matches!(
@@ -430,17 +682,13 @@ fn a_coverage_proof_does_not_reach_a_kind_it_did_not_enumerate() {
         issuer: FOUNDER.into(),
         scope: Scope::new(space.clone(), Vec::<String>::new()),
     };
-    let evidence = Evidence::about("did:plc:subject").covered(
-        coverage_for(
-            &founder,
-            &authority,
-            "role",
-            CoverageDomain::WholeCollection,
-            &[],
-        )
-        .unit()
-        .clone(),
-    );
+    let evidence = Evidence::about("did:plc:subject").covered(coverage_for(
+        &founder,
+        &authority,
+        "role",
+        CoverageDomain::WholeCollection,
+        &[],
+    ));
 
     assert_eq!(evaluate(&leaf("role"), &evidence), Outcome::NotSatisfied);
     assert!(matches!(
@@ -469,7 +717,7 @@ fn a_narrow_coverage_proof_does_not_reach_a_wider_question() {
         CoverageDomain::Within(Scope::new(section.clone(), Vec::<String>::new())),
         &[],
     );
-    let evidence = Evidence::about("did:plc:subject").covered(narrow.unit().clone());
+    let evidence = Evidence::about("did:plc:subject").covered(narrow);
 
     let about_space = Predicate::Claim {
         kind: "role".into(),
@@ -511,13 +759,18 @@ fn an_incomplete_enumeration_cannot_become_a_coverage_proof() {
         vec!["a".to_string(), "b".to_string(), "d".to_string()],
     ] {
         assert!(matches!(
-            verified_coverage(&head, "role", CoverageDomain::WholeCollection, &short),
+            coverage_unit(
+                head.checked(),
+                "role",
+                CoverageDomain::WholeCollection,
+                &short
+            ),
             Err(AuthzRefusal::MissingEvidence(_))
         ));
     }
     // ⚡ The control, and it also proves the canonicalisation: a different order, with a duplicate.
-    assert!(verified_coverage(
-        &head,
+    assert!(coverage_unit(
+        head.checked(),
         "role",
         CoverageDomain::WholeCollection,
         &["c".into(), "a".into(), "b".into(), "c".into()]
@@ -543,17 +796,13 @@ fn a_definitive_negative_costs_one_issuer_under_all_of_and_every_issuer_under_an
     let branches = vec![leaf(FOUNDER, "k-a"), leaf(ISSUER_A, "k-b")];
 
     // Only the founder's `k-a` collection is proved.
-    let one = Evidence::about("did:plc:subject").covered(
-        coverage_for(
-            &founder,
-            &authority,
-            "k-a",
-            CoverageDomain::WholeCollection,
-            &[],
-        )
-        .unit()
-        .clone(),
-    );
+    let one = Evidence::about("did:plc:subject").covered(coverage_for(
+        &founder,
+        &authority,
+        "k-a",
+        CoverageDomain::WholeCollection,
+        &[],
+    ));
     assert_eq!(
         evaluate(&Predicate::AllOf(branches.clone()), &one),
         Outcome::NotSatisfied
@@ -565,17 +814,13 @@ fn a_definitive_negative_costs_one_issuer_under_all_of_and_every_issuer_under_an
 
     // ⇒ with both branches proved, `AnyOf` reaches a definitive no too.
     let issuer_a = person(4, ISSUER_A);
-    let both = one.covered(
-        coverage_for(
-            &issuer_a,
-            &authority,
-            "k-b",
-            CoverageDomain::WholeCollection,
-            &[],
-        )
-        .unit()
-        .clone(),
-    );
+    let both = one.covered(coverage_for(
+        &issuer_a,
+        &authority,
+        "k-b",
+        CoverageDomain::WholeCollection,
+        &[],
+    ));
     assert_eq!(
         evaluate(&Predicate::AnyOf(branches), &both),
         Outcome::NotSatisfied
@@ -584,12 +829,17 @@ fn a_definitive_negative_costs_one_issuer_under_all_of_and_every_issuer_under_an
 
 // ── 4 · one repository, one commit ──────────────────────────────────────────────────────────────
 
-/// **A mutation and its head are one plan, and the plan names one repository.**
+/// **A mutation and its head are one well-formed batch, and the plan names one repository.**
 ///
 /// ⚡ The design note said a head makes every mutation two things that can half-happen. It is false
 /// where both live in one repository — `applyWrites` posts a single `repo` and takes all the writes or
-/// none. ⓘ This is the shape that keeps an adapter from splitting them: there is no accessor that
-/// yields the object writes without the head write.
+/// none.
+///
+/// ⛔⛔ **What this test asserts, and the claim it stopped making.** The earlier version said the shape
+/// *guaranteed* atomicity because no accessor yields the object writes alone. It does not:
+/// `writes()` returns a slice, and the test below sends a prefix of one to prove it. ⇒ the type
+/// establishes that a batch is **well formed**; only a single `applyWrites` call establishes that it
+/// is submitted whole, and the second is the adapter's.
 #[test]
 fn an_object_and_its_head_are_one_plan_in_one_repository() {
     let collection = vec!["space:alpha".to_string()];
@@ -633,6 +883,14 @@ fn an_object_and_its_head_are_one_plan_in_one_repository() {
         mutation_plan(FOUNDER, &collection, &[], &[], &stranger).unwrap_err(),
         AuthzRefusal::WrongIssuer
     );
+
+    // ⛔⛔ **The residual, measured rather than described.** Nothing in this type stops an adapter
+    //    posting a prefix — which is objects with no head, the exact split the plan exists to
+    //    describe. It is one call away, and a comment claiming otherwise would be the same fault as a
+    //    comment that claims to be a check.
+    let split: Vec<_> = plan.writes().iter().take(2).cloned().collect();
+    assert_eq!(split.len(), 2);
+    assert!(!split.iter().any(|w| matches!(w, Write::Head { .. })));
 }
 
 // ── 5 · the collection head's own shape ─────────────────────────────────────────────────────────

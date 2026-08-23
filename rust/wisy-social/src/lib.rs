@@ -61,7 +61,9 @@ pub use artefact::{
     HistoricalStatement, VerifiedClaim, VerifiedGrant, VerifiedRevocation,
 };
 pub use authority::VerifiedAuthority;
-pub use coverage::{carried_forward, verified_coverage, CarriedForward, VerifiedCoverage};
+pub use coverage::{
+    carried_forward, verified_coverage, CarriedForward, ClaimFamily, VerifiedCoverage,
+};
 pub use head::{
     current_collection_head, CollectionHeadFloor, HeadObservation, VerifiedCollectionHead,
 };

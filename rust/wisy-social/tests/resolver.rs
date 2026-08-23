@@ -319,6 +319,78 @@ fn a_checkpoint_the_successor_signed_lets_a_rotated_space_read_again() {
     }
 }
 
+/// **Old verdict: `Ok(revision 1)` — a policy the account's *second* rotation dropped still decided.**
+///
+/// ⛔⛔ The resolver matched a single carriage by `from_seq` and stopped. So an account at position 3
+/// whose policy collection was carried `1 → 2` and then **not** carried at `2 → 3` still had its
+/// position-1 policy read as a live candidate: one verified hop, two rotations of distance, and the
+/// account's own second ceremony saying nothing about it.
+///
+/// ⇒ the carriage has to be continuous from the signing position to the current one. A gap is
+/// [`AuthzRefusal::RecoveryRequired`], and it is the same sentence at one hop or at ten.
+#[test]
+fn a_policy_carried_one_hop_of_two_rotations_is_not_current() {
+    let first = person(7, FOUNDER);
+    let second = fixtures::rotate(&first, 77);
+    let third = fixtures::rotate(&second, 91);
+    let signers = wisy_engine::verified_signers(&third.line).expect("the whole line resolves");
+    assert_eq!(signers.len(), 3);
+
+    // ⓘ The Space is founded by the account as it stands now, so the founder question is settled and
+    //   the only thing under test is the carriage.
+    let (_, proof) = third.founds();
+    let authority = VerifiedAuthority::of(&proof);
+    let space = authority.scope_path().to_vec();
+
+    // Revision 1, signed at position 1, and carried by the first rotation only.
+    let old = policy_at(first.keypair(), FOUNDER, &space, 1, &Predicate::Anyone);
+    let ids = vec![old.id().to_string()];
+    let head = fixtures::head_of(&first, &third.line, 1, &space, 1, None, &ids);
+    let accepted = || {
+        vec![AcceptedHead {
+            collection: space.clone(),
+            revision: 1,
+            head_id: head.id().to_string(),
+        }]
+    };
+    let hop_one = carried_forward(
+        &fixtures::checkpoint(&first, &second, &accepted()),
+        &head,
+        &ids,
+    )
+    .expect("the first rotation handed it on");
+
+    assert_eq!(
+        current_audience_policy(
+            &authority,
+            &signers,
+            std::slice::from_ref(&old),
+            std::slice::from_ref(&hop_one),
+            None
+        )
+        .unwrap_err(),
+        AuthzRefusal::RecoveryRequired
+    );
+
+    // ⚡ The control: with the **second** rotation carrying it too, the same policy reads. So the
+    //   refusal above is the missing adjacency and nothing else.
+    let hop_two = carried_forward(
+        &fixtures::checkpoint(&second, &third, &accepted()),
+        &head,
+        &ids,
+    )
+    .expect("the second rotation handed it on as well");
+    let resolved = current_audience_policy(
+        &authority,
+        &signers,
+        std::slice::from_ref(&old),
+        &[hop_one, hop_two],
+        None,
+    )
+    .expect("carried at every adjacency");
+    assert_eq!(resolved.revision(), 1);
+}
+
 /// **A statement the retired key signs *after* the rotation cannot get inside the checkpoint.**
 ///
 /// ⛔⛔ This is where backdating dies, and it is worth being precise about why. The forged policy's

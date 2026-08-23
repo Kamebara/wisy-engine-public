@@ -127,14 +127,46 @@ fn coverage(
     founder: &Person,
     a: &VerifiedAuthority,
     kind: &str,
-    ids: &[String],
+    bodies: &[&VerifiedClaim],
 ) -> VerifiedCoverage {
+    let family = family_of(a, kind, CoverageDomain::WholeCollection);
+    let head = head_over(founder, family.collection(), bodies);
+    verified_coverage(&family, &head, bodies)
+        .expect("an enumeration of bodies matching the head it was computed from")
+}
+
+/// The family a test needs — ⛔ crate-internal, and that is the whole of the coverage boundary: a
+/// consumer outside this crate cannot name what a collection holds, so it cannot earn a negative.
+fn family_of(a: &VerifiedAuthority, kind: &str, domain: CoverageDomain) -> ClaimFamily {
     let mut collection = a.scope_path().to_vec();
     collection.push(format!("kind:{kind}"));
+    ClaimFamily::declared(collection, kind, domain)
+}
+
+/// A real signed head over `collection`, committing to exactly the derived ids of `bodies`.
+fn head_over(
+    founder: &Person,
+    collection: &[String],
+    bodies: &[&VerifiedClaim],
+) -> wisy_engine::EngineCollectionHead {
+    let ids: Vec<String> = bodies.iter().map(|b| b.id().to_string()).collect();
+    head_committing_to(founder, collection, &ids)
+}
+
+/// A real signed head over `collection`, committing to whatever ids it is handed.
+///
+/// ⚠ Separate from [`head_over`] on purpose: the laundering attacks need a head whose commitment and
+/// the bodies a caller holds **disagree**, which is the case the honest fixture cannot produce.
+fn head_committing_to(
+    founder: &Person,
+    collection: &[String],
+    ids: &[String],
+) -> wisy_engine::EngineCollectionHead {
     let root = live_set_commitment(ids);
     let mut canonical: Vec<&str> = ids.iter().map(String::as_str).collect();
     canonical.sort_unstable();
     canonical.dedup();
+    let collection = collection.to_vec();
     let signer = founder.signer();
     let h = CollectionHead {
         v: AUTHZ_VERSION,
@@ -151,13 +183,7 @@ fn coverage(
     };
     let sig = sign_head(founder.keypair(), &h);
     let signers = wisy_engine::verified_signers(&founder.line).expect("a line resolves");
-    let proved =
-        wisy_engine::engine_collection_head(&h, &sig, &signers).expect("the founder's own");
-    // ⓘ The authority is still walked, so this fixture is not shorter than the real path — it is used
-    //   to pick the collection the head sits under.
-    let _ = a;
-    verified_coverage(&proved, kind, CoverageDomain::WholeCollection, ids)
-        .expect("an enumeration matching the head it was computed from")
+    wisy_engine::engine_collection_head(&h, &sig, &signers).expect("the founder's own")
 }
 
 /// A claim about [`READER`], issued and signed by `who`, proved against their own signer.
@@ -200,6 +226,201 @@ fn evidence(claims: Vec<VerifiedClaim>, surveyed: Vec<&str>) -> Evidence {
         e = e.covered(&coverage(&founder, &a, kind, &[]));
     }
     e
+}
+
+// ── coverage laundering ─────────────────────────────────────────────────────────────────────────
+
+/// **A trusted issuer's head over some *other* collection is not a survey of this one.**
+///
+/// ⛔⛔ Green on `05859af`, and it is a false-negative authority bypass. The producer took the `kind`
+/// and the [`CoverageDomain`] from the **caller**, so any signed head at all — including an empty one
+/// the issuer keeps for something else entirely — became *I enumerated their membership records and
+/// there are none*, and a membership leaf was decided `NotAdmitted`.
+///
+/// ⇒ the family names the collection, and the head must be over **that** collection.
+#[test]
+fn a_head_over_another_collection_is_not_a_survey_of_this_one() {
+    let (a, founder, _) = authority();
+    let membership = family_of(&a, "membership", CoverageDomain::WholeCollection);
+
+    // The issuer's real head, empty and honestly signed — over a collection that is not membership's.
+    let mut elsewhere = a.scope_path().to_vec();
+    elsewhere.push("kind:something-else".to_string());
+    let unrelated = head_committing_to(&founder, &elsewhere, &[]);
+
+    // ⛔⛔ **Measured, not described.** This is the call the old producer made, and it still succeeds
+    //    at the mechanism layer — where it is honest, because a `CoverageUnit` down there is not
+    //    authority evidence. What changed is that it can no longer become one.
+    let laundered = wisy_protocol::authz::coverage_unit(
+        unrelated.checked(),
+        "membership",
+        CoverageDomain::WholeCollection,
+        &[],
+    )
+    .expect("the mechanism still builds it, and that was the whole attack");
+    assert_eq!(laundered.issuer(), FOUNDER);
+    assert_eq!(laundered.kind(), "membership");
+
+    assert_eq!(
+        verified_coverage(&membership, &unrelated, &[]).unwrap_err(),
+        AuthzRefusal::ScopeNotNarrowed
+    );
+
+    // ⚡ The control: the issuer's own membership collection, genuinely empty, does earn the negative —
+    //   so the test above is not passing because coverage stopped working.
+    let real = head_committing_to(&founder, membership.collection(), &[]);
+    assert!(verified_coverage(&membership, &real, &[]).is_ok());
+}
+
+/// **Knowing the ids is not holding the records.**
+///
+/// ⛔⛔ The old producer took `enumerated: &[String]`, so a reader that had seen a head and could read
+/// its committed id list — which is public for a public head — reconstructed the commitment without
+/// fetching a single record body. It never established *what* any of those statements said, only how
+/// many there were, and that was enough for a definitive negative.
+///
+/// ⇒ the enumeration is derived from **proved bodies**, so a record a reader cannot fetch or cannot
+/// verify leaves the set short, and short is refused.
+#[test]
+fn the_ids_a_head_commits_to_are_not_the_records_it_commits_to() {
+    let (a, founder, space) = authority();
+    let membership = family_of(&a, "membership", CoverageDomain::WholeCollection);
+    let scope = Scope::new(space, Vec::<String>::new());
+
+    // ⓘ Two different subjects, so these really are two records. A derived id is a function of the
+    //   statement, so the same claim about the same person twice is **one** id — correct, and it would
+    //   make the short-by-one case below measure nothing.
+    let one = claim_held(&founder, "membership", scope.clone());
+    let two = claim_about(&founder, "membership", "did:plc:other-member", scope)
+        .expect("an account's own claim verifies");
+    assert_ne!(one.id(), two.id());
+    let ids = vec![one.id().to_string(), two.id().to_string()];
+    let head = head_committing_to(&founder, membership.collection(), &ids);
+
+    // ⛔⛔ **Measured.** The old producer took the id list, and the id list alone is what an index
+    //    listing hands a reader — no record body, nothing established about what any of the two
+    //    statements says. It still builds at the mechanism layer, and it no longer reaches a verdict.
+    assert!(wisy_protocol::authz::coverage_unit(
+        head.checked(),
+        "membership",
+        CoverageDomain::WholeCollection,
+        &ids
+    )
+    .is_ok());
+
+    // ⛔ Every id, no bodies at all — which is exactly what an index listing gives a reader.
+    assert!(matches!(
+        verified_coverage(&membership, &head, &[]),
+        Err(AuthzRefusal::MissingEvidence(_))
+    ));
+    // ⛔ And one body short, which is the case a reader reaches when a record fails to verify.
+    assert!(matches!(
+        verified_coverage(&membership, &head, &[&one]),
+        Err(AuthzRefusal::MissingEvidence(_))
+    ));
+    // ⚡ The control: with both bodies proved, the survey stands.
+    assert!(verified_coverage(&membership, &head, &[&one, &two]).is_ok());
+
+    // ⛔⛔ And a body from another issuer cannot pad the count out — the collection is the head
+    //    owner's own statements, and a stranger's record in it is two collections being mixed.
+    let stranger = person(44, "did:plc:stranger");
+    let theirs = claim_about(
+        &stranger,
+        "membership",
+        READER,
+        Scope::new(a.scope_path().to_vec(), Vec::<String>::new()),
+    )
+    .expect("an account's own claim verifies");
+    assert_eq!(
+        verified_coverage(&membership, &head, &[&one, &theirs]).unwrap_err(),
+        AuthzRefusal::WrongIssuer
+    );
+}
+
+/// **A narrow collection cannot be declared a wide proof, and a body of another kind cannot join it.**
+///
+/// ⛔⛔ `WholeCollection` is a statement about a **record layout**: *this issuer files every claim of
+/// this kind here and nowhere else.* It was a value the caller passed, so a survey of one section
+/// answered about the Space above it. ⇒ it belongs to the family, and a family is not something a
+/// consumer of this crate can build at all until [[Q34]] names the records.
+#[test]
+fn the_reach_of_a_survey_belongs_to_the_family_and_not_to_the_caller() {
+    let (a, founder, space) = authority();
+    let mut section = space.clone();
+    section.push("section:x".to_string());
+
+    // The same collection, read under two different families. The **family** decides what it means.
+    let narrow = ClaimFamily::declared(
+        family_of(&a, "membership", CoverageDomain::WholeCollection)
+            .collection()
+            .to_vec(),
+        "membership",
+        CoverageDomain::Within(Scope::new(section.clone(), Vec::<String>::new())),
+    );
+    let head = head_committing_to(&founder, narrow.collection(), &[]);
+    let proof = verified_coverage(&narrow, &head, &[]).expect("its own collection, enumerated");
+
+    let leaf = |at: &[String]| Predicate::Claim {
+        kind: "membership".into(),
+        issuer: FOUNDER.into(),
+        scope: Scope::new(at.to_vec(), Vec::<String>::new()),
+    };
+    let ev = Evidence::about(READER).covered(&proof);
+    let bound = |p: &Predicate| {
+        let resolved = bind(&a, &policy_of(founder.keypair(), FOUNDER, &section, p)).unwrap();
+        audience_verdict(&AudienceQuestion {
+            audience: &EffectiveAudience::from(&resolved),
+            resource: &section,
+            evidence: &ev,
+            now_ms: T0,
+        })
+    };
+    // ⛔ The wider question is undecided — the survey never looked where it points.
+    assert!(matches!(bound(&leaf(&space)), Verdict::Undecided(_)));
+    // ⚡ The control: inside the domain the family named, the same proof decides.
+    assert_eq!(bound(&leaf(&section)), Verdict::NotAdmitted);
+
+    // ⛔⛔ And a body of the wrong kind cannot be counted into this family's collection.
+    let other = claim_held(
+        &founder,
+        "entitlement",
+        Scope::new(section.clone(), Vec::<String>::new()),
+    );
+    let padded = head_committing_to(&founder, narrow.collection(), &[other.id().to_string()]);
+    assert_eq!(
+        verified_coverage(&narrow, &padded, &[&other]).unwrap_err(),
+        AuthzRefusal::ScopeNotNarrowed
+    );
+}
+
+/// **A definitive negative cannot be reached from outside this crate at all, today.**
+///
+/// ⚡⚡ The honest state of the ruling, asserted rather than described. `kind` and `domain` are the
+/// family's, a family names a record layout, and [[Q34]] has not named one — so
+/// [`ClaimFamily::declared`] is crate-internal, no consumer can build a [`VerifiedCoverage`], and no
+/// coverage-derived [`Verdict::NotAdmitted`] can reach a product. ⓘ The mechanism is intact and
+/// exercised above: verified, and not authoritative, which is what was asked for.
+#[test]
+fn no_public_constructor_reaches_a_claim_family() {
+    let source = include_str!("coverage.rs");
+    let code = code_only(source, "//");
+    assert!(
+        code.contains("pub(crate) fn declared("),
+        "the only producer of a ClaimFamily must stay crate-internal"
+    );
+    // ⛔ And nothing else in the crate hands one out either.
+    for file in [
+        include_str!("lib.rs"),
+        include_str!("artefact.rs"),
+        include_str!("head.rs"),
+        include_str!("policy.rs"),
+        include_str!("verdict.rs"),
+    ] {
+        assert!(
+            !code_only(file, "//").contains("pub fn declared"),
+            "a public route to a ClaimFamily appeared"
+        );
+    }
 }
 
 // ── the boundary ────────────────────────────────────────────────────────────────────────────────

@@ -96,6 +96,9 @@ pub fn rotate(person: &Person, byte: u8) -> Person {
         .engine
         .attest_successor(&fp, AT)
         .expect("the live key attests its successor");
+    // ⓘ Derived from the line rather than pinned at 2, so a test can rotate an account more than once
+    //   — which is the whole of the multi-rotation carriage rule.
+    let next = person.line.len() as u64 + 1;
     let rotated = successor
         .engine
         .sign_rotated_identity_record(
@@ -104,7 +107,7 @@ pub fn rotate(person: &Person, byte: u8) -> Person {
             AT,
             rotation,
             EngineDeviceList {
-                identity_seq: 2,
+                identity_seq: next,
                 keys: Vec::new(),
                 key_version: None,
             },
@@ -189,6 +192,9 @@ pub fn head_of(
 ///
 /// ⚡ Both halves for real: the retiring key signs the handover, and the successor signs over the
 /// retiring signature. Neither alone reaches [`wisy_engine::verify_rotation_checkpoint`].
+///
+/// ⓘ The two positions come from `to`'s line length rather than being pinned at 1 and 2, so an account
+/// that has rotated twice mints its second checkpoint the same way it minted its first.
 pub fn checkpoint(
     from: &Person,
     to: &Person,
@@ -202,7 +208,8 @@ pub fn checkpoint(
             .expect("that position is in the line")
             .clone()
     };
-    let (old, new) = (at(1), at(2));
+    let latest = to.line.len() as u64;
+    let (old, new) = (at(latest - 1), at(latest));
     let c = SuccessionCheckpoint {
         v: AUTHZ_VERSION,
         account: &to.did,

@@ -39,9 +39,17 @@
 //! statement's own derived id is inside the head that checkpoint names. Two halves, and the second is
 //! not decoration: without it, the checkpoint would carry a collection rather than its contents, and a
 //! retired key could add to that collection afterwards.
+//!
+//! ⛔⛔ **One hop is not continuity.** A carriage proves what position *N* handed to position *N+1*. An
+//! account at position 3 whose collection was carried `1 → 2` and then dropped at `2 → 3` has **lost**
+//! it, and a resolver that found the first hop and stopped would treat a head signed two rotations ago
+//! as current authority. ⇒ [`carriage`] walks every adjacency from the signing position to the current
+//! one and refuses a gap, an omission or a rival.
 
 use wisy_engine::{EngineCollectionHead, VerifiedRotationCheckpoint};
-use wisy_protocol::authz::{coverage_unit, AuthzRefusal, CoverageDomain, CoverageUnit};
+use wisy_protocol::authz::{AuthzRefusal, CoverageDomain, CoverageUnit};
+
+use crate::artefact::VerifiedClaim;
 
 /// A proof that one issuer's collection of one kind was enumerated to the end, within a stated domain.
 ///
@@ -71,35 +79,149 @@ impl VerifiedCoverage {
     }
 }
 
-/// Build a coverage witness from a head this reader proved and the ids it actually enumerated.
+/// What a collection **is** — the fact a caller must not be allowed to assert about somebody else's
+/// records.
+///
+/// ## ⛔⛔ The laundering this closes, and it was live on `05859af`
+///
+/// The producer used to be `verified_coverage(head, kind, domain, ids)`: a signed head, plus a `kind`
+/// and a [`CoverageDomain`] the **caller chose**. Three attacks fell straight out of that, and all
+/// three earned a definitive negative — a false *no* about a real authority, which is an authorisation
+/// bypass in the direction people forget to look:
+///
+/// | | |
+/// |---|---|
+/// | a trusted issuer's head over a **different, empty** collection, declared `kind = membership` | the leaf is decided *no*, and the issuer never filed membership there at all |
+/// | the caller holds every committed **id** and no record **bodies** | ids alone say a set has five members, not what any of them says |
+/// | a head over one section, declared `WholeCollection` | a narrow survey answering a question about everything above it |
+///
+/// ⇒ `kind` and `domain` are **fields of the family**, and a family names the collection it is filed
+/// in. Nothing a caller passes to [`verified_coverage`] decides what the records mean.
+///
+/// ## ⛔⛔ There is no public constructor, and that is the honest state of [[Q34]]
+///
+/// A family is a statement about a **record layout**: *this collection holds this claim kind, and it
+/// holds all of them.* That is exactly what Q34 has not ruled on — no NSID, no record name, no filing
+/// rule. So there is nothing here for a verifier to check, and inventing one would be the caller's
+/// word wearing a type's name.
+///
+/// ⇒ until a concrete record-family verifier exists, **no `ClaimFamily` can be built outside this
+/// crate**, so no [`VerifiedCoverage`] can, so no coverage-derived
+/// [`NotAdmitted`](crate::Verdict::NotAdmitted) can reach a product. ⓘ The mechanism stays, verified
+/// and reachable in tests, which is what the ruling asked for: a verified-but-not-authoritative
+/// surface rather than a deleted one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClaimFamily {
+    collection: Vec<String>,
+    kind: String,
+    domain: CoverageDomain,
+}
+
+impl ClaimFamily {
+    /// The collection this family is filed in — compared against the head, never assumed.
+    pub fn collection(&self) -> &[String] {
+        &self.collection
+    }
+    /// The claim kind it holds.
+    pub fn kind(&self) -> &str {
+        &self.kind
+    }
+    /// How far a complete enumeration of it reaches.
+    pub fn domain(&self) -> &CoverageDomain {
+        &self.domain
+    }
+
+    /// ⛔ Crate-internal, and it stays that way until a record family is named and verified. ⓘ The
+    /// eventual public shape is one named function per family (`space_membership_family(space)`), each
+    /// carrying the filing rule its records actually follow — never a free constructor.
+    ///
+    /// ⚠⚠ **Unused outside `cfg(test)`, and that is the state rather than an oversight.** The `allow`
+    /// is scoped to `not(test)` so the day a real family lands the compiler stops carrying it.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn declared(
+        collection: Vec<String>,
+        kind: impl Into<String>,
+        domain: CoverageDomain,
+    ) -> Self {
+        ClaimFamily {
+            collection,
+            kind: kind.into(),
+            domain,
+        }
+    }
+}
+
+/// Build a coverage witness from a **family**, a head this reader proved, and the record **bodies**
+/// it enumerated.
 ///
 /// ## ⚡⚡ Why this takes an Engine-proved head and not a [`VerifiedCollectionHead`]
 ///
-/// A [`VerifiedCollectionHead`] is bound to the **Space authority**, which is right for the
-/// authority's own collections and wrong here. A policy leaf names *whichever issuer's word counts*,
-/// and that issuer is usually not the Space's founder — so a coverage proof about them is over
-/// **their own** repository. What has to be established is that the head's owner really is that
-/// account, which is precisely what [`wisy_engine::engine_collection_head`] proves and nothing else
-/// does.
+/// A [`VerifiedCollectionHead`](crate::VerifiedCollectionHead) is bound to the **Space authority**,
+/// which is right for the authority's own collections and wrong here. A policy leaf names *whichever
+/// issuer's word counts*, and that issuer is usually not the Space's founder — so a coverage proof
+/// about them is over **their own** repository. What has to be established is that the head's owner
+/// really is that account, which is precisely what [`wisy_engine::engine_collection_head`] proves.
 ///
-/// ⛔ Refused, never weakened, when the enumeration and the head's commitment or count disagree. A
-/// witness that is *nearly* complete is exactly the thing that must not earn a definitive negative.
+/// ## ⛔⛔ Bodies, not ids
 ///
-/// ⛔⛔ And refused when the head was signed by a key its account has retired. [[Q39]] applies here
-/// exactly as it does to a policy: a retired key's head is in force only through a rotation the
-/// successor signed, and that path is [`carried_forward`] rather than this one — otherwise a rotated
-/// account's stale head would keep earning definitive negatives for ever.
+/// The enumeration is recomputed from the **derived ids of proved records**, so a reader that holds a
+/// head and a list of id strings earns nothing. That is not pedantry: a `VerifiedClaim` has already
+/// been shape-checked, signature-checked, bound to a proved current signer, and checked for
+/// withdrawal — and only that establishes *what is in the collection* rather than *how many things
+/// are*. ⓘ It is also what makes the count check meaningful: a body a reader cannot fetch or cannot
+/// verify leaves the enumeration short, and short is refused.
+///
+/// ⛔ Five refusals, each a different sentence:
+///
+/// | | |
+/// |---|---|
+/// | the head is not over the family's collection | [`AuthzRefusal::ScopeNotNarrowed`] |
+/// | a body is not this collection owner's | [`AuthzRefusal::WrongIssuer`] |
+/// | a body is not of the family's kind | [`AuthzRefusal::ScopeNotNarrowed`] |
+/// | the head was signed by a retired key | [`AuthzRefusal::RecoveryRequired`] — [[Q39]]'s path is [`carried_forward`], not this one |
+/// | the bodies do not reconstruct the head's commitment and count | [`AuthzRefusal::MissingEvidence`] |
 pub fn verified_coverage(
+    family: &ClaimFamily,
     head: &EngineCollectionHead,
-    kind: impl Into<String>,
-    domain: CoverageDomain,
-    enumerated: &[String],
+    bodies: &[&VerifiedClaim],
 ) -> Result<VerifiedCoverage, AuthzRefusal> {
     if !head.signer_is_current() {
         return Err(AuthzRefusal::RecoveryRequired);
     }
+    // ⛔⛔ The head has to be over *the family's own collection*. Without this a trusted issuer's head
+    // over anything at all — an empty collection they keep for something else entirely — becomes a
+    // complete survey of whatever the caller says it is.
+    if head.collection() != family.collection() {
+        return Err(AuthzRefusal::ScopeNotNarrowed);
+    }
+    if let CoverageDomain::Within(scope) = family.domain() {
+        scope.check()?;
+    }
+    let mut ids: Vec<String> = Vec::with_capacity(bodies.len());
+    for body in bodies {
+        // ⛔ A record in this collection is this account's own statement. A body issued by somebody
+        // else is either a reader mixing two collections or a collection that is not what the family
+        // says it is, and neither may quietly become part of a survey.
+        if body.issuer() != head.owner() {
+            return Err(AuthzRefusal::WrongIssuer);
+        }
+        if body.kind() != family.kind() {
+            return Err(AuthzRefusal::ScopeNotNarrowed);
+        }
+        ids.push(body.id().to_string());
+    }
+    if !head.checked().covers(&ids) {
+        return Err(AuthzRefusal::MissingEvidence(
+            "a verified record body for every id this head commits to",
+        ));
+    }
     Ok(VerifiedCoverage {
-        unit: coverage_unit(head.checked(), kind, domain, enumerated)?,
+        unit: wisy_protocol::authz::coverage_unit(
+            head.checked(),
+            family.kind(),
+            family.domain().clone(),
+            &ids,
+        )?,
     })
 }
 
@@ -184,4 +306,54 @@ pub fn carried_forward(
         head_id: head.id().to_string(),
         members,
     })
+}
+
+/// Every hop of the **unbroken** carriage of one collection, from the position that signed a
+/// statement to the position the account signs with now.
+///
+/// ## ⛔⛔ The rule, and why one hop was never it
+///
+/// A [`CarriedForward`] answers *what did position N hand to position N+1*. An account at position 3
+/// may have carried a collection `1 → 2` and dropped it at `2 → 3`, and a resolver that found the
+/// first hop and stopped would still be reading a head signed at position 1 as the account's current
+/// word. ⇒ **every identity adjacency between the two positions has to be covered.** A gap, an
+/// omission or a rival is a refusal, never a shorter answer.
+///
+/// | | |
+/// |---|---|
+/// | no carriage leaves a position on the way | [`AuthzRefusal::RecoveryRequired`] — the authority stops there and only a re-issue mends it |
+/// | two carriages leave one position disagreeing about what was handed on | [`AuthzRefusal::AmbiguousAuthority`] — ⛔⛔ a contest, and **listing order decides nothing** |
+/// | a carriage overshoots the current position | [`AuthzRefusal::ChainBroken`] |
+///
+/// ⓘ Terminating without a visit set: [`wisy_engine::verify_rotation_checkpoint`] only ever produces
+/// hops whose `to_seq` is strictly above their `from_seq` and consecutive in the walked line, so the
+/// cursor rises on every step. The explicit bound below is a backstop against that guarantee moving,
+/// not a substitute for it.
+pub(crate) fn carriage<'a>(
+    carried: &'a [CarriedForward],
+    collection: &[String],
+    from_seq: u64,
+    current_seq: u64,
+) -> Result<Vec<&'a CarriedForward>, AuthzRefusal> {
+    let mut chain: Vec<&CarriedForward> = Vec::new();
+    let mut at = from_seq;
+    while at != current_seq {
+        let mut hops = carried
+            .iter()
+            .filter(|c| c.collection() == collection && c.from_seq() == at);
+        let hop = hops.next().ok_or(AuthzRefusal::RecoveryRequired)?;
+        // ⛔⛔ Two checkpoints leaving one position and disagreeing about what was carried. Nothing
+        // here picks a winner — the same sentence as the policy resolver's rival scan, and for the
+        // same reason: an answer that depends on which record a repository listed first is not an
+        // answer.
+        if hops.any(|rival| rival.to_seq() != hop.to_seq() || rival.head_id() != hop.head_id()) {
+            return Err(AuthzRefusal::AmbiguousAuthority);
+        }
+        if hop.to_seq() > current_seq || chain.len() > carried.len() {
+            return Err(AuthzRefusal::ChainBroken);
+        }
+        at = hop.to_seq();
+        chain.push(hop);
+    }
+    Ok(chain)
 }
