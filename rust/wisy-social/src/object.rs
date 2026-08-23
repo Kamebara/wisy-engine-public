@@ -30,6 +30,11 @@
 //! ⛔⛔ There is no constructor that takes a number. A caller that could type a generation could seal
 //! an object under a stale one, wrap it to the members it preferred, and present it as current.
 //!
+//! ⛔⛔ **And *which* head is the membership head is not the caller's either.** [`audience_generation`]
+//! takes a [`crate::ClaimFamily`], whose only producer is crate-internal until [[Q34]] names a record
+//! layout — so this producer is **unreachable outside this crate today**, deliberately, exactly as
+//! [`crate::verified_coverage`] is. See that function for what the alternative would have allowed.
+//!
 //! ## ⛔⛔ What a re-key does and does not do
 //!
 //! Wrapping the next generation to a smaller set of devices ends **future** access and reaches nothing
@@ -46,18 +51,19 @@
 //! `Admitted` and `Partial`; a reader that folded the two would tell somebody they had been excluded
 //! because a sealer had not finished writing.
 
-use wisy_protocol::authz::AuthzRefusal;
+use wisy_protocol::authz::{AuthzRefusal, CoverageDomain};
 use wisy_protocol::device::{DeviceKeyPackage, DeviceKeyPair, DeviceRefusal};
 use wisy_protocol::envelope::{
-    envelope_aad, open_payload, payload_commitment, seal_payload, wrap_content_key, ContentKey,
-    EnvelopeBinding, EnvelopePurpose, EnvelopeRefusal, EnvelopeSuite, PayloadRepresentation,
-    SealedPayload, TargetRef, WrapBinding, WrappedContentKey, ENVELOPE_VERSION,
-    SUPPORTED_ENVELOPE_VERSIONS,
+    envelope_aad, open_payload, seal_payload, wrap_content_key, ContentKey, EnvelopeBinding,
+    EnvelopePurpose, EnvelopeRefusal, EnvelopeSuite, PayloadRepresentation, SealedPayload,
+    TargetRef, WrapBinding, WrappedContentKey, ENVELOPE_VERSION, SUPPORTED_ENVELOPE_VERSIONS,
 };
 use wisy_protocol::renewal::{self, DeviceRenewal, RenewalRefusal};
 
 use crate::authority::VerifiedAuthority;
+use crate::coverage::ClaimFamily;
 use crate::head::VerifiedCollectionHead;
+use crate::kinds::Primitive;
 use crate::verdict::{audience_verdict, AudienceQuestion, Verdict};
 
 use wisy_engine::VerifiedSigner;
@@ -162,12 +168,33 @@ impl AudienceGeneration {
 /// Derive the current generation of one resolved audience — the **only** producer of
 /// [`AudienceGeneration`].
 ///
-/// `membership` is the audience's own signed membership collection head. Its revision **is** the
-/// generation: a member added or removed moves the head, and a head that moves means the next object
-/// draws a new key and is wrapped to a new set of devices.
+/// `family` says which collection files this audience's membership, and `membership` is the signed
+/// head over **that** collection. Its revision **is** the generation: a member added or removed moves
+/// the head, and a head that moves means the next object draws a new key and is wrapped to a new set
+/// of devices.
 ///
-/// ⛔ Refuses when the head is over a collection outside what the audience governs — that would be one
-/// audience being re-keyed by somebody else's membership.
+/// ## ⛔⛔ Why a [`ClaimFamily`] and not just a head, and what it costs today
+///
+/// The first draft took a bare [`VerifiedCollectionHead`] and checked only that its collection was
+/// **inside** what the audience governs. That is not a proof that the head is a membership head — it is
+/// a proof that it belongs to the same authority. ⇒ **any** governed collection of the Space could be
+/// presented as the audience's generation: an articles head, an attachments head, a collection nobody
+/// files anything into. The revision that re-keys an audience would then be a number the caller
+/// selected by choosing which of the issuer's own heads to hand in — signed, and about something else.
+///
+/// A family is a statement about a **record layout**, which is exactly what [[Q34]] has not ruled on,
+/// so [`ClaimFamily::declared`] is crate-internal and there is no public route to one. ⇒ **this
+/// producer is unreachable outside this crate today**, and that is the honest state rather than an
+/// oversight: the mechanism is verified and exercised, and it is not authoritative until a real record
+/// family can be verified. Same ruling, same shape, as [`crate::verified_coverage`].
+///
+/// ⛔ Three checks, and each closes a different substitution:
+///
+/// | | |
+/// |---|---|
+/// | the family is a membership family | else *any* claim kind's collection re-keys the audience |
+/// | its domain is the whole collection | else a slice of the membership decides the generation |
+/// | the head is over the family's **own** collection, and that collection is inside what the audience governs | else somebody else's head, or somebody else's Space |
 ///
 /// ⚠⚠ **The honest residual, and it is the one [`crate::HeadObservation`] already names.** A head
 /// cannot see its own successor, so a reader on a first sight cannot know it is looking at the newest
@@ -176,9 +203,23 @@ impl AudienceGeneration {
 /// told it.
 pub fn audience_generation(
     audience: &crate::EffectiveAudience,
+    family: &ClaimFamily,
     membership: &VerifiedCollectionHead,
 ) -> Result<AudienceGeneration, AuthzRefusal> {
-    if !contains(audience.resource(), membership.collection()) {
+    if family.kind() != Primitive::Audience.claim_kind() {
+        return Err(AuthzRefusal::MissingEvidence(
+            "a family that files this audience's own membership",
+        ));
+    }
+    if !matches!(family.domain(), CoverageDomain::WholeCollection) {
+        return Err(AuthzRefusal::ScopeNotNarrowed);
+    }
+    // ⛔⛔ Equality against the family, containment against the audience. A head merely *inside* the
+    // family's collection is a narrower collection wearing the family's name.
+    if membership.collection() != family.collection() {
+        return Err(AuthzRefusal::ScopeNotNarrowed);
+    }
+    if !contains(audience.resource(), family.collection()) {
         return Err(AuthzRefusal::ScopeNotNarrowed);
     }
     Ok(AudienceGeneration {
@@ -384,10 +425,23 @@ pub fn recipient_standing(
 /// in this struct and cannot acquire one without changing what a relay can see. The audience is named
 /// by a **commitment** over its policy chain, so the expression itself never leaves either.
 ///
-/// ⚠ The honest residual, stated rather than implied: for an evidence envelope the `author` is the
-/// reporter and the `target` is what they reported, and both are in the clear. What this hides is the
-/// **evidence**, not the fact that a report exists — a report record names its target in the open
-/// anyway, and pretending otherwise here would be a privacy claim no other layer keeps.
+/// ⛔⛔ **Nothing derived from the plaintext is here either**, which is the stronger rule and the one
+/// this struct broke on `620e700`: it carried an unkeyed digest of the body, which is a verifier for
+/// guesses in the hands of anybody who can read the header. See
+/// [`wisy_protocol::envelope`]'s module header.
+///
+/// ## ⚠⚠ Two residuals this layer does **not** close, stated rather than implied
+///
+/// Neither is a decision this code is entitled to take on its own, and both are open as **Q40**:
+///
+/// | | |
+/// |---|---|
+/// | `audience_id` is stable across every object of one audience | ⇒ a relay can group a Space's ciphertexts into audience-shaped sets, count them and watch them move, without opening any of them. It cannot learn *who* is in the audience; it can learn that these things are for the same people. |
+/// | an evidence envelope's `author` is the **reporter** and its `target` is exactly what was reported | ⇒ what this hides is the **evidence**, never the fact that a report exists. A report record names its target in the open anyway. |
+///
+/// ⛔ So the claim this file may make is *the private comment, the attachments, their names and types,
+/// the keys and the audience's membership never leave in the clear* — and **not** *the report graph
+/// does not leak*, which was a broader sentence than the bytes support.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PublicHeader {
     v: u16,
@@ -400,7 +454,6 @@ pub struct PublicHeader {
     audience_id: String,
     policy_revision: u64,
     generation: u64,
-    payload_commitment: [u8; 32],
     representation: PayloadRepresentation,
     author: String,
     target: Option<(String, String, u64)>,
@@ -463,7 +516,6 @@ impl PublicHeader {
             audience_id: &self.audience_id,
             policy_revision: self.policy_revision,
             generation: self.generation,
-            payload_commitment: &self.payload_commitment,
             representation: self.representation,
             author: &self.author,
             target: self.target.as_ref().map(|(uri, cid, revision)| TargetRef {
@@ -567,7 +619,6 @@ fn seal(
         audience_id: audience.audience_id().to_string(),
         policy_revision: audience.policy_revision(),
         generation: audience.generation(),
-        payload_commitment: payload_commitment(plaintext),
         representation,
         author: author.did().to_string(),
         target: target.map(|t| (t.uri.to_string(), t.cid.to_string(), t.revision)),

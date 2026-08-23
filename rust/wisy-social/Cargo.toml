@@ -31,7 +31,11 @@ wisy-engine = { path = "../wisy-engine" }
 # things this crate consumes — a signed genesis, a signed policy, a signed claim — and producing them
 # needs a key. What ships needs none, which is why this sits here and the assertion in `tests.rs`
 # reads the `[dependencies]` section alone rather than the whole file.
-wisy-crypto = { path = "../wisy-crypto" }
+#
+# ⚠⚠ `fault-injection` here, and only here. It is what turns *a randomness failure refuses* and *one
+# seal takes exactly two draws* from sentences into counted assertions — see `envelope_tests`. In a
+# release build the branch does not exist rather than existing and being false.
+wisy-crypto = { path = "../wisy-crypto", features = ["fault-injection"] }
 wisy-protocol = { path = "../wisy-protocol" }
 
 [dev-dependencies.trybuild]

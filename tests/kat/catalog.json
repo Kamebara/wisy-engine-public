@@ -496,6 +496,7 @@
     "name": "social-payload",
     "feeds": "transcript",
     "introducedIn": 6,
+    "retiredIn": 6,
     "bytesHex": "16000000776973797c76357c736f6369616c2d7061796c6f6164"
   },
   {

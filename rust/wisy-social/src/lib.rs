@@ -44,9 +44,17 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+// ⓘ So the shared integration fixtures — which speak of this crate by its published name — compile
+// unchanged when a **crate-internal** test module includes them. See [`envelope_tests`], which had to
+// move in-crate the day [`audience_generation`] started requiring a [`ClaimFamily`] nobody outside can
+// build.
+extern crate self as wisy_social;
+
 mod artefact;
 mod authority;
 mod coverage;
+#[cfg(test)]
+mod envelope_tests;
 mod head;
 mod kinds;
 mod mutation;

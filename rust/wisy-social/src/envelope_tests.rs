@@ -1,4 +1,4 @@
-//! Sixteen attacks on the sealed envelope and the device wrap, written as attacks.
+//! Attacks on the sealed envelope and the device wrap, written as attacks.
 //!
 //! ⚡⚡ **Every one of them was run against the build before the binding existed, and every one of them
 //! worked.** There was no envelope on `7687269` — a product wanting a private object had a content key,
@@ -7,30 +7,41 @@
 //! **the absence of this code gave**, which for a transplant, a substitution, a replay and a
 //! cross-device open is the same word every time: **it opened.**
 //!
-//! ⓘ That is why the four attacks a `wisy-social` consumer cannot even express — 8, 16, and the two
-//! halves of the recipient token — live in `tests/ui/` as compile failures. An attack that will not
-//! compile is the strongest verdict available, and it is the only one that does not need a runtime.
+//! ⓘ The attacks a `wisy-social` consumer cannot even express — a hand-built recipient token, a
+//! hand-assembled sealed object, a hand-written public header — live in `tests/ui/` as compile
+//! failures. An attack that will not compile is the strongest verdict available.
+//!
+//! ## ⛔⛔ Why this file is **in the crate** and not in `tests/`
+//!
+//! It was an integration test until [`crate::audience_generation`] began requiring a
+//! [`crate::ClaimFamily`], whose only producer is crate-internal until [[Q34]] names a record layout.
+//! ⇒ no consumer can derive a generation, so no consumer can seal — which is the point of that change,
+//! and it means the suite has to sit on this side of the boundary to exercise the mechanism at all.
+//! ⓘ The fixtures are the very same file the other integration tests use, included by path rather than
+//! copied: a second copy would drift, and these tests would then be measuring a different Space.
 //!
 //! ⚠⚠ **A suite made only of refusals proves nothing**, which is why the last test here is the honest
 //! path: authority → current audience → admitted subject → active device → sealed object → opened
-//! object, through the public API and nothing else.
+//! object.
 
-use wisy_protocol::authz::{AuthzRefusal, Predicate, Scope};
+use wisy_protocol::authz::{AuthzRefusal, CoverageDomain, Predicate, Scope};
 use wisy_protocol::device::DeviceKeyPair;
 use wisy_protocol::envelope::{
-    envelope_aad, open_payload, payload_commitment, unwrap_content_key, ContentKey,
-    EnvelopeBinding, EnvelopePurpose, EnvelopeRefusal, EnvelopeSuite, PayloadRepresentation,
-    TargetRef, WrapBinding, WrappedContentKey, ENVELOPE_VERSION,
+    envelope_aad, open_payload, unwrap_content_key, ContentKey, EnvelopeBinding, EnvelopePurpose,
+    EnvelopeRefusal, EnvelopeSuite, PayloadRepresentation, TargetRef, WrapBinding,
+    WrappedContentKey, ENVELOPE_VERSION,
 };
-use wisy_social::{
+
+use crate::{
     audience_generation, content_key_for_device, current_audience_policy, distribution,
     envelope_standing, open_object, published_bytes, recipient_standing, seal_evidence,
     seal_object, verified_devices, wrap_for_recipient, AdmittedRecipient, AudienceGeneration,
-    AudienceQuestion, Distribution, EffectiveAudience, EnvelopeStanding, Evidence, EvidenceRef,
-    ObjectRef, RecipientRefusal, RecipientStanding, SealedObject, VerifiedAuthority,
-    VerifiedCollectionHead, VerifiedDevices,
+    AudienceQuestion, ClaimFamily, Distribution, EffectiveAudience, EnvelopeStanding, Evidence,
+    EvidenceRef, ObjectRef, Primitive, RecipientRefusal, RecipientStanding, SealedObject,
+    VerifiedAuthority, VerifiedCollectionHead, VerifiedDevices,
 };
 
+#[path = "../tests/fixtures.rs"]
 mod fixtures;
 use fixtures::{claim_of, head_of, person, policy_at, Person, FOUNDER, T0};
 
@@ -58,6 +69,18 @@ fn members(space: &[String]) -> Vec<String> {
     c
 }
 
+/// The family that files this audience's membership.
+///
+/// ⛔ Crate-internal, because [`ClaimFamily::declared`] is — see [`crate::audience_generation`] for
+/// why that is the honest state of [[Q34]] rather than a gap in this fixture.
+fn membership_family(space: &[String]) -> ClaimFamily {
+    ClaimFamily::declared(
+        members(space),
+        Primitive::Audience.claim_kind(),
+        CoverageDomain::WholeCollection,
+    )
+}
+
 fn audience_at(
     founder: &Person,
     authority: &VerifiedAuthority,
@@ -73,13 +96,13 @@ fn audience_at(
     EffectiveAudience::from(&head)
 }
 
-fn generation_at(
+/// A verified head over `collection`, at `revision`.
+fn head_at(
     founder: &Person,
     authority: &VerifiedAuthority,
-    space: &[String],
-    audience: &EffectiveAudience,
+    collection: &[String],
     revision: u64,
-) -> AudienceGeneration {
+) -> VerifiedCollectionHead {
     // ⓘ A head above the first names its predecessor — that is the rule that makes a gap visible, and
     //   a fixture that skipped it would be testing a shape the verifier refuses.
     let previous = format!("head-{}", revision - 1);
@@ -87,13 +110,24 @@ fn generation_at(
         founder,
         &founder.line,
         1,
-        &members(space),
+        collection,
         revision,
         Some(&previous),
         &["member-a".to_string(), "member-b".to_string()],
     );
-    let bound = VerifiedCollectionHead::of(authority, &head).expect("the founder's own collection");
-    audience_generation(audience, &bound).expect("a head inside what the audience governs")
+    VerifiedCollectionHead::of(authority, &head).expect("the founder's own collection")
+}
+
+fn generation_at(
+    founder: &Person,
+    authority: &VerifiedAuthority,
+    space: &[String],
+    audience: &EffectiveAudience,
+    revision: u64,
+) -> AudienceGeneration {
+    let bound = head_at(founder, authority, &members(space), revision);
+    audience_generation(audience, &membership_family(space), &bound)
+        .expect("this audience's own membership head")
 }
 
 fn stage() -> Stage {
@@ -327,6 +361,69 @@ fn a_re_keyed_audience_leaves_the_old_key_behind() {
 }
 
 // ---------------------------------------------------------------------------
+// 2b — a generation taken from a collection that is not the audience's membership
+// ---------------------------------------------------------------------------
+
+/// ⛔⛔ **Old answer: it was accepted, and its revision became the generation.** Measured on `620e700`:
+/// [`audience_generation`] checked only that the head's collection was **inside** what the audience
+/// governs, which every collection of the Space is.
+///
+/// ⇒ an attacker who is merely the issuer — or anybody serving the issuer's own records — could choose
+/// *which* signed head answered *how many times has this audience been re-keyed*. Picking a stale
+/// articles head pins the generation, so a re-key that should have left a removed member behind
+/// re-seals under the number they still hold; picking a further-along one skips generations nobody
+/// minted. Both are signed, and neither is about membership.
+#[test]
+fn a_generation_cannot_be_taken_from_an_unrelated_governed_collection() {
+    let s = stage();
+    let mut articles = s.space.clone();
+    articles.push("articles".to_string());
+
+    // A perfectly genuine head, signed by the founder, over a collection the authority governs.
+    let unrelated = head_at(&s.founder, &s.authority, &articles, 9);
+    assert_eq!(
+        audience_generation(&s.audience, &membership_family(&s.space), &unrelated)
+            .expect_err("an articles head is not a membership head"),
+        AuthzRefusal::ScopeNotNarrowed
+    );
+
+    // ⛔ And the family cannot be bent to fit it either: a family of another kind is not this
+    //   audience's, however well its collection lines up.
+    let wrong_kind = ClaimFamily::declared(
+        articles.clone(),
+        Primitive::Classification.claim_kind(),
+        CoverageDomain::WholeCollection,
+    );
+    assert_eq!(
+        audience_generation(&s.audience, &wrong_kind, &unrelated)
+            .expect_err("a classification family does not file membership"),
+        AuthzRefusal::MissingEvidence("a family that files this audience's own membership")
+    );
+
+    // ⛔ Nor a family that enumerates only a slice of the collection: a generation is over the whole
+    //   membership or it is a number about part of it.
+    let slice = ClaimFamily::declared(
+        members(&s.space),
+        Primitive::Audience.claim_kind(),
+        CoverageDomain::Within(Scope::new(s.space.clone(), Vec::<String>::new())),
+    );
+    let honest = head_at(&s.founder, &s.authority, &members(&s.space), 5);
+    assert_eq!(
+        audience_generation(&s.audience, &slice, &honest)
+            .expect_err("a partial survey is not a generation"),
+        AuthzRefusal::ScopeNotNarrowed
+    );
+
+    // ⓘ The positive control: the audience's own membership family, over its own head, resolves.
+    assert_eq!(
+        audience_generation(&s.audience, &membership_family(&s.space), &honest)
+            .expect("the audience's own membership head")
+            .generation(),
+        5
+    );
+}
+
+// ---------------------------------------------------------------------------
 // 3 — a Channel epoch wrap replayed into a social envelope
 // ---------------------------------------------------------------------------
 
@@ -499,13 +596,9 @@ fn one_device_of_a_person_cannot_open_another_devices_wrap() {
 #[test]
 fn a_revoked_device_receives_no_further_wrap_and_keeps_what_it_had() {
     let s = stage();
-    let (_, mut packages) = (s.bob_pairs.len(), {
-        let (_, p) = s.bob.devices(0);
-        let _ = p;
-        Vec::new()
-    });
     // ⓘ Rebuilt from the stage's own pairs so the revoked package is the very key that already holds a
     //   wrap — which is what makes the second half of this test mean something.
+    let mut packages = Vec::new();
     for (n, pair) in s.bob_pairs.iter().enumerate() {
         packages.push(pair.package(s.bob.keypair(), BOB, &format!("{BOB}-device-{n}"), T0));
     }
@@ -713,7 +806,6 @@ fn editing_any_metadata_field_under_a_fixed_ciphertext_fails_closed() {
     let s = stage();
     let (object, key) = s.object("article-1", 3, b"body");
     let elsewhere = vec!["space:other".to_string()];
-    let other_commit = payload_commitment(b"another body");
 
     let edits = [
         EnvelopeBinding {
@@ -734,10 +826,6 @@ fn editing_any_metadata_field_under_a_fixed_ciphertext_fails_closed() {
         },
         EnvelopeBinding {
             policy_revision: 99,
-            ..object.header().binding()
-        },
-        EnvelopeBinding {
-            payload_commitment: &other_commit,
             ..object.header().binding()
         },
         EnvelopeBinding {
@@ -771,22 +859,78 @@ fn editing_any_metadata_field_under_a_fixed_ciphertext_fails_closed() {
 }
 
 // ---------------------------------------------------------------------------
-// 15 — nonce and key reuse
+// 15 — the randomness boundary
 // ---------------------------------------------------------------------------
 
-/// ⚡ Every object and every revision draws its own key, and every seal draws its own nonce. A derived
-/// or repeated nonce under one AES-GCM key is the classic break, so both are asserted rather than
-/// assumed.
+/// ⚡⚡ **One `seal_object` takes exactly two draws — one key, one nonce — and both come from the one
+/// platform door.**
+///
+/// ⛔⛔ **Old answer: `assert_ne!` on two nonces.** That is a probability dressed as a property, and a
+/// suite reporting it as *reuse is structurally impossible* is reporting something it never measured.
+/// ⇒ counted instead, through [`wisy_crypto::random::fault`], which is a dev-dependency door and exists
+/// in no release build. ⓘ The honest ceiling stays: a repeated nonce would mean the **platform**
+/// repeated a draw, because no function in this crate takes one — `seal_object` draws its own key and
+/// there is no argument for it.
 #[test]
-fn every_object_draws_its_own_key_and_every_seal_its_own_nonce() {
+fn one_seal_object_takes_exactly_one_key_draw_and_one_nonce_draw() {
+    use wisy_crypto::random::fault;
+    let s = stage();
+
+    fault::restore();
+    let (_, _) = s.object("article-1", 1, b"body");
+    assert_eq!(
+        fault::draws(),
+        2,
+        "one content key and one nonce, and nothing else"
+    );
+    fault::restore();
+}
+
+/// ⛔⛔ **A randomness failure refuses and never falls back**, at either of the two draws, and no
+/// sealed object comes back.
+#[test]
+fn a_randomness_failure_stops_a_seal_rather_than_weakening_it() {
+    use wisy_crypto::random::fault;
+    let s = stage();
+
+    for fail_at in [0u64, 1] {
+        fault::fail_after(fail_at);
+        let refused = seal_object(
+            &s.authority,
+            &s.generation,
+            &s.founder.signer(),
+            &ObjectRef {
+                resource: &s.space,
+                object_id: "article-1",
+                revision: 1,
+                representation: PayloadRepresentation::Inline,
+            },
+            b"body",
+        )
+        .expect_err("the platform could not supply randomness");
+        fault::restore();
+        assert_eq!(
+            refused,
+            RecipientRefusal::Envelope(EnvelopeRefusal::RandomnessUnavailable),
+            "draw {fail_at} did not refuse"
+        );
+    }
+    // ⓘ The control: with the platform back, the very same call succeeds.
+    assert_eq!(fault::draws(), 0);
+    let (object, key) = s.object("article-1", 1, b"body");
+    assert_eq!(open_object(&object, &key).unwrap(), b"body");
+}
+
+/// ⚡ Every object and every revision still gets its own key, and the second key does not open the
+/// first — which is what *a fresh key per object* means when both objects have the same coordinates.
+#[test]
+fn every_object_draws_its_own_key() {
     let s = stage();
     let (first, first_key) = s.object("article-1", 1, b"identical body");
     let (second, _) = s.object("article-1", 1, b"identical body");
     assert_ne!(first.payload().iv, second.payload().iv);
     assert_ne!(first.payload().ciphertext, second.payload().ciphertext);
 
-    // ⓘ Two seals of one object under two drawn keys: the second's key does not open the first, which
-    //   is what *a fresh key per object* means when both objects have the same coordinates.
     assert_eq!(
         open_object(&second, &first_key).expect_err("a different key"),
         RecipientRefusal::Envelope(EnvelopeRefusal::NotOpenable)
@@ -970,10 +1114,20 @@ fn managing_a_space_does_not_open_its_moderation_evidence() {
     let _ = key;
 }
 
-/// ⛔⛔ **What a relay may see, asserted rather than described.** The evidence body, the reporter's
-/// private comment and the audience's own membership appear nowhere in the published bytes.
+/// ⛔⛔ **What a relay may see, asserted rather than described — and *only* what this layer actually
+/// keeps.**
+///
+/// ⚠⚠ Two things are deliberately **not** asserted here, because they are not true:
+///
+/// | in the clear | and it is a decision, open as **Q40** |
+/// |---|---|
+/// | the reporter and the exact `{uri, cid, revision}` | this hides the **evidence**, never the fact that a report exists |
+/// | a stable `audience_id` on every object of one audience | a relay can group ciphertexts into audience-shaped sets without opening one |
+///
+/// ⇒ the sentence this test is entitled to prove is the narrow one: the private comment, the
+/// attachments, their names and types, the keys and the audience's **membership** never leave.
 #[test]
-fn nothing_private_leaves_in_the_published_bytes() {
+fn the_published_bytes_carry_the_header_and_nothing_of_the_body() {
     let (s, moderation) = evidence_stage();
     let (sealed, _) = report(
         &s,
@@ -1006,6 +1160,35 @@ fn nothing_private_leaves_in_the_published_bytes() {
     //   there, so this is not a test that passes because nothing was published.
     assert!(haystack.contains(FOUNDER));
     assert!(haystack.contains("report-1"));
+
+    // ⚠⚠ And the residual, asserted rather than left to a comment. Both of these **are** in the clear,
+    //   and a later ruling that changed either would break this test on purpose.
+    assert!(haystack.contains(BOB), "the reporter is in the clear");
+    assert!(
+        haystack.contains("at://did:plc:someone/post/1"),
+        "the exact target is in the clear"
+    );
+    let other = s.object("article-9", 1, b"an ordinary object of this Space");
+    let _ = other;
+    let same_audience = published_bytes(
+        &report(
+            &s,
+            &moderation,
+            TargetRef {
+                uri: "at://did:plc:someone/post/2",
+                cid: "bafy",
+                revision: 1,
+            },
+            b"a second, unrelated body",
+        )
+        .0,
+    )
+    .unwrap();
+    let second = String::from_utf8_lossy(&same_audience).to_string();
+    assert!(
+        second.contains(moderation.audience_id()) && haystack.contains(moderation.audience_id()),
+        "two objects of one audience carry the same stable audience id — this is Q40's linkability"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1013,7 +1196,7 @@ fn nothing_private_leaves_in_the_published_bytes() {
 // ---------------------------------------------------------------------------
 
 /// ⚡⚡ **Authority → current audience → admitted subject → active device → sealed object → opened
-/// object, through the public API and nothing else.**
+/// object, through the crate's own API and nothing else.**
 ///
 /// ⓘ Without this every refusal above would be satisfied by an API that says no to everything.
 #[test]
@@ -1036,7 +1219,8 @@ fn a_consumer_can_walk_the_whole_honest_path() {
     let current = current_audience_policy(&authority, &signers, &[signed], &[], None).unwrap();
     let audience = EffectiveAudience::from(&current);
 
-    // 3. The generation comes from a **signed** membership head, never from a number.
+    // 3. The generation comes from a **signed** head over the audience's own membership family, never
+    //    from a number and never from another of the issuer's collections.
     let head = head_of(
         &founder,
         &founder.line,
@@ -1047,7 +1231,7 @@ fn a_consumer_can_walk_the_whole_honest_path() {
         &["member-a".to_string()],
     );
     let bound = VerifiedCollectionHead::of(&authority, &head).unwrap();
-    let generation = audience_generation(&audience, &bound).unwrap();
+    let generation = audience_generation(&audience, &membership_family(&space), &bound).unwrap();
     assert_eq!(generation.generation(), 5);
     assert_eq!(generation.audience_id(), audience.identity());
 

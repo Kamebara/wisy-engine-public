@@ -745,7 +745,11 @@ const catalog = JSON.parse(readFileSync(join(here, 'catalog.json'), 'utf8')) as 
 // — the v4 arrangement where passing a gate delivered the history — and D32.1a reversed it. The row
 // stays so the name stays taken: deleting it would free the string for a later version to reuse for
 // different bytes, which is the collision domain separation exists to prevent.
-const RETIRED = new Set(['gate-wrap']);
+// ⓘ `social-payload` was retired in the version that introduced it and never derived a shipped byte:
+// an unkeyed digest of a sealed object's plaintext, carried in the *public* metadata, which is a
+// dictionary oracle for a relay holding a guessable body. The head stays pinned below because the
+// string stays taken; nothing in this file or the engine derives under it.
+const RETIRED = new Set(['gate-wrap', 'social-payload']);
 for (const row of catalog) {
   const retired = row.retiredIn !== undefined;
   if (retired !== RETIRED.has(row.name)) {

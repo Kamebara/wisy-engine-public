@@ -1069,9 +1069,10 @@ pub const LABELS: &[Label] = &[
         feeds: Feeds::Transcript,
         purpose: "the authenticated metadata of a sealed object: format and suite, purpose, proved \
                   issuer, the exact resource path, the immutable object and revision, the audience \
-                  identity, its revision and generation, the payload commitment, the representation \
-                  marker, the author and the exact target — the bytes AES-GCM authenticates and \
-                  never encrypts (crate::envelope::envelope_aad)",
+                  identity, its revision and generation, the representation marker, the author and \
+                  the exact target — the bytes AES-GCM authenticates and never encrypts, and \
+                  therefore also the exact list of what a relay may see \
+                  (crate::envelope::envelope_aad)",
         inputs: &[],
         introduced_in: 6,
         retired_in: None,
@@ -1080,12 +1081,24 @@ pub const LABELS: &[Label] = &[
         name: "social-payload",
         head: "wisy|v5|social-payload",
         feeds: Feeds::Transcript,
-        purpose: "commitment to a sealed object's plaintext, so the metadata names the body it \
-                  actually carries and an opener can say so after decrypting \
-                  (crate::envelope::payload_commitment)",
+        // ⛔⛔ **Retired in the version that introduced it, and it never derived a shipped byte.** It
+        // was an unkeyed SHA-256 of a sealed object's plaintext, carried in the *public* metadata so
+        // that a sealer could not name one body and carry another. A digest anybody can recompute is
+        // a **verifier for guesses**: a relay holding a short or guessable body hashes its candidates
+        // and reads the answer off the header, without the key. ⇒ the field came out of
+        // `envelope_aad` entirely; the AES-GCM tag already binds the plaintext to the whole of that
+        // metadata, which is the property this was there for.
+        //
+        // ⓘ The row stays so the name stays taken — the same rule `gate-wrap` is kept under. Deleting
+        // it would free the string for a later version to reuse for different bytes, which is the
+        // collision domain separation exists to prevent.
+        purpose: "RETIRED: an unkeyed commitment to a sealed object's plaintext, carried in the \
+                  public envelope metadata. Withdrawn because a recomputable digest of a private \
+                  body is a dictionary oracle for a relay, and the AEAD tag already binds the \
+                  plaintext to the metadata",
         inputs: &[],
         introduced_in: 6,
-        retired_in: None,
+        retired_in: Some(6),
     },
     Label {
         name: "social-audience",
@@ -1873,14 +1886,9 @@ pub fn social_envelope_domain() -> &'static str {
     domain("social-envelope")
 }
 
-/// Head of the commitment to a sealed object's plaintext.
-///
-/// ⚡ Separate from the envelope transcript that carries it, for [`authz_live_set_domain`]'s reason: an
-/// opener recomputes it from the bytes it just decrypted, without reconstructing anything the sealer
-/// signed. ⓘ That is what turns *the tag verified* into *and the body is the one the metadata names*.
-pub fn social_payload_domain() -> &'static str {
-    domain("social-payload")
-}
+// ⛔⛔ `social-payload` has **no accessor**, and that is the retirement rather than a tidy-up. The row
+// is published so the name stays taken; an accessor beside it would be a live route to a head this
+// build must not derive under. See the row itself for why the commitment was withdrawn.
 
 /// Head of the commitment that names a resolved audience ([`crate::envelope::audience_identity`]).
 ///

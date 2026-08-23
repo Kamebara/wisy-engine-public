@@ -17,6 +17,17 @@
 //! attachments, their names and their types are **payload** and appear nowhere in the transcript.
 //! There is no field here for them and there must not be one.
 //!
+//! ⛔⛔ **And *nothing derived from the plaintext* may be here either, which is a stronger rule and the
+//! one the first draft broke.** That draft carried an unkeyed `SHA-256` of the body in the metadata,
+//! for the honest reason that a sealer should not be able to name one body and carry another. But a
+//! digest anybody can recompute is a **verifier for guesses**: a relay holding a short or guessable
+//! body — *approved* / *rejected*, a DID, a price, a one-line report — hashes its candidates and reads
+//! the answer off the header without touching the key. ⇒ the field is gone. AES-GCM already binds the
+//! plaintext to the whole of this metadata: a ciphertext whose body is not the one the metadata names
+//! does not open, which is the property the commitment was there for, obtained from the tag that was
+//! being computed anyway. ⓘ Registry row `social-payload` is **retired** rather than deleted, so the
+//! name stays taken — see [`crate::info::LABELS`].
+//!
 //! ⚡⚡ **What the binding buys, one row per attack it ends:**
 //!
 //! | bound | so a ciphertext cannot be moved to |
@@ -27,7 +38,6 @@
 //! | the exact resource path | a sibling place, or the place above it |
 //! | object id **and** revision | another object, or another revision of the same one |
 //! | audience identity **and** generation | another audience, or the same audience before it was re-keyed |
-//! | payload commitment | a body other than the one the metadata names |
 //! | representation | a detached manifest read as an inline body |
 //! | author, and the exact target | another author's statement, or the same statement about another thing |
 //!
@@ -56,8 +66,7 @@
 use crate::device::DeviceKeyPair;
 use crate::framing::transcript;
 use crate::info::{
-    social_audience_domain, social_envelope_domain, social_payload_domain, social_wrap_info,
-    SocialWrapCtx,
+    social_audience_domain, social_envelope_domain, social_wrap_info, SocialWrapCtx,
 };
 use crate::wrap::hybrid_wrapping_key;
 use wisy_crypto::aead::{self, KEY_LEN, NONCE_LEN};
@@ -194,11 +203,6 @@ pub enum EnvelopeRefusal {
     /// ⚠ Indistinguishable between those by design, exactly as [`wisy_crypto::CryptoError::Decryption`]
     /// is: a reader that could tell *wrong key* from *tampered* would be an oracle.
     NotOpenable,
-    /// The plaintext does not match the commitment the metadata carries.
-    ///
-    /// ⚡ Reachable only when the AEAD tag verified, which is why it is its own sentence: the bytes
-    /// were sealed by somebody holding the key, and the metadata still names a different body.
-    PayloadCommitmentMismatch,
     /// A public key on the recipient's device package is not one anybody can wrap to.
     UnusableRecipientKey,
 }
@@ -225,9 +229,6 @@ impl EnvelopeRefusal {
             }
             EnvelopeRefusal::NotOpenable => {
                 "this envelope did not open under the key and metadata it was checked against"
-            }
-            EnvelopeRefusal::PayloadCommitmentMismatch => {
-                "this envelope opened, and its metadata names a different body than the one inside it"
             }
             EnvelopeRefusal::UnusableRecipientKey => {
                 "this recipient publishes a device key nobody can wrap to"
@@ -285,8 +286,6 @@ pub struct EnvelopeBinding<'a> {
     pub policy_revision: u64,
     /// The audience generation this content key belongs to.
     pub generation: u64,
-    /// The commitment to the plaintext — see [`payload_commitment`].
-    pub payload_commitment: &'a [u8; 32],
     /// Whether the plaintext is the body or a reference to one.
     pub representation: PayloadRepresentation,
     /// Who sealed it.
@@ -351,7 +350,6 @@ pub fn envelope_aad(b: &EnvelopeBinding) -> Result<Vec<u8>, EnvelopeRefusal> {
         .text(b.audience_id)
         .u64(b.policy_revision)
         .u64(b.generation)
-        .field(b.payload_commitment)
         .u64(b.representation.tag())
         .text(b.author);
     // ⓘ The optional is a tag byte and then two fields plus a number, so *absent* and *present with
@@ -361,15 +359,6 @@ pub fn envelope_aad(b: &EnvelopeBinding) -> Result<Vec<u8>, EnvelopeRefusal> {
         Some(t) => w.flag(true).text(t.uri).text(t.cid).u64(t.revision),
     };
     Ok(w.into_bytes())
-}
-
-/// The commitment a sealed envelope's metadata carries to its own plaintext.
-pub fn payload_commitment(plaintext: &[u8]) -> [u8; 32] {
-    sha256(
-        &transcript(social_payload_domain())
-            .field(plaintext)
-            .into_bytes(),
-    )
 }
 
 /// The derived identity of a resolved audience: a commitment over the ordered names of every policy
@@ -430,18 +419,16 @@ pub struct SealedPayload {
 
 /// Seal `plaintext` under `key`, authenticating the whole of `binding`.
 ///
-/// ⛔ Refuses unless the binding's commitment is the commitment of the bytes being sealed. Without
-/// that the metadata could name one body and carry another, and every reader downstream would be
-/// checking a promise the sealer never kept.
+/// ⚡ **Exactly one draw**, for the nonce, and the metadata carries nothing derived from the bytes
+/// being sealed — see the module header on why an unkeyed commitment was taken back out. The
+/// plaintext is bound to the whole of `binding` by the AES-GCM tag, which is the property the
+/// commitment was there for and is computed anyway.
 pub fn seal_payload(
     key: &ContentKey,
     binding: &EnvelopeBinding,
     plaintext: &[u8],
 ) -> Result<SealedPayload, EnvelopeRefusal> {
     let aad = envelope_aad(binding)?;
-    if *binding.payload_commitment != payload_commitment(plaintext) {
-        return Err(EnvelopeRefusal::PayloadCommitmentMismatch);
-    }
     let mut iv = [0u8; NONCE_LEN];
     random::fill(&mut iv).map_err(|_| EnvelopeRefusal::RandomnessUnavailable)?;
     Ok(SealedPayload {
@@ -452,21 +439,18 @@ pub fn seal_payload(
 
 /// Open a sealed payload under `key`, against the whole of `binding`.
 ///
-/// ⚡ The commitment is checked **again** after decryption, and it is not redundant with the check in
-/// [`seal_payload`]: that one binds the sealer, this one tells an opener that the metadata it
-/// reconstructed describes the bytes it now holds. Two different parties, two different mistakes.
+/// ⛔ The tag is the whole check. A plaintext comes back only if these exact bytes were sealed under
+/// this exact key **and** this exact metadata; there is no second, recomputable comparison beside it,
+/// because a comparison a reader can make without the key is a comparison an attacker can make
+/// without the key.
 pub fn open_payload(
     key: &ContentKey,
     binding: &EnvelopeBinding,
     sealed: &SealedPayload,
 ) -> Result<Vec<u8>, EnvelopeRefusal> {
     let aad = envelope_aad(binding)?;
-    let plaintext = aead::open(key.bytes(), &sealed.iv, &sealed.ciphertext, &aad)
-        .map_err(|_| EnvelopeRefusal::NotOpenable)?;
-    if *binding.payload_commitment != payload_commitment(&plaintext) {
-        return Err(EnvelopeRefusal::PayloadCommitmentMismatch);
-    }
-    Ok(plaintext)
+    aead::open(key.bytes(), &sealed.iv, &sealed.ciphertext, &aad)
+        .map_err(|_| EnvelopeRefusal::NotOpenable)
 }
 
 /// The coordinates one content-key wrap is addressed to.
@@ -616,13 +600,12 @@ mod tests {
 
     const ISSUER: &str = "did:plc:issuer";
     const BOB: &str = "did:plc:bob";
-    const COMMIT: [u8; 32] = [9u8; 32];
 
     fn resource() -> Vec<String> {
         vec!["space:abc".to_string(), "section:def".to_string()]
     }
 
-    fn binding<'a>(resource: &'a [String], commitment: &'a [u8; 32]) -> EnvelopeBinding<'a> {
+    fn binding(resource: &[String]) -> EnvelopeBinding<'_> {
         EnvelopeBinding {
             v: ENVELOPE_VERSION,
             suite: EnvelopeSuite::AesGcmHybridV1,
@@ -634,7 +617,6 @@ mod tests {
             audience_id: "audience-1",
             policy_revision: 2,
             generation: 7,
-            payload_commitment: commitment,
             representation: PayloadRepresentation::Inline,
             author: ISSUER,
             target: None,
@@ -660,33 +642,52 @@ mod tests {
     fn a_payload_seals_and_opens_against_its_own_metadata() {
         let r = resource();
         let key = ContentKey::draw().unwrap();
-        let commitment = payload_commitment(b"a private body");
-        let b = binding(&r, &commitment);
+        let b = binding(&r);
         let sealed = seal_payload(&key, &b, b"a private body").unwrap();
         assert_eq!(open_payload(&key, &b, &sealed).unwrap(), b"a private body");
     }
 
+    /// ⛔⛔ **The metadata carries nothing a holder of the ciphertext can compute from a guess.**
+    ///
+    /// The first draft put an unkeyed `SHA-256` of the plaintext in the AAD. A relay that suspects a
+    /// short body — a verdict, a DID, a price — hashes its candidates and compares, and the header
+    /// answers *yes* without the key ever being involved. ⇒ asserted the only way that means anything:
+    /// two envelopes with the **same** coordinates and **different** bodies have byte-identical
+    /// authenticated metadata, so there is nothing in it to compare a guess against.
     #[test]
-    fn metadata_that_lies_about_its_body_is_refused_at_the_seal() {
+    fn the_metadata_cannot_confirm_a_guess_at_the_body() {
         let r = resource();
+        let b = binding(&r);
         let key = ContentKey::draw().unwrap();
-        let b = binding(&r, &COMMIT);
-        assert_eq!(
-            seal_payload(&key, &b, b"a private body"),
-            Err(EnvelopeRefusal::PayloadCommitmentMismatch)
-        );
+        let yes = seal_payload(&key, &b, b"approved").unwrap();
+        let no = seal_payload(&key, &b, b"rejected").unwrap();
+
+        let aad = envelope_aad(&b).unwrap();
+        // ⓘ The positive control: the metadata really is what the cipher authenticates, so this is not
+        //   passing because the transcript is empty.
+        assert!(!aad.is_empty());
+        assert!(aad.windows(6).any(|w| w == b"object"));
+
+        // Neither body, nor any digest of either, is anywhere in what a relay holds.
+        for guess in [b"approved".as_slice(), b"rejected".as_slice()] {
+            assert!(!aad.windows(guess.len()).any(|w| w == guess));
+            let digest = wisy_crypto::hash::sha256(guess);
+            assert!(!aad.windows(32).any(|w| w == digest));
+        }
+        // ⇒ and the two ciphertexts are the only thing that differ, which is the point: a guess can be
+        //   tested against them only by holding the key.
+        assert_ne!(yes.ciphertext, no.ciphertext);
     }
 
     #[test]
     fn an_unknown_version_stops_before_the_ciphertext_is_touched() {
         let r = resource();
         let key = ContentKey::draw().unwrap();
-        let commitment = payload_commitment(b"body");
-        let b = binding(&r, &commitment);
+        let b = binding(&r);
         let sealed = seal_payload(&key, &b, b"body").unwrap();
         let future = EnvelopeBinding {
             v: 9,
-            ..binding(&r, &commitment)
+            ..binding(&r)
         };
         assert_eq!(
             open_payload(&key, &future, &sealed),
@@ -697,50 +698,44 @@ mod tests {
     #[test]
     fn every_bound_field_moves_the_bytes() {
         let r = resource();
-        let commitment = payload_commitment(b"body");
-        let base = envelope_aad(&binding(&r, &commitment)).unwrap();
+        let base = envelope_aad(&binding(&r)).unwrap();
         let elsewhere = vec!["space:abc".to_string(), "section:ghi".to_string()];
-        let other_commit = payload_commitment(b"other");
         let variants = [
             envelope_aad(&EnvelopeBinding {
                 purpose: EnvelopePurpose::Evidence,
-                ..binding(&r, &commitment)
+                ..binding(&r)
             }),
             envelope_aad(&EnvelopeBinding {
                 resource: &elsewhere,
-                ..binding(&r, &commitment)
+                ..binding(&r)
             }),
             envelope_aad(&EnvelopeBinding {
                 object_id: "object-2",
-                ..binding(&r, &commitment)
+                ..binding(&r)
             }),
             envelope_aad(&EnvelopeBinding {
                 revision: 4,
-                ..binding(&r, &commitment)
+                ..binding(&r)
             }),
             envelope_aad(&EnvelopeBinding {
                 audience_id: "audience-2",
-                ..binding(&r, &commitment)
+                ..binding(&r)
             }),
             envelope_aad(&EnvelopeBinding {
                 generation: 8,
-                ..binding(&r, &commitment)
+                ..binding(&r)
             }),
             envelope_aad(&EnvelopeBinding {
                 policy_revision: 3,
-                ..binding(&r, &commitment)
-            }),
-            envelope_aad(&EnvelopeBinding {
-                payload_commitment: &other_commit,
-                ..binding(&r, &commitment)
+                ..binding(&r)
             }),
             envelope_aad(&EnvelopeBinding {
                 representation: PayloadRepresentation::Detached,
-                ..binding(&r, &commitment)
+                ..binding(&r)
             }),
             envelope_aad(&EnvelopeBinding {
                 author: BOB,
-                ..binding(&r, &commitment)
+                ..binding(&r)
             }),
             envelope_aad(&EnvelopeBinding {
                 target: Some(TargetRef {
@@ -748,7 +743,7 @@ mod tests {
                     cid: "bafy",
                     revision: 1,
                 }),
-                ..binding(&r, &commitment)
+                ..binding(&r)
             }),
         ];
         for (i, v) in variants.iter().enumerate() {
@@ -769,7 +764,7 @@ mod tests {
         )
         .unwrap();
 
-        // ⓘ `unwrap_err` rather than `assert_eq!` on the whole `Result`, because [`ContentKey`] is
+        // ⓘ `expect_err` rather than `assert_eq!` on the whole `Result`, because [`ContentKey`] is
         // deliberately not `PartialEq`: a key that can be compared is a key that can be compared
         // against a guess, and there is no honest use for one here.
         let refused = |b: &WrapBinding, me: &DeviceKeyPair| {
@@ -796,21 +791,87 @@ mod tests {
         assert_eq!(refused(&regenerated, &device), EnvelopeRefusal::NotOpenable);
     }
 
+    /// ⚡⚡ **One seal takes exactly one fresh key and exactly one fresh nonce — counted, not sampled.**
+    ///
+    /// ⛔⛔ The first draft of this test asserted that two drawn nonces differ. That is a
+    /// **probability**, and a suite that reports it as *reuse is impossible* is reporting something it
+    /// did not measure. What is measurable is the count and the source, and both are below. ⓘ The
+    /// honest ceiling stays where [`wisy_crypto::random::fault`] states it: a repeated nonce means the
+    /// platform repeated a draw, because no function in this module takes one.
+    ///
+    /// ⓘ No `cfg` gate: `wisy-crypto/fault-injection` is a **dev-dependency** of this crate, so the
+    /// door exists in every test build and in no release build — the same arrangement
+    /// [`crate::checkpoint`]'s randomness test already relies on.
     #[test]
-    fn the_nonce_and_the_key_are_fresh_every_time() {
-        // ⚡ Two seals of identical bytes under one key must not produce identical ciphertext — a
-        // derived or reused nonce under one AES-GCM key is the classic break, so it is asserted rather
-        // than assumed. ⓘ And two drawn keys differ, which is what makes *one key per object* mean
-        // something.
+    fn one_seal_takes_exactly_one_key_draw_and_one_nonce_draw() {
+        use wisy_crypto::random::fault;
         let r = resource();
-        let key = ContentKey::draw().unwrap();
-        let commitment = payload_commitment(b"body");
-        let b = binding(&r, &commitment);
-        let a = seal_payload(&key, &b, b"body").unwrap();
-        let second = seal_payload(&key, &b, b"body").unwrap();
-        assert_ne!(a.iv, second.iv);
-        assert_ne!(a.ciphertext, second.ciphertext);
+        let b = binding(&r);
 
+        fault::restore();
+        let key = ContentKey::draw().unwrap();
+        assert_eq!(fault::draws(), 1, "a content key is one draw and no more");
+        seal_payload(&key, &b, b"body").unwrap();
+        assert_eq!(fault::draws(), 2, "a seal adds exactly one nonce draw");
+        fault::restore();
+    }
+
+    /// ⛔⛔ **A randomness failure is a refusal with nothing written, at either draw.**
+    #[test]
+    fn a_randomness_failure_is_a_refusal_and_never_a_fallback() {
+        use wisy_crypto::random::fault;
+        let r = resource();
+        let b = binding(&r);
+
+        fault::fail_after(0);
+        assert_eq!(
+            ContentKey::draw().expect_err("the platform gave nothing"),
+            EnvelopeRefusal::RandomnessUnavailable
+        );
+        fault::restore();
+
+        // ⇒ and the failure *inside* the operation: the key was drawn, the nonce could not be.
+        fault::fail_after(1);
+        let key = ContentKey::draw().expect("the first draw succeeds");
+        assert_eq!(
+            seal_payload(&key, &b, b"body").expect_err("the nonce draw failed"),
+            EnvelopeRefusal::RandomnessUnavailable
+        );
+        fault::restore();
+    }
+
+    /// ⚡⚡ **Nothing but the draw feeds the key or the nonce**, and holding the door fixed is how that
+    /// is stated rather than hoped: the whole ciphertext repeats, byte for byte, and stops repeating
+    /// the moment the door is handed back.
+    #[test]
+    fn the_key_and_the_nonce_come_from_the_draw_and_from_nothing_else() {
+        use wisy_crypto::random::fault;
+        let r = resource();
+        let b = binding(&r);
+
+        fault::feed(&[0xA5, 0x5A, 0x13]);
+        let first = seal_payload(&ContentKey::draw().unwrap(), &b, b"body").unwrap();
+        let second = seal_payload(&ContentKey::draw().unwrap(), &b, b"body").unwrap();
+        fault::restore();
+        assert_eq!(
+            first.iv, second.iv,
+            "the nonce is the draw and nothing else"
+        );
+        assert_eq!(
+            first.ciphertext, second.ciphertext,
+            "the key is the draw and nothing else"
+        );
+
+        // ⓘ The control: with the platform back, the same two calls diverge — so the equality above is
+        //   the fixed door and not a constant hiding in the code.
+        let third = seal_payload(&ContentKey::draw().unwrap(), &b, b"body").unwrap();
+        assert_ne!(first.ciphertext, third.ciphertext);
+    }
+
+    #[test]
+    fn a_second_key_does_not_open_the_first_key_s_ciphertext() {
+        let r = resource();
+        let b = binding(&r);
         let one = ContentKey::draw().unwrap();
         let two = ContentKey::draw().unwrap();
         let sealed = seal_payload(&one, &b, b"body").unwrap();
