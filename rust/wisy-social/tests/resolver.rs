@@ -186,3 +186,60 @@ fn a_policy_under_a_key_this_account_retired_is_refused_and_not_ignored() {
         .expect("the current key still speaks");
     assert_eq!(head.revision(), 1);
 }
+
+/// **The price of the rule above, measured rather than assumed: it is a refusal that never lifts.**
+///
+/// ⛔⛔ The account did everything right — rotated properly, handed the Space over, re-signed its
+/// policy at a **higher** revision under the new key — and the resolver still answers
+/// `SignerRetired`, because one superseded record signed by the old key is still lying in the
+/// repository. Nothing the account can sign clears it; only deleting the old record does, and a
+/// reader is served whatever a repository chooses to serve.
+///
+/// ⚠⚠ **Safe and functionally blocking.** Safe, because the alternative is the downgrade the test
+/// above refuses. Blocking, because a rotation makes every Space whose old policy still exists
+/// unresolvable, and *unresolvable* is not a state a product can ship. ⇒ this is a temporary
+/// position, not the answer: [[Q39]] is what lifts it, and until it is ruled on §3 is not ready for a
+/// product.
+#[test]
+fn a_higher_revision_under_the_current_key_does_not_clear_a_stale_one_under_the_retired_key() {
+    let founder = person(7, FOUNDER);
+    let (genesis, first_proof) = founder.founds();
+    let space = first_proof.scope_path().to_vec();
+
+    // Revision 1, signed long ago by the key the account has since retired.
+    let old = policy_at(founder.keypair(), FOUNDER, &space, 1, &Predicate::Anyone);
+
+    let successor = fixtures::rotate(&founder, 77);
+    let held = fixtures::hands_over(&founder, &successor, first_proof.space_id());
+    let proof = wisy_engine::engine_space_authority(&genesis, &held, &successor.line, None)
+        .expect("a founder who handed over still governs their Space");
+    let authority = VerifiedAuthority::of(&proof);
+    let signers = wisy_engine::verified_signers(&successor.line).expect("the line resolves");
+
+    // Revision 2, signed **now**, by the key that is current. There is no ambiguity about which is
+    // the head: the higher number is under the live key.
+    let new = policy_at(
+        successor.keypair(),
+        FOUNDER,
+        &space,
+        2,
+        &Predicate::Account("did:plc:nobody".to_string()),
+    );
+
+    // ⛔⛔ The measurement, both orders, so it is a property of the set.
+    assert_eq!(
+        current_audience_policy(&authority, &signers, &[new.clone(), old.clone()], None)
+            .unwrap_err(),
+        AuthzRefusal::SignerRetired
+    );
+    assert_eq!(
+        current_audience_policy(&authority, &signers, &[old, new.clone()], None).unwrap_err(),
+        AuthzRefusal::SignerRetired
+    );
+
+    // ⚡ The control: with the old record gone from the set, the Space reads again — so the refusal is
+    //   caused by the leftover and by nothing else.
+    let head = current_audience_policy(&authority, &signers, &[new], None)
+        .expect("nothing is wrong with the new policy itself");
+    assert_eq!(head.revision(), 2);
+}
