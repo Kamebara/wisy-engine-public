@@ -1,0 +1,20 @@
+[package]
+name = "wisy-social"
+version = "0.1.0"
+description = "The WISY social verifier: what the product's words mean, on top of the Engine's product-neutral proof primitives."
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+# ⛔⛔ **The dependency arrow points this way and never back.** This crate consumes
+# `wisy_protocol::authz` and the already-verified Space authority surface; the Engine must never learn
+# a word from here. A `wisy-protocol` that depended on `wisy-social` would be the reusable layer
+# importing one product's vocabulary, which is the boundary this crate exists to make structural
+# rather than remembered.
+wisy-protocol = { path = "../wisy-protocol" }
+
+# ⓘ No `wisy-crypto`, deliberately. This crate holds no key, signs nothing and opens nothing — every
+# signature it depends on was checked before anything reached it. Taking the dependency would make
+# that a convention instead of a fact the manifest states.

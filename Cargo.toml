@@ -9,6 +9,7 @@ members = [
     "rust/wisy-crypto",
     "rust/wisy-protocol",
     "rust/wisy-engine",
+    "rust/wisy-social",
     "bindings/wasm",
     "bindings/node",
     "bindings/uniffi",
