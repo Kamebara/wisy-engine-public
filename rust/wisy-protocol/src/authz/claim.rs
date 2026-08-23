@@ -117,51 +117,119 @@ pub fn sign_claim(signing: &Ed25519KeyPair, c: &Claim) -> [u8; 64] {
     signing.sign(&claim_signing_transcript(c))
 }
 
-/// Verify a claim's signature against a key the caller has **already established** may sign for the
-/// issuer — see [`crate::delegation::may_act`].
+/// Check a claim's **raw signature** against a key, and nothing else at all.
 ///
-/// ⚠ This proves the bytes are intact and that whoever holds that key wrote them. Whether the issuer's
-/// word counts for this kind of claim is a policy question and is answered nowhere in this crate.
-pub fn verify_claim(issuer_public: &[u8; 32], c: &Claim, signature: &[u8; 64]) -> CryptoResult<()> {
+/// ⛔⛔ **The result of this is not authorisation evidence, and the name says so.** It answers one
+/// question — *did the holder of this key write these bytes* — and says nothing about whether the
+/// claim is in force, was withdrawn, was replaced, or is a shape this build reads. A caller that
+/// treats an `Ok(())` here as *this claim counts* has skipped every other check in this module.
+///
+/// ⇒ [`verify_claim_artefact`] is the way in. This stays public because a key ceremony sometimes has
+/// to check bytes on their own, and hiding it would mean somebody re-implementing the transcript.
+pub fn check_claim_signature(
+    issuer_public: &[u8; 32],
+    c: &Claim,
+    signature: &[u8; 64],
+) -> CryptoResult<()> {
     verify(issuer_public, &claim_signing_transcript(c), signature)
 }
 
-/// Where a claim stands at one instant, given what the reader has been told about it.
+/// A claim that has been read, checked, verified, and found to be in force.
+///
+/// ⛔⛔ **Private fields and no constructor but [`verify_claim_artefact`].** The shape before this one
+/// let a caller build the evidence structure by hand out of three strings, which meant the type that
+/// [`super::evaluate`] trusts was a type any caller could invent — a policy naming an issuer whose
+/// word counts was satisfiable by writing that issuer's name into a struct literal.
+///
+/// ⓘ Everything on it is read-only for the same reason: a field that can be changed after the check
+/// is a field the check did not cover.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ClaimState {
-    /// In force, not withdrawn, not replaced.
-    Live,
-    /// Not in force, for exactly one stated reason.
-    Refused(AuthzRefusal),
+pub struct VerifiedClaim {
+    id: String,
+    kind: String,
+    issuer: String,
+    subject: String,
+    scope: Scope,
+    not_before: u64,
+    not_after: u64,
 }
 
-/// Where `c` stands at `now_ms`.
-///
-/// `revoked_ids` and `superseded_by` are what the reader **has verified**, never what a record
-/// claimed about itself. ⓘ The split every rule in this crate keeps between establishing a fact and
-/// acting on one.
-///
-/// ⚠⚠ **Revocation is checked before expiry and supersession before neither.** The order is the
-/// message: a person shown *expired* about a claim that was withdrawn learns the softer of two true
-/// things, and the harder one is the one that matters.
-pub fn claim_state(
-    c: &Claim,
-    now_ms: u64,
-    revoked_ids: &[String],
-    superseded_by: Option<&str>,
-) -> ClaimState {
-    if let Err(refusal) = check_claim(c) {
-        return ClaimState::Refused(refusal);
+impl VerifiedClaim {
+    /// Its derived name.
+    pub fn id(&self) -> &str {
+        &self.id
     }
+    /// The opaque kind token.
+    pub fn kind(&self) -> &str {
+        &self.kind
+    }
+    /// Who asserted it.
+    pub fn issuer(&self) -> &str {
+        &self.issuer
+    }
+    /// Who it is about.
+    pub fn subject(&self) -> &str {
+        &self.subject
+    }
+    /// Where it applies.
+    pub fn scope(&self) -> &Scope {
+        &self.scope
+    }
+    /// When it took effect.
+    pub fn not_before(&self) -> u64 {
+        self.not_before
+    }
+    /// When it stops, exclusive.
+    pub fn not_after(&self) -> u64 {
+        self.not_after
+    }
+}
+
+/// Read a claim, prove it, and say whether it is in force — the **only** way to obtain a
+/// [`VerifiedClaim`].
+///
+/// `issuer_public` is a key the caller has already established may sign for [`Claim::issuer`] — see
+/// [`crate::delegation::may_act`]. `revocations` and `superseded_by` are what the reader has itself
+/// verified, never what a record claimed about itself.
+///
+/// ⚠ **The order is the message, and every step of it is a different sentence:**
+///
+/// 1. version — *I do not implement this rule* is not an accusation;
+/// 2. shape — *I could not read this* is a fact about the document;
+/// 3. signature — *this is not from who it says* is a fact about its author;
+/// 4. withdrawal, then supersession, then the window.
+///
+/// ⓘ Revocation before expiry deliberately: a person shown *expired* about a claim that was withdrawn
+/// learns the softer of two true things, and the harder one is the one that matters.
+pub fn verify_claim_artefact(
+    c: &Claim,
+    signature: &[u8; 64],
+    issuer_public: &[u8; 32],
+    now_ms: u64,
+    revocations: &[super::VerifiedRevocation],
+    superseded_by: Option<&str>,
+) -> Result<VerifiedClaim, AuthzRefusal> {
+    check_claim(c)?;
+    check_claim_signature(issuer_public, c, signature)
+        .map_err(|_| AuthzRefusal::SignatureInvalid)?;
     let id = claim_id(c);
-    if revoked_ids.contains(&id) {
-        return ClaimState::Refused(AuthzRefusal::Revoked);
+    if revocations
+        .iter()
+        .any(|r| r.authorises(&id, c.issuer, now_ms))
+    {
+        return Err(AuthzRefusal::Revoked);
     }
     if let Some(by) = superseded_by {
-        return ClaimState::Refused(AuthzRefusal::Superseded { by: by.to_string() });
+        return Err(AuthzRefusal::Superseded { by: by.to_string() });
     }
-    match super::check_live(c.not_before, c.not_after, now_ms) {
-        Ok(()) => ClaimState::Live,
-        Err(refusal) => ClaimState::Refused(refusal),
-    }
+    super::check_live(c.not_before, c.not_after, now_ms)?;
+    Ok(VerifiedClaim {
+        id,
+        kind: c.kind.to_string(),
+        issuer: c.issuer.to_string(),
+        subject: c.subject.to_string(),
+        scope: c.scope.clone(),
+        not_before: c.not_before,
+        not_after: c.not_after,
+    })
 }

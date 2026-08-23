@@ -562,6 +562,31 @@ pub fn space_founder_key(
     Ok(authority.founder_key().to_vec())
 }
 
+/// The proved Space authority, as the one thing a verifier outside this engine may act on.
+///
+/// ⛔⛔ **This is the whole of the trust boundary between the Engine and the WISY social verifier.**
+/// That verifier holds meanings — audiences, roles, labels, entitlements — and every one of them
+/// begins *the party who governs this resource says*. Before this operation existed, the way it got
+/// hold of that party was a constructor called `from_engine_verified` which took a DID and 32 bytes
+/// and believed them. ⇒ what leaves here is
+/// [`founding::VerifiedSpaceAuthority`], which has private fields and no constructor but the walk.
+///
+/// ⛔ **Refuses under anything but `current`**, for [`space_founder_key`]'s reason and it is the same
+/// reason: naming who governs something now is a claim about the account's key right now, and there is
+/// no honest version of that sentence without the account's own proved identity line.
+pub fn space_authority_proof(
+    genesis: &EngineSpaceGenesis,
+    held: &[EngineSpaceFounderTransition],
+    identity: &[EngineIdentityRecord],
+    floor: Option<&EngineSpaceAuthorityFloor>,
+) -> Result<founding::VerifiedSpaceAuthority> {
+    let g = to_genesis(genesis)?;
+    let space_id = space::verify_space_genesis(&g).map_err(space_refused)?;
+    let authority = Authority::read(&space_id, &g, held, identity, floor)?;
+    authority.current()?;
+    Ok(authority.verified().clone())
+}
+
 /// The succession in force, oldest first — what a host publishes against, and what it shows a person.
 ///
 /// ⚡⚡ **The standing travels with it, because the chain alone cannot say whether it is finished.** A

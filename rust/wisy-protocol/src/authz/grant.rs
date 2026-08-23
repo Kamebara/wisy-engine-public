@@ -101,8 +101,14 @@ pub fn sign_grant(signing: &Ed25519KeyPair, g: &Grant) -> [u8; 64] {
     signing.sign(&grant_signing_transcript(g))
 }
 
-/// Verify a grant's signature against a key the caller has established may sign for its issuer.
-pub fn verify_grant(issuer_public: &[u8; 32], g: &Grant, signature: &[u8; 64]) -> CryptoResult<()> {
+/// Check a grant's **raw signature** against a key, and nothing else.
+///
+/// ⛔ Not authorisation evidence — see [`super::check_claim_signature`] for why the name says so.
+pub fn check_grant_signature(
+    issuer_public: &[u8; 32],
+    g: &Grant,
+    signature: &[u8; 64],
+) -> CryptoResult<()> {
     verify(issuer_public, &grant_signing_transcript(g), signature)
 }
 
@@ -122,36 +128,69 @@ pub struct ChainLink<'a> {
 }
 
 /// What a chain proved, when it proved anything.
+///
+/// ⛔⛔ **Private fields, and no constructor but [`verify_delegation_chain`].** They were public in the
+/// first cut, which made the type a struct literal away from being forged: a caller could name any
+/// subject holding any scope for any window and hand it to whatever consumed it. A name is not a
+/// boundary.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedGrant {
+    subject: String,
+    scope: Scope,
+    not_before: u64,
+    not_after: u64,
+    id: String,
+    remaining_depth: u8,
+}
+
+impl VerifiedGrant {
     /// Who ends up holding it.
-    pub subject: String,
+    pub fn subject(&self) -> &str {
+        &self.subject
+    }
     /// What they hold — **the narrowest scope in the chain**, never the root's.
-    pub scope: Scope,
+    pub fn scope(&self) -> &Scope {
+        &self.scope
+    }
     /// The window all links agree on.
-    pub not_before: u64,
+    pub fn not_before(&self) -> u64 {
+        self.not_before
+    }
     /// The end of that window, exclusive.
-    pub not_after: u64,
+    pub fn not_after(&self) -> u64 {
+        self.not_after
+    }
     /// The id of the last link, which is what a further delegation names as its parent.
-    pub id: String,
+    pub fn id(&self) -> &str {
+        &self.id
+    }
     /// How many further delegations the last link permits.
-    pub remaining_depth: u8,
+    pub fn remaining_depth(&self) -> u8 {
+        self.remaining_depth
+    }
 }
 
 /// Walk a delegation chain, root first, and say what it proves at `now_ms`.
 ///
-/// `root_authority` is the key the caller has verified is the authority for the root's scope. ⛔ If two
-/// keys could be that authority, the caller resolves the contest before calling: this returns
-/// [`AuthzRefusal::AmbiguousAuthority`] rather than choosing, because **ranking rivals is how the
-/// identity resolver was broken** (`b70d30a`) and the rule taken from it is that a verifier counts and
-/// reports.
+/// `root_authority` is a [`super::RootAuthority`] — something the caller **proved**, not a key it
+/// chose. ⛔⛔ **It used to be a bare `&[&[u8; 32]]`, and that was the seam**: *the authority for this
+/// resource* was whatever 32 bytes the caller passed, so the whole chain hung off an unverified value
+/// with a confident name.
+///
+/// ⛔ If two authorities could answer, this returns [`AuthzRefusal::AmbiguousAuthority`] rather than
+/// choosing, because **ranking rivals is how the identity resolver was broken** (`b70d30a`) and the
+/// rule taken from it is that a verifier counts and reports.
+///
+/// ⚠⚠ **The root's scope is checked against the authority's, and that is what makes an authority
+/// resource-bound.** A proved authority over one resource presented against another is not a weaker
+/// proof, it is a proof about something else — refused as [`AuthzRefusal::ScopeNotNarrowed`].
 ///
 /// ⚡⚡ **Every link is checked in one forward pass and nothing is revisited.** The cycle case is a
 /// repeated id, which a pass over a bounded chain sees for free — there is no graph here to traverse
 /// and therefore no traversal to get wrong.
 pub fn verify_delegation_chain(
     chain: &[ChainLink],
-    root_authority: &[&[u8; 32]],
+    root_authority: &[&dyn super::RootAuthority],
     now_ms: u64,
 ) -> Result<VerifiedGrant, AuthzRefusal> {
     if chain.is_empty() {
@@ -183,8 +222,18 @@ pub fn verify_delegation_chain(
                 }
                 // ⛔ The root's issuer is the only party in the chain nobody above vouches for, so
                 // this is the one link judged against a fact from outside it.
-                if link.issuer_public != root_authority[0] {
+                if link.issuer_public != root_authority[0].signing_public() {
                     return Err(AuthzRefusal::IssuerIsNotTheParentSubject);
+                }
+                // ⚠⚠ And the resource has to be one that authority actually holds. Without this a
+                // proved authority is a *universal* one: whoever speaks for any Space could root a
+                // chain over any other, and every signature in it would verify.
+                let held = Scope::new(
+                    root_authority[0].scope_path().to_vec(),
+                    g.scope.actions.clone(),
+                );
+                if let Some(refusal) = g.scope.narrowing_refusal(&held) {
+                    return Err(refusal);
                 }
             }
             Some((parent_id, parent)) => {
@@ -211,8 +260,11 @@ pub fn verify_delegation_chain(
         }
 
         super::check_live(g.not_before, g.not_after, now_ms)?;
-        verify_grant(link.issuer_public, g, link.signature)
-            .map_err(|_| AuthzRefusal::Malformed("grant.signature"))?;
+        // ⛔⛔ **`SignatureInvalid`, and it used to be `Malformed("grant.signature")`.** A shape this
+        // build could not read and a signature that does not verify are two different facts about two
+        // different parties, and reporting a forgery as a parse error is how one gets missed.
+        check_grant_signature(link.issuer_public, g, link.signature)
+            .map_err(|_| AuthzRefusal::SignatureInvalid)?;
 
         let id = grant_id(g);
         if seen.contains(&id) {

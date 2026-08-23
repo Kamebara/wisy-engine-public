@@ -139,10 +139,13 @@ fn founder_line(
 ///
 /// ⚡⚡ **One place, because getting it wrong is silent.** A caller that assembled this itself and
 /// dropped a transition would authorise a retired key while every signature still verified.
+///
+/// ⛔ **The walk itself is [`founding::verify_space_authority`] and is not repeated here.** This type
+/// is what the engine adds on top of it: reading engine record shapes, filtering by the bond, and the
+/// two placement bounds a lagging Space needs. ⓘ A second copy of the walk in this file is exactly the
+/// divergence the module header warns about.
 pub(super) struct Authority {
-    genesis_key: [u8; 32],
-    chain: Vec<SpaceFounderTransition>,
-    standing: SpaceFounderStanding,
+    verified: founding::VerifiedSpaceAuthority,
     floor: Option<EngineSpaceAuthorityFloor>,
 }
 
@@ -171,14 +174,6 @@ impl Authority {
             Some(steps) => founding::FounderLineage::Resolved(steps),
             None => founding::FounderLineage::Unresolved,
         };
-        let settled = founding::space_founder_chain(
-            space_id,
-            &genesis.founder_signing_public,
-            &held,
-            lineage,
-        )
-        .map_err(space_refused)?;
-        let chain: Vec<SpaceFounderTransition> = settled.chain.into_iter().cloned().collect();
 
         // ⚠ Refused rather than ignored: a floor proved about another Space is a caller mixing up two
         // stores, and honouring it would bound this Space by a revision that was never about it.
@@ -190,38 +185,40 @@ impl Authority {
             }
             other => other.cloned(),
         };
-
-        // ⛔⛔ **Monotonic, and this is the whole of what the floor buys.** A settled succession is
-        // derived from records somebody serves, so a repository that stops serving a transition has
-        // un-settled it — and the reader falls back to the key that transition **retired**. The attack
-        // is to withhold, and it needs no forgery. ⇒ a chain that has not reached the key this reader
-        // already proved is not a shorter chain, it is an incomplete one.
-        let standing = match &floor {
-            Some(f) if !self_reached(&genesis.founder_signing_public, &chain, f) => {
-                SpaceFounderStanding::Incomplete
-            }
-            _ => settled.standing,
+        let floor_key = match &floor {
+            Some(f) => Some(to_array::<32>(
+                &f.founder_signing_public,
+                "an authority floor's founding key must be 32 bytes",
+            )?),
+            None => None,
         };
 
-        Ok(Self {
-            genesis_key: genesis.founder_signing_public,
-            chain,
-            standing,
-            floor,
-        })
+        let verified =
+            founding::verify_space_authority(genesis, &held, lineage, floor_key.as_ref())
+                .map_err(space_refused)?;
+
+        Ok(Self { verified, floor })
+    }
+
+    /// What this engine proved, as the one thing a consumer outside it may hold.
+    ///
+    /// ⇒ the only way anything downstream obtains a Space authority, and it cannot be assembled by
+    /// hand — see [`founding::VerifiedSpaceAuthority`].
+    pub fn verified(&self) -> &founding::VerifiedSpaceAuthority {
+        &self.verified
     }
 
     pub fn chain(&self) -> Vec<&SpaceFounderTransition> {
-        self.chain.iter().collect()
+        self.verified.chain().iter().collect()
     }
 
     pub fn records(&self) -> &[SpaceFounderTransition] {
-        &self.chain
+        self.verified.chain()
     }
 
     /// `"current"`, `"incomplete"` or `"unknown"` — the word every reader hands back.
     pub fn standing(&self) -> &'static str {
-        match self.standing {
+        match self.verified.standing() {
             SpaceFounderStanding::Current => "current",
             SpaceFounderStanding::Incomplete => "incomplete",
             SpaceFounderStanding::Unknown => "unknown",
@@ -230,7 +227,7 @@ impl Authority {
 
     /// The founder authority in force: the genesis key until a settled transition moves it.
     pub fn founder_key(&self) -> [u8; 32] {
-        founding::space_founder_key(&self.genesis_key, &self.chain())
+        *self.verified.founder_signing_public()
     }
 
     /// Refuse unless the account's own line stands behind the key the chain ends on.
@@ -240,7 +237,7 @@ impl Authority {
     /// next one* is a claim about the account right now, and there is no honest version of it without
     /// the account's line. ⇒ every current-authority decision comes through here and nothing else does.
     pub fn current(&self) -> Result<()> {
-        match self.standing {
+        match self.verified.standing() {
             SpaceFounderStanding::Current => Ok(()),
             SpaceFounderStanding::Incomplete => Err(EngineError::Invalid(
                 "this space has not followed the account that founded it, so no key here is the one \
@@ -261,10 +258,15 @@ impl Authority {
     /// the Space lags and nothing dates anything: a strict *below* refuses every revision, which is
     /// the honest answer and not an empty Space, because the genesis reads either way.
     pub fn profile_below(&self) -> Option<u64> {
-        match self.standing {
+        match self.verified.standing() {
             SpaceFounderStanding::Current | SpaceFounderStanding::Unknown => None,
             SpaceFounderStanding::Incomplete => {
-                let pinned = self.chain.last().map(|t| t.from_profile_seq).unwrap_or(0);
+                let pinned = self
+                    .verified
+                    .chain()
+                    .last()
+                    .map(|t| t.from_profile_seq)
+                    .unwrap_or(0);
                 let proved = self
                     .floor
                     .as_ref()
@@ -282,14 +284,17 @@ impl Authority {
     /// lagging Space can be dated, the founding key it still carries is one the account has retired,
     /// and a link it writes there would name it a manager of a Space it no longer holds.
     pub fn placeable(&self, held: &[SpacePolicy]) -> Option<Vec<SpacePolicy>> {
-        match self.standing {
+        match self.verified.standing() {
             SpaceFounderStanding::Current | SpaceFounderStanding::Unknown => None,
             // ⓘ The deeper of the two bounds, because both are things somebody proved: the pin is what
             // the account signed, the floor is what this reader established, and neither retracts the
             // other.
             SpaceFounderStanding::Incomplete => Some(
                 [
-                    self.chain.last().and_then(|t| t.at_policy.clone()),
+                    self.verified
+                        .chain()
+                        .last()
+                        .and_then(|t| t.at_policy.clone()),
                     self.floor.as_ref().and_then(|f| f.policy_id.clone()),
                 ]
                 .iter()
@@ -416,13 +421,6 @@ pub fn merge_space_authority_floors(
     }))
 }
 
-/// Whether the settled chain has reached the founder key this reader had already proved.
-fn self_reached(
-    genesis_key: &[u8; 32],
-    chain: &[SpaceFounderTransition],
-    floor: &EngineSpaceAuthorityFloor,
-) -> bool {
-    founding::space_founder_line(genesis_key, &chain.iter().collect::<Vec<_>>())
-        .iter()
-        .any(|key| key.as_slice() == floor.founder_signing_public.as_slice())
-}
+// ⓘ `self_reached` lived here and is gone: the floor comparison moved into
+// [`founding::verify_space_authority`], so the rule *a chain that has not reached the proved key is
+// incomplete* is now stated once, next to the walk it bounds, rather than beside it.

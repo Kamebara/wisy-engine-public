@@ -63,34 +63,101 @@ pub enum Predicate {
     AnyOf(Vec<Predicate>),
 }
 
-/// One verified live claim, as the caller holds it.
+/// One verified live claim, reduced to what an evaluation reads.
 ///
-/// ⚠ **Already verified.** Signature, window, revocation and supersession are settled before anything
-/// reaches here — [`super::claim_state`] is where that happens. This structure is what survived.
+/// ⛔⛔ **Private fields, and the only way in is [`From<&VerifiedClaim>`].** They were public, and that
+/// made the self-attestation hole this module congratulates itself on closing reachable anyway: the
+/// [`Predicate::Claim`] leaf names the issuer whose word counts, and a caller who can write
+/// `EvidenceClaim { issuer: "did:the:one:that:counts", .. }` has satisfied it without anybody signing
+/// anything.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EvidenceClaim {
-    /// The opaque kind token.
-    pub kind: String,
-    /// Who asserted it.
-    pub issuer: String,
-    /// Where it applies.
-    pub scope: Scope,
+    kind: String,
+    issuer: String,
+    scope: Scope,
+}
+
+impl From<&super::VerifiedClaim> for EvidenceClaim {
+    fn from(c: &super::VerifiedClaim) -> Self {
+        EvidenceClaim {
+            kind: c.kind().to_string(),
+            issuer: c.issuer().to_string(),
+            scope: c.scope().clone(),
+        }
+    }
+}
+
+/// A reader's statement that it went looking for one claim kind and saw everything there was.
+///
+/// ⚠⚠ **An observation, and the type is named that way because it is not a proof.** Nothing in this
+/// crate can verify that a reader's survey was exhaustive — that would need the producer of the index
+/// to sign a coverage statement, which is a record shape nobody has ruled on ([[Q34]], [[Q36]]). What
+/// this type buys is that a caller cannot pass one *by accident*: the old field took a bare
+/// `Vec<String>`, so a list assembled from an index's silence looked exactly like a survey somebody
+/// had actually done.
+///
+/// ⛔⛔ **A failed fetch, an empty page and a server that answered `[]` are all *not* coverage.** The
+/// only thing that goes in here is a kind this reader itself enumerated to the end.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CoverageObservation {
+    kind: String,
+}
+
+impl CoverageObservation {
+    /// Record that this reader enumerated `kind` to the end and holds every claim of it there was.
+    ///
+    /// ⚠ The word *observed* is doing the work: the caller is asserting it, and no signature backs it.
+    pub fn observed(kind: impl Into<String>) -> Self {
+        CoverageObservation { kind: kind.into() }
+    }
+
+    /// Which kind was surveyed.
+    pub fn kind(&self) -> &str {
+        &self.kind
+    }
 }
 
 /// What a reader holds, and what it can vouch it looked for.
+///
+/// ⛔ Built rather than declared: [`Evidence::about`] starts with **nothing known**, which is the safe
+/// default — an `Evidence` a caller could fill in by struct literal is an `Evidence` whose coverage
+/// list is whatever suited the answer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Evidence {
-    /// Who is being asked about.
-    pub subject: String,
-    /// The live claims about that subject.
-    pub claims: Vec<EvidenceClaim>,
-    /// The claim kinds this reader surveyed exhaustively.
+    subject: String,
+    claims: Vec<EvidenceClaim>,
+    surveyed: Vec<String>,
+}
+
+impl Evidence {
+    /// A reader that knows who it is asking about and **nothing else**.
     ///
-    /// ⚡⚡ **This is what turns an absence into an answer.** A kind in this list and not in
-    /// [`Self::claims`] is genuinely not held; a kind missing from both is unknown. ⓘ A failed fetch
-    /// must leave its kind **out** of this list — reporting an empty survey as a complete one is the
-    /// `[]`-for-*nothing-to-carry* fault, one layer up.
-    pub surveyed: Vec<String>,
+    /// ⚡ Nothing surveyed, so every claim leaf answers [`Outcome::Undecided`] until somebody says what
+    /// they looked for. Unknown is the honest starting point and the only safe one.
+    pub fn about(subject: impl Into<String>) -> Self {
+        Evidence {
+            subject: subject.into(),
+            claims: Vec::new(),
+            surveyed: Vec::new(),
+        }
+    }
+
+    /// Add a claim this reader **verified**.
+    pub fn with(mut self, claim: &super::VerifiedClaim) -> Self {
+        self.claims.push(EvidenceClaim::from(claim));
+        self
+    }
+
+    /// Record that a kind was surveyed exhaustively — the one thing that turns an absence into a *no*.
+    pub fn covering(mut self, observed: CoverageObservation) -> Self {
+        self.surveyed.push(observed.kind);
+        self
+    }
+
+    /// Who is being asked about.
+    pub fn subject(&self) -> &str {
+        &self.subject
+    }
 }
 
 /// What an evaluation concluded.

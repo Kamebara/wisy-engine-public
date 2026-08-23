@@ -51,6 +51,7 @@
 
 mod claim;
 mod grant;
+mod policy;
 mod predicate;
 mod revocation;
 mod scope;
@@ -58,18 +59,47 @@ mod scope;
 mod tests;
 
 pub use claim::{
-    claim_id, claim_signing_transcript, claim_state, sign_claim, verify_claim, Claim, ClaimState,
+    check_claim, check_claim_signature, claim_id, claim_signing_transcript, sign_claim,
+    verify_claim_artefact, Claim, VerifiedClaim,
 };
 pub use grant::{
-    grant_id, grant_signing_transcript, sign_grant, verify_delegation_chain, verify_grant, Grant,
-    VerifiedGrant,
+    check_grant, check_grant_signature, grant_id, grant_signing_transcript, sign_grant,
+    verify_delegation_chain, ChainLink, Grant, VerifiedGrant,
 };
-pub use predicate::{evaluate, Evidence, EvidenceClaim, Outcome, Predicate};
+pub use policy::{
+    check_policy_signature, policy_signing_transcript, sign_policy, verify_policy_artefact,
+    PolicyStatement, VerifiedPolicy,
+};
+pub use predicate::{evaluate, CoverageObservation, Evidence, EvidenceClaim, Outcome, Predicate};
 pub use revocation::{
-    check_revocation, revocation_authorises, revocation_signing_transcript, sign_revocation,
-    verify_revocation, Revocation,
+    check_revocation, check_revocation_signature, revocation_signing_transcript, sign_revocation,
+    verify_revocation_artefact, Revocation, VerifiedRevocation,
 };
 pub use scope::Scope;
+
+/// Something a caller has **proved** is the authority for a scope, rather than asserted.
+///
+/// ⛔⛔ **Sealed, and that is the whole of what this trait is for.** [`verify_delegation_chain`] used
+/// to take a bare `&[u8; 32]`, which meant *the root authority* was whatever key the caller passed —
+/// a type called verified that any caller could mint. There is no way to close that with a name or a
+/// comment: the only thing that closes it is making the type unconstructible outside the verification
+/// that earns it.
+///
+/// ⇒ the only implementor in this workspace is
+/// [`crate::founding::VerifiedSpaceAuthority`], which exists only as the return value of a walk over a
+/// signed genesis, its signed succession and a proved identity line. ⓘ A downstream crate cannot add
+/// an implementor, because the supertrait is not nameable outside this one.
+pub trait RootAuthority: private::Sealed {
+    /// The key this authority signs with.
+    fn signing_public(&self) -> &[u8; 32];
+    /// The scope it is the authority for.
+    fn scope_path(&self) -> &[String];
+}
+
+pub(crate) mod private {
+    /// The seal. ⓘ Nameable only inside this crate, so [`super::RootAuthority`] is too.
+    pub trait Sealed {}
+}
 
 /// The only authorisation-primitive format this build reads.
 ///
@@ -136,6 +166,21 @@ pub enum AuthzRefusal {
     /// ⓘ Deliberately **not** a signature verdict: it means the bytes never got as far as being
     /// checked, which is a claim about the shape and not about the author.
     Malformed(&'static str),
+    /// The bytes parsed, and the signature over them does not verify under the key that was supposed
+    /// to have made it.
+    ///
+    /// ⛔⛔ **A separate fact from [`AuthzRefusal::Malformed`], and folding the two was a real defect
+    /// in the first cut of this module.** *I could not read this* is a statement about the document;
+    /// *this is not who it says it is from* is an accusation about its author. A reader that reports
+    /// the second as the first hides a forgery inside a parse error, and one that reports the first as
+    /// the second accuses somebody because its own version is out of date — the exact failure Q32.4
+    /// measured against a published artefact.
+    SignatureInvalid,
+    /// A signed statement was presented under an authority that did not issue it.
+    ///
+    /// ⚠ Distinct from [`AuthzRefusal::SignatureInvalid`]: the signature is intact and the author is
+    /// who they say they are — they are simply not the party whose word decides this question.
+    WrongIssuer,
     /// An instant this protocol cannot carry — see [`crate::instant::MAX_INSTANT`].
     UnrepresentableInstant,
     /// The window closes before it opens.
@@ -210,6 +255,12 @@ impl AuthzRefusal {
                 "this record is written to a rule this build does not implement"
             }
             AuthzRefusal::Malformed(_) => "this record is not a shape this build reads",
+            AuthzRefusal::SignatureInvalid => {
+                "this record's signature does not verify under the key it was checked against"
+            }
+            AuthzRefusal::WrongIssuer => {
+                "this record was signed by somebody whose word does not decide this question"
+            }
             AuthzRefusal::UnrepresentableInstant => {
                 "this record names an instant this protocol cannot carry"
             }

@@ -443,5 +443,11 @@
     "feeds": "transcript",
     "introducedIn": 6,
     "bytesHex": "14000000776973797c76357c617574687a2d7265766f6b65"
+  },
+  {
+    "name": "authz-policy",
+    "feeds": "transcript",
+    "introducedIn": 6,
+    "bytesHex": "14000000776973797c76357c617574687a2d706f6c696379"
   }
 ]

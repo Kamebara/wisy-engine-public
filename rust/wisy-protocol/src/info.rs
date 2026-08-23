@@ -979,6 +979,17 @@ pub const LABELS: &[Label] = &[
         introduced_in: 6,
         retired_in: None,
     },
+    Label {
+        name: "authz-policy",
+        head: "wisy|v5|authz-policy",
+        feeds: Feeds::Transcript,
+        purpose: "a policy expression bound to its issuer, the resource path it governs and the \
+                  revision it replaces — the envelope that makes a bare predicate stop being a \
+                  suggestion the caller chose (crate::authz::PolicyStatement)",
+        inputs: &[],
+        introduced_in: 6,
+        retired_in: None,
+    },
 ];
 
 /// Look a row up by [`Label::name`]. Panics if the name is not registered, or is registered for the
@@ -1663,6 +1674,15 @@ pub fn authz_grant_id_domain() -> &'static str {
 /// twice — and the divergence would arrive the first time only one of them was amended.
 pub fn authz_revocation_domain() -> &'static str {
     domain("authz-revoke")
+}
+
+/// Head of the transcript a policy statement covers ([`crate::authz::PolicyStatement`]).
+///
+/// ⚡ Its own head rather than a claim's: a policy is not a statement *about* anybody, it is the rule
+/// by which statements are weighed. One head for both would let a policy be spent as evidence for the
+/// subject it names.
+pub fn authz_policy_domain() -> &'static str {
+    domain("authz-policy")
 }
 
 #[cfg(test)]

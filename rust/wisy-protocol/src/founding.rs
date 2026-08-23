@@ -549,6 +549,142 @@ pub fn space_founder_line(
     keys
 }
 
+/// A Space authority that was **walked**, as something a consumer receives and cannot mint.
+///
+/// ## ⛔⛔ Why this type exists, stated plainly
+///
+/// The layer above used to take `VerifiedAuthority::from_engine_verified(did, key, scope)` — a public
+/// constructor whose precondition lived in its name. Any caller could type a DID and 32 bytes and pass
+/// the result off as the Engine's answer, and everything downstream of it was exact about a value
+/// nobody had checked. **A name is not a boundary.** ⓘ The comment on that constructor said as much
+/// and it was still the whole of the defence.
+///
+/// ⇒ the fields are private, there is one constructor, and that constructor is the walk:
+/// [`verify_space_authority`] verifies the genesis signature, derives the `space_id` from it, settles
+/// the succession against the founder's proved identity line through [`space_founder_chain`], honours
+/// the reader's authority floor, and derives the founder key from the chain. Nothing on the way in is
+/// carried through unchecked.
+///
+/// ## ⚠⚠ The honest residual, named rather than hidden
+///
+/// Two inputs are still the caller's: the **identity lineage** and the **held transitions**. Both are
+/// verified — the lineage record by record, each transition against the handover its own records prove
+/// — but that verification is `wisy-engine`'s, because identity-record verification lives there. ⇒
+/// this constructor is only as strong as the lineage it is handed, and that is the same split every
+/// other rule in this workspace keeps between *establishing* a fact and *acting* on one. What it
+/// removes is the ability to skip the walk entirely.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedSpaceAuthority {
+    space_id: String,
+    founder_did: String,
+    founder_signing_public: [u8; 32],
+    scope_path: Vec<String>,
+    standing: SpaceFounderStanding,
+    chain: Vec<SpaceFounderTransition>,
+}
+
+/// The outermost segment of every Space scope path.
+///
+/// ⓘ A constant rather than a literal at each site, because a scope path is compared segment by
+/// segment: one caller writing `"spaces"` would produce an authority that governs nothing and refuses
+/// everything, which reads exactly like a permissions bug.
+pub const SPACE_SCOPE_SEGMENT: &str = "space";
+
+impl VerifiedSpaceAuthority {
+    /// The id derived from the genesis signature — **not** a value anybody supplied.
+    pub fn space_id(&self) -> &str {
+        &self.space_id
+    }
+    /// The founder's DID as the genesis claims it. ⚠ Display only, exactly as on the genesis.
+    pub fn founder_did(&self) -> &str {
+        &self.founder_did
+    }
+    /// The founding key in force at the end of the settled chain.
+    pub fn founder_signing_public(&self) -> &[u8; 32] {
+        &self.founder_signing_public
+    }
+    /// The scope this authority governs: `["space", <space_id>]`.
+    pub fn scope_path(&self) -> &[String] {
+        &self.scope_path
+    }
+    /// `"current"`, `"incomplete"` or `"unknown"` — the word every reader hands back.
+    pub fn standing(&self) -> SpaceFounderStanding {
+        self.standing
+    }
+    /// The settled transitions, oldest first.
+    pub fn chain(&self) -> &[SpaceFounderTransition] {
+        &self.chain
+    }
+
+    /// Whether this authority covers `resource`.
+    ///
+    /// ⚠⚠ **This is what makes a proved authority resource-bound**, and it is the reason a token for
+    /// one Space cannot be presented about another: containment is a prefix over segments, one way
+    /// only. An authority over a Space covers a section inside it; an authority over a section covers
+    /// nothing above it.
+    pub fn governs(&self, resource: &[String]) -> bool {
+        self.scope_path.len() <= resource.len()
+            && self.scope_path.iter().zip(resource).all(|(a, b)| a == b)
+    }
+}
+
+impl crate::authz::private::Sealed for VerifiedSpaceAuthority {}
+
+impl crate::authz::RootAuthority for VerifiedSpaceAuthority {
+    fn signing_public(&self) -> &[u8; 32] {
+        &self.founder_signing_public
+    }
+    fn scope_path(&self) -> &[String] {
+        &self.scope_path
+    }
+}
+
+/// Walk a Space's authority and return what was proved — the **only** constructor of
+/// [`VerifiedSpaceAuthority`].
+///
+/// `held` are the transitions this reader holds whose carried records prove the handover they name;
+/// `lineage` is the founder DID's own verified identity line; `proved_floor_key` is the founding key
+/// this reader has **already established** held the Space, if any.
+///
+/// ⛔⛔ **The floor is honoured monotonically here, not by the caller.** A settled succession is derived
+/// from records somebody serves, so a repository that stops serving a transition has un-settled it and
+/// the reader falls back to the key that transition *retired* — the attack is to withhold and it needs
+/// no forgery. ⇒ a chain that has not reached the key this reader already proved is not a shorter
+/// chain, it is an incomplete one.
+pub fn verify_space_authority(
+    genesis: &crate::space::SpaceGenesis,
+    held: &[SpaceFounderTransition],
+    lineage: FounderLineage<'_>,
+    proved_floor_key: Option<&[u8; 32]>,
+) -> Result<VerifiedSpaceAuthority> {
+    // ⛔ Derived from the signature, never taken from a caller: an id somebody could supply is an id
+    // that names whichever Space suits the answer. [[D64]]'s first clause, one more time.
+    let space_id = crate::space::verify_space_genesis(genesis)?;
+    let settled = space_founder_chain(&space_id, &genesis.founder_signing_public, held, lineage)?;
+    let chain: Vec<SpaceFounderTransition> = settled.chain.iter().map(|t| (*t).clone()).collect();
+    let founder_signing_public = space_founder_key(&genesis.founder_signing_public, &settled.chain);
+
+    let standing = match proved_floor_key {
+        Some(floor)
+            if !space_founder_line(&genesis.founder_signing_public, &settled.chain)
+                .iter()
+                .any(|k| k == floor) =>
+        {
+            SpaceFounderStanding::Incomplete
+        }
+        _ => settled.standing,
+    };
+
+    Ok(VerifiedSpaceAuthority {
+        scope_path: vec![SPACE_SCOPE_SEGMENT.to_string(), space_id.clone()],
+        space_id,
+        founder_did: genesis.founder_did.clone(),
+        founder_signing_public,
+        standing,
+        chain,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
