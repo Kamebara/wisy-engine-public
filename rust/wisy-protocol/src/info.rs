@@ -1214,7 +1214,7 @@ pub const LABELS: &[Label] = &[
                   format and suite, the parent envelope's locator, the attachment's own drawn \
                   locator, the chunk size, the total and the exact plaintext length, the filename \
                   and media type, and the file key sealed under a key derived from the content key \
-                  (crate::attachment::manifest_bytes)",
+                  together with the drawn nonce that seal used (crate::attachment::manifest_bytes)",
         inputs: &[],
         introduced_in: 6,
         retired_in: None,
@@ -1241,10 +1241,14 @@ pub const LABELS: &[Label] = &[
         // ⛔⛔ **The index is in here and nowhere else.** A chunk that carried its own index could
         // rename itself; asserted by the caller and checked by the cipher, a reorder, an omission, a
         // duplicate and a chunk of another file are all one refusal.
+        //
+        // ⚠⚠ The chunk's nonce is **not** in here, and could not be: it is the nonce this very
+        // transcript is the associated data for. AES-GCM binds it, and a chunk carries it beside its
+        // own ciphertext because a drawn nonce has to be published to be usable.
         purpose: "the authenticated data of one attachment chunk: format and suite, the parent \
                   envelope's locator, the attachment's locator, the manifest's derived name, this \
                   chunk's index, the total, the exact plaintext length and the chunk size \
-                  (crate::attachment::seal_chunk)",
+                  (crate::attachment::AttachmentSealer::seal_chunk)",
         inputs: &[],
         introduced_in: 6,
         retired_in: None,
@@ -1269,18 +1273,37 @@ pub const LABELS: &[Label] = &[
         retired_in: None,
     },
     Label {
+        name: "social-attachment-key",
+        head: "wisy|v5|social-attachment-key",
+        feeds: Feeds::Transcript,
+        // ⛔⛔ **The drawn nonce is inside the associated data it is the nonce for.** AES-GCM binds a
+        // nonce anyway; naming it here is what makes *this wrap was sealed under this nonce* a
+        // statement the manifest carries rather than a coincidence of the cipher, so a nonce moved
+        // between two manifests of one attachment fails on the binding and not only on the tag.
+        purpose: "the authenticated data of one attachment's file-key wrap: format and suite, the \
+                  parent envelope's locator, the attachment's locator, the manifest's derived name \
+                  and the drawn wrap nonce (crate::attachment::manifest_bytes)",
+        inputs: &[],
+        introduced_in: 6,
+        retired_in: None,
+    },
+    // ⛔⛔ **Retired in the version that introduced it, and kept for the reason a reservation is
+    // kept.** This label derived a chunk's nonce from the file key and the index. Deterministic is
+    // safe only while `(file key, manifest, index)` never seals two different plaintexts — and the
+    // producer took the file key and the index as *arguments*, so a caller re-sealing one index was
+    // a two-time pad the type system permitted. ⇒ nonces are drawn now, and the name stays taken:
+    // this head was published in `tests/kat/catalog.json`, so a later version reusing the string for
+    // different bytes is exactly the collision domain separation exists to prevent.
+    Label {
         name: "social-attachment-nonce",
         head: "wisy|v5|social-attachment-nonce",
         feeds: Feeds::Hkdf,
-        // ⚡⚡ **Derived, never drawn.** A drawn nonce is unique with high probability; one derived
-        // from the file key and the index cannot repeat within a file key at all, and a file key is
-        // drawn per file. ⇒ one draw for a whole attachment, and nonce reuse stops being a thing that
-        // can happen rather than a thing that is unlikely.
-        purpose: "the AES-GCM nonce for one chunk, derived from that attachment's own file key, its \
-                  manifest name and the chunk index (crate::attachment::seal_chunk)",
+        purpose: "RETIRED in 6: a chunk nonce derived from the file key, the manifest name and the \
+                  index — uniqueness the low-level producer's caller had to supply and could not be \
+                  made to",
         inputs: &[text("manifestId"), num("index")],
         introduced_in: 6,
-        retired_in: None,
+        retired_in: Some(6),
     },
 ];
 
@@ -2109,7 +2132,7 @@ pub fn social_wrap_info(ctx: &SocialWrapCtx) -> Vec<u8> {
     ])
 }
 
-/// Head of one attachment's **manifest** ([`crate::attachment::manifest_bytes`]).
+/// Head of one attachment's **manifest** (`crate::attachment::manifest_bytes`).
 ///
 /// ⛔⛔ **Never published.** The manifest lives inside the parent object's sealed payload, so the
 /// envelope encrypts it; it names the file and carries its key.
@@ -2117,7 +2140,7 @@ pub fn social_attachment_domain() -> &'static str {
     domain("social-attachment")
 }
 
-/// Head of the commitment that names one attachment's shape ([`crate::attachment::manifest_id`]).
+/// Head of the commitment that names one attachment's shape (`crate::attachment::manifest_id`).
 ///
 /// ⚡⚡ Kept apart from the manifest because a chunk has to reconstruct it and a chunk cannot know a
 /// filename. ⇒ this covers only what both sides hold, and restating any of it stops every chunk of
@@ -2126,7 +2149,8 @@ pub fn social_attachment_plan_domain() -> &'static str {
     domain("social-attachment-plan")
 }
 
-/// Head of one attachment chunk's authenticated data ([`crate::attachment::seal_chunk`]).
+/// Head of one attachment chunk's authenticated data
+/// ([`crate::attachment::AttachmentSealer::seal_chunk`]).
 ///
 /// ⛔⛔ **The index lives here and nowhere else.** A chunk carrying its own index could rename itself;
 /// asserted by the caller and checked by the cipher, reorder, omission, duplication and a chunk of
@@ -2151,12 +2175,14 @@ pub fn social_attachment_wrap_info(
     ])
 }
 
-/// The AES-GCM nonce material for one chunk ([`crate::attachment::seal_chunk`]).
+/// Head of the authenticated data of one attachment's file-key wrap.
 ///
-/// ⚡⚡ **Derived from the file key and the index, never drawn.** Uniqueness by construction rather
-/// than by probability, and a whole attachment costs exactly one draw.
-pub fn social_attachment_nonce_info(manifest_id: &str, index: u64) -> Vec<u8> {
-    label("social-attachment-nonce").render(&[Seg::Text(manifest_id), Seg::Num(index)])
+/// ⛔⛔ **It names the drawn nonce the wrap used.** A fixed nonce here was sound only for as long as
+/// the wrapping key sealed one message in its whole life — and the wrapping key is derived from
+/// coordinates a caller could restate, so *one message* was a caller's promise rather than a
+/// property. ⇒ the nonce is drawn, published inside the manifest, and bound here.
+pub fn social_attachment_key_domain() -> &'static str {
+    domain("social-attachment-key")
 }
 
 /// The coordinates one content-key wrap is bound to — see [`social_wrap_info`].

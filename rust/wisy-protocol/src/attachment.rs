@@ -16,6 +16,26 @@
 //! ⓘ [`crate::envelope::PayloadRepresentation::Detached`] is the marker the object already had for
 //! exactly this: *the plaintext is a reference or manifest for content stored elsewhere*.
 //!
+//! ## ⛔⛔ Every value that has to be unique is drawn **inside** this module
+//!
+//! The first cut of this module took the attachment's locator from its caller and derived every nonce
+//! from values a caller could restate. Both were sound *for a caller that never repeated itself* —
+//! and that is a promise, not a property. Two ways it broke:
+//!
+//! | | |
+//! |---|---|
+//! | the same locator and plan used twice | the file-key wrap derived the same wrapping key and used a fixed nonce ⇒ **two file keys sealed under one key and one nonce** |
+//! | the same file key, manifest and index sealed twice | a derived chunk nonce repeated ⇒ **two plaintexts under one key and one nonce** |
+//!
+//! ⚡⚡ **Both are the same fault, and the fix is the same fix: a uniqueness argument may not have a
+//! caller in it.** ⇒ [`AttachmentSealer`] draws the locator and the file key itself, every chunk nonce
+//! is drawn per seal, and the file-key wrap nonce is drawn too. There is no public way to name an
+//! attachment locator, a file key, a nonce or a plan — so there is no public way to repeat one.
+//!
+//! ⓘ The honest ceiling is unchanged and is stated in [`wisy_crypto::random`]: a repeated nonce now
+//! means **the platform repeated a draw**, which is the same ceiling every other seal in this
+//! workspace stands on.
+//!
 //! ## ⛔⛔ Four things a chunk is authenticated against, and what each one closes
 //!
 //! | | |
@@ -25,11 +45,9 @@
 //! | its own index, and the total | reorder, omission and duplication all fail to open; **the index is not read off the chunk, it is asserted by the caller and checked by the cipher** |
 //! | the plaintext length | a truncated final chunk is a different length, and a re-chunked file is a different plan |
 //!
-//! ⚡⚡ **A nonce is derived and never drawn**, from the file key and the chunk index. A drawn nonce is
-//! unique with high probability; a derived one cannot repeat within a file key at all, and the file
-//! key is drawn per file. ⇒ one draw for a whole attachment, and *nonce reuse* stops being a thing
-//! that can happen rather than a thing that is unlikely. ⓘ It is also what makes a range open cheap:
-//! chunk *k* needs the manifest and nothing else.
+//! ⓘ The nonce is **not** in that list and cannot be: it is the nonce the associated data is for. It
+//! travels beside its own ciphertext in [`EncryptedChunk`], because a drawn nonce has to be published
+//! to be usable — and it names nothing, so publishing it costs nothing.
 //!
 //! ## ⚠⚠ What a relay sees, stated rather than implied
 //!
@@ -37,6 +55,7 @@
 //! |---|---|
 //! | that some ciphertexts exist, how many, and how long each is | the filename, the media type, the parent object, the parent audience, or any coordinate of either |
 //! | ⇒ the plaintext length, **exactly**, because the final chunk is short | — |
+//! | a 12-byte drawn nonce on the front of each chunk | anything at all from it: it is drawn, so it is a statement about the platform's randomness and about nothing else |
 //!
 //! ⛔⛔ **The exact length is visible and this layer does not hide it.** Padding the final chunk out to
 //! the chunk size would round it off, and padding is an **open owner decision** ([[ask 27]]) — inventing
@@ -58,7 +77,7 @@
 
 use crate::framing::{transcript, Reader};
 use crate::info::{
-    social_attachment_chunk_domain, social_attachment_domain, social_attachment_nonce_info,
+    social_attachment_chunk_domain, social_attachment_domain, social_attachment_key_domain,
     social_attachment_plan_domain, social_attachment_wrap_info,
 };
 use wisy_crypto::aead::{self, KEY_LEN, NONCE_LEN};
@@ -72,7 +91,12 @@ use zeroize::Zeroizing;
 ///
 /// ⚡ Its own number, for [`crate::envelope::ENVELOPE_VERSION`]'s reason: folding two version axes
 /// together means every change to either moves the other.
-pub const ATTACHMENT_VERSION: u16 = 1;
+///
+/// ⛔⛔ **2, and 1 is not read.** Version 1 drew no nonces: it derived every chunk nonce and fixed the
+/// file-key wrap nonce at zero. Nothing was ever published in it, so it is dropped rather than
+/// carried — but it is *dropped by number*, which is the difference between a format that changed
+/// and a format that was quietly redefined underneath a name.
+pub const ATTACHMENT_VERSION: u16 = 2;
 
 /// Every attachment format this build can open.
 pub const SUPPORTED_ATTACHMENT_VERSIONS: &[u16] = &[ATTACHMENT_VERSION];
@@ -99,6 +123,9 @@ pub const ATTACHMENT_ID_LEN: usize = 32;
 /// The longest filename or media type this build will seal.
 pub const MAX_TEXT_LEN: usize = 512;
 
+/// AES-GCM's tag width — the only part of a chunk's length that is not its plaintext's.
+const TAG_LEN: usize = 16;
+
 /// Which cipher composition sealed an attachment.
 ///
 /// ⚡ A closed enum in the transcript rather than a free integer, exactly as
@@ -106,7 +133,7 @@ pub const MAX_TEXT_LEN: usize = 512;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum AttachmentSuite {
-    /// AES-256-GCM per chunk, HKDF-SHA256 for the file-key wrap and for every chunk nonce.
+    /// AES-256-GCM per chunk under a drawn nonce, HKDF-SHA256 for the file-key wrapping key.
     AesGcmChunkedV1,
 }
 
@@ -144,12 +171,26 @@ pub enum AttachmentRefusal {
     Malformed(&'static str),
     /// The platform could not supply randomness.
     ///
-    /// ⛔⛔ **A refusal and never a fallback.** A file key is drawn, so a failed draw has exactly one
-    /// honest outcome — the same sentence [`crate::envelope::EnvelopeRefusal::RandomnessUnavailable`]
-    /// carries.
+    /// ⛔⛔ **A refusal and never a fallback.** A locator, a file key, a wrap nonce and every chunk
+    /// nonce are drawn, so a failed draw has exactly one honest outcome — the same sentence
+    /// [`crate::envelope::EnvelopeRefusal::RandomnessUnavailable`] carries. ⓘ And nothing partial
+    /// comes back with it: a failed draw anywhere returns this instead of an attachment.
     RandomnessUnavailable,
     /// The chunk index asked for is not one this manifest has.
     NoSuchChunk,
+    /// The plaintext offered for a chunk is not the length that position holds.
+    ///
+    /// ⛔⛔ **Refused at sealing time, so no producer here can make a ciphertext its own
+    /// [`open_chunk`] would then reject.** A short non-final chunk and an over-long final one are the
+    /// two ways a caller re-chunks a file without saying so, and both are caught before the cipher.
+    WrongChunkLength {
+        /// The index offered.
+        index: u64,
+        /// What the plan says that position holds.
+        expected: u64,
+        /// What was offered.
+        given: u64,
+    },
     /// The ciphertext did not authenticate under the key, the manifest and the index given.
     ///
     /// ⛔⛔ **One sentence for tampered, truncated, reordered, replayed and wrong-key**, because a
@@ -171,9 +212,12 @@ impl AttachmentRefusal {
             }
             AttachmentRefusal::Malformed(_) => "this is not an attachment shape this build reads",
             AttachmentRefusal::RandomnessUnavailable => {
-                "this platform could not supply the randomness a file key is drawn from"
+                "this platform could not supply the randomness an attachment is drawn from"
             }
             AttachmentRefusal::NoSuchChunk => "this manifest has no chunk at that index",
+            AttachmentRefusal::WrongChunkLength { .. } => {
+                "this is not the number of bytes that position of the file holds"
+            }
             AttachmentRefusal::NotOpenable => {
                 "this chunk did not open under the key, the manifest and the index it was given"
             }
@@ -206,24 +250,34 @@ fn check_format(v: u16, suite: AttachmentSuite) -> Result<(), AttachmentRefusal>
     Ok(())
 }
 
+fn draw_nonce() -> Result<[u8; NONCE_LEN], AttachmentRefusal> {
+    let mut nonce = [0u8; NONCE_LEN];
+    random::fill(&mut nonce).map_err(|_| AttachmentRefusal::RandomnessUnavailable)?;
+    Ok(nonce)
+}
+
 // ---------------------------------------------------------------------------
 // the file key
 // ---------------------------------------------------------------------------
 
 /// One attachment's own key.
 ///
-/// ⛔⛔ **Drawn, never derived from the content key, and there is no way to read its bytes.** Derived
-/// would mean every attachment of one object shares a secret with every other; and a key a caller
-/// could take out is a key a caller could put into another attachment. ⇒ two producers,
-/// [`FileKey::draw`] and [`open_manifest`], and no accessor at all — the same rule
-/// [`crate::envelope::ContentKey`] keeps.
-pub struct FileKey(Zeroizing<[u8; KEY_LEN]>);
+/// ⛔⛔ **Drawn, never derived from the content key, never cloned, and there is no way to read its
+/// bytes.** Derived would mean every attachment of one object shares a secret with every other; a key
+/// a caller could take out is a key a caller could put into another attachment; and a key a caller
+/// could clone is a key that can be handed to two producers that then draw independently under it.
+/// ⇒ two producers, [`AttachmentSealer::begin`] and [`open_manifest`], no accessor and no `Clone` —
+/// the same rule [`crate::envelope::ContentKey`] keeps.
+///
+/// ⓘ Not `pub`, either. It appears in no public signature, so nothing outside this module can even
+/// name the type.
+struct FileKey(Zeroizing<[u8; KEY_LEN]>);
 
 impl FileKey {
     /// Draw a fresh file key from the platform's randomness.
     ///
     /// ⛔ [`AttachmentRefusal::RandomnessUnavailable`] on failure, and there is no second path.
-    pub fn draw() -> Result<Self, AttachmentRefusal> {
+    fn draw() -> Result<Self, AttachmentRefusal> {
         let mut key = Zeroizing::new([0u8; KEY_LEN]);
         random::fill(key.as_mut_slice()).map_err(|_| AttachmentRefusal::RandomnessUnavailable)?;
         Ok(FileKey(key))
@@ -243,9 +297,11 @@ impl core::fmt::Debug for FileKey {
 
 /// Draw an attachment's locator.
 ///
-/// ⛔ Drawn and derived from nothing, so two attachments of one object — or one attachment across two
-/// revisions — share no value a store can correlate on.
-pub fn draw_attachment_id() -> Result<String, AttachmentRefusal> {
+/// ⛔⛔ **Private, and that is the whole of the first fix.** While a caller supplied this, two seals
+/// could share an attachment's coordinates — and the file-key wrap derived its key from exactly those
+/// coordinates and used a fixed nonce. ⇒ the only producer of a locator is [`AttachmentSealer::begin`],
+/// which draws it and hands back a value rather than taking one.
+fn draw_attachment_id() -> Result<String, AttachmentRefusal> {
     let mut id = [0u8; ATTACHMENT_ID_LEN];
     random::fill(&mut id).map_err(|_| AttachmentRefusal::RandomnessUnavailable)?;
     Ok(b64(&id))
@@ -261,22 +317,25 @@ pub fn draw_attachment_id() -> Result<String, AttachmentRefusal> {
 /// see and a store may not, and a plan is the half that has to be reconstructible by the cipher on
 /// both sides — so keeping them apart is what lets [`manifest_id`] be public knowledge to an opener
 /// and still name nothing about the file.
+///
+/// ⓘ Private, like everything else here that carries an attachment's coordinates: a caller that could
+/// state a plan could state one twice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AttachmentPlan<'a> {
+struct AttachmentPlan<'a> {
     /// Format version.
-    pub v: u16,
+    v: u16,
     /// Cipher composition.
-    pub suite: AttachmentSuite,
+    suite: AttachmentSuite,
     /// The parent envelope's drawn locator.
-    pub envelope_id: &'a str,
+    envelope_id: &'a str,
     /// This attachment's own drawn locator.
-    pub attachment_id: &'a str,
+    attachment_id: &'a str,
     /// How many plaintext bytes each chunk but the last holds.
-    pub chunk_size: u64,
+    chunk_size: u64,
     /// How many chunks there are.
-    pub total_chunks: u64,
+    total_chunks: u64,
     /// The exact plaintext length.
-    pub plaintext_len: u64,
+    plaintext_len: u64,
 }
 
 fn check_plan(p: &AttachmentPlan) -> Result<(), AttachmentRefusal> {
@@ -299,13 +358,36 @@ fn check_plan(p: &AttachmentPlan) -> Result<(), AttachmentRefusal> {
     Ok(())
 }
 
+/// How many plaintext bytes position `index` of this plan holds, or `None` if there is no such
+/// position.
+///
+/// ⛔ **One function, read by the sealer and by the opener.** A sealer with its own idea of a chunk
+/// length is how a producer makes a ciphertext its own reader refuses. ⓘ An empty file is one chunk
+/// of zero bytes — the canonical case rather than a special one, and it is what `.max(1)` in
+/// [`check_plan`] is for.
+fn chunk_len_of(plan: &AttachmentPlan, index: u64) -> Option<u64> {
+    if index >= plan.total_chunks {
+        return None;
+    }
+    Some(if index + 1 == plan.total_chunks {
+        let rest = plan.plaintext_len % plan.chunk_size;
+        if rest == 0 && plan.plaintext_len > 0 {
+            plan.chunk_size
+        } else {
+            rest
+        }
+    } else {
+        plan.chunk_size
+    })
+}
+
 /// The derived name of one attachment's shape — a commitment over the whole plan.
 ///
 /// ⚡ Every chunk is authenticated against this, so **restating any part of the plan renames it** and
 /// every chunk of the attachment stops opening. That is the property that makes re-chunking, a
 /// changed total and a changed declared length all one refusal instead of three checks somebody has
 /// to remember.
-pub fn manifest_id(plan: &AttachmentPlan) -> Result<String, AttachmentRefusal> {
+fn manifest_id(plan: &AttachmentPlan) -> Result<String, AttachmentRefusal> {
     check_plan(plan)?;
     let w = transcript(social_attachment_plan_domain())
         .u64(plan.v as u64)
@@ -322,6 +404,52 @@ pub fn manifest_id(plan: &AttachmentPlan) -> Result<String, AttachmentRefusal> {
 // chunks
 // ---------------------------------------------------------------------------
 
+/// One sealed chunk: **its drawn nonce and its ciphertext, and nothing else.**
+///
+/// ⚡ The nonce is published because a drawn nonce has to be to be usable, and it costs nothing: it is
+/// drawn, so it is a statement about the platform's randomness and about no part of the file. ⓘ Which
+/// is why it can sit outside the associated data — it *is* the nonce that associated data is for, and
+/// AES-GCM binds it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EncryptedChunk {
+    nonce: [u8; NONCE_LEN],
+    ciphertext: Vec<u8>,
+}
+
+impl EncryptedChunk {
+    /// The drawn nonce this chunk was sealed under.
+    pub fn nonce(&self) -> &[u8; NONCE_LEN] {
+        &self.nonce
+    }
+    /// The ciphertext, tag included.
+    pub fn ciphertext(&self) -> &[u8] {
+        &self.ciphertext
+    }
+    /// The bytes a store holds for this chunk: the nonce, then the ciphertext.
+    pub fn bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(NONCE_LEN + self.ciphertext.len());
+        out.extend_from_slice(&self.nonce);
+        out.extend_from_slice(&self.ciphertext);
+        out
+    }
+    /// Read a chunk back off whatever held it.
+    ///
+    /// ⓘ This is the one public constructor, and it is deliberately not a validating one: a chunk
+    /// assembled from arbitrary bytes is exactly what [`open_chunk`] refuses, and the refusal belongs
+    /// there — where a key is held — rather than here, where none is.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, AttachmentRefusal> {
+        if bytes.len() < NONCE_LEN + TAG_LEN {
+            return Err(AttachmentRefusal::Malformed("chunk"));
+        }
+        let mut nonce = [0u8; NONCE_LEN];
+        nonce.copy_from_slice(&bytes[..NONCE_LEN]);
+        Ok(EncryptedChunk {
+            nonce,
+            ciphertext: bytes[NONCE_LEN..].to_vec(),
+        })
+    }
+}
+
 fn chunk_aad(plan: &AttachmentPlan, manifest_id: &str, index: u64) -> Vec<u8> {
     transcript(social_attachment_chunk_domain())
         .u64(plan.v as u64)
@@ -336,41 +464,41 @@ fn chunk_aad(plan: &AttachmentPlan, manifest_id: &str, index: u64) -> Vec<u8> {
         .into_bytes()
 }
 
-/// The nonce for one chunk — derived from the file key and the index, never drawn.
-fn chunk_nonce(key: &FileKey, manifest_id: &str, index: u64) -> [u8; NONCE_LEN] {
-    let bytes = kdf::hkdf_sha256(
-        key.bytes(),
-        social_attachment_chunk_domain().as_bytes(),
-        &social_attachment_nonce_info(manifest_id, index),
-        NONCE_LEN,
-    );
-    let mut nonce = [0u8; NONCE_LEN];
-    nonce.copy_from_slice(&bytes[..NONCE_LEN]);
-    nonce
-}
-
-/// Seal one chunk of an attachment.
+/// Seal one chunk under a freshly drawn nonce.
 ///
 /// ⛔ The index is an argument rather than a field of the ciphertext, on both sides: a chunk that
 /// carried its own index would be a chunk that could rename itself, and the whole of *reorder is
 /// refused* is that the index the caller asserts must be the index the sealer used.
-pub fn seal_chunk(
+///
+/// ⛔⛔ **And the length is checked here rather than trusted.** See
+/// [`AttachmentRefusal::WrongChunkLength`].
+fn seal_chunk(
     key: &FileKey,
     plan: &AttachmentPlan,
     manifest_id: &str,
     index: u64,
     plaintext: &[u8],
-) -> Result<Vec<u8>, AttachmentRefusal> {
+) -> Result<EncryptedChunk, AttachmentRefusal> {
     check_plan(plan)?;
-    if index >= plan.total_chunks {
-        return Err(AttachmentRefusal::NoSuchChunk);
+    let expected = chunk_len_of(plan, index).ok_or(AttachmentRefusal::NoSuchChunk)?;
+    let given = plaintext.len() as u64;
+    if given != expected {
+        return Err(AttachmentRefusal::WrongChunkLength {
+            index,
+            expected,
+            given,
+        });
     }
-    Ok(aead::seal(
-        key.bytes(),
-        &chunk_nonce(key, manifest_id, index),
-        plaintext,
-        &chunk_aad(plan, manifest_id, index),
-    ))
+    let nonce = draw_nonce()?;
+    Ok(EncryptedChunk {
+        ciphertext: aead::seal(
+            key.bytes(),
+            &nonce,
+            plaintext,
+            &chunk_aad(plan, manifest_id, index),
+        ),
+        nonce,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -386,26 +514,21 @@ pub struct AttachmentDescriptor<'a> {
     pub media_type: &'a str,
 }
 
-/// The bytes a caller puts inside the **object's own sealed payload**, and nowhere else.
+/// The canonical bytes of a manifest, from parts that are already decided.
 ///
-/// ⛔⛔ **These are not published.** They carry the file key, the filename, the media type and the
-/// exact length; handing them to a store is handing over everything this layer hides. ⓘ The wrap
-/// inside is a second lock on the same door and is deliberately not the only one: the key is sealed
-/// under a key derived from the **content key** and bound to this envelope and this attachment, so
-/// even a manifest that escaped its body yields nothing, and an object's content key cannot be
-/// replayed against another attachment.
-pub fn manifest_bytes(
-    content_key_material: &ContentKeyRef<'_>,
+/// ⚡ Separate from [`manifest_bytes`] because the wrap nonce is **drawn**: a re-encoder that drew
+/// again would produce different bytes every time, and [`open_manifest`]'s canonicality check needs
+/// to reproduce exactly what it just read.
+fn encode_manifest(
     plan: &AttachmentPlan,
     descriptor: &AttachmentDescriptor,
-    file_key: &FileKey,
+    wrap_nonce: &[u8; NONCE_LEN],
+    wrapped: &[u8],
 ) -> Result<Vec<u8>, AttachmentRefusal> {
     check_plan(plan)?;
     check_text("filename", descriptor.filename)?;
     check_text("mediaType", descriptor.media_type)?;
-    let id = manifest_id(plan)?;
-    let wrapped = wrap_file_key(content_key_material, plan, &id, file_key);
-    let w = transcript(social_attachment_domain())
+    Ok(transcript(social_attachment_domain())
         .u64(plan.v as u64)
         .u64(plan.suite.tag())
         .text(plan.envelope_id)
@@ -415,8 +538,29 @@ pub fn manifest_bytes(
         .u64(plan.plaintext_len)
         .text(descriptor.filename)
         .text(descriptor.media_type)
-        .field(&wrapped);
-    Ok(w.into_bytes())
+        .field(wrap_nonce)
+        .field(wrapped)
+        .into_bytes())
+}
+
+/// The bytes a caller puts inside the **object's own sealed payload**, and nowhere else.
+///
+/// ⛔⛔ **These are not published.** They carry the file key, the filename, the media type and the
+/// exact length; handing them to a store is handing over everything this layer hides. ⓘ The wrap
+/// inside is a second lock on the same door and is deliberately not the only one: the key is sealed
+/// under a key derived from the **content key** and bound to this envelope and this attachment, so
+/// even a manifest that escaped its body yields nothing, and an object's content key cannot be
+/// replayed against another attachment.
+fn manifest_bytes(
+    content_key_material: &ContentKeyRef<'_>,
+    plan: &AttachmentPlan,
+    descriptor: &AttachmentDescriptor,
+    file_key: &FileKey,
+) -> Result<Vec<u8>, AttachmentRefusal> {
+    check_plan(plan)?;
+    let id = manifest_id(plan)?;
+    let (nonce, wrapped) = wrap_file_key(content_key_material, plan, &id, file_key)?;
+    encode_manifest(plan, descriptor, &nonce, &wrapped)
 }
 
 /// One attachment's manifest, **as somebody holding the object's content key holds it**.
@@ -481,19 +625,7 @@ impl OpenedManifest {
     }
     /// How long chunk `index`'s plaintext is.
     pub fn chunk_len(&self, index: u64) -> Option<u64> {
-        if index >= self.total_chunks {
-            return None;
-        }
-        Some(if index + 1 == self.total_chunks {
-            let rest = self.plaintext_len % self.chunk_size;
-            if rest == 0 && self.plaintext_len > 0 {
-                self.chunk_size
-            } else {
-                rest
-            }
-        } else {
-            self.chunk_size
-        })
+        chunk_len_of(&self.plan(), index)
     }
 
     #[allow(clippy::wrong_self_convention)]
@@ -551,24 +683,43 @@ fn attachment_wrapping_key(
     )
 }
 
+/// The associated data of the file-key wrap — **and it names the drawn nonce.**
+fn wrap_aad(plan: &AttachmentPlan, manifest_id: &str, nonce: &[u8; NONCE_LEN]) -> Vec<u8> {
+    transcript(social_attachment_key_domain())
+        .u64(plan.v as u64)
+        .u64(plan.suite.tag())
+        .text(plan.envelope_id)
+        .text(plan.attachment_id)
+        .text(manifest_id)
+        .field(nonce)
+        .into_bytes()
+}
+
+/// Seal a file key under the object's content key, with a **drawn** nonce.
+///
+/// ⛔⛔ **The fixed nonce this replaces was sound for one reason that turned out to be a caller's
+/// promise.** The wrapping key is derived from the envelope's locator, the attachment's locator and
+/// the manifest's name — so it sealed one message in its whole life *only while nobody restated those
+/// coordinates*, and the low-level producer took every one of them as an argument. ⇒ two file keys
+/// under one key and one nonce, which is the AES-GCM failure that leaks the XOR of both keys and
+/// forges tags. A drawn nonce removes the premise instead of asking a caller to honour it.
 fn wrap_file_key(
     content_key: &ContentKeyRef<'_>,
     plan: &AttachmentPlan,
     manifest_id: &str,
     file_key: &FileKey,
-) -> Vec<u8> {
+) -> Result<([u8; NONCE_LEN], Vec<u8>), AttachmentRefusal> {
     let wrapping = attachment_wrapping_key(content_key, plan, manifest_id);
     let mut key = [0u8; KEY_LEN];
     key.copy_from_slice(&wrapping);
-    // ⓘ A fixed nonce, and it is sound for exactly one reason: the wrapping key is derived from a
-    //   transcript that names this attachment, so it seals **one** message in its whole life. A drawn
-    //   nonce here would be a field to publish and a draw to fail.
-    aead::seal(
+    let nonce = draw_nonce()?;
+    let sealed = aead::seal(
         &key,
-        &[0u8; NONCE_LEN],
+        &nonce,
         file_key.bytes(),
-        manifest_id.as_bytes(),
-    )
+        &wrap_aad(plan, manifest_id, &nonce),
+    );
+    Ok((nonce, sealed))
 }
 
 /// Read a manifest back and take the file key out of it — the **only** producer of
@@ -577,7 +728,8 @@ fn wrap_file_key(
 /// ⛔⛔ **Decoded and then re-encoded and compared, byte for byte**, exactly as
 /// [`crate::envelope::decode_private_header`] is: a length-prefixed transcript can be written more
 /// than one way, and a decoder that merely *parsed* would accept a manifest whose bytes nobody else
-/// reproduces.
+/// reproduces. ⓘ The re-encode uses the nonce and the wrap it just read, not a fresh draw — see
+/// [`encode_manifest`].
 pub fn open_manifest(
     content_key: &ContentKeyRef<'_>,
     envelope_id: &str,
@@ -601,8 +753,15 @@ pub fn open_manifest(
     let plaintext_len = r.u64().map_err(malformed)?;
     let filename = r.text().map_err(malformed)?;
     let media_type = r.text().map_err(malformed)?;
+    let wrap_nonce_bytes = r.field().map_err(malformed)?;
     let wrapped = r.field().map_err(malformed)?;
     r.end().map_err(malformed)?;
+
+    if wrap_nonce_bytes.len() != NONCE_LEN {
+        return Err(AttachmentRefusal::Malformed("manifest.wrapNonce"));
+    }
+    let mut wrap_nonce = [0u8; NONCE_LEN];
+    wrap_nonce.copy_from_slice(wrap_nonce_bytes);
 
     // ⛔⛔ **The manifest has to be this envelope's.** A manifest lifted out of one object's body and
     // dropped into another's names the first envelope, and without this the second object's readers
@@ -628,8 +787,13 @@ pub fn open_manifest(
     let wrapping = attachment_wrapping_key(content_key, &plan, &id);
     let mut wrapping_key = [0u8; KEY_LEN];
     wrapping_key.copy_from_slice(&wrapping);
-    let opened = aead::open(&wrapping_key, &[0u8; NONCE_LEN], wrapped, id.as_bytes())
-        .map_err(|_| AttachmentRefusal::NotOpenable)?;
+    let opened = aead::open(
+        &wrapping_key,
+        &wrap_nonce,
+        wrapped,
+        &wrap_aad(&plan, &id, &wrap_nonce),
+    )
+    .map_err(|_| AttachmentRefusal::NotOpenable)?;
     if opened.len() != KEY_LEN {
         return Err(AttachmentRefusal::Malformed("manifest.fileKey"));
     }
@@ -649,14 +813,14 @@ pub fn open_manifest(
         manifest_id: id,
         key: FileKey(key),
     };
-    if manifest_bytes(
-        content_key,
+    if encode_manifest(
         &manifest.plan(),
         &AttachmentDescriptor {
             filename: &manifest.filename,
             media_type: &manifest.media_type,
         },
-        &manifest.key,
+        &wrap_nonce,
+        wrapped,
     )? != bytes
     {
         return Err(AttachmentRefusal::Malformed("manifest"));
@@ -665,80 +829,221 @@ pub fn open_manifest(
 }
 
 // ---------------------------------------------------------------------------
-// sealing and opening a whole file
+// sealing a whole file
 // ---------------------------------------------------------------------------
 
 /// One attachment, as its author holds it after sealing.
+///
+/// ⛔ No public constructor and no public fields: the only producer is [`seal_attachment`], so
+/// holding one of these means a locator and a file key were actually drawn.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SealedAttachment {
-    /// The bytes to carry **inside the object's sealed payload** — never published.
-    pub manifest: Vec<u8>,
-    /// The ciphertexts to publish, in index order. Nothing else about them is published.
-    pub chunks: Vec<Vec<u8>>,
+    attachment_id: String,
+    manifest: Vec<u8>,
+    chunks: Vec<EncryptedChunk>,
 }
 
-/// Seal a whole file for one object.
+impl SealedAttachment {
+    /// The locator this attachment was **given by the sealer**, for a transport adapter to file its
+    /// chunks under.
+    ///
+    /// ⛔⛔ Drawn from the platform's randomness and computed from nothing — not from the plaintext,
+    /// not from the filename, not from the object. ⇒ two attachments of one object with identical
+    /// bytes and an identical descriptor carry different locators, and a store can correlate neither
+    /// with the other nor with anything about the file.
+    pub fn attachment_id(&self) -> &str {
+        &self.attachment_id
+    }
+    /// The bytes to carry **inside the object's sealed payload** — never published.
+    pub fn manifest(&self) -> &[u8] {
+        &self.manifest
+    }
+    /// The chunks to publish, in index order. Nothing else about them is published.
+    pub fn chunks(&self) -> &[EncryptedChunk] {
+        &self.chunks
+    }
+}
+
+/// A file being sealed chunk by chunk — **the streaming and resumable form.**
 ///
-/// ⚡ One draw for the file key and one for the locator, and **no other randomness in the whole
-/// attachment**: every chunk nonce is derived. See the module header.
+/// ⚡⚡ It draws its own locator and its own file key at [`begin`](Self::begin), and a nonce at every
+/// [`seal_chunk`](Self::seal_chunk). ⇒ a caller can seal position 7 twice, in either order, with
+/// different bytes, and get two independent ciphertexts under two different nonces — **there is no
+/// call sequence that produces a repeated key-and-nonce pair.** That is what makes this safe to leave
+/// public where the raw producers underneath it are not.
 ///
-/// ⓘ Streaming is the same functions in a different order — [`manifest_id`] and [`seal_chunk`] take a
-/// plan and an index, so an author that knows the length up front can seal chunk by chunk without
-/// holding the file. This is the convenience path over them.
+/// ⛔⛔ **Resume is within one sealer's life, and that is a consequence of a rule rather than a gap
+/// somebody forgot.** Resuming across a process restart would need the file key persisted, and there
+/// is no way to take a file key out of this type — deliberately, since a file key a caller can hold
+/// is a file key a caller can put into a second attachment. ⓘ A paused or retried upload keeps its
+/// sealer and re-seals only what it must; a restart re-seals the file. Whether that trade should be
+/// bought back with a sealed, key-wrapped resume token is an **owner decision**, not this module's.
+pub struct AttachmentSealer {
+    envelope_id: String,
+    attachment_id: String,
+    manifest_id: String,
+    chunk_size: u64,
+    total_chunks: u64,
+    plaintext_len: u64,
+    filename: String,
+    media_type: String,
+    key: FileKey,
+}
+
+impl core::fmt::Debug for AttachmentSealer {
+    /// ⚠⚠ Hand-written, for [`OpenedManifest`]'s reason: it holds a key, a filename and a media type.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("AttachmentSealer")
+            .field("attachmentId", &self.attachment_id)
+            .field("manifestId", &self.manifest_id)
+            .field("chunks", &self.total_chunks)
+            .finish_non_exhaustive()
+    }
+}
+
+impl AttachmentSealer {
+    /// Start sealing a file of a known length, **drawing this attachment's locator and its key**.
+    pub fn begin(
+        envelope_id: &str,
+        chunk_size: u64,
+        plaintext_len: u64,
+        descriptor: &AttachmentDescriptor,
+    ) -> Result<Self, AttachmentRefusal> {
+        let attachment_id = draw_attachment_id()?;
+        let plan = AttachmentPlan {
+            v: ATTACHMENT_VERSION,
+            suite: AttachmentSuite::AesGcmChunkedV1,
+            envelope_id,
+            attachment_id: &attachment_id,
+            chunk_size,
+            total_chunks: plaintext_len.div_ceil(chunk_size).max(1),
+            plaintext_len,
+        };
+        check_plan(&plan)?;
+        check_text("filename", descriptor.filename)?;
+        check_text("mediaType", descriptor.media_type)?;
+        let manifest_id = manifest_id(&plan)?;
+        let total_chunks = plan.total_chunks;
+        Ok(AttachmentSealer {
+            envelope_id: envelope_id.to_owned(),
+            attachment_id,
+            manifest_id,
+            chunk_size,
+            total_chunks,
+            plaintext_len,
+            filename: descriptor.filename.to_owned(),
+            media_type: descriptor.media_type.to_owned(),
+            key: FileKey::draw()?,
+        })
+    }
+
+    fn plan(&self) -> AttachmentPlan<'_> {
+        AttachmentPlan {
+            v: ATTACHMENT_VERSION,
+            suite: AttachmentSuite::AesGcmChunkedV1,
+            envelope_id: &self.envelope_id,
+            attachment_id: &self.attachment_id,
+            chunk_size: self.chunk_size,
+            total_chunks: self.total_chunks,
+            plaintext_len: self.plaintext_len,
+        }
+    }
+
+    /// The locator this attachment was given.
+    pub fn attachment_id(&self) -> &str {
+        &self.attachment_id
+    }
+    /// How many chunks there will be.
+    pub fn chunk_count(&self) -> u64 {
+        self.total_chunks
+    }
+    /// How many plaintext bytes position `index` holds, or `None` if there is no such position.
+    ///
+    /// ⓘ Read this before slicing: it is the same function [`seal_chunk`](Self::seal_chunk) checks
+    /// against, so a caller that follows it cannot be refused for a length.
+    pub fn chunk_len(&self, index: u64) -> Option<u64> {
+        chunk_len_of(&self.plan(), index)
+    }
+
+    /// Seal one position of the file under a **freshly drawn nonce**.
+    pub fn seal_chunk(
+        &self,
+        index: u64,
+        plaintext: &[u8],
+    ) -> Result<EncryptedChunk, AttachmentRefusal> {
+        seal_chunk(&self.key, &self.plan(), &self.manifest_id, index, plaintext)
+    }
+
+    /// The manifest bytes, to carry **inside the object's sealed payload**.
+    ///
+    /// ⓘ Callable at any point and as often as a caller likes: each call draws its own wrap nonce, so
+    /// two manifests of one attachment are different bytes that open to the same file key.
+    pub fn manifest(&self, content_key: &ContentKeyRef<'_>) -> Result<Vec<u8>, AttachmentRefusal> {
+        manifest_bytes(
+            content_key,
+            &self.plan(),
+            &AttachmentDescriptor {
+                filename: &self.filename,
+                media_type: &self.media_type,
+            },
+            &self.key,
+        )
+    }
+}
+
+/// Seal a whole file for one object — **the one-shot form over [`AttachmentSealer`]**.
+///
+/// ⛔⛔ **There is no way to hand this an attachment locator**, and that is the point: the locator is
+/// drawn here and handed back on [`SealedAttachment::attachment_id`]. A caller that supplied one could
+/// supply the same one twice, and the file-key wrap derives its key from exactly those coordinates.
+///
+/// ⚡ Randomness, exactly: one draw for the locator, one for the file key, one per chunk and one for
+/// the file-key wrap — `chunks + 3`. A failure at any of them is
+/// [`AttachmentRefusal::RandomnessUnavailable`] and **no attachment at all**, partial or weakened.
 pub fn seal_attachment(
     content_key: &ContentKeyRef<'_>,
     envelope_id: &str,
-    attachment_id: &str,
     chunk_size: u64,
     descriptor: &AttachmentDescriptor,
     plaintext: &[u8],
 ) -> Result<SealedAttachment, AttachmentRefusal> {
-    let plaintext_len = plaintext.len() as u64;
-    let plan = AttachmentPlan {
-        v: ATTACHMENT_VERSION,
-        suite: AttachmentSuite::AesGcmChunkedV1,
-        envelope_id,
-        attachment_id,
-        chunk_size,
-        total_chunks: plaintext_len.div_ceil(chunk_size).max(1),
-        plaintext_len,
-    };
-    check_plan(&plan)?;
-    let id = manifest_id(&plan)?;
-    let key = FileKey::draw()?;
-
-    let mut chunks = Vec::with_capacity(plan.total_chunks as usize);
-    for index in 0..plan.total_chunks {
+    let sealer =
+        AttachmentSealer::begin(envelope_id, chunk_size, plaintext.len() as u64, descriptor)?;
+    let mut chunks = Vec::with_capacity(sealer.total_chunks as usize);
+    for index in 0..sealer.total_chunks {
         let from = (index * chunk_size) as usize;
-        let to = ((index + 1) * chunk_size).min(plaintext_len) as usize;
-        chunks.push(seal_chunk(&key, &plan, &id, index, &plaintext[from..to])?);
+        let to = ((index + 1) * chunk_size).min(plaintext.len() as u64) as usize;
+        chunks.push(sealer.seal_chunk(index, &plaintext[from..to])?);
     }
     Ok(SealedAttachment {
-        manifest: manifest_bytes(content_key, &plan, descriptor, &key)?,
+        manifest: sealer.manifest(content_key)?,
+        attachment_id: sealer.attachment_id,
         chunks,
     })
 }
 
+// ---------------------------------------------------------------------------
+// opening
+// ---------------------------------------------------------------------------
+
 /// Open one chunk, and nothing else — **the range-friendly half.**
 ///
-/// ⚡⚡ Needs the manifest and this one ciphertext. It does not read, fetch or hold any other chunk,
-/// so a reader showing the first page of a large file pays for the first page.
+/// ⚡⚡ Needs the manifest and this one chunk. It does not read, fetch or hold any other chunk, so a
+/// reader showing the first page of a large file pays for the first page.
 ///
 /// ⛔ A failed authentication returns [`AttachmentRefusal::NotOpenable`] and **no bytes**. There is no
 /// variant of this function that hands a caller unverified plaintext.
 pub fn open_chunk(
     manifest: &OpenedManifest,
     index: u64,
-    ciphertext: &[u8],
+    chunk: &EncryptedChunk,
 ) -> Result<Vec<u8>, AttachmentRefusal> {
-    let expected = manifest
-        .chunk_len(index)
-        .ok_or(AttachmentRefusal::NoSuchChunk)?;
     let plan = manifest.plan();
+    let expected = chunk_len_of(&plan, index).ok_or(AttachmentRefusal::NoSuchChunk)?;
     let plain = aead::open(
         manifest.key.bytes(),
-        &chunk_nonce(&manifest.key, &manifest.manifest_id, index),
-        ciphertext,
+        &chunk.nonce,
+        &chunk.ciphertext,
         &chunk_aad(&plan, &manifest.manifest_id, index),
     )
     .map_err(|_| AttachmentRefusal::NotOpenable)?;
@@ -758,14 +1063,14 @@ pub fn open_chunk(
 /// refusal too — a duplicate appended to the end is still the wrong number of chunks.
 pub fn open_attachment(
     manifest: &OpenedManifest,
-    chunks: &[Vec<u8>],
+    chunks: &[EncryptedChunk],
 ) -> Result<Vec<u8>, AttachmentRefusal> {
     if chunks.len() as u64 != manifest.total_chunks {
         return Err(AttachmentRefusal::NoSuchChunk);
     }
     let mut out = Vec::with_capacity(manifest.plaintext_len as usize);
-    for (index, ciphertext) in chunks.iter().enumerate() {
-        out.extend_from_slice(&open_chunk(manifest, index as u64, ciphertext)?);
+    for (index, chunk) in chunks.iter().enumerate() {
+        out.extend_from_slice(&open_chunk(manifest, index as u64, chunk)?);
     }
     // ⓘ Implied by the per-chunk length check above, and asserted anyway: it is the one number the
     //   product actually shows a person, and a cheap restatement of it is worth the line.
@@ -780,8 +1085,8 @@ pub fn open_attachment(
 ///
 /// ⚠⚠ And it is this layer's own bytes, never the network's: where the chunks are filed, under what
 /// repository and collection, is [[Q34]]'s and does not exist yet.
-pub fn published_chunk_bytes(chunks: &[Vec<u8>]) -> Vec<u8> {
-    chunks.concat()
+pub fn published_chunk_bytes(chunks: &[EncryptedChunk]) -> Vec<u8> {
+    chunks.iter().flat_map(|c| c.bytes()).collect()
 }
 
 #[cfg(test)]

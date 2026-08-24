@@ -753,8 +753,14 @@ const TRANSCRIPT_HEADS: Record<string, string> = {
   // cannot know a filename. Restating any of it stops every chunk of the attachment opening.
   'social-attachment-plan': 'wisy|v5|social-attachment-plan',
   // ⛔⛔ One chunk's authenticated data, and the index lives here and nowhere else. Reorder,
-  // omission, duplication and a chunk of another file are one refusal because of this head.
+  // omission, duplication and a chunk of another file are one refusal because of this head. ⓘ The
+  // chunk's nonce is not in it and cannot be — it is the nonce this associated data is for, it is
+  // drawn per seal, and it travels beside its own ciphertext.
   'social-attachment-chunk': 'wisy|v5|social-attachment-chunk',
+  // ⛔⛔ The file-key wrap's authenticated data, and it names the **drawn** wrap nonce. A fixed
+  // nonce here was sound only while nobody restated the coordinates the wrapping key is derived
+  // from — which is a caller's promise, not a property, so the nonce is drawn now.
+  'social-attachment-key': 'wisy|v5|social-attachment-key',
 };
 
 const catalog = JSON.parse(readFileSync(join(here, 'catalog.json'), 'utf8')) as {
@@ -770,7 +776,12 @@ const catalog = JSON.parse(readFileSync(join(here, 'catalog.json'), 'utf8')) as 
 // an unkeyed digest of a sealed object's plaintext, carried in the *public* metadata, which is a
 // dictionary oracle for a relay holding a guessable body. The head stays pinned below because the
 // string stays taken; nothing in this file or the engine derives under it.
-const RETIRED = new Set(['gate-wrap', 'social-payload']);
+// ⓘ `social-attachment-nonce` is the second of that kind, and it is the more instructive one: it was
+// a *correct* derivation of a chunk nonce from the file key, the manifest and the index. What retired
+// it is that its producer took all three as arguments, so "this triple seals one plaintext" was the
+// caller's promise rather than the type's — and a re-sealed index was a two-time pad. Chunk nonces
+// are drawn now. The head stays pinned; nothing derives under it.
+const RETIRED = new Set(['gate-wrap', 'social-payload', 'social-attachment-nonce']);
 for (const row of catalog) {
   const retired = row.retiredIn !== undefined;
   if (retired !== RETIRED.has(row.name)) {
@@ -842,8 +853,12 @@ const ACCOUNT_LABELS: Record<string, Uint8Array[]> = {
     text('attachmentId'),
     text('manifestId'),
   ],
-  // ⚡⚡ **Derived, never drawn.** A whole attachment costs one draw — the file key — and every chunk
-  // nonce comes from here, so nonce reuse within a file key cannot happen rather than being unlikely.
+  // ⛔⛔ **RETIRED in the version that introduced it, and reproduced anyway.** It derived a chunk
+  // nonce from the file key, the manifest and the index — uniqueness the low-level producer's caller
+  // had to supply and could not be made to, so a re-sealed index was a two-time pad. Nonces are drawn
+  // now. ⓘ A fifth binding must still render this byte-for-byte: the head was published in the
+  // catalog, so the name stays taken and a later version reusing it for other bytes is exactly the
+  // collision domain separation exists to prevent.
   'social-attachment-nonce': [
     text('wisy|v5|social-attachment-nonce'),
     text('manifestId'),
