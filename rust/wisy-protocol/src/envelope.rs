@@ -459,7 +459,7 @@ pub fn routing_aad(r: &RoutingBinding) -> Result<Vec<u8>, EnvelopeRefusal> {
 
 /// The **sealed** private header of an envelope, as bytes.
 ///
-/// ⛔⛔ **These bytes never leave unencrypted.** They are what [`seal_envelope`] puts under the content
+/// ⛔⛔ **These bytes never leave unencrypted.** They are what [`EnvelopeDraft::finish`] puts under the content
 /// key, and what a reader gets back only after unwrapping. Handing them to a host is handing over the
 /// whole of the object's coordinates.
 pub fn private_header_bytes(b: &EnvelopeBinding) -> Result<Vec<u8>, EnvelopeRefusal> {
@@ -850,8 +850,17 @@ pub fn generation_marks(leaves: &[GenerationLeaf]) -> Vec<GenerationMark> {
 ///
 /// ⛔⛔ **Drawn, never derived, and there is no way to read its bytes.** The two rules are one rule: a
 /// key a caller could take out is a key a caller could put into another envelope, and a key derived
-/// from anything at hand is a key somebody else can recompute. ⇒ two producers, [`ContentKey::draw`]
+/// from anything at hand is a key somebody else can recompute. ⇒ two producers, [`EnvelopeDraft`]
 /// and [`unwrap_content_key`], and no accessor at all.
+///
+/// ## ⛔⛔ It is an **opener's** capability, and the sealer's is [`EnvelopeDraft`]
+///
+/// Both producers hand back this same type, and for one round that meant a reader who unwrapped a key
+/// held everything a sealer holds: it could seal a fresh envelope under a key the whole audience
+/// already had, and derive an attachment's wrapping key under it. ⇒ every sealing door is now shut on
+/// this side — `draw` is crate-private, `lend` is gone, and the only public seal is
+/// [`EnvelopeDraft::finish`], which draws its own key. What is left here is exactly what a reader
+/// needs: [`open_private_header`], [`open_body`] and [`crate::attachment::open_manifest`].
 pub struct ContentKey(Zeroizing<[u8; KEY_LEN]>);
 
 impl ContentKey {
@@ -859,27 +868,28 @@ impl ContentKey {
     ///
     /// ⛔ [`EnvelopeRefusal::RandomnessUnavailable`] on failure, and there is no second path. See the
     /// variant.
-    pub fn draw() -> Result<Self, EnvelopeRefusal> {
+    ///
+    /// ⛔⛔ **Crate-private, and that is the sealer/opener split.** A [`ContentKey`] a caller holds
+    /// came out of [`unwrap_content_key`] — it is an **opener's** capability, and the one thing it
+    /// must not become is the key a fresh object is sealed under. ⇒ the only public way to reach a
+    /// drawn key is [`EnvelopeDraft::begin`], which draws it *and* the locator together and never
+    /// hands either back until its body is sealed.
+    pub(crate) fn draw() -> Result<Self, EnvelopeRefusal> {
         let mut key = Zeroizing::new([0u8; KEY_LEN]);
         random::fill(key.as_mut_slice()).map_err(|_| EnvelopeRefusal::RandomnessUnavailable)?;
         Ok(ContentKey(key))
     }
 
-    fn bytes(&self) -> &[u8; KEY_LEN] {
-        &self.0
-    }
-
-    /// Lend this key to [`crate::attachment`], which derives an attachment's wrapping key under it.
+    /// The raw material, for the derivations in this crate and nothing else.
     ///
-    /// ⛔⛔ **Not an accessor, and the difference is the whole of why it is allowed to exist.**
-    /// [`crate::attachment::ContentKeyRef`] has a private field, no accessor of its own and the
-    /// lifetime of this borrow, so nothing downstream can take bytes out, store them, or put them
-    /// into a second envelope. What it can do is exactly one thing: derive under the
-    /// `social-attachment-wrap` label. ⓘ Which is the point — a file key that reached a reader by any
-    /// other route would be a second recipient set, and a second recipient set is a second thing to
-    /// get wrong.
-    pub fn lend(&self) -> crate::attachment::ContentKeyRef<'_> {
-        crate::attachment::ContentKeyRef::new(&self.0)
+    /// ⛔⛔ **The public `lend()` that used to sit here is gone.** It handed out a borrowed wrapper so
+    /// [`crate::attachment`] could derive under the key — which read as narrow and was not: it made
+    /// *derive an attachment key under this content key* a capability of **anybody holding a content
+    /// key**, including a reader that had just unwrapped one. Attachment sealing is now reached only
+    /// through [`EnvelopeDraft`], and the opener-side half ([`crate::attachment::open_manifest`])
+    /// takes the key type directly.
+    pub(crate) fn bytes(&self) -> &[u8; KEY_LEN] {
+        &self.0
     }
 }
 
@@ -953,23 +963,155 @@ impl SealedEnvelope {
     }
 }
 
-/// Seal a private header and a body under one content key.
+/// An object being sealed — **the two-phase, one-shot producer, and the only way to seal anything.**
 ///
-/// ⚡ **Three draws**: the locator, the header nonce and the body nonce. The content key is a fourth
-/// and is drawn by [`ContentKey::draw`], deliberately outside this function — see that producer.
+/// ## ⛔⛔ The composition the attachment module described was unreachable
 ///
-/// ⛔ The body's AAD is the routing bytes **followed by the header's exact bytes**, so a body cannot be
-/// moved onto another header even inside the same envelope, and a header cannot be moved to another
-/// envelope because its own AAD names that envelope's locator.
-pub fn seal_envelope(
+/// An attachment's manifest has to travel **inside** the object's sealed body, and building one needs
+/// the object's content key and its envelope locator. The old producer drew both and returned them
+/// *after* the body was already sealed. ⇒ every ordering failed:
+///
+/// | | |
+/// |---|---|
+/// | seal the body, then the attachments | the manifests exist and there is no body left to put them in |
+/// | seal the body twice | the second draws a new key and a new locator, so the manifests name an envelope that was thrown away |
+/// | hand the key in | the fault [[Q41.1]] closed one commit earlier, one layer up |
+///
+/// ⇒ the key and the locator are drawn **first**, at [`begin`](Self::begin); attachments are sealed
+/// against them; their [`crate::attachment::PrivateManifest`] values go into the plaintext the caller
+/// assembles; and [`finish`](Self::finish) takes that plaintext and consumes the draft.
+///
+/// ## ⛔⛔ One-shot, by consuming `self`
+///
+/// [`finish`](Self::finish) takes `self` by value. ⇒ there is no second finish, no attachment after a
+/// finish, and no way to carry one draft's key onto another object's coordinates — each of those is a
+/// compile error rather than a rule in a comment. ⓘ And the binding is supplied *at* finish, so a
+/// draft is not yet an object: what it is, is a key and a locator that nothing else can name.
+///
+/// ## ⚡ Randomness
+///
+/// Two draws at [`begin`](Self::begin) — the content key and the locator — and two at
+/// [`finish`](Self::finish), one nonce per sealed layer. Attachments cost their own on top; see
+/// [`crate::attachment`]. A failure at any of them is [`EnvelopeRefusal::RandomnessUnavailable`] and
+/// **nothing publishable comes back with it**: `begin` returns no draft, and a failed `finish` has
+/// already consumed the draft, so there is no key-and-object pair for a caller to half-publish.
+pub struct EnvelopeDraft {
+    key: ContentKey,
+    envelope_id: String,
+}
+
+impl core::fmt::Debug for EnvelopeDraft {
+    /// ⚠⚠ Hand-written, because a derived one prints a content key.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("EnvelopeDraft")
+            .field("envelopeId", &self.envelope_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl EnvelopeDraft {
+    /// Draw this object's content key and its locator — **both, here, and neither from a caller.**
+    pub fn begin() -> Result<Self, EnvelopeRefusal> {
+        let key = ContentKey::draw()?;
+        let mut id = [0u8; ENVELOPE_ID_LEN];
+        random::fill(&mut id).map_err(|_| EnvelopeRefusal::RandomnessUnavailable)?;
+        Ok(EnvelopeDraft {
+            key,
+            envelope_id: b64(&id),
+        })
+    }
+
+    /// The locator this object will carry. ⓘ Drawn, and derived from nothing.
+    pub fn envelope_id(&self) -> &str {
+        &self.envelope_id
+    }
+
+    /// Seal a whole file under this object, in one call.
+    ///
+    /// ⓘ The returned [`crate::attachment::SealedAttachment`] carries the chunks to publish and a
+    /// [`crate::attachment::PrivateManifest`] to place in the body this draft has not taken yet.
+    pub fn seal_attachment(
+        &self,
+        chunk_size: u64,
+        descriptor: &crate::attachment::AttachmentDescriptor,
+        plaintext: &[u8],
+    ) -> Result<crate::attachment::SealedAttachment, crate::attachment::AttachmentRefusal> {
+        crate::attachment::seal_attachment(
+            &self.key,
+            &self.envelope_id,
+            chunk_size,
+            descriptor,
+            plaintext,
+        )
+    }
+
+    /// Start sealing a file under this object chunk by chunk — **the streaming and resumable form.**
+    ///
+    /// ⚡ Safe to retry and re-seal any position within this draft's life, because every chunk nonce
+    /// is drawn. ⛔ Resume across a process restart is still not offered: it would need the file key
+    /// persisted, and there is no way to take one out. See [`crate::attachment::AttachmentSealer`].
+    pub fn attachment_sealer(
+        &self,
+        chunk_size: u64,
+        plaintext_len: u64,
+        descriptor: &crate::attachment::AttachmentDescriptor,
+    ) -> Result<crate::attachment::AttachmentSealer, crate::attachment::AttachmentRefusal> {
+        crate::attachment::AttachmentSealer::begin(
+            &self.envelope_id,
+            chunk_size,
+            plaintext_len,
+            descriptor,
+        )
+    }
+
+    /// Write the manifest for a streaming sealer of **this** draft.
+    ///
+    /// ⛔⛔ Refuses a sealer belonging to another draft with
+    /// [`crate::attachment::AttachmentRefusal::NotThisEnvelope`], before the cipher. The manifest
+    /// would name the other envelope and [`crate::attachment::open_manifest`] would refuse it later —
+    /// but a producer that only finds out at opening time is a producer that publishes something
+    /// unopenable.
+    pub fn manifest_of(
+        &self,
+        sealer: &crate::attachment::AttachmentSealer,
+    ) -> Result<crate::attachment::PrivateManifest, crate::attachment::AttachmentRefusal> {
+        if sealer.envelope_id() != self.envelope_id {
+            return Err(crate::attachment::AttachmentRefusal::NotThisEnvelope);
+        }
+        sealer.manifest(&self.key)
+    }
+
+    /// Seal the assembled body and hand back the object with the key its wraps distribute.
+    ///
+    /// ⛔ Consuming, which is the one-shot rule; see the type header.
+    ///
+    /// ⛔ The body's AAD is the routing bytes **followed by the header's exact bytes**, so a body
+    /// cannot be moved onto another header even inside the same envelope, and a header cannot be moved
+    /// to another envelope because its own AAD names that envelope's locator.
+    pub fn finish(
+        self,
+        binding: &EnvelopeBinding,
+        plaintext: &[u8],
+    ) -> Result<(SealedEnvelope, ContentKey), EnvelopeRefusal> {
+        let envelope = seal_with_locator(&self.key, &self.envelope_id, binding, plaintext)?;
+        Ok((envelope, self.key))
+    }
+}
+
+/// Seal a private header and a body under one content key and one already-drawn locator.
+///
+/// ⛔⛔ **Private, and the locator argument is exactly why.** A public function taking a locator is
+/// [[Q41.1]]'s shape: the envelope's locator names the header's AAD and every attachment's wrapping
+/// key, and a caller able to restate it could cross-wire two objects. Its one caller is
+/// [`EnvelopeDraft::finish`], which passes the locator that draft drew for itself.
+fn seal_with_locator(
     key: &ContentKey,
+    envelope_id: &str,
     binding: &EnvelopeBinding,
     plaintext: &[u8],
 ) -> Result<SealedEnvelope, EnvelopeRefusal> {
     let private = private_header_bytes(binding)?;
-    let mut id = [0u8; ENVELOPE_ID_LEN];
-    random::fill(&mut id).map_err(|_| EnvelopeRefusal::RandomnessUnavailable)?;
-    let envelope_id = b64(&id);
+    let envelope_id = envelope_id.to_owned();
     let routing = routing_aad(&RoutingBinding {
         v: binding.v,
         suite: binding.suite,
@@ -1269,6 +1411,26 @@ mod tests {
 
     const ISSUER: &str = "did:plc:issuer";
     const BOB: &str = "did:plc:bob";
+
+    /// Seal one envelope under a key the test already holds — **a test fixture, and there is no
+    /// public equivalent.**
+    ///
+    /// ⚡ The tests below are cipher tests: they hold a key, seal with it, tamper with the bytes and
+    /// open again, so a producer that hands the key back only at the end is the wrong shape for them.
+    /// ⛔⛔ What is deliberately *not* here is a way for a caller outside this crate to do the same —
+    /// [`EnvelopeDraft`] is the only public producer, it draws its own key and its own locator, and
+    /// the composition tests in `wisy-social` drive **that** and nothing else. ⓘ The locator is drawn
+    /// here for the same reason it is drawn there: [`seal_with_locator`] takes one, and a fixture that
+    /// let a test choose it would be the fixture proving a property the product does not have.
+    fn seal_envelope(
+        key: &ContentKey,
+        binding: &EnvelopeBinding,
+        plaintext: &[u8],
+    ) -> Result<SealedEnvelope, EnvelopeRefusal> {
+        let mut id = [0u8; ENVELOPE_ID_LEN];
+        random::fill(&mut id).map_err(|_| EnvelopeRefusal::RandomnessUnavailable)?;
+        seal_with_locator(key, &b64(&id), binding, plaintext)
+    }
 
     fn resource() -> Vec<String> {
         vec!["space:abc".to_string(), "section:def".to_string()]

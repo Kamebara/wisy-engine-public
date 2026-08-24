@@ -1,0 +1,41 @@
+error[E0382]: use of moved value: `draft`
+  --> tests/ui/an_object_draft_is_one_shot.rs:19:17
+   |
+17 |     fn finish_twice(draft: ObjectDraft) {
+   |                     ----- move occurs because `draft` has type `ObjectDraft`, which does not implement the `Copy` trait
+18 |         let _ = draft.finish(b"one");
+   |                       -------------- `draft` moved due to this method call
+19 |         let _ = draft.finish(b"two");
+   |                 ^^^^^ value used here after move
+   |
+note: `ObjectDraft::finish` takes ownership of the receiver `self`, which moves `draft`
+  --> src/object.rs
+   |
+   |     pub fn finish(self, plaintext: &[u8]) -> Result<(SealedObject, ContentKey), RecipientRefusal> {
+   |                   ^^^^
+
+error[E0382]: borrow of moved value: `draft`
+  --> tests/ui/an_object_draft_is_one_shot.rs:25:17
+   |
+23 |     fn attach_after_finish(draft: ObjectDraft) {
+   |                            ----- move occurs because `draft` has type `ObjectDraft`, which does not implement the `Copy` trait
+24 |         let _ = draft.finish(b"body");
+   |                       --------------- `draft` moved due to this method call
+25 |         let _ = draft.envelope_id();
+   |                 ^^^^^ value borrowed here after move
+   |
+note: `ObjectDraft::finish` takes ownership of the receiver `self`, which moves `draft`
+  --> src/object.rs
+   |
+   |     pub fn finish(self, plaintext: &[u8]) -> Result<(SealedObject, ContentKey), RecipientRefusal> {
+   |                   ^^^^
+
+error[E0382]: use of moved value: `draft`
+  --> tests/ui/an_object_draft_is_one_shot.rs:30:17
+   |
+29 |     fn reuse_the_draft(draft: ObjectDraft) -> (ObjectDraft, ObjectDraft) {
+   |                        ----- move occurs because `draft` has type `ObjectDraft`, which does not implement the `Copy` trait
+30 |         (draft, draft)
+   |          -----  ^^^^^ value used here after move
+   |          |
+   |          value moved here

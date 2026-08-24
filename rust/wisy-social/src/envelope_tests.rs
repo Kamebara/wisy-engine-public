@@ -36,6 +36,10 @@
 //! path: authority → current audience → admitted subject → active device → sealed object → opened
 //! object.
 
+use wisy_protocol::attachment::{
+    open_attachment, open_chunk, open_manifest, published_chunk_bytes, AttachmentDescriptor,
+    AttachmentRefusal, PrivateManifest,
+};
 use wisy_protocol::authz::{AuthzRefusal, CoverageDomain, Predicate, Scope};
 use wisy_protocol::device::DeviceKeyPair;
 use wisy_protocol::envelope::{
@@ -45,13 +49,13 @@ use wisy_protocol::envelope::{
 };
 
 use crate::{
-    audience_snapshot, content_key_for_device, current_audience_policy, distribution,
-    envelope_standing, open_envelope, open_object, published_bytes, recipient_standing,
-    seal_evidence, seal_object, verified_devices, verified_family_head, wrap_for_recipient,
-    AdmittedRecipient, AudienceQuestion, AudienceSnapshot, ClaimFamily, Distribution,
-    EffectiveAudience, EnvelopeStanding, Evidence, EvidenceRef, ObjectRef, Primitive,
-    RecipientRefusal, RecipientStanding, SealedObject, VerifiedAuthority, VerifiedDevices,
-    VerifiedFamilyHead,
+    audience_snapshot, begin_evidence, begin_object, content_key_for_device,
+    current_audience_policy, distribution, envelope_standing, open_envelope, open_object,
+    published_bytes, recipient_standing, seal_evidence, seal_object, verified_devices,
+    verified_family_head, wrap_for_recipient, AdmittedRecipient, AudienceQuestion,
+    AudienceSnapshot, ClaimFamily, Distribution, EffectiveAudience, EnvelopeStanding, Evidence,
+    EvidenceRef, ObjectDraft, ObjectRef, Primitive, RecipientRefusal, RecipientStanding,
+    SealedObject, VerifiedAuthority, VerifiedDevices, VerifiedFamilyHead,
 };
 
 use wisy_engine::EngineCollectionHead;
@@ -2327,4 +2331,474 @@ fn a_consumer_can_walk_the_whole_honest_path() {
         open_object(&opened, &recovered).unwrap(),
         b"the private body"
     );
+}
+
+// ---------------------------------------------------------------------------
+// 18 — the composition: attachments whose manifests actually travel inside the body
+// ---------------------------------------------------------------------------
+
+/// ⛔⛔ **A test-local arrangement, and deliberately not a schema.**
+///
+/// The real body of an article is [[Q34]]'s and does not exist. What these tests need is only that
+/// *something* carries several [`PrivateManifest`] values inside the object's plaintext, so the body
+/// here is length-prefixed manifests and nothing else. ⓘ If it looked like a format somebody would
+/// eventually find it and treat it as one — which is why it lives in the test file, is four lines
+/// long, and names no domain.
+fn body_of(manifests: &[&PrivateManifest]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for m in manifests {
+        out.extend_from_slice(&(m.private_bytes().len() as u32).to_be_bytes());
+        out.extend_from_slice(m.private_bytes());
+    }
+    out
+}
+
+/// The inverse, for the reader's half of the round trip.
+fn manifests_in(body: &[u8]) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut at = 0usize;
+    while at < body.len() {
+        let len = u32::from_be_bytes(body[at..at + 4].try_into().unwrap()) as usize;
+        at += 4;
+        out.push(body[at..at + len].to_vec());
+        at += len;
+    }
+    out
+}
+
+/// A file of `len` bytes that is not all one byte, so a wrong chunk is a visible wrong chunk.
+fn file_of(len: usize, seed: u8) -> Vec<u8> {
+    (0..len)
+        .map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed))
+        .collect()
+}
+
+fn descriptor<'a>(filename: &'a str, media_type: &'a str) -> AttachmentDescriptor<'a> {
+    AttachmentDescriptor {
+        filename,
+        media_type,
+    }
+}
+
+impl Stage {
+    /// Begin an object of this Space, as the founder.
+    fn draft(&self, object_id: &str, revision: u64) -> ObjectDraft {
+        begin_object(
+            &self.authority,
+            &self.generation,
+            &self.founder.signer(),
+            &ObjectRef {
+                resource: &self.space,
+                object_id,
+                revision,
+                representation: PayloadRepresentation::Detached,
+            },
+        )
+        .expect("the authority beginning an object inside its own Space")
+    }
+}
+
+/// ⚡⚡ **The sequence the whole round exists for, driven entirely through the public API.**
+///
+/// ⛔⛔ **Old answer: it could not be written.** Not *it failed* — there was no ordering of the old
+/// producers that reached step 3. A manifest needs the object's content key and its locator, and
+/// `seal_object` returned both only after the body was sealed; sealing again drew a new pair the
+/// manifests no longer named. The paragraph in [`wisy_protocol::attachment`] describing the
+/// arrangement was true of the design and false of the API for one commit.
+///
+/// ⓘ Two attachments, one of them multi-chunk, because a single one cannot show that two manifests
+/// coexist in one body under one key.
+#[test]
+fn two_attachments_travel_inside_the_body_of_the_object_they_belong_to() {
+    let s = stage();
+    let bob = s.admitted(BOB, &s.bob_devices);
+
+    // 1. Begin: the authority is checked, then the key and the locator are drawn.
+    let draft = s.draft("article-1", 1);
+    let envelope_id = draft.envelope_id().to_string();
+    assert!(!envelope_id.is_empty());
+
+    // 2. Two attachments, sealed under the object that does not exist yet.
+    let small = file_of(900, 7);
+    let large = file_of(4096 * 2 + 11, 200);
+    let a = draft
+        .seal_attachment(4096, &descriptor("cover.png", "image/png"), &small)
+        .unwrap();
+    let b = draft
+        .seal_attachment(4096, &descriptor("report.pdf", "application/pdf"), &large)
+        .unwrap();
+    assert_eq!(a.chunks().len(), 1);
+    assert_eq!(b.chunks().len(), 3);
+    assert_ne!(a.attachment_id(), b.attachment_id());
+
+    // 3. ⇒ their manifests go into the plaintext body. **This is the step that did not exist.**
+    let body = body_of(&[a.private_manifest(), b.private_manifest()]);
+
+    // 4. Finish: the body is sealed once, and the draft is consumed.
+    let (object, key) = draft.finish(&body).unwrap();
+    let wraps = wrap_for_recipient(&bob, &object, &key).unwrap();
+    assert_eq!(object.envelope().envelope_id, envelope_id);
+
+    // 5-7. Bob's device unwraps, opens the header and reads the body back.
+    let mine = &bob.key_ids()[0];
+    let published = object.envelope().clone();
+    let opener = s
+        .bob_pairs
+        .iter()
+        .find(|p| content_key_for_device(&published, &wraps, p, &s.bob_devices, mine).is_ok())
+        .expect("one of bob's devices");
+    let recovered =
+        content_key_for_device(&published, &wraps, opener, &s.bob_devices, mine).unwrap();
+    let opened = open_envelope(&published, &recovered).unwrap();
+    let read_back = open_object(&opened, &recovered).unwrap();
+    assert_eq!(read_back, body);
+
+    // 8-10. ⇒ the manifests come out of the body, open under the same key, and the chunks assemble.
+    let found = manifests_in(&read_back);
+    assert_eq!(found.len(), 2);
+    let ma = open_manifest(&recovered, &envelope_id, &found[0]).unwrap();
+    let mb = open_manifest(&recovered, &envelope_id, &found[1]).unwrap();
+    assert_eq!(ma.filename(), "cover.png");
+    assert_eq!(mb.media_type(), "application/pdf");
+    assert_eq!(open_attachment(&ma, a.chunks()).unwrap(), small);
+    assert_eq!(open_attachment(&mb, b.chunks()).unwrap(), large);
+
+    // ⓘ And the range half still costs one chunk: page two of the large file, alone.
+    assert_eq!(
+        open_chunk(&mb, 1, &b.chunks()[1]).unwrap(),
+        large[4096..8192]
+    );
+}
+
+/// ⛔⛔ **One draft's manifest opens under that draft's object and nowhere else** — the same sentence
+/// from three directions, because a manifest that travelled would be a file key handed to the wrong
+/// audience.
+#[test]
+fn a_manifest_belongs_to_exactly_one_object() {
+    let s = stage();
+
+    let one = s.draft("article-1", 1);
+    let a = one
+        .seal_attachment(
+            4096,
+            &descriptor("a.bin", "application/octet-stream"),
+            b"aaa",
+        )
+        .unwrap();
+    let a_bytes = a.private_manifest().private_bytes().to_vec();
+    let one_id = one.envelope_id().to_string();
+    let (_, one_key) = one.finish(&body_of(&[a.private_manifest()])).unwrap();
+
+    let two = s.draft("article-2", 1);
+    let two_id = two.envelope_id().to_string();
+    let bee = two
+        .seal_attachment(
+            4096,
+            &descriptor("b.bin", "application/octet-stream"),
+            b"bbb",
+        )
+        .unwrap();
+    let (_, two_key) = two.finish(&body_of(&[bee.private_manifest()])).unwrap();
+
+    // ⓘ The control: under its own key and its own locator it opens.
+    assert!(open_manifest(&one_key, &one_id, &a_bytes).is_ok());
+
+    // ⛔ Draft A's manifest under draft B's key: the wrapping key is another object's.
+    assert_eq!(
+        open_manifest(&two_key, &one_id, &a_bytes).expect_err("another object's key"),
+        AttachmentRefusal::NotOpenable
+    );
+    // ⛔ And under draft B's locator: refused on the binding, before the cipher.
+    assert_eq!(
+        open_manifest(&one_key, &two_id, &a_bytes).expect_err("another object's locator"),
+        AttachmentRefusal::Malformed("manifest.envelopeId")
+    );
+    // ⛔⛔ And draft A's manifest against draft B's chunks — the pairing an attacker actually wants.
+    let ma = open_manifest(&one_key, &one_id, &a_bytes).unwrap();
+    assert_eq!(
+        open_attachment(&ma, bee.chunks()).expect_err("another attachment's chunks"),
+        AttachmentRefusal::NotOpenable
+    );
+}
+
+/// ⛔⛔ **A streaming sealer cannot have its manifest written by another draft** — refused before the
+/// cipher, so a producer never publishes something its own reader would reject.
+#[test]
+fn a_draft_will_not_write_a_manifest_for_another_drafts_attachment() {
+    let s = stage();
+    let one = s.draft("article-1", 1);
+    let two = s.draft("article-2", 1);
+
+    let sealer = one
+        .attachment_sealer(4096, 10, &descriptor("a.bin", "application/octet-stream"))
+        .unwrap();
+
+    assert_eq!(
+        two.manifest_of(&sealer)
+            .expect_err("a sealer of the other draft"),
+        RecipientRefusal::Attachment(AttachmentRefusal::NotThisEnvelope)
+    );
+    // ⓘ The control: its own draft writes it.
+    assert!(one.manifest_of(&sealer).is_ok());
+}
+
+/// ⚡⚡ **Retry and re-seal are safe inside one draft's life, and that is what the streaming form is
+/// for.** ⓘ Resume across a process restart is deliberately still absent — see
+/// [`wisy_protocol::attachment::AttachmentSealer`] — and this test measures the half that exists.
+#[test]
+fn a_chunk_can_be_resealed_while_the_draft_is_alive() {
+    let s = stage();
+    let bob = s.admitted(BOB, &s.bob_devices);
+    let draft = s.draft("article-1", 1);
+    let file = file_of(4096 * 2, 3);
+
+    let sealer = draft
+        .attachment_sealer(
+            4096,
+            file.len() as u64,
+            &descriptor("big.bin", "application/octet-stream"),
+        )
+        .unwrap();
+    assert_eq!(sealer.chunk_count(), 2);
+
+    // ⛔ A short non-final chunk is refused **at sealing time** rather than sealed and later rejected.
+    assert_eq!(
+        sealer
+            .seal_chunk(0, &file[..10])
+            .expect_err("not the length that position holds"),
+        AttachmentRefusal::WrongChunkLength {
+            index: 0,
+            expected: 4096,
+            given: 10
+        }
+    );
+
+    // ⇒ an upload that failed at position 0 simply seals it again, and gets a different nonce.
+    let first_try = sealer.seal_chunk(0, &file[..4096]).unwrap();
+    let second_try = sealer.seal_chunk(0, &file[..4096]).unwrap();
+    assert_ne!(first_try.nonce(), second_try.nonce());
+    assert_ne!(first_try.ciphertext(), second_try.ciphertext());
+    let tail = sealer.seal_chunk(1, &file[4096..]).unwrap();
+
+    let manifest = draft.manifest_of(&sealer).unwrap();
+    let envelope_id = draft.envelope_id().to_string();
+    let (object, key) = draft.finish(&body_of(&[&manifest])).unwrap();
+    let _ = wrap_for_recipient(&bob, &object, &key).unwrap();
+
+    // ⇒ **either** attempt at position 0 assembles the same file, because each authenticated its own
+    //   ciphertext under its own nonce and neither is the other's.
+    let opened = open_manifest(&key, &envelope_id, manifest.private_bytes()).unwrap();
+    assert_eq!(
+        open_attachment(&opened, &[first_try.clone(), tail.clone()]).unwrap(),
+        file
+    );
+    assert_eq!(open_attachment(&opened, &[second_try, tail]).unwrap(), file);
+}
+
+/// ⚡⚡ **The convenience path and the two-phase path produce one format**, because the first *is* the
+/// second — [`seal_object`] has no branch of its own.
+#[test]
+fn the_attachmentless_convenience_path_is_the_two_phase_path() {
+    let s = stage();
+    let (convenient, ck) = s.object("article-1", 1, b"the private body");
+
+    // ⓘ `Inline`, matching what `seal_object` was handed — the representation is a coordinate like any
+    //   other, and comparing two headers that declared different ones would prove nothing.
+    let draft = begin_object(
+        &s.authority,
+        &s.generation,
+        &s.founder.signer(),
+        &ObjectRef {
+            resource: &s.space,
+            object_id: "article-1",
+            revision: 1,
+            representation: PayloadRepresentation::Inline,
+        },
+    )
+    .unwrap();
+    let (two_phase, tk) = draft.finish(b"the private body").unwrap();
+
+    // ⓘ Not byte equality — every seal draws its own key, locator and nonces, which is the property
+    //   the round *before* this one bought. What has to match is the shape a reader depends on.
+    let a = open_envelope(convenient.envelope(), &ck).unwrap();
+    let b = open_envelope(two_phase.envelope(), &tk).unwrap();
+    assert_eq!(a.header().bytes(), b.header().bytes());
+    assert_eq!(open_object(&a, &ck).unwrap(), open_object(&b, &tk).unwrap());
+    assert_eq!(convenient.envelope().v, two_phase.envelope().v);
+    assert_eq!(convenient.envelope().suite, two_phase.envelope().suite);
+}
+
+/// ⛔⛔ **Evidence keeps its purpose and its target across the split**, because both are fixed at
+/// `begin` and there is no setter — a draft cannot be finished as an ordinary object of the same
+/// place, and it cannot be re-pointed at another target on the way.
+#[test]
+fn an_evidence_draft_cannot_be_finished_as_something_else() {
+    let s = stage();
+    let target = TargetRef {
+        uri: "at://did:plc:bob/app.post/1",
+        cid: "bafy-1",
+        revision: 4,
+    };
+    let draft = begin_evidence(
+        &s.authority,
+        &s.generation,
+        &s.founder.signer(),
+        &EvidenceRef {
+            resource: &s.space,
+            report_id: "report-1",
+            revision: 1,
+            target,
+            representation: PayloadRepresentation::Detached,
+        },
+    )
+    .unwrap();
+    let attachment = draft
+        .seal_attachment(4096, &descriptor("shot.png", "image/png"), b"screenshot")
+        .unwrap();
+    let envelope_id = draft.envelope_id().to_string();
+    let (sealed, key) = draft
+        .finish(&body_of(&[attachment.private_manifest()]))
+        .unwrap();
+
+    let opened = open_envelope(sealed.envelope(), &key).unwrap();
+    assert_eq!(opened.header().purpose(), EnvelopePurpose::Evidence);
+    assert_eq!(
+        opened.header().target(),
+        Some(("at://did:plc:bob/app.post/1", "bafy-1", 4))
+    );
+    // ⓘ And its attachment is still this envelope's, which is what makes the evidence one document.
+    let body = open_object(&opened, &key).unwrap();
+    let manifest = open_manifest(&key, &envelope_id, &manifests_in(&body)[0]).unwrap();
+    assert_eq!(
+        open_attachment(&manifest, attachment.chunks()).unwrap(),
+        b"screenshot"
+    );
+}
+
+/// ⚡⚡ **The published bytes of an attachment name nothing about the object that owns it**, which is
+/// what makes carrying the manifest inside the body worth the two phases.
+#[test]
+fn an_attachments_published_bytes_name_neither_the_object_nor_the_file() {
+    let s = stage();
+    let draft = s.draft("article-1", 1);
+    let envelope_id = draft.envelope_id().to_string();
+    let a = draft
+        .seal_attachment(
+            4096,
+            &descriptor("payslip.pdf", "application/pdf"),
+            b"salary",
+        )
+        .unwrap();
+    let manifest = a.private_manifest().private_bytes().to_vec();
+    let (object, key) = draft.finish(&body_of(&[a.private_manifest()])).unwrap();
+    let wraps = wrap_for_recipient(&s.admitted(BOB, &s.bob_devices), &object, &key).unwrap();
+
+    let chunk_bytes = published_chunk_bytes(a.chunks());
+    let object_bytes = published_bytes(&object, &wraps);
+    let contains =
+        |haystack: &[u8], needle: &[u8]| haystack.windows(needle.len().max(1)).any(|w| w == needle);
+    // ⛔ Nothing of the file, the object or the Space is in **either** published surface.
+    for needle in [
+        b"payslip.pdf".as_slice(),
+        b"application/pdf".as_slice(),
+        b"salary".as_slice(),
+        s.space[0].as_bytes(),
+        b"article-1".as_slice(),
+        FOUNDER.as_bytes(),
+        &manifest,
+    ] {
+        assert!(!contains(&chunk_bytes, needle), "a chunk named something");
+        assert!(
+            !contains(&object_bytes, needle),
+            "the object named something"
+        );
+    }
+    // ⛔⛔ **And the chunks do not name the object they belong to**, which is the whole reason the two
+    // surfaces are separable at all: a store holding chunks cannot join them to the record holding
+    // the envelope.
+    assert!(!contains(&chunk_bytes, envelope_id.as_bytes()));
+    assert!(!contains(&chunk_bytes, a.attachment_id().as_bytes()));
+
+    // ⚠⚠ **The one thing that is published, said plainly rather than asserted away.** The envelope's
+    // own drawn locator is a public field of [`SealedEnvelope`] and is in the object's bytes by
+    // design — it is derived from nothing, so it correlates two envelopes with nothing, but it is
+    // *there*. ⓘ The first draft of this test asserted its absence and failed, which is the check
+    // working: an absence nobody measured is how a false privacy claim gets written down.
+    assert!(contains(&object_bytes, envelope_id.as_bytes()));
+}
+
+/// ⛔⛔ **A randomness failure at any draw of the whole composition refuses, and nothing publishable
+/// comes back.** ⓘ Counted rather than asserted: `begin` is two draws, one attachment of one chunk is
+/// four, and `finish` is two — **eight**, and every one of them fails on its own turn below.
+#[test]
+fn a_randomness_failure_anywhere_in_the_composition_refuses() {
+    use wisy_crypto::random::fault;
+    let s = stage();
+
+    fault::restore();
+    let draft = s.draft("article-1", 1);
+    assert_eq!(fault::draws(), 2, "a content key and a locator, at begin");
+    let a = draft
+        .seal_attachment(
+            4096,
+            &descriptor("a.bin", "application/octet-stream"),
+            b"aaa",
+        )
+        .unwrap();
+    assert_eq!(
+        fault::draws(),
+        2 + 4,
+        "a locator, a file key, one chunk nonce and the wrap nonce"
+    );
+    let (_, _) = draft.finish(&body_of(&[a.private_manifest()])).unwrap();
+    assert_eq!(fault::draws(), 2 + 4 + 2, "one nonce per sealed layer");
+    fault::restore();
+
+    // ⛔ Each of the eight, one at a time.
+    for stop in 0u64..8 {
+        fault::fail_after(stop);
+        let refused = (|| -> Result<(), RecipientRefusal> {
+            let draft = begin_object(
+                &s.authority,
+                &s.generation,
+                &s.founder.signer(),
+                &ObjectRef {
+                    resource: &s.space,
+                    object_id: "article-1",
+                    revision: 1,
+                    representation: PayloadRepresentation::Detached,
+                },
+            )?;
+            let a = draft.seal_attachment(
+                4096,
+                &descriptor("a.bin", "application/octet-stream"),
+                b"aaa",
+            )?;
+            draft.finish(&body_of(&[a.private_manifest()]))?;
+            Ok(())
+        })()
+        .expect_err("the platform could not supply randomness");
+        fault::restore();
+        assert!(
+            matches!(
+                refused,
+                RecipientRefusal::Envelope(EnvelopeRefusal::RandomnessUnavailable)
+                    | RecipientRefusal::Attachment(AttachmentRefusal::RandomnessUnavailable)
+            ),
+            "draw {stop} did not refuse: {refused:?}"
+        );
+    }
+    // ⓘ The control: with the platform back, the eighth draw is never reached and the whole thing
+    //   succeeds.
+    fault::fail_after(8);
+    let draft = s.draft("article-1", 1);
+    let a = draft
+        .seal_attachment(
+            4096,
+            &descriptor("a.bin", "application/octet-stream"),
+            b"aaa",
+        )
+        .unwrap();
+    assert!(draft.finish(&body_of(&[a.private_manifest()])).is_ok());
+    fault::restore();
 }

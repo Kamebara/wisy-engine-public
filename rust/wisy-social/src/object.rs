@@ -59,6 +59,18 @@
 //! behalf. Same sentence as [`crate::VerifiedRevocation`], the Channel's leave semantics, and
 //! [`wisy_protocol::envelope`]'s own header.
 //!
+//! ## ⛔⛔ Sealing is two phases, because the one-phase producer could not compose
+//!
+//! An attachment's manifest belongs **inside** the object's sealed body and is built from the
+//! object's content key and its locator. A producer that draws both and returns them *after* sealing
+//! the body cannot reach that arrangement in any order — see [`ObjectDraft`], which is the whole of
+//! why the shape changed. ⇒ [`begin_object`] checks the authority and draws the pair;
+//! [`ObjectDraft::finish`] takes the assembled body and consumes the draft.
+//!
+//! ⛔⛔ **And what `finish` hands back is an opener's capability, not a sealer's.** A
+//! [`ContentKey`] cannot seal anything — see its own header — so a member who unwrapped one cannot
+//! publish a new object under a key the audience already holds.
+//!
 //! ## ⚠⚠ Missing a wrap is not being refused
 //!
 //! [`RecipientStanding::NotAdmitted`] is reachable **only** from [`crate::Verdict::NotAdmitted`], and
@@ -66,11 +78,14 @@
 //! `Admitted` and `Partial`; a reader that folded the two would tell somebody they had been excluded
 //! because a sealer had not finished writing.
 
+use wisy_protocol::attachment::{
+    AttachmentDescriptor, AttachmentRefusal, AttachmentSealer, PrivateManifest, SealedAttachment,
+};
 use wisy_protocol::authz::{AuthzRefusal, Predicate, Scope};
 use wisy_protocol::device::{DeviceKeyPackage, DeviceKeyPair, DeviceRefusal};
 use wisy_protocol::envelope::{
     decode_private_header, delivery_tag, open_body, open_private_header, private_header_bytes,
-    seal_envelope, wrap_content_key, ContentKey, EnvelopeBinding, EnvelopePurpose, EnvelopeRefusal,
+    wrap_content_key, ContentKey, EnvelopeBinding, EnvelopeDraft, EnvelopePurpose, EnvelopeRefusal,
     EnvelopeSuite, GenerationMark, OpenedHeader, PayloadRepresentation, SealedEnvelope, TargetRef,
     WrapBinding, WrappedContentKey, ENVELOPE_VERSION,
 };
@@ -109,6 +124,12 @@ pub enum RecipientRefusal {
     Question(AuthzRefusal),
     /// Something about the envelope is wrong.
     Envelope(EnvelopeRefusal),
+    /// Something about an attachment sealed under this object is wrong.
+    ///
+    /// ⚠ Kept apart from [`RecipientRefusal::Envelope`] for the reason the other four are apart: *the
+    /// file you offered is not the length that position holds* and *this envelope did not open* are
+    /// two facts, and a caller that has to re-slice a file needs to be told which one it hit.
+    Attachment(AttachmentRefusal),
 }
 
 impl RecipientRefusal {
@@ -122,6 +143,7 @@ impl RecipientRefusal {
             RecipientRefusal::Renewals(r) => r.reason(),
             RecipientRefusal::Question(a) => a.reason(),
             RecipientRefusal::Envelope(e) => e.reason(),
+            RecipientRefusal::Attachment(a) => a.reason(),
         }
     }
 }
@@ -141,6 +163,12 @@ impl From<AuthzRefusal> for RecipientRefusal {
 impl From<EnvelopeRefusal> for RecipientRefusal {
     fn from(e: EnvelopeRefusal) -> Self {
         RecipientRefusal::Envelope(e)
+    }
+}
+
+impl From<AttachmentRefusal> for RecipientRefusal {
+    fn from(a: AttachmentRefusal) -> Self {
+        RecipientRefusal::Attachment(a)
     }
 }
 
@@ -702,8 +730,10 @@ pub fn recipient_standing(
 /// ## ⛔⛔ Holding one of these is proof of holding the content key
 ///
 /// There is no public constructor and no way to assemble one from parts a caller was handed. Its two
-/// producers are [`seal_object`] / [`seal_evidence`], which take an authority, a derived generation
-/// and a proved author, and [`open_envelope`], which needs the key. ⇒ a relay never holds a
+/// producers are [`ObjectDraft::finish`] — reached through [`begin_object`] / [`begin_evidence`] or
+/// their [`seal_object`] / [`seal_evidence`] convenience forms, all of which take an authority, a
+/// derived generation and a proved author — and [`open_envelope`], which needs the key. ⇒ a relay
+/// never holds a
 /// `SealedObject` — it holds [`published_bytes`], which is a different and much shorter list.
 ///
 /// ## ⛔⛔ What the relay actually gets, and what it does not
@@ -783,8 +813,72 @@ pub struct EvidenceRef<'a> {
     pub representation: PayloadRepresentation,
 }
 
+/// A target, kept whole across the two phases.
+///
+/// ⚡ Owned rather than borrowed because a draft outlives the call that made it, and because the
+/// **whole** target has to survive: an evidence draft whose target could be re-stated at
+/// [`finish`](ObjectDraft::finish) would be one ciphertext presented as evidence about two things.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OwnedTarget {
+    uri: String,
+    cid: String,
+    revision: u64,
+}
+
+/// One object between `begin` and `finish` — **the key and the locator exist, the body does not
+/// yet.**
+///
+/// ## ⛔⛔ Why the producer had to become two phases
+///
+/// An attachment's manifest travels inside the object's sealed body and is built from the object's
+/// content key and its envelope locator. The old one-shot producer drew both and returned them
+/// **after** sealing the body, so the arrangement [`wisy_protocol::attachment`] describes could not
+/// actually be reached: a manifest built from the returned pair had nowhere to go, and re-sealing to
+/// make room drew a new pair the manifest no longer named.
+///
+/// ⇒ [`begin_object`] / [`begin_evidence`] check the authority, the audience and the author, then
+/// draw the key and the locator; attachments are sealed against them; their
+/// [`PrivateManifest`] values are placed in the plaintext the caller assembles; and
+/// [`finish`](Self::finish) seals that plaintext and consumes the draft.
+///
+/// ## ⛔⛔ One-shot, and every part of that is a compile error rather than a rule
+///
+/// | | |
+/// |---|---|
+/// | finishing twice | [`finish`](Self::finish) takes `self` by value |
+/// | attaching after finishing | the draft is gone |
+/// | moving a draft onto another object's coordinates | the coordinates were fixed at `begin` and there is no setter |
+/// | sealing a second object under this key | the key is never handed out until `finish`, and what `finish` returns is an **opener's** capability — see [`ContentKey`] |
+///
+/// ⓘ The whole draft is `#[must_use]`: a draft that is built and dropped has drawn a key and a
+/// locator and sealed nothing, which is always a mistake worth a warning.
+#[must_use = "a draft that is never finished has drawn a key and sealed nothing"]
+pub struct ObjectDraft {
+    draft: EnvelopeDraft,
+    issuer: String,
+    audience: AudienceSnapshot,
+    author: String,
+    purpose: EnvelopePurpose,
+    resource: Vec<String>,
+    object_id: String,
+    revision: u64,
+    representation: PayloadRepresentation,
+    target: Option<OwnedTarget>,
+}
+
+impl core::fmt::Debug for ObjectDraft {
+    /// ⚠⚠ Hand-written, because a derived one reaches the content key inside [`EnvelopeDraft`].
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ObjectDraft")
+            .field("envelopeId", &self.draft.envelope_id())
+            .field("objectId", &self.object_id)
+            .field("revision", &self.revision)
+            .finish_non_exhaustive()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn seal(
+fn begin(
     authority: &VerifiedAuthority,
     audience: &AudienceSnapshot,
     author: &VerifiedSigner,
@@ -794,8 +888,7 @@ fn seal(
     revision: u64,
     representation: PayloadRepresentation,
     target: Option<TargetRef<'_>>,
-    plaintext: &[u8],
-) -> Result<(SealedObject, ContentKey), RecipientRefusal> {
+) -> Result<ObjectDraft, RecipientRefusal> {
     // ⛔ The authority has to govern the place the object sits in, or this is somebody signing over a
     // resource they were never given.
     if !authority.governs(resource) {
@@ -811,48 +904,134 @@ fn seal(
     if !author.is_current() {
         return Err(RecipientRefusal::SignerRetired);
     }
-
-    let audience_id = audience.audience_id().to_string();
-    let issuer = authority.did().to_string();
-    let author_did = author.did().to_string();
-    let marks = audience.marks();
-    let binding = EnvelopeBinding {
-        v: ENVELOPE_VERSION,
-        suite: EnvelopeSuite::AesGcmHybridV1,
+    // ⛔⛔ **Every check above happens before a single value is drawn**, so a refusal costs no
+    // randomness and — more to the point — a caller that was going to be refused never gets a locator
+    // it could go and reserve a filing slot under.
+    Ok(ObjectDraft {
+        // ⛔⛔ **Drawn here, and there is no argument for either.** A content key or a locator a caller
+        // supplied would be a caller's opportunity to reuse one across two objects, two revisions or
+        // two audiences — and the whole of *a generation change means a new key* would be a
+        // convention.
+        draft: EnvelopeDraft::begin()?,
+        issuer: authority.did().to_string(),
+        audience: audience.clone(),
+        author: author.did().to_string(),
         purpose,
-        issuer: &issuer,
-        resource,
-        object_id,
+        resource: resource.to_vec(),
+        object_id: object_id.to_string(),
         revision,
-        audience_id: &audience_id,
-        policy_revision: audience.policy_revision(),
-        generation: audience.generation(),
-        generation_marks: &marks,
         representation,
-        author: &author_did,
-        target,
-    };
-    // ⛔⛔ **Drawn here, and there is no argument for it.** A content key a caller supplied would be a
-    // caller's opportunity to reuse one across two objects, two revisions or two audiences — and the
-    // whole of *a generation change means a new key* would be a convention.
-    let key = ContentKey::draw()?;
-    let envelope = seal_envelope(&key, &binding, plaintext)?;
-    // ⓘ The sealer reads its own header back through the decoder rather than keeping a second copy of
-    //   the fields. One field list, one encoding, and the round trip is free — the bytes are already
-    //   in hand.
-    let header = decode_private_header(&private_header_bytes(&binding)?)?;
-    Ok((SealedObject { envelope, header }, key))
+        target: target.map(|t| OwnedTarget {
+            uri: t.uri.to_string(),
+            cid: t.cid.to_string(),
+            revision: t.revision,
+        }),
+    })
 }
 
-/// Seal an object's own content for an audience.
-pub fn seal_object(
+impl ObjectDraft {
+    /// This object's drawn locator — what its attachments are sealed under.
+    ///
+    /// ⓘ Available before the body exists, which is the whole point of the split.
+    pub fn envelope_id(&self) -> &str {
+        self.draft.envelope_id()
+    }
+
+    /// Which audience, at which generation, this object will be sealed for.
+    pub fn audience(&self) -> &AudienceSnapshot {
+        &self.audience
+    }
+
+    /// Seal a whole file under this object, in one call.
+    ///
+    /// ⓘ The returned [`SealedAttachment`] carries the chunks to publish and a [`PrivateManifest`] to
+    /// place in the body this draft has not taken yet.
+    pub fn seal_attachment(
+        &self,
+        chunk_size: u64,
+        descriptor: &AttachmentDescriptor,
+        plaintext: &[u8],
+    ) -> Result<SealedAttachment, RecipientRefusal> {
+        Ok(self
+            .draft
+            .seal_attachment(chunk_size, descriptor, plaintext)?)
+    }
+
+    /// Start sealing a file under this object chunk by chunk — the streaming and resumable form.
+    ///
+    /// ⚡ Retrying or re-sealing a position is safe **within this draft's life**, because every chunk
+    /// nonce is drawn. ⛔ Resume across a process restart is still not offered, and that is an owner
+    /// decision rather than an omission — see [`AttachmentSealer`].
+    pub fn attachment_sealer(
+        &self,
+        chunk_size: u64,
+        plaintext_len: u64,
+        descriptor: &AttachmentDescriptor,
+    ) -> Result<AttachmentSealer, RecipientRefusal> {
+        Ok(self
+            .draft
+            .attachment_sealer(chunk_size, plaintext_len, descriptor)?)
+    }
+
+    /// Write the manifest for a streaming sealer of **this** draft.
+    ///
+    /// ⛔⛔ A sealer belonging to another draft is [`AttachmentRefusal::NotThisEnvelope`], refused
+    /// before the cipher — so a body can never be sealed over a manifest this object does not own.
+    pub fn manifest_of(
+        &self,
+        sealer: &AttachmentSealer,
+    ) -> Result<PrivateManifest, RecipientRefusal> {
+        Ok(self.draft.manifest_of(sealer)?)
+    }
+
+    /// Seal the assembled body and hand back the object with the key its wraps distribute.
+    ///
+    /// ⛔ Consuming: this is the one-shot rule, and see the type header for what each half of it
+    /// closes.
+    pub fn finish(self, plaintext: &[u8]) -> Result<(SealedObject, ContentKey), RecipientRefusal> {
+        let audience_id = self.audience.audience_id().to_string();
+        let marks = self.audience.marks();
+        let target = self.target.as_ref().map(|t| TargetRef {
+            uri: &t.uri,
+            cid: &t.cid,
+            revision: t.revision,
+        });
+        let binding = EnvelopeBinding {
+            v: ENVELOPE_VERSION,
+            suite: EnvelopeSuite::AesGcmHybridV1,
+            purpose: self.purpose,
+            issuer: &self.issuer,
+            resource: &self.resource,
+            object_id: &self.object_id,
+            revision: self.revision,
+            audience_id: &audience_id,
+            policy_revision: self.audience.policy_revision(),
+            generation: self.audience.generation(),
+            generation_marks: &marks,
+            representation: self.representation,
+            author: &self.author,
+            target,
+        };
+        // ⓘ The sealer reads its own header back through the decoder rather than keeping a second copy
+        //   of the fields. One field list, one encoding, and the round trip is free — the bytes are
+        //   already in hand.
+        let header = decode_private_header(&private_header_bytes(&binding)?)?;
+        let (envelope, key) = self.draft.finish(&binding, plaintext)?;
+        Ok((SealedObject { envelope, header }, key))
+    }
+}
+
+/// Begin an object — **checks the authority, then draws this object's key and locator.**
+///
+/// ⇒ attachments sealed on the returned draft belong to the object that has not been sealed yet, and
+/// their manifests can therefore go inside its body. See [`ObjectDraft`].
+pub fn begin_object(
     authority: &VerifiedAuthority,
     audience: &AudienceSnapshot,
     author: &VerifiedSigner,
     object: &ObjectRef,
-    plaintext: &[u8],
-) -> Result<(SealedObject, ContentKey), RecipientRefusal> {
-    seal(
+) -> Result<ObjectDraft, RecipientRefusal> {
+    begin(
         authority,
         audience,
         author,
@@ -862,29 +1041,29 @@ pub fn seal_object(
         object.revision,
         object.representation,
         None,
-        plaintext,
     )
 }
 
-/// Seal evidence attached to a statement, for a **separate** audience.
+/// Begin evidence attached to a statement, for a **separate** audience.
 ///
 /// ⛔⛔ **The audience is the moderation audience's, and being able to manage a place is not being in
-/// it.** Whoever governs the resource still cannot open this unless
-/// [`recipient_standing`] admits them under the audience whose generation was used — there is no branch
-/// anywhere in this module that lets an issuer, a founder or an authority read past a verdict. ⓘ That
-/// is why this function takes an [`AudienceSnapshot`] like every other and has no privileged path.
+/// it.** Whoever governs the resource still cannot open this unless [`recipient_standing`] admits them
+/// under the audience whose generation was used — there is no branch anywhere in this module that lets
+/// an issuer, a founder or an authority read past a verdict. ⓘ That is why this function takes an
+/// [`AudienceSnapshot`] like every other and has no privileged path.
 ///
-/// ⚡ One primitive, not a second cipher: the only difference from [`seal_object`] is
+/// ⚡ One primitive, not a second cipher: the only difference from [`begin_object`] is
 /// [`EnvelopePurpose::Evidence`] in the authenticated metadata and a bound target. That tag is what
-/// stops an evidence ciphertext being presented as an ordinary object of the same place.
-pub fn seal_evidence(
+/// stops an evidence ciphertext being presented as an ordinary object of the same place — and both the
+/// purpose and the target are fixed **here**, at `begin`, so a draft cannot be finished as something
+/// else.
+pub fn begin_evidence(
     authority: &VerifiedAuthority,
     audience: &AudienceSnapshot,
     reporter: &VerifiedSigner,
     evidence: &EvidenceRef,
-    plaintext: &[u8],
-) -> Result<(SealedObject, ContentKey), RecipientRefusal> {
-    seal(
+) -> Result<ObjectDraft, RecipientRefusal> {
+    begin(
         authority,
         audience,
         reporter,
@@ -894,8 +1073,34 @@ pub fn seal_evidence(
         evidence.revision,
         evidence.representation,
         Some(evidence.target),
-        plaintext,
     )
+}
+
+/// Seal an object with no attachments — **the convenience form, and it is exactly `begin` then
+/// `finish`.**
+///
+/// ⓘ Not a second path: it has no branch of its own, so the format it produces is the two-phase
+/// format by construction rather than by a test that has to be kept honest. ⚠ It is kept because most
+/// objects have no attachment and should not have to say so.
+pub fn seal_object(
+    authority: &VerifiedAuthority,
+    audience: &AudienceSnapshot,
+    author: &VerifiedSigner,
+    object: &ObjectRef,
+    plaintext: &[u8],
+) -> Result<(SealedObject, ContentKey), RecipientRefusal> {
+    begin_object(authority, audience, author, object)?.finish(plaintext)
+}
+
+/// Seal evidence with no attachments — the convenience form over [`begin_evidence`].
+pub fn seal_evidence(
+    authority: &VerifiedAuthority,
+    audience: &AudienceSnapshot,
+    reporter: &VerifiedSigner,
+    evidence: &EvidenceRef,
+    plaintext: &[u8],
+) -> Result<(SealedObject, ContentKey), RecipientRefusal> {
+    begin_evidence(authority, audience, reporter, evidence)?.finish(plaintext)
 }
 
 /// Open an envelope's private header — **the first thing a reader does after unwrapping, and the only

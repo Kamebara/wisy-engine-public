@@ -36,14 +36,8 @@ fn body() -> Vec<u8> {
 }
 
 fn seal(key: &ContentKey, plaintext: &[u8]) -> SealedAttachment {
-    seal_attachment(
-        &key.lend(),
-        ENVELOPE,
-        MIN_CHUNK_SIZE,
-        &descriptor(),
-        plaintext,
-    )
-    .expect("a file this build can chunk")
+    seal_attachment(key, ENVELOPE, MIN_CHUNK_SIZE, &descriptor(), plaintext)
+        .expect("a file this build can chunk")
 }
 
 /// ⓘ **The honest path**, end to end: seal (which draws the locator), carry the manifest inside the
@@ -55,8 +49,8 @@ fn a_file_is_sealed_carried_and_opened_back() {
     let sealed = seal(&key, &plaintext);
 
     assert_eq!(sealed.chunks().len(), 4);
-    let manifest =
-        open_manifest(&key.lend(), ENVELOPE, sealed.manifest()).expect("this object's own");
+    let manifest = open_manifest(&key, ENVELOPE, sealed.private_manifest().private_bytes())
+        .expect("this object's own");
     assert_eq!(manifest.filename(), NAME);
     assert_eq!(manifest.media_type(), MIME);
     assert_eq!(manifest.byte_size(), plaintext.len() as u64);
@@ -73,7 +67,7 @@ fn a_file_is_sealed_carried_and_opened_back() {
     let small = vec![7u8; 40];
     let one = seal(&key, &small);
     assert_eq!(one.chunks().len(), 1);
-    let m = open_manifest(&key.lend(), ENVELOPE, one.manifest()).unwrap();
+    let m = open_manifest(&key, ENVELOPE, one.private_manifest().private_bytes()).unwrap();
     assert_eq!(open_attachment(&m, one.chunks()).unwrap(), small);
 
     // ⛔⛔ **A zero-byte file is one chunk of no bytes** — canonical rather than special-cased, and it
@@ -82,7 +76,7 @@ fn a_file_is_sealed_carried_and_opened_back() {
     let empty = seal(&key, b"");
     assert_eq!(empty.chunks().len(), 1);
     assert_eq!(empty.chunks()[0].ciphertext().len(), TAG_LEN);
-    let me = open_manifest(&key.lend(), ENVELOPE, empty.manifest()).unwrap();
+    let me = open_manifest(&key, ENVELOPE, empty.private_manifest().private_bytes()).unwrap();
     assert_eq!(me.byte_size(), 0);
     assert_eq!(me.chunk_len(0), Some(0));
     assert_eq!(
@@ -125,10 +119,13 @@ fn two_seals_of_one_file_share_no_locator_no_nonce_and_no_ciphertext() {
     assert_eq!(seen.len(), a.chunks().len());
 
     // ⛔ The manifest's wrap nonce, drawn per manifest.
-    let ma = open_manifest(&key.lend(), ENVELOPE, a.manifest()).unwrap();
-    let mb = open_manifest(&key.lend(), ENVELOPE, b.manifest()).unwrap();
+    let ma = open_manifest(&key, ENVELOPE, a.private_manifest().private_bytes()).unwrap();
+    let mb = open_manifest(&key, ENVELOPE, b.private_manifest().private_bytes()).unwrap();
     assert_ne!(ma.manifest_id(), mb.manifest_id());
-    assert_ne!(a.manifest(), b.manifest());
+    assert_ne!(
+        a.private_manifest().private_bytes(),
+        b.private_manifest().private_bytes()
+    );
 
     // ⓘ The controls: both open, and each to the same file.
     assert_eq!(open_attachment(&ma, a.chunks()).unwrap(), plaintext);
@@ -161,14 +158,14 @@ fn a_restated_locator_is_a_misuse_the_wrap_no_longer_rewards() {
     // ⛔ Two different file keys, the same plan, the same everything.
     let first = FileKey::draw().unwrap();
     let second = FileKey::draw().unwrap();
-    let (nonce_a, wrap_a) = wrap_file_key(&key.lend(), &plan, &id, &first).unwrap();
-    let (nonce_b, wrap_b) = wrap_file_key(&key.lend(), &plan, &id, &second).unwrap();
+    let (nonce_a, wrap_a) = wrap_file_key(&key, &plan, &id, &first).unwrap();
+    let (nonce_b, wrap_b) = wrap_file_key(&key, &plan, &id, &second).unwrap();
 
     // ⛔⛔ **The wrapping key is the same** — it is derived from the restated coordinates, and that has
     //     not changed. What changed is that the nonce is not.
     assert_eq!(
-        attachment_wrapping_key(&key.lend(), &plan, &id).to_vec(),
-        attachment_wrapping_key(&key.lend(), &plan, &id).to_vec(),
+        attachment_wrapping_key(&key, &plan, &id).to_vec(),
+        attachment_wrapping_key(&key, &plan, &id).to_vec(),
         "the derivation is a function of its inputs, as it always was"
     );
     assert_ne!(nonce_a, nonce_b, "a drawn nonce is drawn every time");
@@ -195,11 +192,11 @@ fn a_restated_locator_is_a_misuse_the_wrap_no_longer_rewards() {
 
     // ⓘ The control: each wrap opens under its own nonce, and neither under the other's.
     let a_bytes = encode_manifest(&plan, &descriptor(), &nonce_a, &wrap_a).unwrap();
-    assert!(open_manifest(&key.lend(), ENVELOPE, &a_bytes).is_ok());
+    assert!(open_manifest(&key, ENVELOPE, &a_bytes).is_ok());
     // ⛔ The other manifest's nonce moved onto this wrap — refused on the binding.
     let swapped = encode_manifest(&plan, &descriptor(), &nonce_b, &wrap_a).unwrap();
     assert_eq!(
-        open_manifest(&key.lend(), ENVELOPE, &swapped).expect_err("another wrap's nonce"),
+        open_manifest(&key, ENVELOPE, &swapped).expect_err("another wrap's nonce"),
         AttachmentRefusal::NotOpenable
     );
     // ⛔ And a nonce of the wrong width is a shape, not a forgery.
@@ -213,7 +210,7 @@ fn a_restated_locator_is_a_misuse_the_wrap_no_longer_rewards() {
     short.extend_from_slice(&(wrap_a.len() as u32).to_le_bytes());
     short.extend_from_slice(&wrap_a);
     assert_eq!(
-        open_manifest(&key.lend(), ENVELOPE, &short).expect_err("a nonce of the wrong width"),
+        open_manifest(&key, ENVELOPE, &short).expect_err("a nonce of the wrong width"),
         AttachmentRefusal::Malformed("manifest.wrapNonce")
     );
 }
@@ -253,9 +250,9 @@ fn a_resealed_index_is_a_misuse_a_drawn_nonce_no_longer_rewards() {
 
     // ⓘ The control: both are honest chunk 0s of this attachment, and each opens to its own bytes.
     let manifest = open_manifest(
-        &key.lend(),
+        &key,
         ENVELOPE,
-        &sealer.manifest(&key.lend()).unwrap(),
+        sealer.manifest(&key).unwrap().private_bytes(),
     )
     .unwrap();
     assert_eq!(open_chunk(&manifest, 0, &a).unwrap(), left);
@@ -278,7 +275,8 @@ fn chunks_cannot_be_reordered_dropped_duplicated_or_truncated() {
     let key = ContentKey::draw().unwrap();
     let plaintext = body();
     let sealed = seal(&key, &plaintext);
-    let manifest = open_manifest(&key.lend(), ENVELOPE, sealed.manifest()).unwrap();
+    let manifest =
+        open_manifest(&key, ENVELOPE, sealed.private_manifest().private_bytes()).unwrap();
     let chunks = sealed.chunks().to_vec();
 
     // ⓘ The control, first: the set as it was sealed opens.
@@ -366,8 +364,8 @@ fn a_file_key_reaches_exactly_one_attachment() {
     let plaintext = body();
     let a = seal(&key, &plaintext);
     let b = seal(&key, &plaintext);
-    let ma = open_manifest(&key.lend(), ENVELOPE, a.manifest()).unwrap();
-    let mb = open_manifest(&key.lend(), ENVELOPE, b.manifest()).unwrap();
+    let ma = open_manifest(&key, ENVELOPE, a.private_manifest().private_bytes()).unwrap();
+    let mb = open_manifest(&key, ENVELOPE, b.private_manifest().private_bytes()).unwrap();
 
     // ⓘ Two files of one object, sealed under one content key, and their chunks are not
     //   interchangeable — the attachment locator is in every chunk's authenticated data.
@@ -386,7 +384,7 @@ fn a_file_key_reaches_exactly_one_attachment() {
     // ⛔⛔ **A manifest lifted into another object's body.** It names the first envelope, and the
     //     mismatch is caught before the wrap is even touched.
     assert_eq!(
-        open_manifest(&key.lend(), OTHER_ENVELOPE, a.manifest())
+        open_manifest(&key, OTHER_ENVELOPE, a.private_manifest().private_bytes())
             .expect_err("this manifest belongs to another object"),
         AttachmentRefusal::Malformed("manifest.envelopeId")
     );
@@ -395,7 +393,7 @@ fn a_file_key_reaches_exactly_one_attachment() {
     //     derived from the content key, so the file key never comes out.
     let stranger = ContentKey::draw().unwrap();
     assert_eq!(
-        open_manifest(&stranger.lend(), ENVELOPE, a.manifest())
+        open_manifest(&stranger, ENVELOPE, a.private_manifest().private_bytes())
             .expect_err("a different object's key"),
         AttachmentRefusal::NotOpenable
     );
@@ -423,7 +421,8 @@ fn a_restated_plan_opens_nothing() {
     let name = manifest_id(&honest).unwrap();
 
     // ⓘ The control: the honest plan names the manifest the sealer used, and chunk 0 opens under it.
-    let manifest = open_manifest(&key.lend(), ENVELOPE, sealed.manifest()).unwrap();
+    let manifest =
+        open_manifest(&key, ENVELOPE, sealed.private_manifest().private_bytes()).unwrap();
     assert_eq!(manifest.manifest_id(), name);
     assert_eq!(
         open_chunk(&manifest, 0, &sealed.chunks()[0]).unwrap().len(),
@@ -481,7 +480,7 @@ fn a_restated_plan_opens_nothing() {
             AttachmentRefusal::Malformed("chunkSize")
         );
         assert_eq!(
-            seal_attachment(&key.lend(), ENVELOPE, bad, &descriptor(), b"x")
+            seal_attachment(&key, ENVELOPE, bad, &descriptor(), b"x")
                 .expect_err("and the one-shot producer says the same"),
             AttachmentRefusal::Malformed("chunkSize")
         );
@@ -551,9 +550,9 @@ fn a_chunk_of_the_wrong_length_is_refused_at_sealing_time() {
         chunks.push(sealer.seal_chunk(index, &full[..n]).unwrap());
     }
     let manifest = open_manifest(
-        &key.lend(),
+        &key,
         ENVELOPE,
-        &sealer.manifest(&key.lend()).unwrap(),
+        sealer.manifest(&key).unwrap().private_bytes(),
     )
     .unwrap();
     assert_eq!(
@@ -567,7 +566,8 @@ fn a_chunk_of_the_wrong_length_is_refused_at_sealing_time() {
 fn a_chunk_opens_at_its_own_index_and_nowhere_else() {
     let key = ContentKey::draw().unwrap();
     let sealed = seal(&key, &body());
-    let manifest = open_manifest(&key.lend(), ENVELOPE, sealed.manifest()).unwrap();
+    let manifest =
+        open_manifest(&key, ENVELOPE, sealed.private_manifest().private_bytes()).unwrap();
 
     // ⚡⚡ **The range open**: chunk 2 on its own, with no other chunk fetched or held.
     let two = open_chunk(&manifest, 2, &sealed.chunks()[2]).expect("one chunk, on its own");
@@ -604,7 +604,8 @@ fn the_published_chunks_name_nothing_about_the_file() {
     let sealed = seal(&key, &plaintext);
     let published = published_chunk_bytes(sealed.chunks());
 
-    let manifest = open_manifest(&key.lend(), ENVELOPE, sealed.manifest()).unwrap();
+    let manifest =
+        open_manifest(&key, ENVELOPE, sealed.private_manifest().private_bytes()).unwrap();
     let contains = |needle: &[u8]| published.windows(needle.len()).any(|w| w == needle);
     for secret in [
         NAME.as_bytes(),
@@ -628,7 +629,7 @@ fn the_published_chunks_name_nothing_about_the_file() {
     }
     // ⛔⛔ **And the manifest is not in them either** — it is the half that carries the file key, so a
     //     store holding any part of it would hold the file.
-    assert!(!contains(sealed.manifest()));
+    assert!(!contains(sealed.private_manifest().private_bytes()));
 
     // ⚠⚠ The residual, measured rather than asserted: the length is exactly recoverable, and the
     //    nonces add a fixed 12 bytes per chunk that say nothing.
@@ -671,14 +672,8 @@ fn every_drawn_value_is_drawn_and_a_failure_at_any_of_them_has_no_fallback() {
         fault::restore();
         fault::fail_after(stop);
         assert_eq!(
-            seal_attachment(
-                &key.lend(),
-                ENVELOPE,
-                MIN_CHUNK_SIZE,
-                &descriptor(),
-                &body()
-            )
-            .expect_err("a draw failed and there is no second path"),
+            seal_attachment(&key, ENVELOPE, MIN_CHUNK_SIZE, &descriptor(), &body())
+                .expect_err("a draw failed and there is no second path"),
             AttachmentRefusal::RandomnessUnavailable,
             "the draw at position {stop} had a fallback"
         );
@@ -686,14 +681,7 @@ fn every_drawn_value_is_drawn_and_a_failure_at_any_of_them_has_no_fallback() {
     // ⓘ And the control at the other end of the same loop: let all seven through and it seals.
     fault::restore();
     fault::fail_after(7);
-    assert!(seal_attachment(
-        &key.lend(),
-        ENVELOPE,
-        MIN_CHUNK_SIZE,
-        &descriptor(),
-        &body()
-    )
-    .is_ok());
+    assert!(seal_attachment(&key, ENVELOPE, MIN_CHUNK_SIZE, &descriptor(), &body()).is_ok());
 
     // ⛔ The streaming producer refuses at its own two draws for the same reason.
     fault::restore();
@@ -722,7 +710,7 @@ fn every_drawn_value_is_drawn_and_a_failure_at_any_of_them_has_no_fallback() {
     );
     assert_eq!(
         sealer
-            .manifest(&key.lend())
+            .manifest(&key)
             .expect_err("no randomness, no wrap nonce"),
         AttachmentRefusal::RandomnessUnavailable
     );
@@ -766,19 +754,22 @@ fn an_unknown_version_or_suite_is_named_and_not_reported_as_a_forgery() {
 
     // ⓘ The control: the honest plan is read, and a manifest built on it opens.
     let file_key = FileKey::draw().unwrap();
-    let bytes = manifest_bytes(&key.lend(), &honest, &descriptor(), &file_key).unwrap();
-    assert!(open_manifest(&key.lend(), ENVELOPE, &bytes).is_ok());
+    let bytes = manifest_bytes(&key, &honest, &descriptor(), &file_key)
+        .unwrap()
+        .private_bytes()
+        .to_vec();
+    assert!(open_manifest(&key, ENVELOPE, &bytes).is_ok());
 
     // ⛔ A manifest whose bytes are not the canonical encoding of what they decode to.
     let mut bent = bytes.clone();
     let last = bent.len() - 1;
     bent[last] ^= 1;
-    assert!(open_manifest(&key.lend(), ENVELOPE, &bent).is_err());
+    assert!(open_manifest(&key, ENVELOPE, &bent).is_err());
     // ⛔ And trailing bytes nobody wrote.
     let mut extended = bytes.clone();
     extended.push(0);
     assert_eq!(
-        open_manifest(&key.lend(), ENVELOPE, &extended).expect_err("bytes after the document"),
+        open_manifest(&key, ENVELOPE, &extended).expect_err("bytes after the document"),
         AttachmentRefusal::Malformed("manifest")
     );
 }

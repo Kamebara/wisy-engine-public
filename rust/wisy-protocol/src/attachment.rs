@@ -13,8 +13,23 @@
 //! wrap to devices, no second recipient set, no second re-keying rule — which means an attachment
 //! cannot get any of them *wrong*, because it does not have any of them.
 //!
+//! ⛔⛔ **That sentence was a description of an arrangement no caller could actually reach, and it
+//! stood written for one commit.** A manifest needs the object's content key and its locator; the only
+//! producer of either returned them *after* the body was already sealed. ⇒ a caller could build a
+//! manifest and had nowhere to put it, and sealing the object again drew a new key and a new locator
+//! that the manifest no longer named. **The composition the paragraph above describes is now reachable
+//! and only reachable through [`crate::envelope::EnvelopeDraft`]** — which draws the key and the
+//! locator first, seals attachments under them, and takes the finished body last.
+//!
 //! ⓘ [`crate::envelope::PayloadRepresentation::Detached`] is the marker the object already had for
 //! exactly this: *the plaintext is a reference or manifest for content stored elsewhere*.
+//!
+//! ⚠ **And *inside the sealed payload* is a statement about this engine's producer, not a guarantee
+//! about a host.** [`PrivateManifest`] is what the sealer is handed, and a trusted client assembling
+//! the body can read its own plaintext by definition. What is true, and is what the type is for, is
+//! that the normal producer makes the manifest **before** the body is sealed and that nothing
+//! transport-facing ever carries it: [`SealedAttachment`] hands out ciphertext chunks and a manifest
+//! that has to be asked for by a name saying *private*.
 //!
 //! ## ⛔⛔ Every value that has to be unique is drawn **inside** this module
 //!
@@ -75,6 +90,7 @@
 //! label, an entitlement or a configuration, and writing a number here would put a product decision
 //! inside a cryptographic invariant where no entitlement can ever reach it.
 
+use crate::envelope::ContentKey;
 use crate::framing::{transcript, Reader};
 use crate::info::{
     social_attachment_chunk_domain, social_attachment_domain, social_attachment_key_domain,
@@ -191,6 +207,13 @@ pub enum AttachmentRefusal {
         /// What was offered.
         given: u64,
     },
+    /// This attachment belongs to a different envelope than the one asked to speak for it.
+    ///
+    /// ⛔⛔ **Refused before the cipher, so a draft cannot write a manifest for another draft's
+    /// attachment.** The binding would catch it afterwards — a manifest names its envelope's locator
+    /// and [`open_manifest`] compares it — but a producer that only finds out at opening time is a
+    /// producer that publishes something unopenable, which is the shape [[Q41.1]] closed for lengths.
+    NotThisEnvelope,
     /// The ciphertext did not authenticate under the key, the manifest and the index given.
     ///
     /// ⛔⛔ **One sentence for tampered, truncated, reordered, replayed and wrong-key**, because a
@@ -217,6 +240,9 @@ impl AttachmentRefusal {
             AttachmentRefusal::NoSuchChunk => "this manifest has no chunk at that index",
             AttachmentRefusal::WrongChunkLength { .. } => {
                 "this is not the number of bytes that position of the file holds"
+            }
+            AttachmentRefusal::NotThisEnvelope => {
+                "this attachment was sealed for a different object than the one asked to carry it"
             }
             AttachmentRefusal::NotOpenable => {
                 "this chunk did not open under the key, the manifest and the index it was given"
@@ -552,15 +578,58 @@ fn encode_manifest(
 /// even a manifest that escaped its body yields nothing, and an object's content key cannot be
 /// replayed against another attachment.
 fn manifest_bytes(
-    content_key_material: &ContentKeyRef<'_>,
+    content_key_material: &ContentKey,
     plan: &AttachmentPlan,
     descriptor: &AttachmentDescriptor,
     file_key: &FileKey,
-) -> Result<Vec<u8>, AttachmentRefusal> {
+) -> Result<PrivateManifest, AttachmentRefusal> {
     check_plan(plan)?;
     let id = manifest_id(plan)?;
     let (nonce, wrapped) = wrap_file_key(content_key_material, plan, &id, file_key)?;
-    encode_manifest(plan, descriptor, &nonce, &wrapped)
+    Ok(PrivateManifest {
+        attachment_id: plan.attachment_id.to_owned(),
+        bytes: encode_manifest(plan, descriptor, &nonce, &wrapped)?,
+    })
+}
+
+/// One attachment's manifest, **as the sealer holds it before the object's body exists.**
+///
+/// ## ⛔⛔ The name is the whole type
+///
+/// These bytes are what a caller assembles into the object's plaintext body, and they carry the file
+/// key, the filename, the media type and the exact length. There is no `Deref`, no `AsRef<[u8]>`, no
+/// `Display` and no `Into<Vec<u8>>` — the only way out is [`private_bytes`](Self::private_bytes),
+/// which cannot be reached by accident and cannot be read in a call site without saying *private*.
+///
+/// ⚠ **What that buys is honesty, not enforcement**, and the difference is worth stating. A trusted
+/// client building the body holds the plaintext by definition, so no type here can stop it publishing
+/// one. What is true is the arrangement: the manifest exists **before** the body is sealed, and every
+/// transport-facing value this module produces — [`SealedAttachment::chunks`],
+/// [`published_chunk_bytes`] — is ciphertext that does not contain it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PrivateManifest {
+    attachment_id: String,
+    bytes: Vec<u8>,
+}
+
+impl PrivateManifest {
+    /// Which attachment this manifest is for.
+    pub fn attachment_id(&self) -> &str {
+        &self.attachment_id
+    }
+    /// The bytes to place inside the object's plaintext body — **and nowhere else.**
+    pub fn private_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl core::fmt::Debug for PrivateManifest {
+    /// ⚠⚠ Hand-written, for [`OpenedManifest`]'s reason: a derived one prints a wrapped file key.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PrivateManifest")
+            .field("attachmentId", &self.attachment_id)
+            .finish_non_exhaustive()
+    }
 }
 
 /// One attachment's manifest, **as somebody holding the object's content key holds it**.
@@ -655,28 +724,22 @@ impl core::fmt::Debug for OpenedManifest {
     }
 }
 
-/// Borrowed content-key material, so this module can derive under it without holding the type.
-///
-/// ⛔⛔ **Not a way to read a content key.** [`crate::envelope::ContentKey`] hands one of these out and
-/// there is no route from it back to bytes: the lifetime is the borrow's, the field is private, and
-/// the only things that read it are the two derivations below.
-pub struct ContentKeyRef<'a>(&'a [u8; KEY_LEN]);
-
-impl<'a> ContentKeyRef<'a> {
-    pub(crate) fn new(bytes: &'a [u8; KEY_LEN]) -> Self {
-        ContentKeyRef(bytes)
-    }
-}
-
 /// The key one attachment's file key is sealed under — derived from the **content key**, and named by
 /// this envelope and this attachment.
+///
+/// ⛔⛔ **It takes the key type itself, and the borrowed `ContentKeyRef` it replaces is gone.** That
+/// wrapper existed so a content key could be *lent* out of [`crate::envelope`] — and a public lend is
+/// a public capability: any holder of a content key, including one that came back out of
+/// [`crate::envelope::unwrap_content_key`], could reach every producer here. ⇒ the bytes are read
+/// through a crate-private accessor, and which capability may seal is decided by
+/// [`crate::envelope::EnvelopeDraft`] instead of by who can name a type.
 fn attachment_wrapping_key(
-    content_key: &ContentKeyRef<'_>,
+    content_key: &ContentKey,
     plan: &AttachmentPlan,
     manifest_id: &str,
 ) -> Zeroizing<Vec<u8>> {
     kdf::hkdf_sha256(
-        content_key.0,
+        content_key.bytes(),
         social_attachment_domain().as_bytes(),
         &social_attachment_wrap_info(plan.envelope_id, plan.attachment_id, manifest_id),
         KEY_LEN,
@@ -704,7 +767,7 @@ fn wrap_aad(plan: &AttachmentPlan, manifest_id: &str, nonce: &[u8; NONCE_LEN]) -
 /// under one key and one nonce, which is the AES-GCM failure that leaks the XOR of both keys and
 /// forges tags. A drawn nonce removes the premise instead of asking a caller to honour it.
 fn wrap_file_key(
-    content_key: &ContentKeyRef<'_>,
+    content_key: &ContentKey,
     plan: &AttachmentPlan,
     manifest_id: &str,
     file_key: &FileKey,
@@ -730,8 +793,13 @@ fn wrap_file_key(
 /// than one way, and a decoder that merely *parsed* would accept a manifest whose bytes nobody else
 /// reproduces. ⓘ The re-encode uses the nonce and the wrap it just read, not a fresh draw — see
 /// [`encode_manifest`].
+/// ⚡⚡ **This is the opener-side half of the whole boundary, and it takes the key a reader actually
+/// has.** [`crate::envelope::unwrap_content_key`] hands back a [`ContentKey`]; that key opens the
+/// private header, the body and — here — every manifest the body carried. What it cannot do is seal a
+/// new object, because [`crate::envelope::EnvelopeDraft`] is the only thing that seals and it draws
+/// its own key rather than taking one.
 pub fn open_manifest(
-    content_key: &ContentKeyRef<'_>,
+    content_key: &ContentKey,
     envelope_id: &str,
     bytes: &[u8],
 ) -> Result<OpenedManifest, AttachmentRefusal> {
@@ -834,12 +902,13 @@ pub fn open_manifest(
 
 /// One attachment, as its author holds it after sealing.
 ///
-/// ⛔ No public constructor and no public fields: the only producer is [`seal_attachment`], so
-/// holding one of these means a locator and a file key were actually drawn.
+/// ⛔ No public constructor and no public fields: its only producer is
+/// [`crate::envelope::EnvelopeDraft::seal_attachment`], so holding one of these means a locator and a
+/// file key were drawn **under an object that has not been sealed yet**.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SealedAttachment {
     attachment_id: String,
-    manifest: Vec<u8>,
+    manifest: PrivateManifest,
     chunks: Vec<EncryptedChunk>,
 }
 
@@ -854,8 +923,11 @@ impl SealedAttachment {
     pub fn attachment_id(&self) -> &str {
         &self.attachment_id
     }
-    /// The bytes to carry **inside the object's sealed payload** — never published.
-    pub fn manifest(&self) -> &[u8] {
+    /// The manifest to carry **inside the object's sealed payload** — never published.
+    ///
+    /// ⓘ Returns [`PrivateManifest`] rather than bytes, so a call site that publishes it has had to
+    /// write the word `private_bytes` to get there.
+    pub fn private_manifest(&self) -> &PrivateManifest {
         &self.manifest
     }
     /// The chunks to publish, in index order. Nothing else about them is published.
@@ -903,7 +975,12 @@ impl core::fmt::Debug for AttachmentSealer {
 
 impl AttachmentSealer {
     /// Start sealing a file of a known length, **drawing this attachment's locator and its key**.
-    pub fn begin(
+    ///
+    /// ⛔⛔ **Crate-private, and that is the second half of [[Q41.1]].** An attachment only means
+    /// anything under an object whose content key and locator already exist, and the only thing that
+    /// has both before a body is sealed is [`crate::envelope::EnvelopeDraft`]. ⇒ the public route in
+    /// is [`crate::envelope::EnvelopeDraft::attachment_sealer`], which passes its own locator.
+    pub(crate) fn begin(
         envelope_id: &str,
         chunk_size: u64,
         plaintext_len: u64,
@@ -953,6 +1030,10 @@ impl AttachmentSealer {
     pub fn attachment_id(&self) -> &str {
         &self.attachment_id
     }
+    /// Which envelope this sealer belongs to — what a draft checks before writing its manifest.
+    pub(crate) fn envelope_id(&self) -> &str {
+        &self.envelope_id
+    }
     /// How many chunks there will be.
     pub fn chunk_count(&self) -> u64 {
         self.total_chunks
@@ -974,11 +1055,14 @@ impl AttachmentSealer {
         seal_chunk(&self.key, &self.plan(), &self.manifest_id, index, plaintext)
     }
 
-    /// The manifest bytes, to carry **inside the object's sealed payload**.
+    /// The manifest, to carry **inside the object's sealed payload**.
     ///
     /// ⓘ Callable at any point and as often as a caller likes: each call draws its own wrap nonce, so
     /// two manifests of one attachment are different bytes that open to the same file key.
-    pub fn manifest(&self, content_key: &ContentKeyRef<'_>) -> Result<Vec<u8>, AttachmentRefusal> {
+    pub(crate) fn manifest(
+        &self,
+        content_key: &ContentKey,
+    ) -> Result<PrivateManifest, AttachmentRefusal> {
         manifest_bytes(
             content_key,
             &self.plan(),
@@ -997,11 +1081,16 @@ impl AttachmentSealer {
 /// drawn here and handed back on [`SealedAttachment::attachment_id`]. A caller that supplied one could
 /// supply the same one twice, and the file-key wrap derives its key from exactly those coordinates.
 ///
+/// ⛔⛔ **Crate-private, for [`AttachmentSealer::begin`]'s reason**: the envelope's locator and its
+/// content key have to be one object's, and the only thing holding both before that object is sealed
+/// is [`crate::envelope::EnvelopeDraft`]. Reached from
+/// [`crate::envelope::EnvelopeDraft::seal_attachment`].
+///
 /// ⚡ Randomness, exactly: one draw for the locator, one for the file key, one per chunk and one for
 /// the file-key wrap — `chunks + 3`. A failure at any of them is
 /// [`AttachmentRefusal::RandomnessUnavailable`] and **no attachment at all**, partial or weakened.
-pub fn seal_attachment(
-    content_key: &ContentKeyRef<'_>,
+pub(crate) fn seal_attachment(
+    content_key: &ContentKey,
     envelope_id: &str,
     chunk_size: u64,
     descriptor: &AttachmentDescriptor,

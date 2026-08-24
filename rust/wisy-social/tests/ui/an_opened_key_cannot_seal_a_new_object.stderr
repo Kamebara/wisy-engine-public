@@ -1,0 +1,56 @@
+error[E0603]: function `seal_attachment` is private
+  --> tests/ui/an_opened_key_cannot_seal_a_new_object.rs:35:44
+   |
+35 |         let _ = wisy_protocol::attachment::seal_attachment(key, "envelope-1", 4096, d, b"file");
+   |                                            ^^^^^^^^^^^^^^^ private function
+   |
+note: the function `seal_attachment` is defined here
+  --> $WORKSPACE/rust/wisy-protocol/src/attachment.rs
+   |
+   | / pub(crate) fn seal_attachment(
+   | |     content_key: &ContentKey,
+   | |     envelope_id: &str,
+   | |     chunk_size: u64,
+   | |     descriptor: &AttachmentDescriptor,
+   | |     plaintext: &[u8],
+   | | ) -> Result<SealedAttachment, AttachmentRefusal> {
+   | |________________________________________________^
+
+error[E0624]: associated function `draw` is private
+  --> tests/ui/an_opened_key_cannot_seal_a_new_object.rs:24:25
+   |
+24 |     let _ = ContentKey::draw();
+   |                         ^^^^ private associated function
+   |
+  ::: $WORKSPACE/rust/wisy-protocol/src/envelope.rs
+   |
+   |     pub(crate) fn draw() -> Result<Self, EnvelopeRefusal> {
+   |     ----------------------------------------------------- private associated function defined here
+
+error[E0425]: cannot find function `seal_envelope` in this scope
+  --> tests/ui/an_opened_key_cannot_seal_a_new_object.rs:27:17
+   |
+27 |         let _ = seal_envelope(key, binding, b"a second object under a key I was given");
+   |                 ^^^^^^^^^^^^^ not found in this scope
+
+error[E0599]: no method named `lend` found for reference `&ContentKey` in the current scope
+  --> tests/ui/an_opened_key_cannot_seal_a_new_object.rs:31:21
+   |
+31 |         let _ = key.lend();
+   |                     ^^^^ method not found in `&ContentKey`
+
+error[E0624]: associated function `begin` is private
+  --> tests/ui/an_opened_key_cannot_seal_a_new_object.rs:36:35
+   |
+36 |           let _ = AttachmentSealer::begin("envelope-1", 4096, 4, d);
+   |                                     ^^^^^ private associated function
+   |
+  ::: $WORKSPACE/rust/wisy-protocol/src/attachment.rs
+   |
+   | /     pub(crate) fn begin(
+   | |         envelope_id: &str,
+   | |         chunk_size: u64,
+   | |         plaintext_len: u64,
+   | |         descriptor: &AttachmentDescriptor,
+   | |     ) -> Result<Self, AttachmentRefusal> {
+   | |________________________________________- private associated function defined here

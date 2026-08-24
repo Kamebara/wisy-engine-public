@@ -81,10 +81,11 @@ pub use head::{
 pub use kinds::{Primitive, ScopedName};
 pub use mutation::{mutation_plan, MutationPlan, Write};
 pub use object::{
-    audience_snapshot, content_key_for_device, distribution, envelope_standing, open_envelope,
-    open_object, published_bytes, recipient_standing, seal_evidence, seal_object, verified_devices,
-    wrap_for_recipient, AdmittedRecipient, AudienceSnapshot, Distribution, EnvelopeStanding,
-    EvidenceRef, ObjectRef, RecipientRefusal, RecipientStanding, SealedObject, VerifiedDevices,
+    audience_snapshot, begin_evidence, begin_object, content_key_for_device, distribution,
+    envelope_standing, open_envelope, open_object, published_bytes, recipient_standing,
+    seal_evidence, seal_object, verified_devices, wrap_for_recipient, AdmittedRecipient,
+    AudienceSnapshot, Distribution, EnvelopeStanding, EvidenceRef, ObjectDraft, ObjectRef,
+    RecipientRefusal, RecipientStanding, SealedObject, VerifiedDevices,
 };
 pub use policy::{
     current_audience_policy, CurrentAudiencePolicy, HistoricallyVerifiedPolicy, PolicyRevisionFloor,
