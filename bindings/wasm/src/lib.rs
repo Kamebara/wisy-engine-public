@@ -14,6 +14,42 @@
 
 use wasm_bindgen::prelude::*;
 
+/// A single chat attachment. Only the encrypted blob is public.
+#[wasm_bindgen]
+pub struct ChatCapsule(wisy_engine::capsule::Capsule);
+
+#[wasm_bindgen]
+impl ChatCapsule {
+    #[wasm_bindgen(constructor)]
+    pub fn new(filename: &str, mime: &str, bytes: &[u8]) -> Result<ChatCapsule, Refusal> {
+        wisy_engine::capsule::seal(filename, mime, bytes)
+            .map(ChatCapsule)
+            .map_err(|_| refuse("AttachmentError", "Could not seal this attachment"))
+    }
+
+    pub fn blob(&self) -> Vec<u8> {
+        self.0.blob().to_vec()
+    }
+
+    /// Secret. Only for embedding in the encrypted channel body inside the worker.
+    #[wasm_bindgen(js_name = privateBody)]
+    pub fn private_body(&self) -> Vec<u8> {
+        self.0.private_body().to_vec()
+    }
+}
+
+/// Open a complete attachment in the worker after authenticating its message.
+#[wasm_bindgen(js_name = openChatCapsule)]
+pub fn open_chat_capsule(
+    private: &[u8],
+    blob: &[u8],
+    filename: &str,
+    mime: &str,
+) -> Result<Vec<u8>, Refusal> {
+    wisy_engine::capsule::open(private, blob, filename, mime)
+        .map_err(|_| refuse("AttachmentError", "This attachment did not verify"))
+}
+
 use wisy_engine::{
     self as engine, EngineAcceptParams, EngineBundle, EngineChannelIdentity, EngineDeviceKey,
     EngineDeviceList, EngineDeviceRenewal, EngineEncryptedRef, EngineEnrollmentClaim,
@@ -1756,6 +1792,20 @@ pub fn space_policy_head(
 mod tests {
     use super::*;
     use wasm_bindgen_test::wasm_bindgen_test;
+
+    #[wasm_bindgen_test]
+    fn chat_capsule_crosses_the_binding() {
+        let bytes = vec![71; 300_000];
+        let file = ChatCapsule::new("photo.jpg", "image/jpeg", &bytes).unwrap();
+        let opened = open_chat_capsule(
+            &file.private_body(),
+            &file.blob(),
+            "photo.jpg",
+            "image/jpeg",
+        )
+        .unwrap();
+        assert_eq!(bytes, opened);
+    }
     use wisy_engine::{
         EngineAdmission, EngineChannelIdentity, EngineCreatedGate, EngineDeviceKeyMint,
         EngineMember, EnginePolicy, EngineProvisionParams, EngineResolvedIdentity,

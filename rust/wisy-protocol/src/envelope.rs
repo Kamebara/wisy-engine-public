@@ -119,6 +119,8 @@ use wisy_crypto::mlkem;
 use wisy_crypto::random;
 use zeroize::Zeroizing;
 
+pub mod capsule;
+
 /// The only sealed-envelope format this build reads.
 ///
 /// ⚡ Its **own** number, deliberately not [`crate::PROTOCOL_VERSION`] and not

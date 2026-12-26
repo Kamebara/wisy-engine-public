@@ -37,6 +37,7 @@ pub use engine::{
 pub use error::{EngineError, Result};
 pub use types::*;
 
+pub use wisy_protocol::envelope::capsule;
 pub use wisy_protocol::PROTOCOL_VERSION;
 
 /// The last instant an admission window may name.
