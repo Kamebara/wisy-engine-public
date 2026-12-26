@@ -5,6 +5,15 @@ channels using AT Protocol accounts. This repository contains the protocol imple
 bindings and test vectors. The Web client runs the Engine in a dedicated worker on the user's
 device. Servers can relay records and offer lookup hints without receiving channel keys.
 
+This is the primary Engine repository. The initial import preserves the development history
+and release tags, with private email addresses replaced and one obsolete attribution comment
+edited. Commit IDs differ from those in earlier package metadata. The source tree at
+[`4e2fd4c`](https://github.com/Kamebara/wisy-engine-public/commit/4e2fd4c3edcf51decd2faac00a08152424cae73c)
+matches the source used for [WASM 0.14.0-rc.10](https://www.npmjs.com/package/@kamebara/wisy-engine-wasm/v/0.14.0-rc.10).
+
+See [how WISY works](https://wisy.network/docs/getting-started) and
+[what the beta supports](https://wisy.network/docs/public-beta).
+
 ## Why a single engine
 
 Message security should not depend on which client you use. Rather than reimplement the protocol per

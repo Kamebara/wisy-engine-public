@@ -31,10 +31,10 @@
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Kamebara/wisy-engine.git",
+    "url": "git+https://github.com/Kamebara/wisy-engine-public.git",
     "directory": "bindings/wasm"
   },
-  "homepage": "https://github.com/Kamebara/wisy-engine/tree/main/bindings/wasm#readme",
+  "homepage": "https://github.com/Kamebara/wisy-engine-public/tree/main/bindings/wasm#readme",
   "engines": {
     "node": ">= 18"
   },

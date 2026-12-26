@@ -2,14 +2,17 @@
 
 ## Reporting a vulnerability
 
-If you believe you have found a security vulnerability, please report it privately. Do not open a
-public issue for security reports.
+Please use the [WISY security contact](https://wisy.network/security) to report vulnerabilities
+privately. When available, you can also use
+[GitHub private vulnerability reporting](https://github.com/Kamebara/wisy-engine-public/security/advisories/new).
+Keep the details out of public issues, discussions and pull requests while maintainers investigate.
 
-- Use GitHub's private vulnerability reporting for this repository, or
-- Email the maintainers at the address listed on the organization profile.
+Include the affected version or commit, the binding and platform, what you expected, what happened
+and the steps needed to reproduce it with disposable test data. Never send a DNA code or backup QR,
+private keys, account credentials, access tokens or private messages. Redact logs before sharing.
 
-Please include enough detail to reproduce the issue: affected version or commit, a description of the
-problem, and a proof of concept if you have one.
+Contributors and maintainers who find a possible security issue during review should use the same
+private channels. If you would like to help test a fix, tell us which platforms you can check.
 
 ## What to expect
 

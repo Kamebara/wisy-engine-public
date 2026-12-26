@@ -1,4 +1,4 @@
-# Mark a published version deprecated, across the whole set of packages a release produces.
+# Deprecate a complete release by default. Select wasm for a standalone WASM version.
 #
 # A release is not one package. The Node binding publishes a loader plus one native package per
 # platform, and the WASM binding publishes its own — so deprecating "the release" by hand means
@@ -13,9 +13,18 @@
 # that makes this safe to run and unlike publishing.
 name: Deprecate
 
+# Read public package metadata with no repository access. The npm credential is
+# available only to the explicitly requested write on the default branch.
+permissions: {}
+
 on:
   workflow_dispatch:
     inputs:
+      target:
+        description: 'Select all packages or only the WASM binding.'
+        type: choice
+        options: [all, wasm]
+        default: all
       version:
         description: 'The version to mark, e.g. 0.6.0.'
         type: string
@@ -33,64 +42,89 @@ jobs:
   deprecate:
     name: deprecate
     runs-on: ubuntu-latest
+    env:
+      TARGET: ${{ inputs.target }}
+      VERSION: ${{ inputs.version }}
+      MESSAGE: ${{ inputs.message }}
     steps:
+      - name: Require the default branch for a registry change
+        if: inputs.dry_run == false && (github.ref_type != 'branch' || github.ref_name != github.event.repository.default_branch)
+        run: |
+          echo "::error::Select the default branch to deprecate a release."
+          exit 1
+
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           registry-url: https://registry.npmjs.org
 
-      - name: Work out the full set
+      - name: Check the requested version and published package set
         run: |
           set -euo pipefail
-          V='${{ inputs.version }}'
-          platforms=$(npm view "@kamebara/wisy-engine-node@$V" optionalDependencies --json \
-            | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")||"{}");
-                       process.stdout.write(Object.keys(d).join("\n"))')
-          {
-            echo 'PACKAGES<<EOF'
-            echo '@kamebara/wisy-engine-node'
-            echo '@kamebara/wisy-engine-wasm'
-            echo "$platforms"
-            echo EOF
-          } >> "$GITHUB_ENV"
-          echo "the set at $V:"
-          printf '  %s\n' '@kamebara/wisy-engine-node' '@kamebara/wisy-engine-wasm' $platforms
+          node <<'NODE'
+          const assert = require('node:assert/strict')
+          const { execFileSync } = require('node:child_process')
+          const { writeFileSync } = require('node:fs')
+          const { join } = require('node:path')
+          const { TARGET: target = 'all', VERSION: version, MESSAGE: message, RUNNER_TEMP } = process.env
+          assert.ok(target === 'all' || target === 'wasm', 'Unknown release target')
+          // npm deprecate accepts version ranges. This workflow must only touch one release.
+          const exact = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/
+          const parsed = exact.exec(version)
+          assert.ok(parsed && parsed[0] === version && !parsed[4]?.split('.').some(s => /^0\d+$/.test(s)),
+            'Choose one exact release or prerelease version')
+          assert.ok(message.trim(), 'A deprecation notice is required')
+          const loader = '@kamebara/wisy-engine-node'
+          function inspect(name, fields) {
+            const result = execFileSync('npm', ['view', name + '@' + version, ...fields, '--json'])
+            return JSON.parse(result)
+          }
+          const packages = ['@kamebara/wisy-engine-wasm']
+          if (target === 'all') {
+            const manifest = inspect(loader, ['name', 'version', 'optionalDependencies'])
+            assert.ok(manifest.name === loader && manifest.version === version, 'Unexpected loader release')
+            const platforms = Object.entries(manifest.optionalDependencies ?? {})
+            assert.ok(platforms.length, 'No platform packages found')
+            packages.unshift(loader)
+            for (const [name, dependency] of platforms) {
+              assert.ok(/^@kamebara\/wisy-engine-node-[a-z0-9]+(?:-[a-z0-9]+)*$/.test(name) &&
+                dependency === version, 'Unexpected platform package or version')
+              packages.push(name)
+            }
+          }
+          for (const name of packages) {
+            if (name === loader) continue
+            const pkg = inspect(name, ['name', 'version'])
+            assert.ok(pkg.name === name && pkg.version === version, 'Incomplete release')
+          }
+          writeFileSync(join(RUNNER_TEMP, 'wisy-packages'), packages.join('\n') + '\n')
+          for (const name of packages) console.log('Selected %s@%s', name, version)
+          NODE
 
-      # Proved before the first call rather than discovered partway through with half the set marked
-      # and half not — the same reason the publish workflows check it up front.
-      - name: Check the npm credential
-        if: inputs.dry_run == false
+      - name: Mark the verified release
+        if: inputs.dry_run == false && github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
+          set -euo pipefail
           if [ -z "$NODE_AUTH_TOKEN" ]; then
             echo "::error::NPM_TOKEN reached this job empty."
             exit 1
           fi
-          npm whoami
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-
-      - name: Mark them
-        run: |
-          set -euo pipefail
-          V='${{ inputs.version }}'
-          while read -r pkg; do
-            [ -n "$pkg" ] || continue
-            if [ '${{ inputs.dry_run }}' = 'true' ]; then
-              echo "would deprecate $pkg@$V"
-            else
-              npm deprecate "$pkg@$V" '${{ inputs.message }}'
-              echo "deprecated $pkg@$V"
-            fi
-          done <<< "$PACKAGES"
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          npm whoami >/dev/null
+          while IFS= read -r pkg; do
+            npm deprecate -- "$pkg@$VERSION" "$MESSAGE"
+            echo "Deprecated $pkg@$VERSION"
+          done < "$RUNNER_TEMP/wisy-packages"
 
       - name: Read it back
         if: inputs.dry_run == false
         run: |
           set -euo pipefail
-          V='${{ inputs.version }}'
-          while read -r pkg; do
-            [ -n "$pkg" ] || continue
-            printf '%s@%s -> %s\n' "$pkg" "$V" "$(npm view "$pkg@$V" deprecated || echo '(not marked)')"
-          done <<< "$PACKAGES"
+          while IFS= read -r pkg; do
+            npm view "$pkg@$VERSION" deprecated --json | node -e '
+              const value = JSON.parse(require("node:fs").readFileSync(0, "utf8"))
+              if (value !== process.env.MESSAGE) throw new Error("Deprecation not confirmed")
+            '
+            echo "Confirmed $pkg@$VERSION"
+          done < "$RUNNER_TEMP/wisy-packages"

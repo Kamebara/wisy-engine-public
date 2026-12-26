@@ -22,7 +22,7 @@ license = "Apache-2.0"
 # written in edition 2024, which no earlier compiler can even parse. Verified — the three pure crates
 # check clean on 1.85 and the manifests fail to load on anything older.
 rust-version = "1.85"
-repository = "https://github.com/Kamebara/wisy-engine"
+repository = "https://github.com/Kamebara/wisy-engine-public"
 
 [workspace.dependencies]
 # Memory hygiene and constant-time helpers.
