@@ -652,6 +652,13 @@ test('a non-member cannot open a foreign epoch', () => {
 });
 
 // The key-free channel reference is deterministic and independent of any identity.
+test('a beta collection path reaches the channel reference unchanged', () => {
+  const { channelRef } = require('../../../tests/kat/protocol5.json');
+  const row = channelRef.find(({ channelId }) => channelId === 'network.wisy.beta.wsync.channel/3labc');
+  assert.ok(row, 'expected the beta channel path in the reference vectors');
+  assert.equal(deriveChannelRef({ foundedBy: row.foundedBy, channelId: row.channelId }), row.ref);
+});
+
 test('deriveChannelRef is deterministic', () => {
   assert.equal(deriveChannelRef(CHAN), deriveChannelRef(CHAN));
   assert.notEqual(deriveChannelRef(CHAN), deriveChannelRef({ ...CHAN, channelId: 'other' }));
@@ -683,7 +690,7 @@ test('a self-index value seals to the identity and to nobody else', () => {
   const restored = Engine.fromIdentitySeed('did:plc:alice', identitySeed(1));
   const bob = Engine.fromIdentitySeed('did:plc:bob', identitySeed(2));
 
-  const uri = 'at://did:plc:alice/network.wisy.alpha.wsync.channel/nyjbadqeeirow';
+  const uri = 'at://did:plc:alice/network.wisy.beta.wsync.channel/nyjbadqeeirow';
   const sealed = alice.sealSelfIndex(uri);
   assert.equal(typeof sealed.iv, 'string');
   assert.equal(typeof sealed.ciphertext, 'string');

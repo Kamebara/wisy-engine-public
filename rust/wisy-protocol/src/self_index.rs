@@ -97,7 +97,7 @@ mod tests {
     }
 
     const URI: &str =
-        "at://did:plc:z72i7hdynmk6r22z27h6tvur/network.wisy.alpha.wsync.channel/nyjbadqeeirow";
+        "at://did:plc:z72i7hdynmk6r22z27h6tvur/network.wisy.beta.wsync.channel/nyjbadqeeirow";
 
     #[test]
     fn seals_and_opens_under_the_same_scalar() {

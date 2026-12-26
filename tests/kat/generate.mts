@@ -76,7 +76,7 @@ const base32Inputs: Uint8Array[] = [
   range(32, (i) => i),
 ];
 
-const channelIds = ['chan', 'space-1/room-2', '', 'network.wisy.alpha.wsync.channel/3labc', '🔒-secret'];
+const channelIds = ['chan', 'space-1/room-2', '', 'network.wisy.beta.wsync.channel/3labc', '🔒-secret'];
 
 const inviteePairs: Array<[string, string]> = [
   ['chan', 'did:plc:alice'],

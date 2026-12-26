@@ -23,8 +23,8 @@
     },
     {
       "foundedBy": "did:plc:alice",
-      "channelId": "network.wisy.alpha.wsync.channel/3labc",
-      "ref": "fsAOprXCHSmUXGjjEe631g"
+      "channelId": "network.wisy.beta.wsync.channel/3labc",
+      "ref": "CMoYKSVIQMN2epbW5zZ_4A"
     },
     {
       "foundedBy": "did:web:example.com",
@@ -80,8 +80,8 @@
     {
       "epochKeyHex": "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
       "foundedBy": "did:plc:alice",
-      "channelId": "network.wisy.alpha.wsync.channel/3labc",
-      "tag": "zVScB3Xl5uRlv8MYjnNDEA"
+      "channelId": "network.wisy.beta.wsync.channel/3labc",
+      "tag": "IJDIPDOt1inW9n06kHDKnA"
     },
     {
       "epochKeyHex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
@@ -147,13 +147,13 @@
     },
     {
       "rawEpochKeyHex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
-      "branchId": "network.wisy.alpha.epoch/abc",
+      "branchId": "network.wisy.beta.epoch/abc",
       "senderDid": "did:plc:alice",
       "keyId": "dev-2",
       "chainKeysHex": [
-        "8a636e7f57fcfed487a910a97e4333fd99e22e074866d23884b1d23f9d3ed5ed",
-        "8848e86f05fbbb8d0c91503892e876dd0fd51a653e575a31512cd3c4a3cf0685",
-        "f433d7bc6110d74d397fe69867e0c60ac3e93c05ea3e9a19af33616ca0100e63"
+        "9c150c236344da09c4d3dd4d083c59e8c2c1c678171de52bd837645b661a2c47",
+        "c57d029b9f627283ee44e8d671b778d82ba33e56ff5dc537acdf26e6a28cf154",
+        "33b0f8c00cd7c57b2afe662d0f4321fb2821d3049300fe05656ba1125bd455cf"
       ]
     }
   ],
@@ -170,13 +170,13 @@
     },
     {
       "rawEpochKeyHex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
-      "branchId": "network.wisy.alpha.epoch/abc",
+      "branchId": "network.wisy.beta.epoch/abc",
       "senderDid": "did:plc:alice",
       "keyId": "dev-2",
       "pos": 5,
       "nonceHex": "aaaaaaaaaaaaaaaaaaaaaaaa",
       "plaintextHex": "736563726574206d657373616765",
-      "ciphertextHex": "cd020aff18b493e4cd5883f6c15aafafb6bead11ae7a751f0cd45d727a35"
+      "ciphertextHex": "13f7301256092cc9f46120549c0468f7c959381e1b87aa370bde8d428142"
     }
   ],
   "quoteSeal": [
@@ -541,8 +541,8 @@
       "purpose": "self-index",
       "ikmHex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
       "nonceHex": "538ea664ab2113425ee4998f",
-      "plaintext": "at://did:plc:z72i7hdynmk6r22z27h6tvur/network.wisy.alpha.wsync.channel/nyjbadqeeirow",
-      "ciphertextHex": "990c9f9b485bba6ec9b0eb09a2d0b9fca223f846cdbfca2050c14d34337f937c03a9704685fc4154656802676b9f924df4b24a2f7fea3ae19bd9eb25e6f8bf0d7387996778c00816279d99463ee6f92d354cf832a823835a0e768b09d3a85287f5fe59ef"
+      "plaintext": "at://did:plc:z72i7hdynmk6r22z27h6tvur/network.wisy.beta.wsync.channel/nyjbadqeeirow",
+      "ciphertextHex": "990c9f9b485bba6ec9b0eb09a2d0b9fca223f846cdbfca2050c14d34337f937c03a9704685fc4154656802676b9f924df4b24a2c76ee33aec2dde132ebb5f2067a88996c7183490134959a432bf2f9212e51e08ea61331da7109ed95901d38599102a7"
     }
   ],
   "spaceGenesis": [

@@ -67,7 +67,7 @@ use zeroize::Zeroizing;
 
 /// NSID of the archive collection. The `engine.*` family, which is where key material lives — an
 /// archive entry is not a social record. The stage segment is [`crate::identity::CRYPTO_IDENTITY_TYPE`]'s.
-pub const ARCHIVE_TYPE: &str = "network.wisy.alpha.engine.archive";
+pub const ARCHIVE_TYPE: &str = "network.wisy.beta.engine.archive";
 
 /// Length of the `vaultSeed` carried in the DNA.
 pub const VAULT_SEED_LEN: usize = wisy_crypto::hybrid::SEED_LEN;
@@ -446,6 +446,15 @@ pub fn restore_epoch(
 mod tests {
     use super::*;
     use crate::epoch::generate_epoch_key;
+
+    #[test]
+    fn both_engine_collections_use_the_beta_record_authority() {
+        assert_eq!(ARCHIVE_TYPE, "network.wisy.beta.engine.archive");
+        assert_eq!(
+            crate::identity::CRYPTO_IDENTITY_TYPE,
+            "network.wisy.beta.engine.identity"
+        );
+    }
 
     fn vault(seed: u8) -> Vault {
         Vault::from_seed(&[seed; VAULT_SEED_LEN]).unwrap()

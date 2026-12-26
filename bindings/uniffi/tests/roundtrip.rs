@@ -988,7 +988,7 @@ fn derive_channel_ref_is_deterministic() {
 // same scalar, and comes back for nobody else — which is the whole of what the field protects.
 #[test]
 fn self_index_seals_to_the_identity_and_to_nobody_else() {
-    let uri = "at://did:plc:alice/network.wisy.alpha.wsync.channel/nyjbadqeeirow".to_string();
+    let uri = "at://did:plc:alice/network.wisy.beta.wsync.channel/nyjbadqeeirow".to_string();
     let alice = Engine::from_identity_seed("did:plc:alice".to_string(), identity_seed(6)).unwrap();
     let restored =
         Engine::from_identity_seed("did:plc:alice".to_string(), identity_seed(6)).unwrap();

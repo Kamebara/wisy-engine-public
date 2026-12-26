@@ -34,23 +34,15 @@ use wisy_crypto::sign::Ed25519KeyPair;
 pub const CRYPTO_SUITE: &str = "wisy-identity-v2";
 /// NSID for the client-signed public crypto-identity record.
 ///
-/// ⚡ The record authority is `network.wisy.alpha` — `network.wisy` is the reversed form of
-/// `wisy.network`, the network's own domain, and `alpha` is the release stage the records written
-/// today belong to. Both moves were one clean cut with no migration and no dual read: a collection
-/// name is an *address*, so renaming it does not make old records unreadable, it makes them
-/// unreachable, which is exactly what a break with no data to keep should look like.
+/// The record authority is `network.wisy.beta`. The domain is `wisy.network` and the release
+/// stage is `beta`. Older records retain their original collection addresses.
 ///
-/// ⚡⚡ **The stage segment is on the records and on nothing else.** `network.wisy.appview.*` — the
-/// methods a service answers — does not carry it, because a served method is a live conversation with
-/// a running deployment and is versioned by the deployment, whereas a record is bytes somebody stored
-/// that outlive every deployment that has ever read them. `beta` and then `v1` follow here; the
-/// service authority never moves with them.
+/// The release stage belongs to PDS collections. Service methods keep their independent
+/// `network.wisy.appview.*` authority across record namespace changes.
 ///
-/// ⚠⚠ **This is not a protocol version boundary.** No NSID appears in a signed transcript or an HKDF
-/// label — see [`crate::info`], where the protocol token is `wisy|v5|` and a test asserts it. What a
-/// version number buys is a reader able to *refuse by number*, and nothing here needs it: no reader
-/// will ever be handed one of the old names again.
-pub const CRYPTO_IDENTITY_TYPE: &str = "network.wisy.alpha.engine.identity";
+/// Protocol versions and the `wisy|v5|` heads in [`crate::info`] stay unchanged. An AT URI
+/// supplied as input still includes its collection name, so its exact bytes matter.
+pub const CRYPTO_IDENTITY_TYPE: &str = "network.wisy.beta.engine.identity";
 /// Identity record schema version (bumped only on a shape change, not a re-key).
 ///
 /// ⚡ `2` since protocol 5: the record lost its ML-KEM public key and one fingerprint, so a v1 reader

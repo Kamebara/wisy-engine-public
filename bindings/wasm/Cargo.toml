@@ -1,6 +1,6 @@
 [package]
 name = "wisy-wasm"
-version = "0.14.0-rc.10"
+version = "0.14.0-rc.11"
 description = "WebAssembly binding for the Wisy cryptographic engine (consumed by the web client)."
 edition.workspace = true
 license.workspace = true
