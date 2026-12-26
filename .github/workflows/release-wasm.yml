@@ -89,32 +89,15 @@ jobs:
           rm -f bundler/package.json bundler/README.md bundler/LICENSE bundler/.gitignore
           rm -f web/package.json web/README.md web/LICENSE web/.gitignore
 
-      # The npm version is written by hand and the crate version is the real one, so they can drift.
-      # They may not: an npm version is immutable, and a package claiming a version it was not built
-      # from is not correctable afterwards. wasm-pack derives its manifest from the crate, so the
-      # version it just generated is what the build actually is.
-      - name: Check the version matches the crate
-        run: |
-          crate=$(cargo metadata --no-deps --format-version 1 \
-            | node -e 'const m=JSON.parse(require("fs").readFileSync(0,"utf8"));
-                       process.stdout.write(m.packages.find(p=>p.name==="wisy-wasm").version)')
-          npm_version=$(node -p 'require("./package.json").version')
-          if [ "$crate" != "$npm_version" ]; then
-            echo "::error::package.json says $npm_version, Cargo.toml says $crate. They must agree."
-            exit 1
-          fi
-          echo "version $crate"
-
-      - name: Rehearse
-        if: github.event_name == 'workflow_dispatch' && inputs.dry_run
-        run: npm pack --dry-run
+      - name: Verify release version and rehearse both WASM targets
+        run: node ../../.github/scripts/check-release.mjs wasm
 
       # An npm version can never be replaced once it exists, so the credential is proven before the
       # publish rather than discovered by a failure halfway through it. An empty token is called out by
       # name because npm reports it as "you need to log in", which reads like a machine problem rather
       # than a missing secret.
       - name: Check the npm credential
-        if: github.event_name != 'workflow_dispatch' || inputs.dry_run == false
+        if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.event.inputs.dry_run == 'false')
         run: |
           if [ -z "$NODE_AUTH_TOKEN" ]; then
             echo "::error::NPM_TOKEN reached this job empty. It must exist as a repository secret named" \
@@ -129,7 +112,7 @@ jobs:
       # `public` rather than `restricted`, because a private scoped package needs a paid npm
       # organisation. A tag carries no inputs, so this fallback is what a tagged release publishes as.
       - name: Publish
-        if: github.event_name != 'workflow_dispatch' || inputs.dry_run == false
+        if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.event.inputs.dry_run == 'false')
         run: npm publish --access ${{ inputs.access || 'public' }}
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

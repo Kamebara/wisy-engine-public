@@ -76,7 +76,7 @@ jobs:
           rustc -V
 
       - name: Install dependencies
-        run: npm install --no-audit --no-fund
+        run: npm ci --no-audit --no-fund
 
       - name: Build
         run: npx napi build --platform --release --target ${{ matrix.target }}
@@ -113,7 +113,7 @@ jobs:
       matrix:
         include:
           - target: aarch64-apple-darwin
-            host: macos-14
+            host: macos-26
           - target: x86_64-pc-windows-msvc
             host: windows-latest
 
@@ -137,7 +137,7 @@ jobs:
           key: ${{ matrix.target }}
 
       - name: Install dependencies
-        run: npm install --no-audit --no-fund
+        run: npm ci --no-audit --no-fund
 
       - name: Build
         run: npx napi build --platform --release --target ${{ matrix.target }}
@@ -168,7 +168,7 @@ jobs:
           registry-url: https://registry.npmjs.org
 
       - name: Install dependencies
-        run: npm install --no-audit --no-fund
+        run: npm ci --no-audit --no-fund
 
       - name: Collect the loader and types
         uses: actions/download-artifact@v4
@@ -205,9 +205,8 @@ jobs:
             }
           '
 
-      - name: Rehearse
-        if: github.event_name == 'workflow_dispatch' && inputs.dry_run
-        run: npm pack --dry-run
+      - name: Verify release version and rehearse all five packages
+        run: node ../../.github/scripts/check-release.mjs node
 
       # A release is five separate `npm publish` calls — the four per-platform packages, then this one —
       # and an npm version can never be replaced once it exists. So the credential is proven before the
@@ -215,7 +214,7 @@ jobs:
       # behind. An empty token is called out by name because npm reports it as "you need to log in",
       # which reads like a machine problem rather than a missing secret.
       - name: Check the npm credential
-        if: github.event_name != 'workflow_dispatch' || inputs.dry_run == false
+        if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.event.inputs.dry_run == 'false')
         run: |
           if [ -z "$NODE_AUTH_TOKEN" ]; then
             echo "::error::NPM_TOKEN reached this job empty. It must exist as a repository secret named" \
@@ -228,7 +227,7 @@ jobs:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
       - name: Publish
-        if: github.event_name != 'workflow_dispatch' || inputs.dry_run == false
+        if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.event.inputs.dry_run == 'false')
         # `prepublishOnly` publishes the per-platform packages and rewrites this package's optional
         # dependencies to point at them, so `npm publish` here publishes the whole set.
         # `public` rather than `restricted`, because a private scoped package needs a paid npm
